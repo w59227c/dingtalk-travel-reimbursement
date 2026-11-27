@@ -42,16 +42,20 @@ const activeSection = ref(settingsSections[0]!.id)
 watch(settingsNavigation, (navigation, _previous, onCleanup) => {
   if (!navigation) return
   function updateSection(): void {
-    const offset = navigationHeight.value + 24
+    const offset = navigationHeight.value + 26
     let current = settingsSections[0]!.id
     for (const section of settingsSections) {
       const element = document.getElementById(section.id)
-      if (element && element.getBoundingClientRect().top <= offset) current = section.id
+      if (!element) continue
+      const top = element.getBoundingClientRect().top
+      if (top <= offset || (document.activeElement === element && top < window.innerHeight)) current = section.id
     }
-    activeSection.value = current
+    const atBottom = window.scrollY > 0
+      && window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 1
+    activeSection.value = atBottom ? settingsSections.at(-1)!.id : current
   }
   const updateLayout = () => {
-    navigationHeight.value = navigation.offsetHeight
+    navigationHeight.value = getComputedStyle(navigation).flexDirection === 'column' ? 0 : navigation.offsetHeight
     updateSection()
   }
   window.addEventListener('scroll', updateSection, { passive: true })
@@ -119,41 +123,45 @@ watch(activeSection, async () => {
       >{{ section.label }}</a>
     </nav>
 
-    <ReceiptKeywordSettingsCard />
-    <SubsidyRateSettingsCard
-      id="subsidy-rates"
-      :mobile="props.mobile"
-    />
-    <ReimbursementDelegationSettingsCard :mobile="props.mobile" />
-    <ApprovalTemplateExclusionsCard :mobile="props.mobile" />
-    <AttendanceCalendarSettingsCard :mobile="props.mobile" />
-    <SubmissionRecoveryCard :mobile="props.mobile" />
-    <ApprovalDiagnosticsCard :mobile="props.mobile" />
-    <ReceiptDiagnosticsCard :mobile="props.mobile" />
-    <section
-      id="oa-template-catalog"
-      class="oa-template-catalog"
-      aria-labelledby="oa-template-catalog-title"
-    >
-      <h2 id="oa-template-catalog-title">
-        钉钉 OA 模板目录
-      </h2>
-      <el-tabs v-model="templateTab">
-        <el-tab-pane
-          label="差旅报销"
-          name="travel"
-        >
-          <OaTemplateSettingsCard />
-        </el-tab-pane>
-        <el-tab-pane
-          label="普通费用报销"
-          name="general"
-          lazy
-        >
-          <GeneralOaTemplateSettingsCard />
-        </el-tab-pane>
-      </el-tabs>
-    </section>
+    <div class="settings-content">
+      <ReceiptKeywordSettingsCard />
+      <SubsidyRateSettingsCard
+        id="subsidy-rates"
+        :mobile="props.mobile"
+      />
+      <ReimbursementDelegationSettingsCard :mobile="props.mobile" />
+      <ApprovalTemplateExclusionsCard :mobile="props.mobile" />
+      <AttendanceCalendarSettingsCard :mobile="props.mobile" />
+      <SubmissionRecoveryCard :mobile="props.mobile" />
+      <ApprovalDiagnosticsCard :mobile="props.mobile" />
+      <ReceiptDiagnosticsCard :mobile="props.mobile" />
+      <section
+        id="oa-template-catalog"
+        class="oa-template-catalog"
+        aria-labelledby="oa-template-catalog-title"
+        tabindex="-1"
+        @focus="activeSection = 'oa-template-catalog'"
+      >
+        <h2 id="oa-template-catalog-title">
+          钉钉 OA 模板目录
+        </h2>
+        <el-tabs v-model="templateTab">
+          <el-tab-pane
+            label="差旅报销"
+            name="travel"
+          >
+            <OaTemplateSettingsCard />
+          </el-tab-pane>
+          <el-tab-pane
+            label="普通费用报销"
+            name="general"
+            lazy
+          >
+            <GeneralOaTemplateSettingsCard />
+          </el-tab-pane>
+        </el-tabs>
+      </section>
+    </div>
   </main>
 </template>
 
@@ -168,12 +176,14 @@ watch(activeSection, async () => {
   margin-bottom: 4px;
 }
 
-.settings-page > :deep(.el-card) {
+.settings-content { display: flex; flex-direction: column; gap: 20px; min-width: 0; }
+
+.settings-content > :deep(.el-card) {
   margin: 0;
   border-radius: 8px;
 }
 
-.settings-page > :deep([id]) { scroll-margin-top: calc(var(--settings-nav-height, 0px) + 24px); }
+.settings-content > :deep([id]) { scroll-margin-top: calc(var(--settings-nav-height, 0px) + 24px); }
 .settings-section-nav {
   display: flex;
   flex-wrap: wrap;
@@ -203,5 +213,19 @@ watch(activeSection, async () => {
 }
 .page-shell--mobile .settings-section-nav { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: thin; }
 .page-shell--mobile .settings-section-nav a { min-height: 44px; }
+@media (min-width: 900px) {
+  .settings-page:not(.page-shell--mobile) {
+    display: grid;
+    grid-template-columns: 152px minmax(0, 1fr);
+    max-width: 816px;
+    column-gap: 24px;
+  }
+  .settings-page:not(.page-shell--mobile) > .admin-page-header { grid-column: 1 / -1; }
+  .settings-page:not(.page-shell--mobile) .settings-section-nav {
+    flex-direction: column;
+    align-self: start;
+    top: 16px;
+  }
+}
 .oa-template-catalog > h2 { margin: 0 0 8px; }
 </style>

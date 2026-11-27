@@ -9,7 +9,9 @@ const router = createRouter({
   scrollBehavior(to) {
     if (['#oa-template-catalog', '#general-oa-template'].includes(to.hash)) {
       const directory = document.querySelector<HTMLElement>('.settings-section-nav')
-      return { el: '#oa-template-catalog', top: directory ? directory.offsetHeight + 24 : 16 }
+      document.getElementById('oa-template-catalog')?.focus({ preventScroll: true })
+      const top = directory && getComputedStyle(directory).flexDirection !== 'column' ? directory.offsetHeight + 24 : 24
+      return { el: '#oa-template-catalog', top }
     }
   },
   routes: [
