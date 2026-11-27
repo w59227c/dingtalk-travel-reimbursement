@@ -7,7 +7,10 @@ import ReimburseView from '@/views/ReimburseView.vue'
 const router = createRouter({
   history: createWebHistory(import.meta.env.BASE_URL),
   scrollBehavior(to) {
-    if (['#oa-template-catalog', '#general-oa-template'].includes(to.hash)) return { el: '#oa-template-catalog', top: 16 }
+    if (['#oa-template-catalog', '#general-oa-template'].includes(to.hash)) {
+      const directory = document.querySelector<HTMLElement>('.settings-section-nav')
+      return { el: '#oa-template-catalog', top: directory ? directory.offsetHeight + 24 : 16 }
+    }
   },
   routes: [
     {

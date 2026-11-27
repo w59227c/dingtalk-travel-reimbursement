@@ -248,10 +248,14 @@ describe('SettingsAdminView receipt keywords', () => {
       props: { mobile }, global: { plugins: [adminPinia(), ElementPlus], stubs: { RouterLink: true } },
     })
     await flushPromises()
-    for (const id of ['attendance-calendar', 'submission-recovery', 'oa-template-catalog']) {
-      expect(wrapper.find(`a[href="#${id}"]`).exists()).toBe(true)
-      expect(wrapper.find(`#${id}`).exists()).toBe(true)
+    const directory = wrapper.get('nav[aria-label="设置目录"]')
+    expect(directory.findAll('a')).toHaveLength(9)
+    for (const link of directory.findAll('a')) {
+      expect(wrapper.find(link.attributes('href')!).exists()).toBe(true)
     }
+    const templateLink = directory.get('a[href="#oa-template-catalog"]')
+    await templateLink.trigger('click')
+    expect(templateLink.attributes('aria-current')).toBe('location')
     wrapper.unmount()
   })
 

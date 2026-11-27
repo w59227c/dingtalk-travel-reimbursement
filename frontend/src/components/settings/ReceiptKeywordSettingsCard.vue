@@ -194,6 +194,7 @@ async function remove(mapping: ReceiptKeywordMapping): Promise<void> {
 
 <template>
   <el-card
+    id="receipt-keywords"
     v-loading="loading"
     shadow="never"
   >

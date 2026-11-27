@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { nextTick, ref, watch } from 'vue'
 import { useAuthStore } from '@/stores/auth'
 import AttendanceCalendarSettingsCard from '@/components/settings/AttendanceCalendarSettingsCard.vue'
 import ApprovalDiagnosticsCard from '@/components/settings/ApprovalDiagnosticsCard.vue'
@@ -23,6 +23,59 @@ const props = withDefaults(defineProps<{
 })
 const templateTab = ref(props.initialTemplateTab)
 watch(() => props.initialTemplateTab, (tab) => { templateTab.value = tab })
+
+const settingsSections = [
+  { id: 'receipt-keywords', label: '票据分类关键词' },
+  { id: 'subsidy-rates', label: '补助标准' },
+  { id: 'reimbursement-delegation', label: '代报权限' },
+  { id: 'general-approval-query-policy', label: '审批查询范围' },
+  { id: 'attendance-calendar', label: '节假日与调休' },
+  { id: 'submission-recovery', label: '异常提交恢复' },
+  { id: 'approval-diagnostics', label: '审批诊断' },
+  { id: 'receipt-diagnostics', label: '票据诊断' },
+  { id: 'oa-template-catalog', label: 'OA 模板目录' },
+]
+const settingsNavigation = ref<HTMLElement>()
+const navigationHeight = ref(0)
+const activeSection = ref(settingsSections[0]!.id)
+
+watch(settingsNavigation, (navigation, _previous, onCleanup) => {
+  if (!navigation) return
+  function updateSection(): void {
+    const offset = navigationHeight.value + 24
+    let current = settingsSections[0]!.id
+    for (const section of settingsSections) {
+      const element = document.getElementById(section.id)
+      if (element && element.getBoundingClientRect().top <= offset) current = section.id
+    }
+    activeSection.value = current
+  }
+  const updateLayout = () => {
+    navigationHeight.value = navigation.offsetHeight
+    updateSection()
+  }
+  window.addEventListener('scroll', updateSection, { passive: true })
+  window.addEventListener('resize', updateLayout)
+  const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(updateLayout)
+  observer?.observe(navigation)
+  updateLayout()
+  onCleanup(() => {
+    window.removeEventListener('scroll', updateSection)
+    window.removeEventListener('resize', updateLayout)
+    observer?.disconnect()
+  })
+}, { flush: 'post' })
+watch(activeSection, async () => {
+  if (!props.mobile) return
+  await nextTick()
+  const nav = settingsNavigation.value
+  const link = nav?.querySelector('[aria-current="location"]')
+  if (!nav || !link) return
+  const bounds = nav.getBoundingClientRect()
+  const item = link.getBoundingClientRect()
+  if (item.left < bounds.left) nav.scrollLeft += item.left - bounds.left - 8
+  else if (item.right > bounds.right) nav.scrollLeft += item.right - bounds.right + 8
+})
 </script>
 
 <template>
@@ -30,6 +83,7 @@ watch(() => props.initialTemplateTab, (tab) => { templateTab.value = tab })
     v-if="auth.isAdmin"
     class="page-shell narrow-page settings-page"
     :class="{ 'page-shell--mobile': props.mobile }"
+    :style="{ '--settings-nav-height': navigationHeight + 'px' }"
   >
     <div class="admin-page-header">
       <div>
@@ -46,20 +100,27 @@ watch(() => props.initialTemplateTab, (tab) => { templateTab.value = tab })
           >
             系统设置
           </RouterLink>
-          <a href="#reimbursement-delegation">代报权限</a>
-          <a href="#approval-diagnostics">审批诊断</a>
-          <a href="#receipt-diagnostics">票据诊断</a>
-          <a href="#attendance-calendar">节假日与调休</a>
-          <a href="#submission-recovery">异常提交恢复</a>
-          <a href="#oa-template-catalog">OA 模板目录</a>
-          <a href="#general-approval-query-policy">审批查询范围</a>
         </nav>
         <h1>系统设置</h1>
       </div>
     </div>
 
+    <nav
+      ref="settingsNavigation"
+      class="settings-section-nav"
+      aria-label="设置目录"
+    >
+      <a
+        v-for="section in settingsSections"
+        :key="section.id"
+        :href="'#' + section.id"
+        :aria-current="activeSection === section.id ? 'location' : undefined"
+        @click="activeSection = section.id"
+      >{{ section.label }}</a>
+    </nav>
+
     <ReceiptKeywordSettingsCard />
-    <SubsidyRateSettingsCard />
+    <SubsidyRateSettingsCard id="subsidy-rates" />
     <ReimbursementDelegationSettingsCard />
     <ApprovalTemplateExclusionsCard :mobile="props.mobile" />
     <AttendanceCalendarSettingsCard :mobile="props.mobile" />
@@ -109,5 +170,35 @@ watch(() => props.initialTemplateTab, (tab) => { templateTab.value = tab })
   border-radius: 8px;
 }
 
+.settings-page > :deep([id]) { scroll-margin-top: calc(var(--settings-nav-height, 0px) + 24px); }
+.settings-section-nav {
+  display: flex;
+  flex-wrap: wrap;
+  position: sticky;
+  top: 8px;
+  z-index: 3;
+  gap: 4px;
+  padding: 6px;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 8px;
+  background: var(--el-bg-color);
+}
+.settings-section-nav a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  padding: 4px 8px;
+  border-radius: 5px;
+  color: var(--el-text-color-regular);
+  font-size: 13px;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.settings-section-nav a:is(:hover, [aria-current="location"]) {
+  color: var(--el-color-primary-dark-2);
+  background: var(--el-color-primary-light-9);
+}
+.page-shell--mobile .settings-section-nav { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: thin; }
+.page-shell--mobile .settings-section-nav a { min-height: 44px; }
 .oa-template-catalog > h2 { margin: 0 0 8px; }
 </style>
