@@ -8,7 +8,15 @@ from typing import Any
 
 from app.core.errors import ApiError
 from app.integrations.dingtalk.approval_summary import ApprovalSummaryField, approval_summary_fields
-from app.integrations.dingtalk.client import DingTalkOpenAPIClient, DingTalkOpenAPIError
+from app.integrations.dingtalk.client import (
+    ACTIONABLE_DINGTALK_READ_ERRORS,
+    MAX_OA_PROCESS_INSTANCE_ID_LENGTH,
+    MAX_WORKFLOW_IDENTIFIER_LENGTH,
+    DingTalkOpenAPIClient,
+    DingTalkOpenAPIError,
+    dingtalk_failure_cause,
+    normalize_workflow_identifier,
+)
 
 FORM_SCHEMA_PATH = "/v1.0/workflow/forms/schemas/processCodes"
 PROCESS_INSTANCE_IDS_PATH = "/v1.0/workflow/processes/instanceIds/query"
@@ -16,27 +24,27 @@ PROCESS_INSTANCES_PATH = "/v1.0/workflow/processInstances"
 _LAYOUT_CONTAINER_TYPES = frozenset({"FieldGroup"})
 _SUBTABLE_CONTAINER_TYPES = frozenset({"DDTableField", "TableField"})
 _INVALID_PROCESS_CODE_NAMES = frozenset({"formnotexist", "aflowprocesscodeiserror"})
+_CREATE_PERMISSION_CODES = frozenset({"needauth", "processsetupnopermission"})
 _CREATE_REJECTED_UPSTREAM_CODES = frozenset(
     {
         "formconvertererror",
         "illegalcomponent",
         "invalidagentid",
         "invalidparameter",
-        "needauth",
         "processcodeerror",
         "processinstanceinvalidparameter",
-        "processsetupnopermission",
         "targetselectapprovermissing",
         "targetselectapproverscopeerror",
     }
-)
+) | _CREATE_PERMISSION_CODES
 _SAFE_UPSTREAM_CODE = re.compile(r"[A-Za-z0-9_.:-]{1,256}")
 _PROCESS_CODE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _PROCESS_INSTANCE_STATUSES = frozenset({"RUNNING", "TERMINATED", "COMPLETED"})
 _SIGNED_INT64_MAX = 9_223_372_036_854_775_807
 _MAX_INSTANCE_QUERY_SPAN_MILLIS = 120 * 24 * 60 * 60 * 1000
+_MAX_TEMPLATE_DIRECTORY_PAGES = 100
+TEMPLATE_DIRECTORY_LIMIT_ERROR = "GENERAL_APPROVAL_TEMPLATE_DIRECTORY_LIMIT"
 _MAX_PROCESS_CODE_LENGTH = 128
-_MAX_WORKFLOW_IDENTIFIER_LENGTH = 512
 _MAX_FORM_COMPONENT_NAME_LENGTH = 255
 _MAX_FORM_COMPONENT_VALUE_LENGTH = 2 * 1024 * 1024
 
@@ -54,11 +62,16 @@ class DingTalkProcessInstanceCreateRejected(ApiError):
     ) -> None:
         self.http_status = http_status
         self.upstream_code = upstream_code
-        super().__init__(
-            "OA_CREATE_REJECTED",
-            "钉钉拒绝发起审批，请检查审批模板、表单内容和发起人权限",
-            502,
-        )
+        if upstream_code and upstream_code.casefold() in _CREATE_PERMISSION_CODES:
+            super().__init__(
+                "DINGTALK_PERMISSION_MISSING",
+                "钉钉应用缺少发起审批权限，请联系管理员检查配置",
+                502,
+            )
+        else:
+            super().__init__(
+                "OA_CREATE_REJECTED", "钉钉拒绝发起审批，请检查审批模板、表单内容和发起人权限", 502,
+            )
 
 
 class DingTalkProcessInstanceCreateOutcomeUnknown(ApiError):
@@ -71,12 +84,14 @@ class DingTalkProcessInstanceCreateOutcomeUnknown(ApiError):
         *,
         http_status: int | None,
         upstream_code: str | None,
+        cause: str | None = None,
     ) -> None:
         self.http_status = http_status
         self.upstream_code = upstream_code
         super().__init__(
             "OA_CREATE_OUTCOME_UNKNOWN",
-            "审批提交结果正在确认，请勿重复提交",
+            f"{cause}。审批提交结果正在确认，请勿重复提交" if cause
+            else "审批提交结果正在确认，请勿重复提交",
             503,
         )
 
@@ -85,6 +100,25 @@ class DingTalkProcessInstanceCreateOutcomeUnknown(ApiError):
 class WorkflowVisibleTemplate:
     process_code: str
     name: str
+
+
+class WorkflowTemplateDirectoryInterrupted(ApiError):
+    """A directory stopped before its last page, preserving the rows already read."""
+
+    def __init__(
+        self, templates: tuple[WorkflowVisibleTemplate, ...], error: ApiError,
+    ) -> None:
+        super().__init__(error.code, error.message, error.status_code)
+        self.templates = templates
+        self.error = error
+
+
+def template_directory_limit_error() -> ApiError:
+    return ApiError(
+        TEMPLATE_DIRECTORY_LIMIT_ERROR,
+        "审批模板目录达到读取上限，请联系管理员核对模板目录",
+        503,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -252,20 +286,43 @@ class DingTalkWorkflowClient:
 
     async def list_enterprise_templates(self) -> tuple[tuple[WorkflowVisibleTemplate, ...], bool]:
         """Read the enterprise directory without filtering by start visibility."""
+        return await self._list_template_directory()
+
+    async def list_visible_templates(
+        self, user_id: str
+    ) -> tuple[tuple[WorkflowVisibleTemplate, ...], bool]:
+        """Read the templates visible to this employee."""
+        return await self._list_template_directory(user_id)
+
+    async def _list_template_directory(
+        self, user_id: str | None = None
+    ) -> tuple[tuple[WorkflowVisibleTemplate, ...], bool]:
         templates: dict[str, WorkflowVisibleTemplate] = {}
         cursor = 0
-        while True:
+        for _ in range(_MAX_TEMPLATE_DIRECTORY_PAGES):
             try:
                 data = await self._client.request_openapi_json(
                     "GET",
                     "/v1.0/workflow/processes/userVisibilities/templates",
-                    params={"nextToken": cursor, "maxResults": 100},
+                    params={
+                        "nextToken": cursor,
+                        "maxResults": 100,
+                        **({"userId": user_id} if user_id is not None else {}),
+                    },
                     retry_transient=True,
                 )
-            except DingTalkOpenAPIError:
-                if templates:
-                    return tuple(templates.values()), False
-                raise
+            except DingTalkOpenAPIError as exc:
+                if templates and user_id is not None and exc.code in {
+                    "DINGTALK_REQUEST_TIMEOUT",
+                    "DINGTALK_CONNECTION_FAILED",
+                    "DINGTALK_UPSTREAM_BUSY",
+                }:
+                    raise WorkflowTemplateDirectoryInterrupted(
+                        tuple(templates.values()), exc,
+                    ) from None
+                if exc.code in ACTIONABLE_DINGTALK_READ_ERRORS or not templates:
+                    raise
+                return tuple(templates.values()), False
             result = data.get("result")
             if not isinstance(result, dict) or not isinstance(result.get("processList"), list):
                 return tuple(templates.values()), False
@@ -283,11 +340,16 @@ class DingTalkWorkflowClient:
                 return tuple(templates.values()), False
             if next_cursor is None or next_cursor == 0 or next_cursor == "0":
                 return tuple(templates.values()), True
-            if not str(next_cursor).isascii() or not str(next_cursor).isdigit():
+            token = str(next_cursor)
+            if len(token) > 19 or not token.isascii() or not token.isdigit():
                 return tuple(templates.values()), False
-            if int(next_cursor) <= cursor:
+            next_page = int(token)
+            if not cursor < next_page <= _SIGNED_INT64_MAX:
                 return tuple(templates.values()), False
-            cursor = int(next_cursor)
+            cursor = next_page
+        raise WorkflowTemplateDirectoryInterrupted(
+            tuple(templates.values()), template_directory_limit_error(),
+        )
 
     async def get_form_schema(self, process_code: str) -> FormSchema:
         # Official contract: GET with processCode in the query string and the
@@ -326,7 +388,7 @@ class DingTalkWorkflowClient:
             user_ids=user_ids,
             statuses=statuses,
         )
-        return await self._read_instance_id_page(request_body, next_token)
+        return await self._read_instance_id_page(request_body, next_token, max_results)
 
     async def list_process_instance_ids_for_diagnostics(
         self,
@@ -348,12 +410,13 @@ class DingTalkWorkflowClient:
         )
         if end_time - start_time >= 10 * 60 * 1000:
             raise ValueError("diagnostic discovery window must not exceed ten minutes")
-        return await self._read_instance_id_page(body, next_token)
+        return await self._read_instance_id_page(body, next_token, max_results)
 
     async def _read_instance_id_page(
         self,
         request_body: dict[str, object],
         next_token: int,
+        max_results: int,
     ) -> WorkflowInstanceIdPage:
         try:
             payload = await self._client.request_openapi_json(
@@ -370,7 +433,9 @@ class DingTalkWorkflowClient:
             raise
         if _is_invalid_instance_list_process_code(payload.get("code")):
             raise _process_code_error()
-        return normalize_instance_id_page(payload, requested_next_token=next_token)
+        return normalize_instance_id_page(
+            payload, requested_next_token=next_token, requested_max_results=max_results,
+        )
 
     async def _read_process_instance_payload(self, process_instance_id: str) -> dict[str, Any]:
         instance_id = _required_identifier(
@@ -414,9 +479,14 @@ class DingTalkWorkflowClient:
                 retry_transient=False,
             )
         except DingTalkOpenAPIError as exc:
-            if exc.http_status == 401 or exc.code == "DINGTALK_PERMISSION_MISSING":
+            if exc.reported_instance_id is not None:
+                return CreatedProcessInstance(instance_id=exc.reported_instance_id)
+            if not exc.mutation_resource_reported and (
+                exc.http_status == 401
+                or (exc.http_status in {200, 403} and exc.code == "DINGTALK_PERMISSION_MISSING")
+            ):
                 create_error = exc
-            elif _is_definitive_create_rejection(
+            elif not exc.mutation_resource_reported and _is_definitive_create_rejection(
                 http_status=exc.http_status,
                 upstream_code=exc.upstream_code,
             ):
@@ -428,6 +498,7 @@ class DingTalkWorkflowClient:
                 create_error = DingTalkProcessInstanceCreateOutcomeUnknown(
                     http_status=exc.http_status,
                     upstream_code=exc.upstream_code,
+                    cause=dingtalk_failure_cause(exc.code),
                 )
 
         # Raise outside the exception handler so no upstream exception context
@@ -446,6 +517,7 @@ def normalize_instance_id_page(
     payload: dict[str, Any],
     *,
     requested_next_token: int,
+    requested_max_results: int,
 ) -> WorkflowInstanceIdPage:
     if payload.get("success") is not True:
         raise _instance_list_error()
@@ -453,7 +525,7 @@ def normalize_instance_id_page(
     if not isinstance(result, dict):
         raise _instance_list_error()
     raw_ids = result.get("list")
-    if not isinstance(raw_ids, list):
+    if not isinstance(raw_ids, list) or len(raw_ids) > requested_max_results:
         raise _instance_list_error()
 
     instance_ids: list[str] = []
@@ -521,7 +593,7 @@ def normalize_process_instance(
                 raise ValueError
             component_id = _optional_bounded_text(
                 raw_value.get("id"),
-                max_length=_MAX_WORKFLOW_IDENTIFIER_LENGTH,
+                max_length=MAX_WORKFLOW_IDENTIFIER_LENGTH,
             )
             if component_id is not None:
                 if component_id in seen_component_ids:
@@ -603,25 +675,27 @@ def _executed_cc_user_ids(operation_records: object) -> tuple[str, ...] | None:
 def normalize_created_process_instance(
     payload: dict[str, Any],
 ) -> CreatedProcessInstance:
-    try:
-        instance_id = _required_identifier(
-            payload.get("instanceId"),
-            field_name="process_instance_id",
-        )
-    except ValueError:
-        upstream_code = _safe_payload_code(payload)
-        if _is_known_create_rejection_code(upstream_code):
-            raise DingTalkProcessInstanceCreateRejected(
-                http_status=200,
-                upstream_code=upstream_code,
-            ) from None
-        # A successful mutation response with no usable ID cannot prove that
-        # DingTalk did not create the approval.
-        raise DingTalkProcessInstanceCreateOutcomeUnknown(
+    reported_instance_id = payload.get("instanceId")
+    instance_id = normalize_workflow_identifier(
+        reported_instance_id, max_length=MAX_OA_PROCESS_INSTANCE_ID_LENGTH,
+    )
+    if instance_id is not None:
+        return CreatedProcessInstance(instance_id=instance_id)
+    upstream_code = _safe_payload_code(payload)
+    if reported_instance_id in (None, "") and _is_known_create_rejection_code(upstream_code):
+        raise DingTalkProcessInstanceCreateRejected(
             http_status=200,
             upstream_code=upstream_code,
-        ) from None
-    return CreatedProcessInstance(instance_id=instance_id)
+        )
+    # A response without a usable ID cannot prove that DingTalk did not create the approval.
+    raise DingTalkProcessInstanceCreateOutcomeUnknown(
+        http_status=200,
+        upstream_code=upstream_code,
+        cause=(
+            dingtalk_failure_cause("DINGTALK_PERMISSION_MISSING")
+            if upstream_code and upstream_code.casefold() in _CREATE_PERMISSION_CODES else None
+        ),
+    )
 
 
 def _instance_id_query_body(
@@ -740,7 +814,7 @@ def _create_process_instance_body(
         value: dict[str, str] = {"name": name, "value": item.value}
         component_id = _optional_bounded_text(
             item.component_id,
-            max_length=_MAX_WORKFLOW_IDENTIFIER_LENGTH,
+            max_length=MAX_WORKFLOW_IDENTIFIER_LENGTH,
         )
         if component_id is not None:
             if component_id in seen_component_ids:
@@ -1188,16 +1262,10 @@ def _identifier_tuple(
 
 
 def _required_identifier(value: object, *, field_name: str) -> str:
-    try:
-        normalized = _required_bounded_text(
-            value,
-            max_length=_MAX_WORKFLOW_IDENTIFIER_LENGTH,
-        )
-        if any(ord(character) < 32 or ord(character) == 127 for character in normalized):
-            raise ValueError
-        return normalized
-    except ValueError:
-        raise ValueError(f"{field_name} is invalid") from None
+    normalized = normalize_workflow_identifier(value)
+    if normalized is None:
+        raise ValueError(f"{field_name} is invalid")
+    return normalized
 
 
 def _required_process_code(value: object) -> str:

@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { listAttendanceCalendars } from '@/api/attendanceCalendars'
 import { getExpenseCategories } from '@/api/expenses'
+import { getGeneralApprovalQueryPolicy } from '@/api/generalApprovalQueryPolicy'
 import { confirmGeneralOaTemplate, getGeneralOaTemplate, getOaTemplateCatalog, inspectGeneralOaTemplate } from '@/api/oaTemplates'
 import {
   createReceiptKeyword,
@@ -54,6 +55,10 @@ async function chooseEmployee(field: Pick<DOMWrapper<Element>, 'findAll'>): Prom
 
 vi.mock('@/api/attendanceCalendars', () => ({ listAttendanceCalendars: vi.fn(), parseAttendanceNotice: vi.fn(), applyAttendanceNotice: vi.fn(), deleteAttendanceCalendar: vi.fn() }))
 vi.mock('@/api/expenses', () => ({ getExpenseCategories: vi.fn() }))
+vi.mock('@/api/generalApprovalQueryPolicy', () => ({
+  getGeneralApprovalQueryPolicy: vi.fn(), getGeneralApprovalQueryTemplates: vi.fn(),
+  updateGeneralApprovalQueryPolicy: vi.fn(),
+}))
 vi.mock('@/api/oaTemplates', () => ({
   confirmGeneralOaTemplate: vi.fn(),
   confirmOaTemplateCatalog: vi.fn(),
@@ -83,6 +88,9 @@ vi.mock('@/api/settings', async (importOriginal) => {
 })
 
 beforeEach(() => {
+  vi.mocked(getGeneralApprovalQueryPolicy).mockReset().mockResolvedValue({
+    excludedTemplates: [], revision: 'a'.repeat(64), valid: true,
+  })
   vi.mocked(getReimbursementDelegationSettings).mockReset().mockResolvedValue({
     employeeUserIds: [], departmentIds: [], revision: 'synthetic-delegation-v1',
   })

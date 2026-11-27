@@ -1,5 +1,6 @@
 import axios, { type AxiosProgressEvent } from 'axios'
 
+import { ReportedApiError } from './errors'
 import { filenameFromContentDisposition } from './excel'
 import { http, reimbursementContextHeaders } from './http'
 import type { ApiEnvelope, Department } from '@/types/auth'
@@ -7,6 +8,7 @@ import type {
   OaReimbursementOptions,
   GeneralApproval,
   GeneralApprovalSearchResult,
+  SavedGeneralApprovalDiagnostics,
   OaTravelApprovalList,
   ReimbursementDraft,
   ReimbursementDraftDepartment,
@@ -75,6 +77,7 @@ export interface ListOaTravelApprovalsOptions extends ReimbursementRequestOption
   from?: string
   to?: string
   query?: string
+  reuseRecentOptions?: boolean
 }
 
 function draftUrl(draftId: string): string {
@@ -91,12 +94,16 @@ function uploadPercent(event: AxiosProgressEvent): number {
 }
 
 export async function getOaReimbursementOptions(
-  options: ReimbursementRequestOptions = {},
+  options: ReimbursementRequestOptions & { reuseRecent?: boolean; storedOnly?: boolean } = {},
 ): Promise<OaReimbursementOptions> {
   const response = await http.get<ApiEnvelope<OaReimbursementOptions>>(
     '/oa/reimbursements/options',
     { signal: options.signal, headers: reimbursementContextHeaders(options.reimbursementContext),
-      ...(options.kind === 'general' ? { params: { kind: options.kind } } : {}) },
+      ...(options.kind === 'general' || options.reuseRecent || options.storedOnly ? { params: {
+        ...(options.kind === 'general' ? { kind: options.kind } : {}),
+        ...(options.reuseRecent ? { reuseRecent: true } : {}),
+        ...(options.storedOnly ? { storedOnly: true } : {}),
+      } } : {}) },
   )
   return response.data.data
 }
@@ -104,10 +111,11 @@ export async function getOaReimbursementOptions(
 export async function listOaTravelApprovals(
   options: ListOaTravelApprovalsOptions = {},
 ): Promise<OaTravelApprovalList> {
-  const params: { from?: string; to?: string; q?: string } = {}
+  const params: { from?: string; to?: string; q?: string; reuseRecentOptions?: true } = {}
   if (options.from !== undefined) params.from = options.from
   if (options.to !== undefined) params.to = options.to
   if (options.query !== undefined) params.q = options.query
+  if (options.reuseRecentOptions) params.reuseRecentOptions = true
   const response = await http.get<ApiEnvelope<OaTravelApprovalList>>(
     '/oa/travel-approvals',
     {
@@ -201,20 +209,36 @@ export async function recoverReimbursementDraft(
   return response.data.data
 }
 
-export async function listGeneralApprovals(
-  filters: { from?: string; to?: string; query?: string; cursor?: string; processCode?: string },
+export function getGeneralApprovalTemplates(signal: AbortSignal, refresh = false) {
+  return readGeneralApprovalBrowse({ refresh }, signal)
+}
+
+export function listGeneralApprovals(
+  filters: { from?: string; to?: string; query?: string; cursor?: string; processCode: string; refresh?: boolean },
+  signal: AbortSignal,
+) {
+  return readGeneralApprovalBrowse(filters, signal)
+}
+
+async function readGeneralApprovalBrowse(
+  filters: { from?: string; to?: string; query?: string; cursor?: string; processCode?: string; refresh?: boolean },
   signal: AbortSignal,
 ) {
   const response = await http.get<ApiEnvelope<GeneralApprovalSearchResult>>(
     '/oa/general-approvals',
-    { params: { from: filters.from, to: filters.to, q: filters.query, cursor: filters.cursor, processCode: filters.processCode }, timeout: 120_000, signal },
+    { params: { from: filters.from, to: filters.to, q: filters.query, cursor: filters.cursor, processCode: filters.processCode,
+      ...(filters.refresh ? { refresh: true } : {}),
+    }, timeout: 120_000, signal },
   )
   return response.data.data
 }
 
-export async function getSavedGeneralApprovals(draftId: string, signal: AbortSignal): Promise<GeneralApproval[]> {
-  const response = await http.get<ApiEnvelope<GeneralApproval[]>>(`${draftUrl(draftId)}/general-approvals`, { signal })
-  return response.data.data
+export async function getSavedGeneralApprovals(draftId: string, instanceIds: string[], signal: AbortSignal) {
+  const params = new URLSearchParams(instanceIds.map(id => ['instanceId', id]))
+  const { data } = await http.get<ApiEnvelope<GeneralApproval[]> & SavedGeneralApprovalDiagnostics>(
+    `${draftUrl(draftId)}/general-approvals`, { params, timeout: 60_000, signal },
+  )
+  return { items: data.data, failures: data.failures ?? [], requestId: data.requestId }
 }
 
 export async function replaceGeneralApprovals(draftId: string, expectedRevision: number, instanceIds: string[], signal?: AbortSignal) {
@@ -421,6 +445,18 @@ export async function requestReimbursementDraftExcelPreviewTicket(
     { signal: options.signal, timeout: EXCEL_PREVIEW_REQUEST_TIMEOUT_MS, ...personalHistoryRequest(options.history) },
   )
   return response.data.data
+}
+
+export async function getNativeExcelPreviewFailure(
+  draftId: string, downloadToken: string, signal: AbortSignal,
+): Promise<ReportedApiError | null> {
+  const response = await http.get<ApiEnvelope<{
+    code: string; message: string; requestId: string
+  } | null>>(`${draftUrl(draftId)}/excel-preview/native-failure`, {
+    headers: { 'X-Reimbursement-Download-Token': downloadToken }, signal, timeout: 2500,
+  })
+  const failure = response.data.data
+  return failure ? new ReportedApiError(failure.code, failure.message, failure.requestId) : null
 }
 
 export async function getReimbursementFileContent(

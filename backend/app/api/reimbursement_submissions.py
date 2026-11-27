@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from sqlalchemy.orm import Session
 
 from app.core.errors import ApiError
+from app.core.request_id import submission_request_id
 from app.database.session import get_db
 from app.models.reimbursement import ReimbursementSubmission, ReimbursementSubmissionStatus
 from app.schemas.common import success
@@ -21,6 +22,7 @@ from app.services.oa_reimbursement_payload import (
     build_snapshot,
     collect_snapshot_source,
     is_oa_department_id,
+    require_submission_revision,
     serialize_snapshot,
     snapshot_sha256,
 )
@@ -41,6 +43,7 @@ from app.services.reimbursement_submissions import (
 )
 from app.services.sessions import (
     CurrentSession,
+    SessionIdentity,
     require_admin_csrf,
     selectable_departments,
 )
@@ -131,15 +134,19 @@ async def submit_reimbursement(
             "钉钉应用 AgentId 尚未配置",
             503,
         )
+    login = SessionIdentity.from_record(current.record)
+    originator_union_id = current.reimbursement_union_id
+    originator_name = current.reimbursement_name
     if actor.operator_user_id is not None:
         # The schema read releases the transaction. Keep these values even if
         # another tab logs out before the later live-session check.
-        operator_union_id = current.record.dingtalk_union_id
         preferred_department_id = current.record.current_department_id
+    draft = require_owned_draft(database, draft_id=draft_id, actor=actor)
+    require_submission_revision(draft, expected_revision=body.expected_revision)
+    draft_kind = draft.kind
     # Verify the live OA schemas before producing an immutable snapshot or
     # locking the draft. The helper persists DRIFTED so every session stops
     # using an outdated catalog until an administrator reconfirms it.
-    draft_kind = require_owned_draft(database, draft_id=draft_id, actor=actor).kind
     database.rollback()
     refresh_catalog = (
         refresh_general_catalog if draft_kind == "general" else load_fresh_submission_catalog
@@ -153,7 +160,7 @@ async def submit_reimbursement(
         operator = await request.app.state.dingtalk_service.get_employee_identity(
             actor.operator_user_id, fresh=True
         )
-        if operator.user_id != actor.operator_user_id or operator.union_id != operator_union_id:
+        if operator.user_id != login.user_id or operator.union_id != login.union_id:
             raise ApiError("UNAUTHORIZED", "登录身份已变化，请重新进入", 401)
         departments = tuple(item for item in operator.departments if is_oa_department_id(item.id))
         department_id = next(
@@ -186,8 +193,8 @@ async def submit_reimbursement(
         database,
         staging=request.app.state.reimbursement_staging,
         actor=actor,
-        originator_union_id=current.reimbursement_union_id,
-        originator_name=current.reimbursement_name,
+        originator_union_id=originator_union_id,
+        originator_name=originator_name,
         draft_id=draft_id,
         expected_revision=body.expected_revision,
         microapp_agent_id=agent_id,
@@ -197,13 +204,6 @@ async def submit_reimbursement(
         oa_initiator=oa_initiator,
     )
     snapshot = build_snapshot(source)
-    if snapshot.input.general_approval_ids:
-        database.rollback()
-        await verify_general_approvals(
-            request.app.state.dingtalk_workflow,
-            user_id=actor.user_id,
-            instance_ids=list(snapshot.input.general_approval_ids),
-        )
     if (
         body.expected_total_amount is not None
         and body.expected_total_amount != snapshot.totals.total_amount
@@ -213,19 +213,27 @@ async def submit_reimbursement(
             "报销金额已更新，请重新计算并核对最新金额后提交",
             409,
         )
+    if snapshot.input.general_approval_ids:
+        database.rollback()
+        await verify_general_approvals(
+            request.app.state.dingtalk_workflow,
+            user_id=actor.user_id,
+            instance_ids=list(snapshot.input.general_approval_ids),
+        )
     snapshot_json = serialize_snapshot(snapshot)
     result = create_or_get_submission(
         database,
         actor=actor,
         draft_id=draft_id,
         expected_revision=body.expected_revision,
-        originator_union_id=current.reimbursement_union_id,
-        originator_name=current.reimbursement_name,
+        originator_union_id=originator_union_id,
+        originator_name=originator_name,
         idempotency_key=normalized_key,
         snapshot_version=snapshot.snapshot_version,
         schema_fingerprint=snapshot.template.schema_fingerprint,
         form_snapshot_json=snapshot_json,
         snapshot_sha256=snapshot_sha256(snapshot),
+        session_identity=login,
     )
     submission = require_owned_submission(
         database,
@@ -333,6 +341,7 @@ def _submission_data(submission: ReimbursementSubmission) -> dict[str, object]:
         error = {
             "code": submission.last_error_code,
             "message": submission.last_error_message or "提交处理遇到问题",
+            "requestId": submission_request_id(submission.id),
         }
     return {
         "submissionId": submission.id,

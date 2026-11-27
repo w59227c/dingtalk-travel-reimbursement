@@ -9,7 +9,9 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from conftest import mock_login
+from fastapi.testclient import TestClient
 from openpyxl import load_workbook
+from sqlalchemy import select
 from test_oa_reimbursement_integration import (
     MAPPINGS,
     OA_INSTANCE_ID,
@@ -24,6 +26,7 @@ from test_oa_reimbursement_integration import (
 )
 from test_reimbursement_files import _upload
 
+from app.api import oa_reimbursements
 from app.core.errors import ApiError
 from app.integrations.dingtalk.approval_summary import ApprovalSummaryField
 from app.integrations.dingtalk.client import DingTalkOpenAPIError
@@ -34,8 +37,10 @@ from app.integrations.dingtalk.workflow import (
     WorkflowInstanceIdPage,
     WorkflowVisibleTemplate,
 )
-from app.models.reimbursement import ReimbursementSubmission
-from app.services import reimbursement_files
+from app.models.reimbursement import ReimbursementDraft, ReimbursementSubmission
+from app.models.session import UserSession
+from app.services import general_approvals, reimbursement_drafts, reimbursement_files
+from app.services.general_approval_browser import GeneralApprovalBrowser
 from app.services.general_reimbursement import confirm_general_catalog, refresh_general_catalog
 from app.services.oa_reimbursement_payload import parse_snapshot, serialize_snapshot
 from app.services.oa_template_profiles import TravelProfileConfirmation, confirm_template_catalog
@@ -155,7 +160,7 @@ class GeneralWorkflow(LocalWorkflowBoundary):
             )
         source = await super().get_process_instance(instance_id)
         if instance_id == TRAVEL_INSTANCE_ID:
-            # Put the demo travel request in the older chunk of the default 180-day range.
+            # Keep an older request to exercise queries beyond the 120-day general default.
             created = self.approval_time - timedelta(days=140)
             return replace(
                 source,
@@ -438,11 +443,39 @@ def test_general_template_confirmation_and_excel_share_draft_binding(client_fact
         )
         rejected_preview = client.post(f"{path}/excel-preview", headers=headers, json=revision)
     rejected_review = client.post(f"{path}/review", headers=headers, json=revision)
-    rejected_ticket = client.post(f"{path}/excel-preview-ticket", headers=headers, json=revision)
-    for response in (rejected_preview, rejected_review, rejected_ticket):
+    read_schema = workflow.get_form_schema
+    schema_reads = []
+
+    async def counted_schema(process_code):
+        schema_reads.append(process_code)
+        return await read_schema(process_code)
+
+    monkeypatch.setattr(workflow, "get_form_schema", counted_schema)
+
+    def native_download():
+        schema_reads.clear()
+        ticket = client.post(f"{path}/excel-preview-ticket", headers=headers, json=revision)
+        assert ticket.status_code == 200, ticket.text
+        assert schema_reads == []
+        preview = ticket.json()["data"]
+        response = client.get(preview["downloadUrl"], headers={
+            "X-Reimbursement-Download-Token": preview["downloadToken"],
+        })
+        assert schema_reads == [GENERAL_CODE]
+        return response
+
+    rejected_native = native_download()
+    for response in (rejected_preview, rejected_review, rejected_native):
         assert response.status_code == 422, response.headers.get("Content-Type")
         assert response.json()["error"]["code"] == "REIMBURSEMENT_BUDGET_OPTION_INVALID"
+    # Restore the upstream budget while SQLite still contains the disabled options.
     workflow.schemas[GENERAL_CODE] = renamed
+    assert native_download().status_code == 200
+    options = client.get("/api/oa/reimbursements/options?kind=general&storedOnly=true")
+    assert options.status_code == 200
+    assert schema_reads == [GENERAL_CODE]
+    values = [option["value"] for option in options.json()["data"]["budgetCodeOptions"]]
+    assert "synthetic-budget" in values
     assert confirm(renamed, 1) == 1
 
     rebound = _schema("PROC-SYNTHETIC-REBIND", renamed.components)
@@ -480,12 +513,16 @@ def test_approval_descriptions_are_searchable_saved_restored_and_preserved_on_re
     headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
     workflow = DescribedWorkflow()
     asyncio.run(configure_profiles(client.app, workflow))
-    page = client.get("/api/oa/general-approvals", params={"q": "search-42"}).json()["data"]
+    page = client.get(
+        "/api/oa/general-approvals", params={"processCode": PURCHASE_CODE, "q": "search-42"}
+    ).json()["data"]
     assert page["items"]
     entry = next(item for item in page["items"] if item["processInstanceId"] == PURCHASE_INSTANCE)
     assert entry["summaryFields"][1]["value"] == "SYNTHETIC-SEARCH-42"
     assert (
-        client.get("/api/oa/general-approvals", params={"q": "not-present"}).json()["data"]["items"]
+        client.get(
+            "/api/oa/general-approvals", params={"processCode": PURCHASE_CODE, "q": "not-present"}
+        ).json()["data"]["items"]
         == []
     )
     draft = client.post(
@@ -607,6 +644,164 @@ def test_general_approval_removal_works_when_both_saved_approvals_are_unavailabl
     assert not cleared.json()["data"]["input"].get("generalApprovalIds")
 
 
+def _seed_legacy_general_approval_ids(client, headers, instance_ids):
+    created = client.post(
+        "/api/reimbursements/drafts",
+        headers=headers,
+        json={"kind": "general", "expectedRevision": 0, "input": {"items": []}},
+    )
+    assert created.status_code == 201, created.text
+    draft = created.json()["data"]
+    with client.app.state.database_session_factory() as database:
+        stored = database.get(ReimbursementDraft, draft["id"])
+        draft_input = dict(json.loads(stored.input_json), generalApprovalIds=instance_ids)
+        stored.input_json = json.dumps(draft_input)
+        stored.related_instance_ids_json = json.dumps(instance_ids)
+        database.commit()
+    return draft
+
+
+def test_legacy_saved_approvals_report_partial_failures_with_request_number(client_factory):
+    failures = {
+        "synthetic-busy": ("DINGTALK_UPSTREAM_BUSY", "钉钉服务繁忙，请稍后重试"),
+        "synthetic-timeout": ("DINGTALK_REQUEST_TIMEOUT", "等待钉钉响应超时，请稍后重试"),
+        "synthetic-quota": ("DINGTALK_API_QUOTA_EXCEEDED", "钉钉额度不足，请等额度恢复后重试"),
+    }
+    reads = []
+
+    class LegacyApprovals(GeneralWorkflow):
+        async def get_process_instance_summary(self, instance_id):
+            reads.append(instance_id)
+            if instance_id in failures:
+                code, message = failures[instance_id]
+                raise ApiError(code, message, 503)
+            return await super().get_process_instance_summary(instance_id)
+
+    client = client_factory(auth_mock_enabled=True)
+    headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
+    asyncio.run(configure_profiles(client.app, LegacyApprovals()))
+    unread = [f"synthetic-unread-{i}" for i in range(15)]
+    draft_ids = [PURCHASE_INSTANCE, "synthetic-other-user", *failures, *unread]
+    draft = _seed_legacy_general_approval_ids(client, headers, draft_ids)
+    path = f"/api/reimbursements/drafts/{draft['id']}/general-approvals"
+    response = client.get(path, headers={"X-Request-ID": "synthetic-legacy-request"})
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["requestId"] == response.headers["X-Request-ID"] == "synthetic-legacy-request"
+    assert [entry["processInstanceId"] for entry in result["data"]] == [PURCHASE_INSTANCE]
+    assert result["failures"] == [
+        {
+            "processInstanceId": "synthetic-other-user",
+            "code": "OA_GENERAL_APPROVAL_NOT_OWNED",
+            "message": "无法确认这张审批由本人发起，请取消关联",
+        },
+        *[
+            {"processInstanceId": instance_id, "code": code, "message": message}
+            for instance_id, (code, message) in failures.items()
+        ],
+        *[
+            {
+                "processInstanceId": instance_id,
+                "code": "DINGTALK_API_QUOTA_EXCEEDED",
+                "message": "钉钉企业 API 调用额度已达上限，本次未读取这张审批。额度恢复后请重试",
+            }
+            for instance_id in unread
+        ],
+    ]
+    assert reads == draft_ids[:5]
+    reads.clear()
+    retry = client.get(path, params=[
+        ("instanceId", "synthetic-timeout"), ("instanceId", "synthetic-not-in-draft"),
+    ])
+    assert retry.status_code == 200, retry.text
+    assert retry.json()["failures"] == [result["failures"][2]]
+    assert reads == ["synthetic-timeout"]
+    removed = client.put(
+        path, headers=headers,
+        json={"expectedRevision": draft["revision"], "instanceIds": [PURCHASE_INSTANCE]},
+    )
+    assert removed.status_code == 200, removed.text
+    assert removed.json()["data"]["input"]["generalApprovalIds"] == [PURCHASE_INSTANCE]
+
+
+@pytest.mark.parametrize("code,message", [
+    ("DINGTALK_PERMISSION_MISSING", "钉钉应用权限不足，请联系管理员"),
+    ("DINGTALK_IP_NOT_ALLOWED", "服务器出口 IP 不在钉钉应用白名单，请联系管理员检查配置"),
+])
+def test_legacy_saved_approval_batch_stops_on_configuration_denial(client_factory, code, message):
+    calls = []
+
+    class DeniedDetails(GeneralWorkflow):
+        async def get_process_instance_summary(self, instance_id):
+            calls.append(instance_id)
+            if instance_id != PURCHASE_INSTANCE:
+                raise ApiError(code, message, 502)
+            return await super().get_process_instance_summary(instance_id)
+
+    client = client_factory(auth_mock_enabled=True)
+    headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
+    asyncio.run(configure_profiles(client.app, DeniedDetails()))
+    draft = _seed_legacy_general_approval_ids(
+        client, headers, [PURCHASE_INSTANCE, "synthetic-denied", "synthetic-unread"],
+    )
+    response = client.get(
+        f"/api/reimbursements/drafts/{draft['id']}/general-approvals",
+        headers={"X-Request-ID": "synthetic-config-denial"},
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["requestId"] == response.headers["X-Request-ID"] == "synthetic-config-denial"
+    assert calls == [PURCHASE_INSTANCE, "synthetic-denied"]
+    assert [entry["processInstanceId"] for entry in result["data"]] == [PURCHASE_INSTANCE]
+    assert result["failures"] == [
+        {"processInstanceId": "synthetic-denied", "code": code, "message": message},
+        {
+            "processInstanceId": "synthetic-unread",
+            "code": code,
+            "message": f"{message}。本次未读取这张审批",
+        },
+    ]
+
+
+@pytest.mark.parametrize("revoked", [False, True])
+def test_legacy_saved_approval_read_preserves_partial_results_only_for_live_session(
+    client_factory, monkeypatch, revoked,
+):
+    client = client_factory(auth_mock_enabled=True)
+    headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
+    monkeypatch.setattr(reimbursement_drafts, "_LEGACY_APPROVAL_READ_TIMEOUT_SECONDS", 0.03)
+
+    class InterruptedApprovals(GeneralWorkflow):
+        async def get_process_instance_summary(self, instance_id):
+            if instance_id == "synthetic-pending":
+                if revoked:
+                    with client.app.state.database_session_factory() as database:
+                        database.query(UserSession).delete()
+                        database.commit()
+                    raise ApiError("DINGTALK_REQUEST_TIMEOUT", "等待钉钉响应超时", 503)
+                await asyncio.Event().wait()
+            return await super().get_process_instance_summary(instance_id)
+
+    asyncio.run(configure_profiles(client.app, InterruptedApprovals()))
+    draft = _seed_legacy_general_approval_ids(
+        client, headers, [PURCHASE_INSTANCE, "synthetic-pending"],
+    )
+    response = client.get(
+        f"/api/reimbursements/drafts/{draft['id']}/general-approvals",
+        headers={"X-Request-ID": "synthetic-partial-details"},
+    )
+    result = response.json()
+    assert result["requestId"] == "synthetic-partial-details"
+    if revoked:
+        assert response.status_code == 401
+        assert result["error"]["code"] == "UNAUTHORIZED"
+        assert "data" not in result
+    else:
+        assert response.status_code == 200, response.text
+        assert result["data"][0]["processInstanceId"] == PURCHASE_INSTANCE
+        assert result["failures"][0]["code"] == "GENERAL_APPROVAL_DETAIL_READ_DEFERRED"
+
+
 def test_general_template_rejects_a_restricted_relation_policy(client_factory):
     client = client_factory(auth_mock_enabled=True)
     workflow = GeneralWorkflow()
@@ -665,7 +860,9 @@ def test_general_approval_search_returns_all_owned_statuses(client_factory):
     workflow = MixedWorkflow()
     client.app.state.dingtalk_workflow = workflow
     today = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
-    response = client.get("/api/oa/general-approvals", params={"from": today, "to": today})
+    response = client.get("/api/oa/general-approvals", params={
+        "processCode": PURCHASE_CODE, "from": today, "to": today,
+    })
     assert response.status_code == 200, response.text
     page = response.json()["data"]
     assert {item["processInstanceId"] for item in page["items"]} == set(states) - {
@@ -723,6 +920,16 @@ def test_general_rechecks_association_ownership_before_preview_and_submit(
 ):
     class ChangedWorkflow(GeneralWorkflow):
         revoked = False
+        preview_schema_reads = 0
+        preview_details = 0
+
+        async def get_form_schema(self, process_code):
+            self.preview_schema_reads += 1
+            return await super().get_form_schema(process_code)
+
+        async def get_process_instance_summary(self, instance_id):
+            self.preview_details += 1
+            return await super().get_process_instance_summary(instance_id)
 
         async def get_process_instance(self, instance_id):
             source = await super().get_process_instance(instance_id)
@@ -797,16 +1004,68 @@ def test_general_rechecks_association_ownership_before_preview_and_submit(
     assert reviewed.status_code == 200, reviewed.text
     draft = reviewed.json()["data"]
     revision = {"expectedRevision": draft["revision"]}
-    workflow.revoked = True
-    for endpoint in ("excel-preview", "excel-preview-ticket"):
-        rejected = client.post(f"{path}/{endpoint}", headers=headers, json=revision)
-        assert rejected.status_code == 422, rejected.text
-        assert rejected.json()["error"]["code"] == "OA_GENERAL_APPROVAL_NOT_OWNED"
-    rejected = client.post(
-        f"/api/oa/reimbursements/{draft['id']}/submit",
-        headers={**headers, "Idempotency-Key": "44000000-0000-4000-8000-000000000000"},
-        json=revision,
+    counts = workflow.preview_schema_reads, workflow.preview_details
+    ticket = client.post(f"{path}/excel-preview-ticket", headers=headers, json=revision)
+    assert ticket.status_code == 200
+    download = ticket.json()["data"]
+    assert (workflow.preview_schema_reads, workflow.preview_details) == counts
+    download_headers = {"X-Reimbursement-Download-Token": download["downloadToken"]}
+    native = client.get(download["downloadUrl"], headers=download_headers)
+    assert native.status_code == 200
+    assert (workflow.preview_schema_reads, workflow.preview_details) == (
+        counts[0] + 1, counts[1] + 1,
     )
+    workflow.revoked = True
+    submit_path = f"/api/oa/reimbursements/{draft['id']}/submit"
+    submit_headers = {**headers, "Idempotency-Key": "44000000-0000-4000-8000-000000000000"}
+    counts = workflow.preview_schema_reads, workflow.preview_details
+    stale = client.post(
+        submit_path,
+        headers=submit_headers,
+        json={"expectedRevision": draft["revision"] - 1},
+    )
+    assert stale.status_code == 409, stale.text
+    assert stale.json()["error"]["code"] == "REIMBURSEMENT_DRAFT_REVISION_CONFLICT"
+    assert (workflow.preview_schema_reads, workflow.preview_details) == counts
+    amount_changed = client.post(
+        submit_path,
+        headers=submit_headers,
+        json={**revision, "expectedTotalAmount": "12.49"},
+    )
+    assert amount_changed.status_code == 409, amount_changed.text
+    assert amount_changed.json()["error"]["code"] == "REIMBURSEMENT_TOTAL_CHANGED"
+    assert (workflow.preview_schema_reads, workflow.preview_details) == (counts[0] + 1, counts[1])
+    ticket = client.post(f"{path}/excel-preview-ticket", headers=headers, json=revision)
+    assert ticket.status_code == 200
+    download = ticket.json()["data"]
+    download_headers = {"X-Reimbursement-Download-Token": download["downloadToken"]}
+    failure_path = f"{path}/excel-preview/native-failure"
+    assert client.get(failure_path, headers=download_headers).json()["data"] is None
+    native = client.get(download["downloadUrl"], headers=download_headers)
+    for rejected in (
+        client.post(f"{path}/excel-preview", headers=headers, json=revision),
+        native,
+    ):
+        assert rejected.status_code == 422
+        assert rejected.json()["error"]["code"] == "OA_GENERAL_APPROVAL_NOT_OWNED"
+    counts = workflow.preview_schema_reads, workflow.preview_details
+    failure = client.get(failure_path, headers=download_headers)
+    assert failure.headers["cache-control"] == "no-store"
+    assert failure.json()["data"] == {
+        **native.json()["error"], "requestId": native.json()["requestId"],
+    }
+    assert client.get(failure_path).json()["data"] is None
+    another_path = failure_path.replace(draft["id"], "other-draft")
+    assert client.get(another_path, headers=download_headers).json()["data"] is None
+    other_session = TestClient(client.app)
+    try:
+        assert other_session.get(failure_path, headers=download_headers).status_code == 401
+        mock_login(other_session)
+        assert other_session.get(failure_path, headers=download_headers).json()["data"] is None
+    finally:
+        other_session.close()
+    assert (workflow.preview_schema_reads, workflow.preview_details) == counts
+    rejected = client.post(submit_path, headers=submit_headers, json=revision)
     assert rejected.status_code == 422, rejected.text
     assert rejected.json()["error"]["code"] == "OA_GENERAL_APPROVAL_NOT_OWNED"
     current = client.get(path).json()["data"]
@@ -846,7 +1105,9 @@ def test_general_approval_search_reports_incomplete_stage(client_factory, failur
     mock_login(client)
     client.app.state.dingtalk_workflow = PartialWorkflow()
     today = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
-    response = client.get("/api/oa/general-approvals", params={"from": today, "to": today})
+    response = client.get("/api/oa/general-approvals", params={
+        "processCode": PURCHASE_CODE, "from": today, "to": today,
+    })
     assert response.status_code == 200, response.text
     page = response.json()["data"]
     assert page.get("incompleteReasons", []) == ([failure] if failure else [])
@@ -905,9 +1166,11 @@ def test_general_approval_search_resumes_within_the_same_template_and_day(
     mock_login(client)
     workflow = BusyWorkflow()
     client.app.state.dingtalk_workflow = workflow
+    cache_clock = [0.0]
+    client.app.state.general_approval_browser = GeneralApprovalBrowser(clock=lambda: cache_clock[0])
     today = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
     url = "/api/oa/general-approvals"
-    params = {"from": today, "to": today, "q": "唯一目标"}
+    params = {"processCode": PURCHASE_CODE, "from": today, "to": today, "q": "唯一目标"}
     seen = set()
     for _ in range(10):
         response = client.get(url, params=params)
@@ -923,7 +1186,7 @@ def test_general_approval_search_resumes_within_the_same_template_and_day(
         assert len(cursor) <= 256
         if not seen:
             changed_type = client.get(
-                url, params={**params, "processCode": PURCHASE_CODE, "cursor": cursor}
+                url, params={"from": today, "to": today, "q": "唯一目标", "cursor": cursor}
             )
             assert changed_type.status_code == 422
             assert changed_type.json()["error"]["code"] == "GENERAL_APPROVAL_SEARCH_CURSOR_INVALID"
@@ -935,6 +1198,8 @@ def test_general_approval_search_resumes_within_the_same_template_and_day(
                 client.get(url, params={**params, "cursor": cursor + "invalid"}).status_code == 422
             )
             workflow.fail_directory_once = True
+            # Expire the pinned directory while the signed cursor is still valid.
+            cache_clock[0] = 301.0
             retryable = client.get(url, params={**params, "cursor": cursor})
             assert retryable.status_code == 503, retryable.text
             assert (
@@ -946,18 +1211,23 @@ def test_general_approval_search_resumes_within_the_same_template_and_day(
         raise AssertionError("exact-match approval was never reached")
 
 
+@pytest.mark.parametrize("failure", ["permission", "quota"])
 def test_general_directory_permission_failure_explains_the_required_action_and_can_recover(
-    client_factory,
+    client_factory, failure,
 ):
     class PermissionWorkflow(GeneralWorkflow):
         denied = True
 
-        async def list_enterprise_templates(self):
+        async def list_visible_templates(self, user_id):
             if self.denied:
+                if failure == "quota":
+                    raise DingTalkOpenAPIError._quota_exceeded(
+                        http_status=403, upstream_code="Forbidden.AccessDenied.ApiCountLimitForOrg",
+                    )
                 raise DingTalkOpenAPIError._permission_denied(
                     http_status=403, upstream_code="Forbidden.AccessDenied.PermissionDenied",
                 )
-            return await super().list_enterprise_templates()
+            return await super().list_visible_templates(user_id)
 
     client = client_factory(auth_mock_enabled=True)
     mock_login(client)
@@ -966,14 +1236,19 @@ def test_general_directory_permission_failure_explains_the_required_action_and_c
     url = "/api/oa/general-approvals"
     response = client.get(url)
     assert response.status_code == 503, response.text
-    assert response.json()["error"]["code"] == "GENERAL_APPROVAL_DIRECTORY_PERMISSION_MISSING"
-    assert "权限" in response.json()["error"]["message"]
+    assert response.json()["error"]["code"] == (
+        "DINGTALK_API_QUOTA_EXCEEDED"
+        if failure == "quota"
+        else "GENERAL_APPROVAL_DIRECTORY_PERMISSION_MISSING"
+    )
+    assert ("额度" if failure == "quota" else "权限") in response.json()["error"]["message"]
     assert "管理员" in response.json()["error"]["message"]
     workflow.denied = False
     recovered = client.get(url)
     assert recovered.status_code == 200, recovered.text
     assert recovered.json()["data"]["complete"] is True
-    assert recovered.json()["data"]["items"]
+    assert recovered.json()["data"]["templates"]
+    assert recovered.json()["data"]["items"] == []
 
 
 @pytest.mark.parametrize(
@@ -1125,11 +1400,17 @@ def test_general_reimbursement_separates_workspaces_and_submits_exact_frozen_sub
     assert len(options["companyOptions"]) == 4
     assert len(options["budgetCodeOptions"]) == 6
 
-    approvals = data(client.get("/api/oa/general-approvals"))
+    approvals = data(client.get("/api/oa/general-approvals", params={"processCode": PURCHASE_CODE}))
     assert approvals["complete"]
     assert PURCHASE_INSTANCE in {item["processInstanceId"] for item in approvals["items"]}
     assert "synthetic-other-user" not in {item["processInstanceId"] for item in approvals["items"]}
-    travel_approvals = data(client.get("/api/oa/travel-approvals"))
+    old_travel_date = (
+        workflow.approval_time.astimezone(ZoneInfo("Asia/Shanghai")).date() - timedelta(days=140)
+    ).isoformat()
+    assert data(client.get("/api/oa/travel-approvals"))["items"] == []
+    travel_approvals = data(client.get("/api/oa/travel-approvals", params={
+        "from": old_travel_date, "to": old_travel_date,
+    }))
     assert [item["processInstanceId"] for item in travel_approvals["items"]] == [TRAVEL_INSTANCE_ID]
     today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
     yesterday = (today - timedelta(days=1)).isoformat()
@@ -1140,6 +1421,7 @@ def test_general_reimbursement_separates_workspaces_and_submits_exact_frozen_sub
                 "from": today.isoformat(),
                 "to": today.isoformat(),
                 "q": "合成采购",
+                "processCode": PURCHASE_CODE,
             },
         )
     )
@@ -1151,6 +1433,7 @@ def test_general_reimbursement_separates_workspaces_and_submits_exact_frozen_sub
                 "from": yesterday,
                 "to": yesterday,
                 "q": "合成采购",
+                "processCode": PURCHASE_CODE,
             },
         )
     )
@@ -1475,6 +1758,118 @@ def test_general_reimbursement_separates_workspaces_and_submits_exact_frozen_sub
     assert data(client.get(f"{root}/{travel['id']}"))["revision"] == travel["revision"]
 
 
+def test_travel_page_initial_query_reuses_the_verified_option_schema(client_factory):
+    class CountingWorkflow(GeneralWorkflow):
+        def __init__(self):
+            super().__init__()
+            self.schema_reads = []
+
+        async def get_form_schema(self, process_code):
+            self.schema_reads.append(process_code)
+            return await super().get_form_schema(process_code)
+
+    client = client_factory(auth_mock_enabled=True)
+    mock_login(client)
+    workflow = CountingWorkflow()
+    asyncio.run(configure_profiles(client.app, workflow))
+    workflow.schema_reads.clear()
+    options = client.get("/api/oa/reimbursements/options")
+    assert options.status_code == 200
+    assert len(workflow.schema_reads) == 2
+    initial = client.get("/api/oa/travel-approvals", params={"reuseRecentOptions": True})
+    assert initial.status_code == 200
+    assert initial.json()["data"]["reimbursementOptions"]["travelProfiles"] == (
+        options.json()["data"]["travelProfiles"]
+    )
+    assert len(workflow.schema_reads) == 2
+    assert client.get("/api/oa/travel-approvals").status_code == 200
+    assert len(workflow.schema_reads) == 4
+
+
+@pytest.mark.parametrize("mutation", ["logout", "expire", "identity"])
+def test_travel_approval_response_rejects_a_session_changed_during_read(
+    client_factory, monkeypatch, mutation,
+):
+    client = client_factory(auth_mock_enabled=True)
+    mock_login(client)
+    asyncio.run(configure_profiles(client.app, GeneralWorkflow()))
+    list_approvals = oa_reimbursements.list_current_user_travel_approvals
+
+    async def change_session_after_read(*args, **kwargs):
+        results = await list_approvals(*args, **kwargs)
+        assert results
+        with client.app.state.database_session_factory() as database:
+            session = database.scalar(select(UserSession))
+            if mutation == "logout":
+                database.delete(session)
+            elif mutation == "expire":
+                session.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+            else:
+                session.dingtalk_union_id = "synthetic-changed-union"
+            database.commit()
+        return results
+
+    monkeypatch.setattr(
+        oa_reimbursements, "list_current_user_travel_approvals", change_session_after_read,
+    )
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    response = client.get("/api/oa/travel-approvals", params={
+        "from": (today - timedelta(days=179)).isoformat(), "to": today.isoformat(),
+        "reuseRecentOptions": True,
+    })
+    assert response.status_code == 401, response.text
+    assert response.json()["error"]["code"] == "UNAUTHORIZED"
+    assert "data" not in response.json()
+
+
+@pytest.mark.parametrize("last_page", ["complete", "has_more", "permission"])
+def test_general_approval_page_limit_carries_across_signed_continuations(
+    client_factory, monkeypatch, last_page,
+):
+    monkeypatch.setattr(general_approvals, "_LIST_PAGES_PER_WINDOW", 3)
+    monkeypatch.setattr(general_approvals, "_LIST_BATCH_PAGE_LIMIT", 2)
+
+    class RepeatingWorkflow(GeneralWorkflow):
+        def __init__(self):
+            super().__init__()
+            self.pages = []
+
+        async def list_process_instance_ids(self, *, process_code, next_token, **kwargs):
+            assert process_code == PURCHASE_CODE
+            self.pages.append(next_token)
+            if next_token == 2 and last_page == "permission":
+                raise ApiError("DINGTALK_PERMISSION_MISSING", "合成权限错误", 502)
+            following = next_token + 1 if next_token < 2 or last_page == "has_more" else None
+            return WorkflowInstanceIdPage((PURCHASE_INSTANCE,), following)
+
+    client = client_factory(auth_mock_enabled=True)
+    mock_login(client)
+    workflow = RepeatingWorkflow()
+    asyncio.run(configure_profiles(client.app, workflow))
+    params = {"processCode": PURCHASE_CODE}
+    endpoint = "/api/oa/general-approvals"
+    first = client.get(endpoint, params=params)
+    assert first.status_code == 200, first.text
+    page = first.json()["data"]
+    assert [row["processInstanceId"] for row in page["items"]] == [PURCHASE_INSTANCE]
+    assert page["incompleteReasons"] == []
+    response = client.get(endpoint, params={**params, "cursor": page["nextCursor"]})
+    assert response.status_code == 200, response.text
+    result = response.json()["data"]
+    assert workflow.pages == [0, 1, 2]
+    expected_ids = [] if last_page == "permission" else [PURCHASE_INSTANCE]
+    assert [row["processInstanceId"] for row in result["items"]] == expected_ids
+    assert "nextCursor" not in result
+    assert result["complete"] is (last_page == "complete")
+    expected_reasons = {
+        "complete": [], "has_more": ["limit"], "permission": ["limit", "list", "permission"],
+    }
+    assert result["incompleteReasons"] == expected_reasons[last_page]
+    assert result["batchIncompleteReasons"] == result["incompleteReasons"]
+    if last_page != "complete":
+        assert result["requestId"] == response.headers["X-Request-ID"]
+
+
 def test_general_approval_template_filter_uses_directory_codes_and_preserves_search(client_factory):
     class RecordingWorkflow(GeneralWorkflow):
         queried_codes = []
@@ -1509,13 +1904,14 @@ def test_general_approval_template_filter_uses_directory_codes_and_preserves_sea
     workflow.queried_codes.clear()
     all_templates = client.get(endpoint)
     assert all_templates.status_code == 200
-    assert PURCHASE_INSTANCE in {
-        item["processInstanceId"] for item in all_templates.json()["data"]["items"]
+    assert all_templates.json()["data"]["items"] == []
+    assert {PURCHASE_CODE, TRAVEL_PROCESS_CODE} <= {
+        item["processCode"] for item in all_templates.json()["data"]["templates"]
     }
-    assert {PURCHASE_CODE, TRAVEL_PROCESS_CODE} <= set(workflow.queried_codes)
+    assert not workflow.queried_codes
 
 
-def test_general_discovers_owned_history_after_employee_loses_template_visibility(client_factory):
+def test_general_cannot_browse_an_old_template_after_employee_loses_visibility(client_factory):
     class HistoricalWorkflow(GeneralWorkflow):
         async def list_visible_templates(self, user_id):
             return (WorkflowVisibleTemplate(PURCHASE_CODE, "采购申请"),), True
@@ -1533,15 +1929,20 @@ def test_general_discovers_owned_history_after_employee_loses_template_visibilit
     client.app.state.dingtalk_workflow = workflow
     response = client.get("/api/oa/general-approvals")
     assert response.status_code == 200, response.text
-    page = response.json()["data"]
-    assert {entry["processCode"] for entry in page["templates"]} == {
-        PURCHASE_CODE, TRAVEL_PROCESS_CODE,
-    }
-    assert TRAVEL_INSTANCE_ID in {entry["processInstanceId"] for entry in page["items"]}
-    assert page["complete"] is True
+    recent = response.json()["data"]
+    assert {entry["processCode"] for entry in recent["templates"]} == {PURCHASE_CODE}
+    assert TRAVEL_INSTANCE_ID not in {entry["processInstanceId"] for entry in recent["items"]}
+    assert recent["complete"] is True
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    response = client.get("/api/oa/general-approvals", params={
+        "from": (today - timedelta(days=364)).isoformat(), "to": today.isoformat(),
+        "processCode": TRAVEL_PROCESS_CODE,
+    })
+    assert response.status_code == 422, response.text
+    assert response.json()["error"]["code"] == "GENERAL_APPROVAL_TEMPLATE_UNAVAILABLE"
 
 
-def test_general_types_come_only_from_actual_owned_records_without_configured_templates(
+def test_general_types_come_from_employee_visible_directory_without_scanning_instances(
     client_factory,
 ):
     def data(response):
@@ -1587,12 +1988,133 @@ def test_general_types_come_only_from_actual_owned_records_without_configured_te
     endpoint = "/api/oa/general-approvals"
     page = data(client.get(endpoint))
     assert page["complete"] is True
-    assert {entry["processCode"] for entry in page["templates"]} == {PURCHASE_CODE, running_code}
-    assert {entry["processCode"] for entry in page["items"]} == {PURCHASE_CODE, running_code}
-    assert set(workflow.queried_codes) == {PURCHASE_CODE, running_code, empty_code, other_code}
-    # Keyword narrowing must not hide types for actual employee records.
-    searched = data(client.get(endpoint, params={"q": "synthetic-no-match"}))
+    assert {entry["processCode"] for entry in page["templates"]} == {
+        PURCHASE_CODE, running_code, empty_code, other_code,
+    }
+    assert page["items"] == [] and not workflow.queried_codes
+    foreign = data(client.get(endpoint, params={"processCode": other_code}))
+    assert foreign["items"] == []
+    searched = data(client.get(
+        endpoint, params={"processCode": running_code, "q": "synthetic-no-match"},
+    ))
+    assert workflow.queried_codes == [other_code, running_code]
     assert searched["items"] == []
     assert searched["templates"] == page["templates"]
     # A configured reimbursement/travel template is never injected into discovery.
     assert client.get(endpoint, params={"processCode": TRAVEL_PROCESS_CODE}).status_code == 422
+
+
+@pytest.mark.parametrize(("source_department", "competing_draft"), [
+    ("100", ""),
+    ("former-department", ""),
+    ("100", "during"),
+    ("100", "before:same"),
+    ("100", "before:different"),
+])
+def test_first_travel_approval_can_open_and_initialize_one_current_draft(
+    client_factory, monkeypatch, source_department, competing_draft,
+):
+    class CountingWorkflow(GeneralWorkflow):
+        async def get_process_instance(self, instance_id):
+            instance = await super().get_process_instance(instance_id)
+            return replace(instance, originator_department_id=source_department)
+
+    client = client_factory(
+        auth_mock_enabled=True, auth_mock_departments="100:合成一部,200:合成二部",
+    )
+    headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
+    workflow = CountingWorkflow()
+    asyncio.run(configure_profiles(client.app, workflow))
+    created_date = (
+        workflow.approval_time.astimezone(ZoneInfo("Asia/Shanghai")).date() - timedelta(days=140)
+    ).isoformat()
+    body = {
+        "processInstanceId": TRAVEL_INSTANCE_ID,
+        "profileKey": "domestic",
+        "queryWindow": {"from": created_date, "to": created_date},
+        "openFirstDraft": True,
+    }
+    route = "/api/me/department/from-travel-approval"
+    assert client.post(route, json=body).status_code == 403
+    competitor = None
+    if competing_draft.startswith("before"):
+        department_id, name = (
+            ("100", "合成一部") if competing_draft == "before:same" else ("200", "合成二部")
+        )
+        other = client.post("/api/reimbursements/drafts", headers=headers, json={
+            "expectedRevision": 0, "input": {"items": []},
+            "expectedDepartmentId": department_id, "expectedDepartmentName": name,
+        })
+        assert other.status_code == 201, other.text
+        competitor = other.json()["data"]
+    elif competing_draft == "during":
+        from app.api import auth
+
+        create = auth.create_reimbursement_draft
+
+        def create_after_another_tab(database, **options):
+            nonlocal competitor
+            with client.app.state.database_session_factory() as other:
+                competitor = create(
+                    other,
+                    actor=replace(
+                        options["actor"], department_id="200", department_name="合成二部",
+                    ),
+                    draft_input=options["draft_input"],
+                    ttl_days=options["ttl_days"],
+                    max_items=options["max_items"],
+                )
+            return create(database, **options)
+
+        monkeypatch.setattr(auth, "create_reimbursement_draft", create_after_another_tab)
+    result = client.post(route, json=body, headers=headers)
+    workspace = client.get("/api/reimbursements/workspace").json()["data"]
+    if competing_draft:
+        assert result.status_code == 409
+        assert result.json()["error"]["code"] == "REIMBURSEMENT_CURRENT_EXISTS"
+        assert len(workspace["items"]) == 1 and competitor is not None
+        [saved] = workspace["items"]
+        assert saved["id"] == competitor["id"] and saved["revision"] == 1
+        assert saved["relatedApprovalCount"] == 0
+        if competing_draft.startswith("before"):
+            assert workflow.query_calls == workflow.travel_detail_calls == 0
+        assert client.get("/api/me").json()["data"]["selectedDepartment"] is None
+        return
+    assert result.status_code == 200, result.text
+    resolved = result.json()["data"]
+    if source_department != "100":
+        assert resolved["selectionRequired"] is True
+        assert resolved["selectedDepartment"] is None
+        assert "reservedDraftId" not in resolved
+        assert workspace["items"] == []
+        result = client.post(route, json={**body, "selectedDepartmentId": "200"}, headers=headers)
+        assert result.status_code == 200, result.text
+        resolved = result.json()["data"]
+        workspace = client.get("/api/reimbursements/workspace").json()["data"]
+        assert workflow.query_calls == 2
+        assert workflow.travel_detail_calls == 4
+    else:
+        assert workflow.query_calls == 1
+        assert workflow.travel_detail_calls == 2
+
+    # The fixture's ID list consults each instance's creation date. This makes
+    # one internal detail observation in the fixture plus one actual detail read.
+    assert len(workspace["items"]) == 1
+    draft_id = resolved["reservedDraftId"]
+    assert workspace["items"][0]["id"] == draft_id
+    draft = client.get(f"/api/reimbursements/drafts/{draft_id}").json()["data"]
+    assert draft["revision"] == 1
+    expected_department = "100" if source_department == "100" else "200"
+    assert draft["department"]["id"] == expected_department
+    assert draft["input"]["accountingSourceVerified"] is True
+    assert draft["input"]["companyValue"] == "北京"
+    assert draft["input"]["budgetCodeValue"] == "DEMO-001 项目"
+    assert [row["processInstanceId"] for row in draft["relatedApprovals"]] == [TRAVEL_INSTANCE_ID]
+    # A retry after a lost response keeps the same current draft and its revision.
+    calls = workflow.query_calls
+    retry = client.post(route, json=body, headers=headers)
+    assert retry.status_code == 409, retry.text
+    assert retry.json()["error"]["code"] == "REIMBURSEMENT_CURRENT_EXISTS"
+    assert workflow.query_calls == calls
+    assert client.get("/api/reimbursements/workspace").json()["data"]["items"] == workspace["items"]
+    assert client.get("/api/me").json()["data"]["selectedDepartment"]["id"] == expected_department

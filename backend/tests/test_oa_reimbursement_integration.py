@@ -7,26 +7,34 @@ import json
 from dataclasses import dataclass, replace
 from datetime import UTC, date, timedelta
 
+import httpx
 import pytest
 from conftest import mock_login
 from fastapi.testclient import TestClient
 from openpyxl import load_workbook
 from pypdf import PdfReader
 from sqlalchemy import delete, select, update
+from test_dingtalk_storage import dentry_payload
 from test_receipt_bundle import image_bytes, pdf_bytes
+from test_reimbursement_submission_api import _persist_submission_for_mock_user
 
 from app.api import reimbursement_submissions as submission_api
 from app.core.errors import ApiError
+from app.core.logging import JsonFormatter
+from app.core.request_id import current_request_id
 from app.database.base import Base
 from app.domain.categories import CATEGORY_BY_ID, ExpenseCategory
 from app.integrations.dingtalk.approval_summary import approval_summary_fields
+from app.integrations.dingtalk.client import DingTalkOpenAPIClient
 from app.integrations.dingtalk.storage import (
     ApprovalAttachment,
     ApprovalFile,
     ApprovalSpace,
     AttachmentProbe,
     AttachmentRecycleOutcome,
+    DingTalkStorageClient,
     DingTalkStorageCommitOutcomeUnknown,
+    DingTalkStorageCommitRejected,
     DingTalkStorageUploadError,
 )
 from app.integrations.dingtalk.workflow import (
@@ -34,6 +42,7 @@ from app.integrations.dingtalk.workflow import (
     CreateProcessInstanceCommand,
     DingTalkProcessInstanceCreateOutcomeUnknown,
     DingTalkProcessInstanceCreateRejected,
+    DingTalkWorkflowClient,
     FormComponent,
     FormOption,
     FormSchema,
@@ -64,6 +73,7 @@ from app.models.reimbursement import (
 )
 from app.models.session import UserSession
 from app.schemas.reimbursements import ReimbursementDraftInput
+from app.services import oa_reimbursement
 from app.services.dingtalk import DepartmentIdentity, DingTalkIdentity
 from app.services.excel_generator import EXCEL_TEMPLATE
 from app.services.oa_reimbursement import (
@@ -754,6 +764,414 @@ def _worker(
         poll_interval_seconds=0.01,
         clock=clock,
     )
+
+
+@pytest.mark.parametrize(
+    "mode", ["match", "mismatch", "long_business_id", "duplicate", "duplicate_reconcile"],
+)
+def test_reported_oa_instance_goes_to_strict_readback(
+    enabled_manual_worker_client, mode,
+):
+    client = enabled_manual_worker_client
+    reads = []
+    creates = []
+
+    def upstream(request):
+        if request.url.path.endswith("/token"):
+            return httpx.Response(200, json={"accessToken": "synthetic-token"})
+        assert request.method == "POST" and request.url.path.endswith("/processInstances")
+        creates.append(request.url.path)
+        if mode == "duplicate_reconcile":
+            raise httpx.ReadTimeout("synthetic create timeout", request=request)
+        return httpx.Response(403, json={
+            "code": "Forbidden.AccessDenied.PermissionDenied", "instanceId": OA_INSTANCE_ID,
+        })
+
+    openapi = DingTalkOpenAPIClient(
+        client.app.state.settings, transport=httpx.MockTransport(upstream),
+    )
+    remote_workflow = DingTalkWorkflowClient(openapi)
+
+    class ReportedInstanceWorkflow(LocalWorkflowBoundary):
+        async def create_process_instance(self, command):
+            await super().create_process_instance(command)
+            return await remote_workflow.create_process_instance(command)
+
+        async def list_process_instance_ids(self, *, process_code, **kwargs):
+            if process_code == REIMBURSEMENT_PROCESS_CODE:
+                assert mode == "duplicate_reconcile"
+                return WorkflowInstanceIdPage((OA_INSTANCE_ID,), None)
+            return await super().list_process_instance_ids(process_code=process_code, **kwargs)
+
+        async def get_process_instance(self, instance_id):
+            instance = await super().get_process_instance(instance_id)
+            if instance_id == OA_INSTANCE_ID:
+                reads.append(instance_id)
+                if mode == "mismatch":
+                    return replace(instance, originator_department_id="999")
+                if mode == "long_business_id":
+                    return replace(instance, business_id="x" * 129)
+            return instance
+
+    reimbursement, travel, travel_type = _schemas()
+    workflow = ReportedInstanceWorkflow(reimbursement, travel)
+    storage = LocalStorageBoundary()
+    csrf = str(mock_login(client)["csrfToken"])
+    previous_id = None
+    if mode.startswith("duplicate"):
+        _, previous_id = _persist_submission_for_mock_user(client)
+        with client.app.state.database_session_factory() as database:
+            previous = database.get(ReimbursementSubmission, previous_id)
+            previous.status = "MANUAL_REVIEW"
+            previous.process_instance_id = OA_INSTANCE_ID
+            database.commit()
+    draft_id, _ = _persist_ready_draft(client, workflow, travel_type)
+    submitted = client.post(
+        f"/api/oa/reimbursements/{draft_id}/submit", json={"expectedRevision": 4},
+        headers={"X-CSRF-Token": csrf, "Idempotency-Key": "acacacac-acac-4cac-8cac-acacacacacac"},
+    )
+    assert submitted.status_code == 202, submitted.text
+    submission_id = submitted.json()["data"]["submissionId"]
+    tick = [utc_now()]
+    worker = _worker(client, workflow, storage, clock=lambda: tick[0])
+
+    async def process_once():
+        try:
+            assert await worker.run_once()
+            if mode == "duplicate_reconcile":
+                tick[0] += timedelta(seconds=30)
+                assert await worker.run_once()
+            assert not await worker.run_once()
+        finally:
+            await openapi.close()
+
+    asyncio.run(process_once())
+    status = client.get(f"/api/oa/reimbursements/submissions/{submission_id}").json()["data"]
+    assert status["processInstanceId"] == (None if previous_id else OA_INSTANCE_ID)
+    assert status["status"] == ("SUBMITTED" if mode == "match" else "MANUAL_REVIEW")
+    if mode != "match":
+        code = {
+            "mismatch": "OA_READBACK_MISMATCH",
+            "long_business_id": "OA_READBACK_BUSINESS_ID_INVALID",
+            "duplicate": "OA_INSTANCE_ALREADY_BOUND",
+            "duplicate_reconcile": "OA_INSTANCE_ALREADY_BOUND",
+        }[mode]
+        assert status["error"]["code"] == code
+        assert status["error"]["requestId"].startswith("oa-")
+        with client.app.state.database_session_factory() as database:
+            rows = database.scalars(select(ReimbursementUpload).where(
+                ReimbursementUpload.submission_id == submission_id,
+            )).all()
+            assert [row.upload_status for row in rows] == ["COMMITTED", "COMMITTED"]
+            if previous_id:
+                previous = database.get(ReimbursementSubmission, previous_id)
+                assert previous.process_instance_id == OA_INSTANCE_ID
+                assert previous.status == "MANUAL_REVIEW"
+    assert reads == ([] if mode == "duplicate" else [OA_INSTANCE_ID])
+    assert len(creates) == workflow.create_calls == 1
+    assert storage.recycled == []
+
+
+def test_queued_oa_completion_rechecks_lease_at_execution(
+    enabled_manual_worker_client, monkeypatch,
+):
+    client = enabled_manual_worker_client
+    reimbursement, travel, travel_type = _schemas()
+    workflow = LocalWorkflowBoundary(reimbursement, travel)
+    csrf = str(mock_login(client)["csrfToken"])
+    draft_id, _ = _persist_ready_draft(client, workflow, travel_type)
+    submitted = client.post(
+        f"/api/oa/reimbursements/{draft_id}/submit", json={"expectedRevision": 4},
+        headers={"X-CSRF-Token": csrf, "Idempotency-Key": "acacacac-acac-4cac-8cac-acacacacacac"},
+    )
+    assert submitted.status_code == 202, submitted.text
+    submission_id = submitted.json()["data"]["submissionId"]
+    tick = utc_now()
+    wall_clock = tick
+    lease_seconds = 180
+    worker = _worker(
+        client, workflow, LocalStorageBoundary(), clock=lambda: tick, lease_seconds=lease_seconds,
+    )
+    complete = DatabaseSubmissionState.complete_submission
+
+    def complete_after_queue_delay(state, lease, **kwargs):
+        nonlocal wall_clock
+        wall_clock = tick + timedelta(seconds=lease_seconds + 1)
+        return complete(state, lease, **kwargs)
+
+    monkeypatch.setattr(oa_reimbursement, "_utc_now", lambda: wall_clock)
+    with monkeypatch.context() as delayed:
+        delayed.setattr(DatabaseSubmissionState, "complete_submission", complete_after_queue_delay)
+        assert asyncio.run(worker.run_once())
+
+    with client.app.state.database_session_factory() as database:
+        job = database.get(ReimbursementSubmission, submission_id)
+        assert job.status == "VERIFYING"
+        assert job.process_instance_id == OA_INSTANCE_ID
+        uploads = database.scalars(select(ReimbursementUpload).where(
+            ReimbursementUpload.submission_id == submission_id,
+        )).all()
+        assert [upload.upload_status for upload in uploads] == ["COMMITTED", "COMMITTED"]
+
+    tick = wall_clock
+    assert asyncio.run(worker.run_once())
+    with client.app.state.database_session_factory() as database:
+        assert database.get(ReimbursementSubmission, submission_id).status == "SUBMITTED"
+    assert workflow.create_calls == 1
+
+
+@pytest.mark.parametrize("status,upstream_code,error_code,explanation", [
+    (429, "Forbidden.AccessDenied.PermissionDenied", "DINGTALK_PERMISSION_MISSING", "权限不足"),
+    (503, "Forbidden.AccessDenied.IpNotInWhiteList", "DINGTALK_IP_NOT_ALLOWED", "白名单"),
+])
+def test_orphan_cleanup_configuration_denial_stays_pending_without_a_retry(
+    enabled_manual_worker_client, monkeypatch, caplog,
+    status, upstream_code, error_code, explanation,
+):
+    client = enabled_manual_worker_client
+    upstream_id = "ce" * 16
+    calls = []
+    attachments = []
+    monkeypatch.setattr(caplog.handler, "formatter", JsonFormatter())
+
+    def upstream(request):
+        if request.url.path.endswith("/token"):
+            return httpx.Response(200, json={"accessToken": "synthetic-token"})
+        calls.append(request.method)
+        if calls == ["POST"]:
+            attachment = attachments[0]
+            return httpx.Response(200, json=dentry_payload(
+                space_id=attachment.space_id, file_id=attachment.file_id,
+                name=attachment.file_name, size=attachment.file_size,
+                extension=attachment.file_type,
+            ))
+        if request.method == "DELETE":
+            return httpx.Response(202, json={"taskId": "synthetic-task"})
+        return httpx.Response(status, json={"code": upstream_code, "requestId": upstream_id})
+
+    settings = client.app.state.settings
+    openapi = DingTalkOpenAPIClient(settings, transport=httpx.MockTransport(upstream))
+    remote_storage = DingTalkStorageClient(openapi, settings)
+
+    class RejectCreateWorkflow(LocalWorkflowBoundary):
+        async def create_process_instance(self, command):
+            await super().create_process_instance(command)
+            raise DingTalkProcessInstanceCreateRejected(
+                http_status=400, upstream_code="invalidParameter",
+            )
+
+    class DeniedRecycleStorage(LocalStorageBoundary):
+        async def recycle_attachment(self, *, union_id, attachment):
+            attachments.append(attachment)
+            return await remote_storage.recycle_attachment(union_id=union_id, attachment=attachment)
+
+    reimbursement, travel, travel_type = _schemas()
+    workflow = RejectCreateWorkflow(reimbursement, travel)
+    csrf = str(mock_login(client)["csrfToken"])
+    draft_id, _ = _persist_ready_draft(client, workflow, travel_type)
+    submitted = client.post(
+        f"/api/oa/reimbursements/{draft_id}/submit", json={"expectedRevision": 4},
+        headers={"X-CSRF-Token": csrf, "Idempotency-Key": "cdcdcdcd-cdcd-4dcd-8dcd-cdcdcdcdcdcd"},
+    )
+    assert submitted.status_code == 202, submitted.text
+    submission_id = submitted.json()["data"]["submissionId"]
+    tick = [utc_now()]
+    worker = _worker(client, workflow, DeniedRecycleStorage(), clock=lambda: tick[0])
+
+    async def process_once():
+        try:
+            assert await worker.run_once()
+            tick[0] += timedelta(minutes=10)
+            assert not await worker.run_once()
+        finally:
+            await remote_storage.close()
+            await openapi.close()
+
+    asyncio.run(process_once())
+    result = client.get(f"/api/oa/reimbursements/submissions/{submission_id}").json()["data"]
+    assert result["status"] == "MANUAL_REVIEW"
+    assert result["error"]["code"] == error_code
+    assert explanation in result["error"]["message"]
+    assert "需要人工核对" in result["error"]["message"]
+    assert result["error"]["requestId"].startswith("oa-")
+    logged = [json.loads(line) for line in caplog.text.splitlines()
+              if line.startswith("{") and upstream_code in line]
+    assert any(entry["requestId"] == result["error"]["requestId"]
+               and entry.get("upstreamRequestId") == upstream_id for entry in logged)
+    assert calls == ["POST", "DELETE", "POST"]
+    assert workflow.create_calls == 1
+    with client.app.state.database_session_factory() as database:
+        uploads = database.scalars(select(ReimbursementUpload).where(
+            ReimbursementUpload.submission_id == submission_id,
+        ).order_by(ReimbursementUpload.sort_order)).all()
+        assert uploads[0].upload_status == ReimbursementUploadStatus.CLEANUP_PENDING
+        assert uploads[1].upload_status == ReimbursementUploadStatus.COMMITTED
+
+
+@pytest.mark.parametrize(("boundary", "outcome"), [
+    ("list", "early_quota"), ("list", "quota"), ("detail", "quota"),
+    ("list", "permission"), ("detail", "ip"),
+    ("list", "timeout"), ("detail", "timeout"), ("token", "timeout"),
+    ("list", "invalid_token"), ("detail", "pacing"), ("list", "early_timeout"),
+])
+def test_oa_reconciliation_http_attempts_respect_deadline_and_report_cause(
+    enabled_manual_worker_client, monkeypatch, caplog, boundary, outcome,
+) -> None:
+    tick = []
+    attempts = []
+    upstream_request_id = "a5" * 16
+    quota_code = "Forbidden.AccessDenied.ApiCountLimitForOrg"
+    configuration_failures = {
+        "permission": (
+            429, "Forbidden.AccessDenied.PermissionDenied",
+            "DINGTALK_PERMISSION_MISSING", "钉钉应用权限不足",
+        ),
+        "ip": (
+            503, "Forbidden.AccessDenied.IpNotInWhiteList",
+            "DINGTALK_IP_NOT_ALLOWED", "服务器出口 IP 不在钉钉应用白名单",
+        ),
+    }
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/token"):
+            operation = "token"
+        elif request.url.path.endswith("/instanceIds/query"):
+            operation = "list"
+        else:
+            assert request.url.path.endswith("/processInstances")
+            operation = "detail"
+        attempts.append((operation, tick[0], current_request_id()))
+        if operation == boundary:
+            if outcome in configuration_failures:
+                status, upstream_code, _, _ = configuration_failures[outcome]
+                return httpx.Response(status, json={
+                    "code": upstream_code, "requestId": upstream_request_id,
+                })
+            if outcome not in {"early_quota", "early_timeout"}:
+                tick[0] = deadline
+            if outcome in {"early_quota", "quota"}:
+                return httpx.Response(403, json={
+                    "code": quota_code, "requestId": upstream_request_id,
+                })
+            if outcome == "invalid_token":
+                return httpx.Response(401, json={"code": "InvalidAuthentication"})
+            if outcome != "early_timeout" or sum(p[0] == operation for p in attempts) == 1:
+                raise httpx.ReadTimeout("synthetic reconciliation timeout")
+        if operation == "token":
+            return httpx.Response(200, json={"accessToken": "synthetic-token"})
+        assert operation == "list"
+        return httpx.Response(200, json={"success": True, "result": {
+            "list": [OA_INSTANCE_ID] if boundary == "detail" else [],
+        }})
+
+    class ReconciliationWorkflow(LocalWorkflowBoundary):
+
+        async def create_process_instance(self, command):
+            await super().create_process_instance(command)
+            raise DingTalkProcessInstanceCreateOutcomeUnknown(http_status=None, upstream_code=None)
+
+        async def list_process_instance_ids(self, *, process_code, **kwargs):
+            if process_code == REIMBURSEMENT_PROCESS_CODE:
+                return await remote_workflow.list_process_instance_ids(
+                    process_code=process_code, **kwargs,
+                )
+            return await super().list_process_instance_ids(process_code=process_code, **kwargs)
+
+        async def get_process_instance(self, instance_id):
+            if instance_id == OA_INSTANCE_ID:
+                return await remote_workflow.get_process_instance(instance_id)
+            return await super().get_process_instance(instance_id)
+
+    client = enabled_manual_worker_client
+    monkeypatch.setattr(caplog.handler, "formatter", JsonFormatter())
+    remote_client = DingTalkOpenAPIClient(
+        client.app.state.settings, transport=httpx.MockTransport(upstream),
+    )
+    remote_workflow = DingTalkWorkflowClient(remote_client)
+    if outcome == "pacing":
+        async def wait_until_deadline():
+            tick[0] = deadline
+
+        monkeypatch.setattr(
+            remote_client._workflow_instance_read_pacer, "wait", wait_until_deadline,
+        )
+
+    headers = {"X-CSRF-Token": str(mock_login(client)["csrfToken"])}
+    reimbursement, travel, travel_type = _schemas()
+    workflow = ReconciliationWorkflow(reimbursement, travel)
+    draft_id, _ = _persist_ready_draft(client, workflow, travel_type)
+    submitted = client.post(
+        f"/api/oa/reimbursements/{draft_id}/submit",
+        json={"expectedRevision": 4},
+        headers={**headers, "Idempotency-Key": "a5a5a5a5-a5a5-45a5-85a5-a5a5a5a5a5a5"},
+    )
+    assert submitted.status_code == 202, submitted.text
+    submission_id = submitted.json()["data"]["submissionId"]
+    status_path = f"/api/oa/reimbursements/submissions/{submission_id}"
+    tick.append(utc_now())
+    worker = _worker(client, workflow, LocalStorageBoundary(), clock=lambda: tick[0])
+    assert asyncio.run(worker.run_once())
+    uncertain = client.get(status_path).json()["data"]
+    assert uncertain["status"] == "RECONCILING"
+    request_id = uncertain["error"]["requestId"]
+    assert request_id.startswith("oa-")
+    with client.app.state.database_session_factory() as database:
+        deadline = database.get(ReimbursementSubmission, submission_id).reconciliation_deadline_at
+
+    async def read_before_deadline():
+        try:
+            return await worker.run_once()
+        finally:
+            await remote_client.close()
+
+    tick[0] = deadline - timedelta(seconds=1)
+    assert asyncio.run(read_before_deadline())
+    if outcome in {"early_quota", "early_timeout"}:
+        waiting = client.get(status_path).json()["data"]
+        assert waiting["status"] == "RECONCILING"
+        if outcome == "early_quota":
+            assert waiting["error"]["code"] == "DINGTALK_API_QUOTA_EXCEEDED"
+            assert "额度恢复后系统将继续核对" in waiting["error"]["message"]
+        else:
+            assert [attempt[0] for attempt in attempts] == ["token", "list", "list"]
+        assert waiting["error"]["requestId"] == request_id
+        assert not asyncio.run(worker.run_once())
+        tick[0] = deadline
+        assert asyncio.run(worker.run_once())
+
+    manual = client.get(status_path).json()["data"]
+    assert manual["status"] == "MANUAL_REVIEW"
+    assert manual["processInstanceId"] is None
+    if outcome in {"early_quota", "quota"}:
+        assert manual["error"]["code"] == "DINGTALK_API_QUOTA_EXCEEDED"
+        assert "钉钉企业 API 调用额度已用尽" in manual["error"]["message"]
+        assert "请联系管理员核对审批结果" in manual["error"]["message"]
+        logged = [json.loads(line) for line in caplog.text.splitlines()
+                  if line.startswith("{") and quota_code in line]
+        assert any(entry["requestId"] == request_id and entry.get("upstreamRequestId")
+                   == upstream_request_id for entry in logged)
+    if outcome in configuration_failures:
+        _, upstream_code, expected_code, expected_message = configuration_failures[outcome]
+        assert manual["error"]["code"] == expected_code
+        assert expected_message in manual["error"]["message"]
+        assert "请联系管理员检查应用配置并核对审批结果" in manual["error"]["message"]
+        assert [attempt[0] for attempt in attempts] == (
+            ["token", "list"] if boundary == "list" else ["token", "list", "detail"]
+        )
+        logged = [json.loads(line) for line in caplog.text.splitlines()
+                  if line.startswith("{") and upstream_code in line]
+        assert any(entry["requestId"] == request_id and entry.get("upstreamRequestId")
+                   == upstream_request_id for entry in logged)
+    assert manual["error"]["requestId"] == request_id
+    rejected = client.post(f"{status_path}/recheck", headers=headers)
+    assert rejected.status_code == 409
+    assert rejected.json()["error"]["code"] == "OA_RECHECK_NOT_ALLOWED"
+    assert not asyncio.run(worker.run_once())
+    assert workflow.create_calls == 1
+    assert attempts
+    assert all(at < deadline and diagnostic == request_id for _, at, diagnostic in attempts)
+    if outcome == "pacing":
+        assert [attempt[0] for attempt in attempts] == ["token", "list"]
 
 
 @pytest.mark.parametrize(
@@ -1678,6 +2096,117 @@ def test_submit_auto_syncs_travel_template_timestamp_for_existing_relation(
         f"/api/oa/reimbursements/submissions/{submitted.json()['data']['submissionId']}"
     )
     assert polled.json()["data"]["status"] == ReimbursementSubmissionStatus.SUBMITTED.value
+
+
+@pytest.mark.parametrize("operation", ["submit", "desktop_excel", "native_excel"])
+@pytest.mark.parametrize("mutation", ["logout", "expire", "identity"])
+def test_sensitive_response_rechecks_login_after_live_schema_read(
+    enabled_manual_worker_client, operation, mutation,
+):
+    client = enabled_manual_worker_client
+    headers = {
+        "X-CSRF-Token": mock_login(client)["csrfToken"],
+        "Idempotency-Key": "41414141-4141-4141-8141-414141414141",
+    }
+    reimbursement, travel, travel_type = _schemas()
+    schema_reads = []
+    change_login = False
+
+    class ChangingSessionWorkflow(LocalWorkflowBoundary):
+        async def get_form_schema(self, process_code):
+            schema_reads.append(process_code)
+            if change_login and len(schema_reads) == 1:
+                with client.app.state.database_session_factory() as database:
+                    login = database.scalar(select(UserSession))
+                    assert login is not None
+                    if mutation == "logout":
+                        database.delete(login)
+                    elif mutation == "expire":
+                        login.expires_at = utc_now() - timedelta(seconds=1)
+                    else:
+                        login.dingtalk_union_id = "changed-synthetic-union"
+                    database.commit()
+            return await super().get_form_schema(process_code)
+
+    workflow = ChangingSessionWorkflow(reimbursement, travel)
+    draft_id, _ = _persist_ready_draft(client, workflow, travel_type)
+    draft_path = f"/api/reimbursements/drafts/{draft_id}"
+    body = {"expectedRevision": 4}
+    if operation == "native_excel":
+        ticket_response = client.post(
+            f"{draft_path}/excel-preview-ticket", json=body, headers=headers,
+        )
+        assert ticket_response.status_code == 200, ticket_response.text
+        ticket = ticket_response.json()["data"]
+    schema_reads.clear()
+    change_login = True
+    if operation == "submit":
+        response = client.post(
+            f"/api/oa/reimbursements/{draft_id}/submit", json=body, headers=headers,
+        )
+    elif operation == "desktop_excel":
+        response = client.post(f"{draft_path}/excel-preview", json=body, headers=headers)
+    else:
+        response = client.get(
+            ticket["downloadUrl"],
+            headers={"X-Reimbursement-Download-Token": ticket["downloadToken"]},
+        )
+    assert response.status_code == 401, response.text
+    assert response.json()["error"]["code"] == "UNAUTHORIZED"
+    assert schema_reads == [REIMBURSEMENT_PROCESS_CODE, TRAVEL_PROCESS_CODE]
+    with client.app.state.database_session_factory() as database:
+        draft = database.get(ReimbursementDraft, draft_id)
+        assert draft.status == ReimbursementDraftStatus.REVIEW_READY.value
+        assert draft.revision == 4 and draft.locked_at is None
+        assert database.query(ReimbursementSubmission).count() == 0
+    assert workflow.create_calls == 0
+
+
+@pytest.mark.parametrize("concurrent_change", [False, True])
+def test_submission_revision_checks_bracket_live_schema_reads(
+    enabled_manual_worker_client, concurrent_change,
+):
+    client = enabled_manual_worker_client
+    headers = {
+        "X-CSRF-Token": mock_login(client)["csrfToken"],
+        "Idempotency-Key": "40404040-4040-4040-8040-404040404040",
+    }
+    reimbursement, travel, travel_type = _schemas()
+    draft_to_change = None
+    schema_reads = []
+
+    class CountingWorkflow(LocalWorkflowBoundary):
+        async def get_form_schema(self, process_code):
+            schema_reads.append(process_code)
+            if draft_to_change and len(schema_reads) == 1:
+                with client.app.state.database_session_factory() as database:
+                    draft = database.get(ReimbursementDraft, draft_to_change)
+                    draft.revision += 1
+                    database.commit()
+            return await super().get_form_schema(process_code)
+
+    workflow = CountingWorkflow(reimbursement, travel)
+    draft_id, _ = _persist_ready_draft(client, workflow, travel_type)
+    schema_reads.clear()
+    if concurrent_change:
+        draft_to_change = draft_id
+    response = client.post(
+        f"/api/oa/reimbursements/{draft_id}/submit",
+        json={"expectedRevision": 4 if concurrent_change else 3},
+        headers=headers,
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["code"] == "REIMBURSEMENT_DRAFT_REVISION_CONFLICT"
+    expected_reads = [REIMBURSEMENT_PROCESS_CODE, TRAVEL_PROCESS_CODE] if concurrent_change else []
+    assert schema_reads == expected_reads
+    with client.app.state.database_session_factory() as database:
+        draft = database.get(ReimbursementDraft, draft_id)
+        assert draft.status == ReimbursementDraftStatus.REVIEW_READY.value
+        assert draft.revision == (5 if concurrent_change else 4)
+        assert database.query(ReimbursementSubmission).count() == 0
+        assert database.query(ReimbursementUpload).count() == 0
+    assert workflow.create_calls == 0
 
 
 @pytest.mark.parametrize("with_materials", [False, True])
@@ -2685,6 +3214,73 @@ def test_unknown_second_commit_never_cleans_or_retries_remote_files(
     assert asyncio.run(worker.run_once()) is False
     assert (len(storage.put_files), storage.commit_calls) == first_round
     assert storage.recycled == []
+
+
+def test_worker_restart_preserves_a_definitively_rejected_attachment_commit(
+    enabled_manual_worker_client, monkeypatch,
+) -> None:
+    class StoppedWorker(BaseException):
+        pass
+
+    class RejectSecondCommit(LocalStorageBoundary):
+        async def commit_prepared_upload(self, *, prepared):
+            if self.commit_calls:
+                self.commit_calls += 1
+                raise DingTalkStorageCommitRejected("DINGTALK_IP_NOT_ALLOWED")
+            return await super().commit_prepared_upload(prepared=prepared)
+
+    reimbursement_schema, travel_schema, travel_type = _schemas()
+    workflow = LocalWorkflowBoundary(reimbursement_schema, travel_schema)
+    storage = RejectSecondCommit()
+    client = enabled_manual_worker_client
+    csrf = str(mock_login(client)["csrfToken"])
+    draft_id, _ = _persist_ready_draft(client, workflow, travel_type)
+    response = client.post(
+        f"/api/oa/reimbursements/{draft_id}/submit",
+        json={"expectedRevision": 4},
+        headers={
+            "X-CSRF-Token": csrf,
+            "Idempotency-Key": "55555555-5555-4555-8555-555555555556",
+        },
+    )
+    assert response.status_code == 202, response.text
+    submission_id = response.json()["data"]["submissionId"]
+    now = [utc_now()]
+    checkpoint_rejection = DatabaseSubmissionState.mark_upload_retryable
+
+    def stop_after_checkpoint(state, *args, **kwargs):
+        checkpoint_rejection(state, *args, **kwargs)
+        raise StoppedWorker
+
+    with monkeypatch.context() as patch:
+        patch.setattr(DatabaseSubmissionState, "mark_upload_retryable", stop_after_checkpoint)
+        with pytest.raises(StoppedWorker):
+            asyncio.run(_worker(client, workflow, storage, clock=lambda: now[0]).run_once())
+
+    with client.app.state.database_session_factory() as database:
+        submission = database.get(ReimbursementSubmission, submission_id)
+        assert submission.status == ReimbursementSubmissionStatus.UPLOADING.value
+        uploads = database.scalars(
+            select(ReimbursementUpload)
+            .where(ReimbursementUpload.submission_id == submission_id)
+            .order_by(ReimbursementUpload.sort_order)
+        ).all()
+        assert [upload.upload_status for upload in uploads] == ["COMMITTED", "PENDING"]
+        assert uploads[1].last_error_code == "DINGTALK_IP_NOT_ALLOWED"
+
+    now[0] += timedelta(minutes=4)
+    assert asyncio.run(_worker(client, workflow, storage, clock=lambda: now[0]).run_once())
+    result = client.get(f"/api/oa/reimbursements/submissions/{submission_id}")
+    assert result.status_code == 200, result.text
+    final = result.json()["data"]
+    assert final["status"] == "FAILED_FINAL"
+    assert final["error"]["code"] == "DINGTALK_IP_NOT_ALLOWED"
+    assert "白名单" in final["error"]["message"]
+    assert final["error"]["requestId"].startswith("oa-")
+    assert storage.commit_calls == 2
+    assert len(storage.put_files) == 2
+    assert storage.recycled == storage.committed
+    assert workflow.create_calls == 0
 
 
 def test_enabled_worker_lifespan_starts_and_stops_cleanly(

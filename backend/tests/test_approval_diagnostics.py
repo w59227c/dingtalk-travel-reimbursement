@@ -336,7 +336,8 @@ def test_api_returns_noncacheable_private_report_without_logging_inputs(
         auth_mock_enabled=True, auth_mock_user_id="admin-1", admin_user_ids="admin-1"
     )
     token = client.post("/api/auth/mock").json()["data"]["csrfToken"]
-    client.app.state.dingtalk_workflow = Workflow()
+    workflow = Workflow()
+    client.app.state.dingtalk_workflow = workflow
     response = client.post(
         PATH,
         json={
@@ -354,6 +355,14 @@ def test_api_returns_noncacheable_private_report_without_logging_inputs(
     assert report["requestId"] == response.headers["X-Request-ID"]
     assert INSTANCE not in response.text and NUMBER not in response.text
     assert "employee-1" not in caplog.text and INSTANCE not in caplog.text
+
+    workflow.list_calls.clear()
+    default = client.post(PATH, json={"userId": "employee-1", "approvalIdentifier": INSTANCE},
+                          headers={"X-CSRF-Token": token})
+    assert default.status_code == 200
+    window = default.json()["data"]["queryWindow"]
+    assert (date.fromisoformat(window["to"]) - date.fromisoformat(window["from"])).days == 119
+    assert len(workflow.list_calls) == 1
 
 
 @pytest.mark.parametrize(

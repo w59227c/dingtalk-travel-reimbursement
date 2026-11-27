@@ -6,10 +6,12 @@ from typing import Annotated
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request, status
+from pydantic import StringConstraints
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.errors import ApiError
+from app.core.request_id import request_id_for
 from app.database.session import get_db
 from app.integrations.dingtalk.workflow import DingTalkWorkflowClient
 from app.models.reimbursement import (
@@ -20,6 +22,7 @@ from app.models.reimbursement import (
 )
 from app.schemas.common import success
 from app.schemas.reimbursements import (
+    MAX_RELATED_APPROVALS,
     CorrectDraftDepartmentRequest,
     CreateReimbursementDraftRequest,
     DraftRevisionRequest,
@@ -470,15 +473,28 @@ async def get_saved_general_approvals(
     request: Request,
     database: Annotated[Session, Depends(get_db)],
     current: Annotated[CurrentSession, Depends(get_reimbursement_session)],
+    instance_ids: Annotated[
+        list[Annotated[str, StringConstraints(min_length=1, max_length=128)]] | None,
+        Query(alias="instanceId", max_length=MAX_RELATED_APPROVALS),
+    ] = None,
 ) -> dict[str, object]:
-    return success(
-        await read_general_approval_summaries(
-            database,
-            request.app.state.dingtalk_workflow,
-            actor=draft_actor(current),
-            draft_id=draft_id,
-        )
+    actor = draft_actor(current)
+    union_id = current.reimbursement_union_id
+    summaries, failures = await read_general_approval_summaries(
+        database,
+        request.app.state.dingtalk_workflow,
+        actor=actor,
+        draft_id=draft_id,
+        requested_ids=frozenset(instance_ids) if instance_ids is not None else None,
     )
+    database.expire_all()
+    live = get_current_session(request, database)
+    if live.reimbursement_user_id != actor.user_id or live.reimbursement_union_id != union_id:
+        raise ApiError("UNAUTHORIZED", "登录身份已变化，请重新进入", 401)
+    response = success(summaries)
+    if failures:
+        response.update(failures=failures, requestId=request_id_for(request))
+    return response
 
 
 @router.put("/reimbursements/drafts/{draft_id}/general-approvals")

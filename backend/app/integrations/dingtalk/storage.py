@@ -16,7 +16,13 @@ import httpx
 
 from app.core.config import Settings
 from app.core.errors import ApiError
-from app.integrations.dingtalk.client import DingTalkOpenAPIClient, DingTalkOpenAPIError
+from app.integrations.dingtalk.client import (
+    DINGTALK_ACCESS_CONFIGURATION_ERRORS,
+    DingTalkOpenAPIClient,
+    DingTalkOpenAPIError,
+    dingtalk_failure_cause,
+    dingtalk_payload_reports_failure,
+)
 
 _APPROVAL_SPACE_PATH = "/v1.0/workflow/processInstances/spaces/infos/query"
 _SAFE_ID = re.compile(r"[A-Za-z0-9._:~-]{1,256}")
@@ -56,13 +62,32 @@ class DingTalkStorageCommitOutcomeUnknown(ApiError):
         http_status: int | None,
         possible_space_id: str | None = None,
         possible_file_id: str | None = None,
+        cause: str | None = None,
     ) -> None:
         self.http_status = _safe_http_status(http_status)
         self.possible_space_id = possible_space_id
         self.possible_file_id = possible_file_id
         super().__init__(
             "DINGTALK_STORAGE_COMMIT_UNKNOWN",
-            "附件提交结果暂时无法确认，请勿重复提交",
+            f"{cause}。附件提交结果暂时无法确认，请勿重复提交"
+            if cause else "附件提交结果暂时无法确认，请勿重复提交",
+            502,
+        )
+
+
+class DingTalkStorageCommitRejected(ApiError):
+    """DingTalk definitively rejected the commit without reporting a dentry."""
+
+    def __init__(
+        self, code: str = "DINGTALK_STORAGE_COMMIT_REJECTED", message: str | None = None,
+    ) -> None:
+        cause = dingtalk_failure_cause(code)
+        super().__init__(
+            code,
+            message or (
+                f"{cause}，请联系管理员核对"
+                if cause else "钉钉拒绝提交附件，请检查应用权限或文件信息"
+            ),
             502,
         )
 
@@ -361,12 +386,9 @@ class DingTalkStorageClient:
         except DingTalkStorageCommitOutcomeUnknown:
             prepared._lifecycle.stage = _PreparedUploadStage.COMMIT_UNKNOWN
             raise
-        except ApiError as exc:
-            if exc.code == "DINGTALK_STORAGE_COMMIT_REJECTED":
-                prepared._lifecycle.stage = _PreparedUploadStage.COMMIT_REJECTED
-                raise
-            prepared._lifecycle.stage = _PreparedUploadStage.COMMIT_UNKNOWN
-            raise DingTalkStorageCommitOutcomeUnknown(http_status=None) from None
+        except DingTalkStorageCommitRejected:
+            prepared._lifecycle.stage = _PreparedUploadStage.COMMIT_REJECTED
+            raise
         except Exception:
             prepared._lifecycle.stage = _PreparedUploadStage.COMMIT_UNKNOWN
             raise DingTalkStorageCommitOutcomeUnknown(http_status=None) from None
@@ -450,7 +472,10 @@ class DingTalkStorageClient:
         except DingTalkOpenAPIError as exc:
             delete_error = exc
 
-        if delete_error is not None and _is_definitive_cleanup_rejection(delete_error):
+        if delete_error is not None and (
+            delete_error.code in DINGTALK_ACCESS_CONFIGURATION_ERRORS
+            or _is_definitive_cleanup_rejection(delete_error)
+        ):
             raise delete_error
 
         verification_error: ApiError | None = None
@@ -463,6 +488,8 @@ class DingTalkStorageClient:
         except ApiError as exc:
             verification_error = exc
         if verification_error is not None:
+            if verification_error.code in DINGTALK_ACCESS_CONFIGURATION_ERRORS:
+                raise verification_error
             raise DingTalkStorageRecycleOutcomeUnknown(
                 http_status=getattr(verification_error, "http_status", None)
             )
@@ -576,13 +603,15 @@ class DingTalkStorageClient:
             error = exc
 
         if error is not None:
+            cause = dingtalk_failure_cause(error.code)
             if _is_definitive_commit_rejection(error):
-                raise ApiError(
-                    "DINGTALK_STORAGE_COMMIT_REJECTED",
-                    "钉钉拒绝提交附件，请检查应用权限或文件信息",
-                    502,
+                raise (
+                    DingTalkStorageCommitRejected(error.code, error.message)
+                    if cause else DingTalkStorageCommitRejected()
                 )
-            raise DingTalkStorageCommitOutcomeUnknown(http_status=error.http_status)
+            raise DingTalkStorageCommitOutcomeUnknown(
+                http_status=error.http_status, cause=cause,
+            )
         assert payload is not None
         return _normalize_committed_attachment(payload, expected_space_id=space_id, file=file)
 
@@ -636,6 +665,12 @@ def _normalize_committed_attachment(
 
     possible_space_id = _possible_identifier(dentry.get("spaceId"))
     possible_file_id = _possible_identifier(dentry.get("id"))
+    if dingtalk_payload_reports_failure(payload):
+        raise DingTalkStorageCommitOutcomeUnknown(
+            http_status=200,
+            possible_space_id=possible_space_id,
+            possible_file_id=possible_file_id,
+        )
     try:
         space_id = _required_identifier(dentry.get("spaceId"))
         file_id = _required_identifier(dentry.get("id"))
@@ -865,12 +900,13 @@ def _is_explicit_dentry_not_found(error: DingTalkOpenAPIError) -> bool:
 def _is_definitive_commit_rejection(error: DingTalkOpenAPIError) -> bool:
     """Return only failures that prove DingTalk rejected before committing."""
 
-    return error.http_status == 401 or error.code == "DINGTALK_PERMISSION_MISSING"
+    return not error.mutation_resource_reported and (
+        error.http_status == 401
+        or (error.http_status in {200, 403} and error.code == "DINGTALK_PERMISSION_MISSING")
+    )
 
 
 def _is_definitive_cleanup_rejection(error: DingTalkOpenAPIError) -> bool:
-    if error.code == "DINGTALK_PERMISSION_MISSING":
-        return True
     if error.code == "DINGTALK_RATE_LIMITED":
         return False
     status_code = error.http_status

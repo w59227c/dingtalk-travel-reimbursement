@@ -10,7 +10,7 @@ import {
   logout as logoutRequest,
   selectDepartmentFromTravelApproval as selectDepartmentFromTravelApprovalRequest,
 } from '@/api/auth'
-import { apiErrorCode } from '@/api/errors'
+import { apiErrorCode, apiErrorMessage } from '@/api/errors'
 import { setCsrfToken, setReimbursementContext, setUnauthorizedHandler } from '@/api/http'
 import type { AuthSession, ReimbursementDepartmentResolution } from '@/types/auth'
 import type { ReimbursementRelatedApprovalSelection } from '@/types/reimbursements'
@@ -202,7 +202,7 @@ export const useAuthStore = defineStore('auth', () => {
     bootstrapPromise = runBootstrap()
       .catch((error: unknown) => {
         status.value = 'error'
-        errorMessage.value = error instanceof Error ? error.message : '免登失败，请重新进入'
+        errorMessage.value = apiErrorMessage(error, '免登失败，请从公司钉钉工作台重新进入')
       })
       .finally(() => {
         bootstrapPromise = null
@@ -217,7 +217,7 @@ export const useAuthStore = defineStore('auth', () => {
       await refreshMe()
     } catch (error) {
       status.value = 'error'
-      errorMessage.value = error instanceof Error ? error.message : '开发免登失败'
+      errorMessage.value = apiErrorMessage(error, '开发免登失败，请重试')
     }
   }
 
@@ -225,6 +225,7 @@ export const useAuthStore = defineStore('auth', () => {
     selection: ReimbursementRelatedApprovalSelection,
     selectedDepartmentId?: string,
     keepCurrentWorkspace = false,
+    openFirstDraft = false,
   ): Promise<ReimbursementDepartmentResolution & { isCurrent: () => boolean }> {
     if (!session.value) throw new Error('登录状态已失效，请重新进入')
     const origin = session.value
@@ -236,9 +237,13 @@ export const useAuthStore = defineStore('auth', () => {
       resolution = await selectDepartmentFromTravelApprovalRequest(
         selection, selectedDepartmentId, keepCurrentWorkspace,
         keepCurrentWorkspace ? origin.selectedDepartment?.id : undefined,
+        ...(openFirstDraft ? [true] as const : []),
       )
     } catch (error) {
       if (!acceptsRequest()) throw new Error('登录或部门状态已变化，请在当前页面重新选择审批', { cause: error })
+      // First association recovery reads the workspace, which can restore a
+      // delegated department even when its new context was lost with the reply.
+      if (openFirstDraft) throw error
       // The server may already have changed the department before the response
       // was lost. Read its session; never repeat the department mutation blindly.
       try { await refreshMe() }

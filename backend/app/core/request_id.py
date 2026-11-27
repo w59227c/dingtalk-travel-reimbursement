@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from contextvars import ContextVar, Token
+from hashlib import sha256
 from uuid import uuid4
 
 from fastapi import Request
@@ -12,6 +13,11 @@ _SAFE_REQUEST_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
 
 def new_request_id() -> str:
     return uuid4().hex
+
+
+def submission_request_id(submission_id: str) -> str:
+    """Stable diagnostic reference for all worker attempts of a submission."""
+    return "oa-" + sha256(f"submission:{submission_id}".encode()).hexdigest()[:32]
 
 
 def request_id_from_header(value: str | None) -> str:

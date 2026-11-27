@@ -199,15 +199,44 @@ async function approvalSelection(page, mobile) {
   currentCase = `${mobile ? 'mobile' : 'desktop'}-approval-selection`
   await openKind(page, 'general', false)
   if (mobile) await page.locator('.mobile-step-nav').getByRole('button', { name: /基本信息/ }).click()
-  let queries = 0
-  const results = []
+  const reads = []
+  let refreshFailure = null
+  let failApprovalDetail = false
+  let expireNextContinuation = false
+  const browse = '**/api/oa/general-approvals?*'
+  const routeBrowse = async route => {
+    const url = new URL(route.request().url())
+    if (expireNextContinuation && url.searchParams.has('cursor')) {
+      expireNextContinuation = false
+      return route.fulfill({ status: 422, json: { success: false, error: {
+        code: 'GENERAL_APPROVAL_SEARCH_CURSOR_EXPIRED', message: '审批续查进度已过期，请重试查询',
+      } } })
+    }
+    if (failApprovalDetail && url.searchParams.get('refresh') === 'true') {
+      failApprovalDetail = false
+      return route.fallback({ headers: {
+        ...route.request().headers(), 'x-request-id': 'synthetic-browser-detail-timeout',
+      } })
+    }
+    if (!refreshFailure || url.searchParams.get('refresh') !== 'true') return route.fallback()
+    const { reasons, requestId } = refreshFailure
+    refreshFailure = null
+    await route.fulfill({ json: { success: true, data: {
+      items: [], complete: false,
+      queryPolicy: { revision: 'synthetic-other-category-changed', restricted: true, excludedTemplateCount: 1 },
+      incompleteReasons: reasons, batchIncompleteReasons: reasons, requestId,
+    } } })
+  }
   const onResponse = response => {
-    if (new URL(response.url()).pathname === '/api/oa/general-approvals') {
-      queries++
-      results.push(response.json().then(body => body.data))
+    const url = new URL(response.url())
+    if (url.pathname === '/api/oa/general-approvals') {
+      reads.push({ code: url.searchParams.get('processCode'), refresh: url.searchParams.get('refresh'),
+        cursor: url.searchParams.get('cursor'), status: response.status(),
+        data: response.json().then(body => body.data) })
     }
   }
   page.on('response', onResponse)
+  await page.route(browse, routeBrowse)
   try {
     let section
     const expand = async () => {
@@ -215,11 +244,13 @@ async function approvalSelection(page, mobile) {
       if (await section.getByRole('switch').getAttribute('aria-checked') !== 'true') {
         await section.locator('.el-switch:visible').click()
       }
-      await section.getByTestId('general-approval-query-complete').waitFor()
+      await section.locator('.approval-category-filter input:not(:disabled)').waitFor()
     }
     const choose = async name => {
       await section.locator('.approval-category-filter .el-select:visible').click()
+      assert.equal(await page.getByRole('option', { name: '全部审批单', exact: true }).count(), 0)
       await page.getByRole('option', { name, exact: true }).click()
+      await section.getByTestId('general-approval-query-complete').waitFor()
     }
     const save = async row => {
       const response = page.waitForResponse(r => r.request().method() === 'PUT' && r.url().includes('/general-approvals'))
@@ -227,37 +258,213 @@ async function approvalSelection(page, mobile) {
       assert((await response).ok())
     }
     await expand()
-    const pages = await Promise.all(results)
-    assert(queries >= 2, 'The browser must follow the signed continuation automatically')
-    const items = pages.flatMap(page => page.items)
-    assert.equal(new Set(items.map(item => item.processInstanceId)).size, 122)
+    await section.getByText('请选择审批类别', { exact: true }).waitFor()
+    assert.equal(reads.length, 1)
+    assert.equal(reads[0].code, null)
+    assert.deepEqual((await reads[0].data).items, [])
+    await choose('合成采购申请')
+    const purchaseReads = reads.slice(1)
+    assert(purchaseReads.length >= 2, 'The browser must follow the signed continuation automatically')
+    assert.equal(new Set(purchaseReads.map(read => read.code)).size, 1)
+    assert(purchaseReads.every(read => read.code))
+    const items = (await Promise.all(purchaseReads.map(read => read.data))).flatMap(read => read.items)
+    assert.equal(new Set(items.map(item => item.processInstanceId)).size, 121)
     assert(items.some(item => item.status === 'RUNNING'))
     assert(items.some(item => item.status === 'TERMINATED'))
     assert(items.some(item => item.result === 'refuse'))
-    const beforeFilter = queries
+    const beforeKeyword = reads.length
     if (mobile) await section.getByRole('button', { name: '筛选审批', exact: true }).click()
     const keyword = section.getByLabel('搜索本人审批', { exact: true })
-    await keyword.fill('synthetic-search-42')
+    await keyword.fill('synthetic-search-042')
     await keyword.press('Enter')
-    assert((await section.locator('.travel-approval-row').count()) > 0)
+    assert.equal(await section.locator('.travel-approval-row').count(), 1)
+    assert.equal(reads.length, beforeKeyword)
     await keyword.fill('')
-    await choose('合成采购申请')
+    const beforeRefresh = reads.length
+    const firstTitle = await section.locator('.travel-approval-row strong').first().innerText()
+    refreshFailure = { reasons: ['detail', 'timeout'], requestId: 'synthetic-refresh-timeout' }
+    await section.getByRole('button', { name: '刷新审批', exact: true }).click()
+    await section.getByText(/请求编号 synthetic-refresh-timeout/).waitFor()
+    assert(await section.getByText(firstTitle, { exact: true }).isVisible())
+    assert.equal(reads[beforeRefresh].refresh, 'true')
+    await section.getByRole('button', { name: '重试查询', exact: true }).click()
+    await section.getByTestId('general-approval-query-complete').waitFor()
+    assert.equal(reads[beforeRefresh + 1].refresh, null)
+    assert(await section.getByText(firstTitle, { exact: true }).isVisible())
+
+    const approvalReads = async () => {
+      const response = await page.request.get('/__browser_smoke__')
+      assert(response.ok())
+      return (await response.json()).approvalReads
+    }
+    const beforeDetailFailure = await approvalReads()
+    failApprovalDetail = true
+    await section.getByRole('button', { name: '刷新审批', exact: true }).click()
+    await section.getByText(/请求编号 synthetic-browser-detail-timeout/).waitFor()
+    assert(await section.getByText(firstTitle, { exact: true }).isVisible())
+    const afterDetailFailure = await approvalReads()
+    assert.equal(afterDetailFailure.lists - beforeDetailFailure.lists, 7)
+    assert.equal(afterDetailFailure.details - beforeDetailFailure.details, 122)
+    await section.getByRole('button', { name: '重试查询', exact: true }).click()
+    await section.getByTestId('general-approval-query-complete').waitFor()
+    await section.getByTestId('general-approval-reused').waitFor()
+    const afterDetailRetry = await approvalReads()
+    assert.equal(afterDetailRetry.lists, afterDetailFailure.lists)
+    // Retry the failed detail and recheck the foreign instance, which cannot be cached.
+    assert.equal(afterDetailRetry.details - afterDetailFailure.details, 2)
+    await keyword.fill('synthetic-search-042')
+    await keyword.press('Enter')
+    await section.getByText('合成采购审批 042', { exact: true }).waitFor()
+    await keyword.fill('')
+
+    const beforeLimit = reads.length
+    refreshFailure = { reasons: ['limit'], requestId: 'synthetic-approval-limit' }
+    await section.getByRole('button', { name: '刷新审批', exact: true }).click()
+    await section.getByText(/请求编号 synthetic-approval-limit/).waitFor()
+    assert(await section.getByText(/请缩小日期范围后再查询/).isVisible())
+    assert(await section.getByText(firstTitle, { exact: true }).isVisible())
+    assert.equal(await section.getByRole('button', { name: '重试查询', exact: true }).count(), 0)
+    assert.equal(reads.length, beforeLimit + 1)
     const first = section.locator('.travel-approval-row').first()
     const title = await first.locator('strong').innerText()
     await save(first)
+    const beforeExpiry = reads.length
+    expireNextContinuation = true
+    await section.getByRole('button', { name: '刷新审批', exact: true }).click()
+    await section.getByTestId('general-approval-query-complete').waitFor()
+    const expiryReads = reads.slice(beforeExpiry)
+    assert.equal(expiryReads[0].refresh, 'true')
+    assert.equal(expiryReads[1].status, 422)
+    assert(expiryReads[1].cursor)
+    assert.equal(expiryReads[2].cursor, null)
+    assert.equal(expiryReads[2].refresh, null)
+    assert(await section.locator('.travel-approval-row')
+      .filter({ has: page.getByText(title, { exact: true }) }).getByRole('checkbox').isChecked())
     await choose('合成出差申请')
+    assert.notEqual(reads.at(-1).code, purchaseReads[0].code)
     const selected = section.locator('.travel-approval-row').filter({ has: page.getByText(title, { exact: true }) })
-    await selected.getByText('已关联 · 不符合当前筛选', { exact: true }).waitFor()
+    await selected.getByText('已关联 · 不在当前查询结果中', { exact: true }).waitFor()
     assert(await selected.getByRole('checkbox').isChecked())
-    assert.equal(queries, beforeFilter)
     await page.reload()
     await openKind(page, 'general', false)
+    if (mobile) await page.locator('.mobile-step-nav').getByRole('button', { name: /基本信息/ }).click()
     await expand()
     await choose('合成采购申请')
     const restored = section.locator('.travel-approval-row').filter({ has: page.getByText(title, { exact: true }) })
     assert(await restored.getByRole('checkbox').isChecked())
     await save(restored)
-  } finally { page.off('response', onResponse) }
+  } finally {
+    page.off('response', onResponse)
+    await page.unroute(browse, routeBrowse)
+  }
+  console.log(`PASS ${currentCase}`)
+}
+
+async function travelApprovalFiltering(page, mobile) {
+  currentCase = `${mobile ? 'mobile' : 'desktop'}-travel-approval-filtering`
+  await openKind(page, 'travel', false)
+  if (mobile) await page.locator('.mobile-step-nav').getByRole('button', { name: /关联审批/ }).click()
+  const section = page.getByTestId('travel-approval-section')
+  if (mobile) await section.getByRole('button', { name: '筛选审批', exact: true }).click()
+  const refresh = section.getByRole('button', { name: '刷新审批', exact: true })
+  await refresh.waitFor()
+  const calls = []
+  const isTravelQuery = request => new URL(request.url()).pathname === '/api/oa/travel-approvals'
+  const onRequest = request => { if (isTravelQuery(request)) calls.push(new URL(request.url())) }
+  page.on('request', onRequest)
+  try {
+    const keyword = section.getByRole('textbox', { name: '搜索出差审批' })
+    await keyword.fill('没有匹配的合成关键词')
+    await keyword.press('Enter')
+    await section.locator('.travel-approval-row.is-selected').waitFor()
+    assert.equal(calls.length, 0)
+    const response = page.waitForResponse(result => isTravelQuery(result.request()))
+    await refresh.click()
+    assert.equal((await response).ok(), true)
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].searchParams.has('q'), false)
+    assert.equal(await keyword.inputValue(), '没有匹配的合成关键词')
+  } finally { page.off('request', onRequest) }
+  console.log(`PASS ${currentCase}`)
+}
+
+async function templateExclusions(page, context, mobile, fixture, csrfToken) {
+  currentCase = `${mobile ? 'mobile' : 'desktop'}-template-exclusions`
+  const headers = { 'X-CSRF-Token': csrfToken }
+  const policyPath = '/api/admin/general-approval-query-policy'
+  const generalPath = fixture.drafts.general.path
+  const before = await data(await context.request.get(generalPath))
+  const travelBefore = await data(await context.request.get(fixture.drafts.travel.path))
+  await data(await context.request.put(`${generalPath}/general-approvals`, {
+    headers, data: { expectedRevision: before.revision, instanceIds: ['synthetic-browser-000'] },
+  }))
+  try {
+    await page.goto(mobile ? '/m/settings' : '/admin/settings')
+    const card = page.getByTestId('approval-exclusions-card')
+    const choose = card.getByTestId('choose-excluded-templates')
+    await choose.click()
+    const dialog = page.getByRole('dialog', { name: '选择要排除的审批模板', exact: true })
+    await dialog.getByText('合成采购申请', { exact: true }).waitFor()
+    const search = dialog.getByLabel('搜索审批模板', { exact: true })
+    await search.fill('采购')
+    // Click the actual row label to cover native checkbox activation and layout.
+    await dialog.locator('.template-option-text').filter({ hasText: '合成采购申请' }).click()
+    assert(await dialog.getByRole('checkbox').isChecked())
+    await dialog.getByRole('button', { name: '取消', exact: true }).click()
+    await dialog.waitFor({ state: 'hidden' })
+    assert.deepEqual((await data(await context.request.get(policyPath))).excludedTemplates, [])
+    await choose.click()
+    await dialog.getByText('合成采购申请', { exact: true }).waitFor()
+    for (const row of await dialog.locator('.template-option').all()) {
+      if (!await row.getByRole('checkbox').isChecked()) await row.locator('.template-option-text').click()
+    }
+    const box = await dialog.locator('.el-dialog').boundingBox()
+    assert(box && box.width <= page.viewportSize().width && box.x >= 0)
+    const saved = page.waitForResponse(r => r.request().method() === 'PUT'
+      && new URL(r.url()).pathname === policyPath)
+    await dialog.getByTestId('save-template-exclusions').click()
+    assert((await saved).ok())
+    await dialog.waitFor({ state: 'hidden' })
+    assert.equal((await data(await context.request.get(policyPath))).excludedTemplates.length, 2)
+    await page.reload()
+    await card.getByText('已排除 2 个模板', { exact: true }).waitFor()
+    await choose.click()
+    await dialog.getByText('合成采购申请', { exact: true }).waitFor()
+    assert.equal(await dialog.getByRole('checkbox').count(), 2)
+    for (const checkbox of await dialog.getByRole('checkbox').all()) assert(await checkbox.isChecked())
+    await dialog.getByRole('button', { name: '取消', exact: true }).click()
+    await dialog.waitFor({ state: 'hidden' })
+    await page.getByRole('link', { name: '报销单', exact: true }).click()
+    await page.waitForURL(mobile ? '**/m' : '**/')
+    await openKind(page, 'general', false)
+    if (mobile) await page.locator('.mobile-step-nav').getByRole('button', { name: /基本信息/ }).click()
+    const section = page.getByTestId('general-approval-section')
+    if (await section.getByRole('switch').getAttribute('aria-checked') !== 'true') {
+      await section.locator('.el-switch:visible').click()
+    }
+    await section.getByTestId('general-approval-policy-help').waitFor()
+    await section.locator('.approval-category-filter .el-select:visible').click()
+    assert.equal(await page.getByRole('option', { name: '合成采购申请', exact: true }).count(), 0)
+    assert.equal(await section.locator('.travel-approval-row').count(), 1)
+    assert(await section.getByRole('checkbox').isChecked())
+    await section.getByText('已关联 · 不在当前查询结果中', { exact: true }).waitFor()
+    const retained = await data(await context.request.get(generalPath))
+    assert.deepEqual(retained.input.generalApprovalIds, ['synthetic-browser-000'])
+    assert.deepEqual(retained.input.items, before.input.items)
+    assert.deepEqual((await data(await context.request.get(fixture.drafts.travel.path))).input, travelBefore.input)
+    assert((await data(await context.request.get('/api/oa/travel-approvals'))).items.length > 0)
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
+  } finally {
+    const policy = await data(await context.request.get(policyPath))
+    await data(await context.request.put(policyPath, {
+      headers, data: { expectedRevision: policy.revision, excludedProcessCodes: [] },
+    }))
+    const draft = await data(await context.request.get(generalPath))
+    await data(await context.request.put(`${generalPath}/general-approvals`, {
+      headers, data: { expectedRevision: draft.revision, instanceIds: before.input.generalApprovalIds ?? [] },
+    }))
+    await page.goto(mobile ? '/m' : '/')
+  }
   console.log(`PASS ${currentCase}`)
 }
 
@@ -431,10 +638,12 @@ async function run() {
     const errors = []
     page.on('pageerror', error => errors.push(error.message))
     try {
-      await data(await context.request.post('/api/auth/mock'))
+      const session = await data(await context.request.post('/api/auth/mock'))
       await page.goto(mobile ? '/m' : '/')
       for (const kind of ['travel', 'general']) await previewMaterials(page, mobile, kind, fixture.png)
       await approvalSelection(page, mobile)
+      await travelApprovalFiltering(page, mobile)
+      await templateExclusions(page, context, mobile, fixture, session.csrfToken)
       for (const kind of ['travel', 'general']) {
         await associatePaymentProof(page, context, mobile, kind, fixture.drafts[kind])
         await saveBeforeLeaving(page, context, mobile, kind, fixture.drafts[kind])
@@ -457,7 +666,7 @@ try {
   })
   await Promise.race([run(), interrupted])
   succeeded = true
-  console.log('PASS all 14 desktop/mobile browser smoke scenarios')
+  console.log('PASS all 18 desktop/mobile browser smoke scenarios')
 } catch (error) {
   log.write(`${error.stack}\n`)
   console.error(`FAIL ${currentCase}: ${error.message}\nPrivate artifacts: ${root}`)

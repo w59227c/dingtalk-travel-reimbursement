@@ -2,7 +2,7 @@ import axios from 'axios'
 import { defineStore } from 'pinia'
 import { computed, ref, watch } from 'vue'
 
-import { apiErrorCode, apiErrorMessage } from '@/api/errors'
+import { apiErrorCode, apiErrorMessage, withRequestId } from '@/api/errors'
 import {
   getOaReimbursementSubmission,
   getOaReimbursementSubmissionForDraft,
@@ -235,7 +235,7 @@ function validateSubmission(
 
 function statusErrorMessage(value: ReimbursementSubmission | null): string {
   const serverMessage = value?.error?.message.trim()
-  if (serverMessage) return serverMessage
+  if (serverMessage) return withRequestId(serverMessage, value?.error?.requestId)
   if (value?.status === 'FAILED_RETRYABLE') return '提交处理遇到临时问题，系统将自动重试'
   if (value?.status === 'FAILED_FINAL') return '审批未发起，请检查报销内容后重试'
   if (value?.status === 'MANUAL_REVIEW') return '提交结果需要人工核对，请联系管理员'

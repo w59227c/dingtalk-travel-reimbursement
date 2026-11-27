@@ -7,8 +7,11 @@ from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.orm import Session
 
+from app.core.errors import ApiError
+from app.core.request_id import request_id_for
 from app.database.session import get_db
 from app.domain.subsidy import MAX_DAILY_SUBSIDY, TripType
+from app.integrations.dingtalk.workflow import WorkflowTemplateDirectoryInterrupted
 from app.schemas.common import success
 from app.schemas.primitives import DecimalString
 from app.services.application_settings import (
@@ -20,6 +23,13 @@ from app.services.application_settings import (
     normalize_admin_departments,
     update_expense_settings,
 )
+from app.services.general_approval_query_policy import (
+    MAX_EXCLUDED_TEMPLATES,
+    PROCESS_CODE_PATTERN,
+    get_general_approval_query_policy,
+    update_general_approval_query_policy,
+)
+from app.services.general_approvals import read_general_approval_directory
 from app.services.reimbursement_delegation_policy import (
     MAX_DELEGATION_GRANTS,
     DelegationPolicy,
@@ -30,6 +40,7 @@ from app.services.reimbursement_delegation_policy import (
 from app.services.sessions import (
     CurrentSession,
     get_current_session,
+    has_admin_access,
     require_admin,
     require_admin_csrf,
 )
@@ -200,3 +211,113 @@ def update_reimbursement_delegation_settings(
         expected_revision=body.expected_revision,
     )
     return success(policy.as_dict())
+
+
+class GeneralApprovalQueryPolicyWrite(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    excluded_process_codes: list[
+        Annotated[str, Field(pattern=f"^{PROCESS_CODE_PATTERN}$")]
+    ] = Field(
+        alias="excludedProcessCodes", max_length=MAX_EXCLUDED_TEMPLATES,
+    )
+    expected_revision: str = Field(alias="expectedRevision", pattern=r"^[0-9a-f]{64}$")
+
+    @field_validator("excluded_process_codes")
+    @classmethod
+    def unique_codes(cls, values: list[str]) -> list[str]:
+        if len(set(values)) != len(values):
+            raise ValueError("审批模板代码不能重复")
+        return sorted(values)
+
+
+async def _recheck_policy_admin(
+    request: Request, database: Session, actor: tuple[str, str, str],
+) -> None:
+    database.expire_all()
+    live = get_current_session(request, database)
+    live_actor = (
+        live.record.session_id_hash, live.reimbursement_user_id,
+        live.reimbursement_union_id,
+    )
+    if live_actor != actor:
+        raise ApiError("UNAUTHORIZED", "登录状态已失效，请重新进入", 401)
+    if not await has_admin_access(request, database, live, fresh_directory=True):
+        raise ApiError("FORBIDDEN", "仅管理员可以执行此操作", 403)
+
+
+@router.get("/admin/general-approval-query-policy")
+def read_general_approval_query_policy(
+    request: Request,
+    database: Annotated[Session, Depends(get_db)],
+    current: Annotated[CurrentSession, Depends(require_admin)],
+) -> dict[str, object]:
+    return success(get_general_approval_query_policy(
+        database, current.record.corp_id, request.app.state.settings.dingtalk_client_id,
+    ).as_dict())
+
+
+@router.get("/admin/general-approval-query-templates")
+async def read_general_approval_query_templates(
+    request: Request,
+    database: Annotated[Session, Depends(get_db)],
+    current: Annotated[CurrentSession, Depends(require_admin)],
+) -> dict[str, object]:
+    actor = (
+        current.record.session_id_hash, current.reimbursement_user_id,
+        current.reimbursement_union_id,
+    )
+    database.rollback()
+    try:
+        templates, complete = await read_general_approval_directory(
+            request.app.state.dingtalk_workflow,
+        )
+        limit_reached = False
+    except WorkflowTemplateDirectoryInterrupted as exc:
+        templates, complete, limit_reached = exc.templates, False, True
+    await _recheck_policy_admin(request, database, actor)
+    return success({
+        "items": [{"processCode": item.process_code, "name": item.name} for item in templates],
+        "complete": complete,
+        **({"limitReached": True} if limit_reached else {}),
+        **({"requestId": request_id_for(request)} if not complete else {}),
+    })
+
+
+@router.put("/admin/general-approval-query-policy")
+async def write_general_approval_query_policy(
+    body: GeneralApprovalQueryPolicyWrite,
+    request: Request,
+    database: Annotated[Session, Depends(get_db)],
+    current: Annotated[CurrentSession, Depends(require_admin_csrf)],
+) -> dict[str, object]:
+    corp_id, client_id = current.record.corp_id, request.app.state.settings.dingtalk_client_id
+    actor = (
+        current.record.session_id_hash, current.reimbursement_user_id,
+        current.reimbursement_union_id,
+    )
+    policy = get_general_approval_query_policy(database, corp_id, client_id)
+    directory_names: dict[str, str] = {}
+    if set(body.excluded_process_codes) - set(policy.excluded_codes):
+        database.rollback()
+        try:
+            templates, complete = await read_general_approval_directory(
+                request.app.state.dingtalk_workflow,
+            )
+        except WorkflowTemplateDirectoryInterrupted as exc:
+            await _recheck_policy_admin(request, database, actor)
+            raise exc.error from None
+        await _recheck_policy_admin(request, database, actor)
+        if not complete:
+            raise ApiError(
+                "GENERAL_APPROVAL_QUERY_DIRECTORY_INCOMPLETE",
+                "企业模板目录尚未读取完整，请重试；仍可取消已有排除项或恢复全部查询",
+                503,
+            )
+        directory_names = {item.process_code: item.name for item in templates}
+    saved = update_general_approval_query_policy(
+        database, corp_id=corp_id, client_id=client_id,
+        excluded_codes=tuple(body.excluded_process_codes),
+        expected_revision=body.expected_revision, directory_names=directory_names,
+    )
+    return success(saved.as_dict())

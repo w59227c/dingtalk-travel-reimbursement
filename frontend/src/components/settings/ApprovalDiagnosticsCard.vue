@@ -192,7 +192,7 @@ async function copySummary(): Promise<void> {
               aria-label="诊断查询开始日期"
               popper-class="approval-query-picker"
               :disabled="loading"
-              placeholder="默认最近 180 天"
+              placeholder="默认最近 120 天"
               :editable="false"
               :disabled-date="(date: Date) => approvalQueryStartDisabled(date, toDate)"
               :default-value="startCalendarMonth"

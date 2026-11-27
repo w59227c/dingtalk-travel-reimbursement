@@ -14,8 +14,7 @@ from app.core.errors import ApiError
 if TYPE_CHECKING:
     from app.integrations.dingtalk.client import DingTalkOpenAPIClient
 
-PERMISSION_ERROR_CODES = {88, 43007, 60011, 60020}
-_EMPLOYEE_NOT_FOUND = {60111, 60121}
+_EMPLOYEE_NOT_FOUND = {33012, 60111, 60121}
 _EMPLOYEE_SEARCH_SIZE = 8
 _EMPLOYEE_DEPARTMENT_LOOKUP_TIMEOUT_SECONDS = 2.0
 _IDENTITY_CACHE_SECONDS = 30
@@ -74,12 +73,8 @@ class DingTalkService:
         self._client.evict_token()
 
     async def get_identity(self, auth_code: str) -> DingTalkIdentity:
-        from app.integrations.dingtalk.client import DingTalkOpenAPIError
-
         try:
             return await self._get_identity(auth_code)
-        except DingTalkOpenAPIError:
-            raise self._safe_error() from None
         except ApiError as exc:
             if exc.code == "REIMBURSEMENT_EMPLOYEE_NOT_FOUND":
                 raise self._safe_error() from None
@@ -101,7 +96,9 @@ class DingTalkService:
                 retry_invalid_token=True,
                 retry_transient=True,
             )
-        except DingTalkOpenAPIError:
+        except DingTalkOpenAPIError as exc:
+            if exc.code != "DINGTALK_OPENAPI_FAILED":
+                raise
             raise ApiError(
                 "TRAVEL_APPROVAL_DEPARTMENT_LOOKUP_FAILED",
                 "无法读取出差审批的所在部门，请稍后重试",
@@ -165,7 +162,9 @@ class DingTalkService:
                 retry_invalid_token=True,
                 retry_transient=True,
             )
-        except DingTalkOpenAPIError:
+        except DingTalkOpenAPIError as exc:
+            if exc.code != "DINGTALK_OPENAPI_FAILED":
+                raise
             raise ApiError("DIRECTORY_LOOKUP_FAILED", "暂时无法读取钉钉部门，请重试", 502) from None
         rows = payload.get("result")
         if not isinstance(rows, list):
@@ -197,6 +196,8 @@ class DingTalkService:
                 raise self._employee_not_found()
             identity = await self._identity_from_user(user_id, user)
         except DingTalkOpenAPIError as exc:
+            if exc.code != "DINGTALK_OPENAPI_FAILED":
+                raise
             raise self._employee_lookup_failed() from exc
         self._employee_identities[user_id] = (monotonic() + _IDENTITY_CACHE_SECONDS, identity)
         self._employee_identities.move_to_end(user_id)
@@ -242,11 +243,11 @@ class DingTalkService:
             return await self._employee_search_matches(employees)
         except DingTalkOpenAPIError as exc:
             if exc.code == "DINGTALK_PERMISSION_MISSING":
-                raise ApiError(
-                    "REIMBURSEMENT_EMPLOYEE_SEARCH_UNAVAILABLE",
-                    "钉钉应用未授权姓名搜索，请输入准确的员工 userId 或联系管理员",
-                    502,
-                ) from None
+                exc.code = "REIMBURSEMENT_EMPLOYEE_SEARCH_UNAVAILABLE"
+                exc.message = "钉钉应用未授权姓名搜索，请输入准确的员工 userId 或联系管理员"
+                raise
+            if exc.code != "DINGTALK_OPENAPI_FAILED":
+                raise
             raise self._employee_lookup_failed() from exc
         except ValueError:
             raise self._employee_lookup_failed() from None
@@ -352,6 +353,8 @@ class DingTalkService:
         retry_invalid_token: bool,
         retry_transient: bool,
     ) -> dict[str, Any]:
+        from app.integrations.dingtalk.client import DingTalkOpenAPIError
+
         payload = await self._client.request_oapi_json(
             "POST",
             path,
@@ -363,15 +366,11 @@ class DingTalkService:
         if errcode == 0:
             result = payload.get("result")
             return result if isinstance(result, dict) else payload
-        if errcode in PERMISSION_ERROR_CODES:
-            raise ApiError(
-                "DINGTALK_PERMISSION_MISSING",
-                "钉钉应用权限不足，请联系管理员",
-                502,
-            )
         if path == "/topapi/v2/user/get" and errcode in _EMPLOYEE_NOT_FOUND:
             raise self._employee_not_found()
-        raise self._safe_error()
+        if path == "/topapi/v2/user/getuserinfo":
+            raise self._safe_error()
+        raise DingTalkOpenAPIError(http_status=200, upstream_code=errcode)
 
     @staticmethod
     def _employee_not_found() -> ApiError:

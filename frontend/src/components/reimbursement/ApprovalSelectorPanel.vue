@@ -170,7 +170,6 @@ function search() {
             maxlength="100"
             :placeholder="general ? '标题、审批编号或说明' : '标题或审批编号'"
             :aria-label="general ? '搜索本人审批' : '搜索出差审批'"
-            @keyup.enter="!general && search()"
           />
           <el-button
             class="travel-query-button"

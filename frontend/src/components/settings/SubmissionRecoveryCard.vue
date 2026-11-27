@@ -54,6 +54,10 @@ async function attachInstance(): Promise<void> {
     ElMessage.error('请填写提交记录 ID、钉钉审批实例 ID 和核对说明')
     return
   }
+  if (Array.from(instance).length > 128) {
+    ElMessage.error('钉钉审批实例 ID 最多 128 字符，请核对后重新填写')
+    return
+  }
   recovering.value = true
   try {
     const recovered = await recoverReimbursementSubmission(submission, {
@@ -181,7 +185,6 @@ async function recoverNotCreated(
         <el-form-item label="已找到的钉钉审批实例 ID（可选）">
           <el-input
             v-model="processInstanceId"
-            maxlength="128"
             placeholder="确认 OA 已创建时填写"
           />
         </el-form-item>

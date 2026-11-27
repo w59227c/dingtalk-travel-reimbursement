@@ -579,6 +579,17 @@ class ExcelGenerationInput:
     )
 
 
+def require_submission_revision(
+    draft: ReimbursementDraft, *, expected_revision: int,
+) -> None:
+    if draft.revision != expected_revision:
+        raise ApiError(
+            "REIMBURSEMENT_DRAFT_REVISION_CONFLICT",
+            "报销内容版本已更新，请刷新后重试",
+            409,
+        )
+
+
 def collect_snapshot_source(
     database: Session,
     *,
@@ -628,12 +639,7 @@ def collect_snapshot_source(
             "请完成并确认报销内容后再提交",
             409,
         )
-    if draft.revision != expected_revision:
-        raise ApiError(
-            "REIMBURSEMENT_DRAFT_REVISION_CONFLICT",
-            "报销内容版本已更新，请刷新后重试",
-            409,
-        )
+    require_submission_revision(draft, expected_revision=expected_revision)
 
     catalog = (
         get_general_catalog if draft.kind == "general" else require_submission_ready_catalog

@@ -67,7 +67,7 @@ def test_retirement_removes_only_auxiliary_events_and_preserves_business_data(
                 command.downgrade(config, "20261020_0020")
             assert _database_ready(engine)
             with pytest.raises(RuntimeError, match="version 10 snapshots"):
-                command.downgrade(config, "-2")
+                command.downgrade(config, "20261022_0021-1")
             assert _database_ready(engine)
         command.downgrade(config, "20261027_0022")
         with engine.connect() as connection:

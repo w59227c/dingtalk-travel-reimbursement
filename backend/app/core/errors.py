@@ -13,6 +13,10 @@ from app.core.request_id import request_id_for
 logger = logging.getLogger(__name__)
 
 
+def internal_api_error() -> ApiError:
+    return ApiError("INTERNAL_ERROR", "服务暂时不可用", status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
 def error_body(code: str, message: str, request_id: str) -> dict[str, object]:
     return {
         "success": False,
@@ -33,6 +37,18 @@ def error_response(request: Request, code: str, message: str, status_code: int) 
 def install_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(ApiError)
     async def handle_api_error(request: Request, exc: ApiError) -> JSONResponse:
+        upstream_code = getattr(exc, "upstream_code", None)
+        if upstream_code:
+            # Shared in-flight reads can return one upstream failure to multiple
+            # waiting requests. Correlate the failure to each caller's number.
+            logger.warning("DingTalk error returned to caller", extra={
+                "request_id": request_id_for(request),
+                "error_code": exc.code,
+                "upstream_error_code": upstream_code,
+                "upstream_subcode": getattr(exc, "upstream_subcode", None),
+                "upstream_http_status": getattr(exc, "http_status", None),
+                "upstream_request_id": getattr(exc, "upstream_request_id", None),
+            })
         return error_response(request, exc.code, exc.message, exc.status_code)
 
     @app.exception_handler(StarletteHTTPException)
@@ -55,17 +71,13 @@ def install_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(Exception)
     async def handle_unexpected_error(request: Request, exc: Exception) -> JSONResponse:
         request_id = request_id_for(request)
+        error = internal_api_error()
         logger.error(
             "Unexpected request error",
             extra={
                 "exception_type": type(exc).__name__,
                 "request_id": request_id,
-                "error_code": "INTERNAL_ERROR",
+                "error_code": error.code,
             },
         )
-        return error_response(
-            request,
-            "INTERNAL_ERROR",
-            "服务暂时不可用",
-            status.HTTP_500_INTERNAL_SERVER_ERROR,
-        )
+        return error_response(request, error.code, error.message, error.status_code)

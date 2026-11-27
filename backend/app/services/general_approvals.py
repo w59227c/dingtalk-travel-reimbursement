@@ -6,17 +6,74 @@ import asyncio
 import base64
 import json
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
+from functools import partial
 from zoneinfo import ZoneInfo
 
 from app.core.errors import ApiError
 from app.core.security import token_hash, tokens_match
-from app.integrations.dingtalk.client import DingTalkOpenAPIError
-from app.integrations.dingtalk.workflow import DingTalkWorkflowClient, WorkflowApprovalSummary
+from app.integrations.dingtalk.client import ACTIONABLE_DINGTALK_READ_ERRORS, DingTalkOpenAPIError
+from app.integrations.dingtalk.workflow import (
+    TEMPLATE_DIRECTORY_LIMIT_ERROR,
+    DingTalkWorkflowClient,
+    WorkflowApprovalSummary,
+    WorkflowInstanceIdPage,
+    WorkflowTemplateDirectoryInterrupted,
+    WorkflowVisibleTemplate,
+)
 
 _SHANGHAI = ZoneInfo("Asia/Shanghai")
+_CURSOR_IDLE_SECONDS = 300
+_LIST_PAGES_PER_WINDOW = 500
+_LIST_BATCH_PAGE_LIMIT = 32
 logger = logging.getLogger(__name__)
+_READ_FAILURE_REASONS = {
+    "DINGTALK_API_QUOTA_EXCEEDED": "quota",
+    "DINGTALK_RATE_LIMITED": "rate",
+    "DINGTALK_PERMISSION_MISSING": "permission",
+    "DINGTALK_QUERY_TIME_INVALID": "date",
+    "DINGTALK_IP_NOT_ALLOWED": "ip",
+    "DINGTALK_APP_TOKEN_INVALID": "credentials",
+    "DINGTALK_APP_CREDENTIALS_UNAVAILABLE": "credentials",
+    "DINGTALK_REQUEST_TIMEOUT": "timeout",
+    "DINGTALK_CONNECTION_FAILED": "connection",
+    "DINGTALK_UPSTREAM_BUSY": "busy",
+}
+_PAUSE_REASONS = frozenset({"quota", "rate", "permission", "date", "ip", "credentials"})
+ApprovalIdPageReader = Callable[[str, int, int, int], Awaitable[WorkflowInstanceIdPage]]
+
+
+def _record_read_failure(error: ApiError, reasons: set[str], stage: str) -> bool:
+    reasons.add(stage)
+    reason = _READ_FAILURE_REASONS.get(error.code)
+    if reason:
+        reasons.add(reason)
+    logger.warning(
+        "General approval read failed",
+        extra={
+            "error_code": error.code,
+            "upstream_operation": f"general_approval_{stage}",
+            "upstream_error_code": getattr(error, "upstream_code", None),
+            "upstream_subcode": getattr(error, "upstream_subcode", None),
+            "upstream_http_status": getattr(error, "http_status", None),
+            "upstream_request_id": getattr(error, "upstream_request_id", None),
+            "failure_kind": getattr(error, "failure_kind", None),
+        },
+    )
+    return reason in _PAUSE_REASONS
+
+
+def directory_incomplete_reasons(complete: bool, error: ApiError | None) -> set[str]:
+    if complete:
+        return set()
+    if error is not None and error.code == TEMPLATE_DIRECTORY_LIMIT_ERROR:
+        return {"directoryLimit"}
+    reasons = {"directory"}
+    if error is not None:
+        _record_read_failure(error, reasons, "directory")
+    return reasons
 
 
 async def verify_general_approvals(
@@ -106,6 +163,9 @@ class ApprovalSearchPosition:
     page_token: int = 0
     partial: bool = False
     incomplete_reasons: tuple[str, ...] = ()
+    expires_at: int | None = None
+    list_pages_read: int = 0
+    id_snapshot: str | None = None
 
     def encode(self, scope: str, secret: str) -> str:
         data = json.dumps(
@@ -115,7 +175,11 @@ class ApprovalSearchPosition:
                 self.page_token,
                 self.partial,
                 self.incomplete_reasons,
-            ]
+                self.expires_at,
+                self.list_pages_read,
+                self.id_snapshot,
+            ],
+            separators=(",", ":"),
         )
         value = base64.urlsafe_b64encode(data.encode()).decode().rstrip("=")
         return f"{value}.{token_hash(f'{scope}.{value}', secret)}"
@@ -128,8 +192,13 @@ class ApprovalSearchPosition:
                 raise ValueError("invalid signature")
             decoded = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
             values = json.loads(decoded)
-            if len(values) == 5:
-                values[4] = tuple(values[4])
+            if not isinstance(values, list) or len(values) != 8:
+                raise ValueError("invalid cursor payload")
+            if type(values[6]) is not int or values[6] < 0:
+                raise ValueError("invalid page count")
+            if values[7] is not None and not isinstance(values[7], str):
+                raise ValueError("invalid snapshot ID")
+            values[4] = tuple(values[4])
             return cls(*values)
         except (TypeError, ValueError):
             raise ApiError(
@@ -137,6 +206,41 @@ class ApprovalSearchPosition:
                 "查询条件或审批目录已变化，请重新查询",
                 422,
             ) from None
+
+
+def approval_search_scope(
+    *,
+    session_id: str,
+    user_id: str,
+    date_range: tuple[date, date],
+    keyword: str,
+    process_code: str,
+    codes: tuple[str, ...],
+    secret: str,
+    generation: str = "",
+) -> str:
+    return token_hash(
+        json.dumps([
+            "general-approval-search-v9", session_id, user_id, approval_windows(*date_range),
+            keyword, process_code, codes, generation,
+        ]),
+        secret,
+    )
+
+
+def read_approval_search_position(
+    cursor: str, scope: str, secret: str, clock: Callable[[], float] | None,
+) -> ApprovalSearchPosition:
+    position = ApprovalSearchPosition.decode(cursor, scope, secret)
+    if clock is not None and (position.expires_at is None or clock() >= position.expires_at):
+        raise approval_search_cursor_expired()
+    return position
+
+
+def approval_search_cursor_expired() -> ApiError:
+    return ApiError(
+        "GENERAL_APPROVAL_SEARCH_CURSOR_EXPIRED", "审批续查进度已过期，请重试查询", 422,
+    )
 
 
 async def find_general_approvals(
@@ -149,47 +253,126 @@ async def find_general_approvals(
     secret: str,
     cursor: str | None = None,
     process_code: str = "",
+    directory: tuple[tuple[WorkflowVisibleTemplate, ...], bool] | None = None,
+    directory_error: ApiError | None = None,
+    read_id_page: ApprovalIdPageReader | None = None,
+    read_summary: Callable[[str], Awaitable[WorkflowApprovalSummary]] | None = None,
+    excluded_codes: tuple[str, ...] = (),
+    cursor_clock: Callable[[], float] | None = None,
+    cursor_scope: str | None = None,
 ) -> dict[str, object]:
+    if directory is None:
+        try:
+            directory = await read_general_approval_directory(workflow)
+        except WorkflowTemplateDirectoryInterrupted as exc:
+            directory = exc.templates, False
+            directory_error = exc.error
+    visible, directory_complete = directory
+    return await _find_general_approval_page(
+        user_id=user_id, date_range=date_range, keyword=keyword,
+        session_id=session_id, secret=secret, cursor=cursor, process_code=process_code,
+        visible=visible, directory_complete=directory_complete,
+        directory_error=directory_error,
+        read_id_page=read_id_page or partial(read_general_approval_id_page, workflow, user_id),
+        read_summary=read_summary or workflow.get_process_instance_summary,
+        excluded_codes=excluded_codes,
+        cursor_clock=cursor_clock,
+        cursor_scope=cursor_scope,
+    )
+
+
+async def read_general_approval_id_page(
+    workflow: DingTalkWorkflowClient,
+    user_id: str,
+    process_code: str,
+    start_time: int,
+    end_time: int,
+    next_token: int,
+) -> WorkflowInstanceIdPage:
+    return await workflow.list_process_instance_ids(
+        process_code=process_code,
+        start_time=start_time,
+        end_time=end_time,
+        next_token=next_token,
+        max_results=20,
+        user_ids=(user_id,),
+        statuses=("COMPLETED", "RUNNING", "TERMINATED"),
+    )
+
+
+async def read_general_approval_directory(
+    workflow: DingTalkWorkflowClient, *, user_id: str | None = None,
+) -> tuple[tuple[WorkflowVisibleTemplate, ...], bool]:
     try:
-        visible, directory_complete = await workflow.list_enterprise_templates()
+        if user_id is None:
+            return await workflow.list_enterprise_templates()
+        return await workflow.list_visible_templates(user_id)
     except DingTalkOpenAPIError as exc:
         if exc.code == "DINGTALK_PERMISSION_MISSING":
-            raise ApiError(
-                "GENERAL_APPROVAL_DIRECTORY_PERMISSION_MISSING",
-                "钉钉应用缺少审批模板读取权限，请联系管理员开通后重试",
-                503,
-            ) from None
-        visible, directory_complete = (), False
+            exc.code = "GENERAL_APPROVAL_DIRECTORY_PERMISSION_MISSING"
+            exc.message = "钉钉应用缺少审批模板读取权限，请联系管理员开通后重试"
+            exc.status_code = 503
+            raise
+        if exc.code in ACTIONABLE_DINGTALK_READ_ERRORS:
+            raise
+        return (), False
+
+
+async def _find_general_approval_page(
+    *,
+    user_id: str,
+    date_range: tuple[date, date],
+    keyword: str,
+    session_id: str,
+    secret: str,
+    cursor: str | None,
+    process_code: str,
+    visible: tuple[WorkflowVisibleTemplate, ...],
+    directory_complete: bool,
+    directory_error: ApiError | None,
+    read_id_page: ApprovalIdPageReader,
+    read_summary: Callable[[str], Awaitable[WorkflowApprovalSummary]],
+    excluded_codes: tuple[str, ...],
+    cursor_clock: Callable[[], float] | None,
+    cursor_scope: str | None,
+) -> dict[str, object]:
+    if process_code and process_code in excluded_codes:
+        raise ApiError(
+            "GENERAL_APPROVAL_TEMPLATE_EXCLUDED",
+            "所选审批类型已被管理员排除，请刷新审批后重新选择",
+            422,
+        )
     names = {item.process_code: item.name for item in visible if item.name}
-    available_codes = tuple(sorted({item.process_code for item in visible}))
+    available_codes = tuple(sorted({item.process_code for item in visible} - set(excluded_codes)))
     if process_code and process_code not in available_codes:
+        if not directory_complete:
+            if directory_error is not None:
+                raise directory_error
+            raise ApiError(
+                "GENERAL_APPROVAL_SEARCH_DIRECTORY_UNAVAILABLE",
+                "审批目录暂未读取完整，请稍后重试",
+                503,
+            )
         raise ApiError(
             "GENERAL_APPROVAL_TEMPLATE_UNAVAILABLE",
-            "所选审批类别暂不可用，请选择其他类别或全部审批单后重试",
-            503 if not directory_complete else 422,
+            "所选审批类别暂不可用，请重新加载类别后选择",
+            422,
         )
     codes = (process_code,) if process_code else available_codes
     windows = approval_windows(*date_range)
-    scope = token_hash(
-        json.dumps(
-            [
-                "general-approval-search-v6",
-                session_id,
-                user_id,
-                windows,
-                keyword,
-                process_code,
-                codes,
-            ]
-        ),
-        secret,
+    scope = cursor_scope or approval_search_scope(
+        session_id=session_id, user_id=user_id, date_range=date_range, keyword=keyword,
+        process_code=process_code, codes=codes, secret=secret,
     )
     position = ApprovalSearchPosition()
     if cursor:
         try:
-            position = ApprovalSearchPosition.decode(cursor, scope, secret)
-        except ApiError:
-            if not directory_complete:
+            position = read_approval_search_position(cursor, scope, secret, cursor_clock)
+        except ApiError as exc:
+            if (
+                cursor_scope is None and not directory_complete
+                and exc.code == "GENERAL_APPROVAL_SEARCH_CURSOR_INVALID"
+            ):
                 raise ApiError(
                     "GENERAL_APPROVAL_SEARCH_DIRECTORY_UNAVAILABLE",
                     "审批目录暂不可用，已保留查询进度，请稍后重试",
@@ -201,29 +384,26 @@ async def find_general_approvals(
         position.template_index,
         position.page_token,
     )
-    partial = position.partial or not directory_complete
-    incomplete_reasons = set(position.incomplete_reasons)
-    if not directory_complete:
-        incomplete_reasons.add("directory")
+    batch_reasons = directory_incomplete_reasons(directory_complete, directory_error)
     ids: dict[str, str] = {}
     requests = 0
+    list_pages_read = position.list_pages_read
+    list_page_limit = len(windows) * _LIST_PAGES_PER_WINDOW
+    paused = False
     # Bound each request while retaining the exact upstream position for the next batch.
-    while codes and window_index < len(windows) and requests < 32 and len(ids) < 120:
+    while (
+        codes and window_index < len(windows) and requests < _LIST_BATCH_PAGE_LIMIT
+        and list_pages_read < list_page_limit and len(ids) < 120
+    ):
         first, last = windows[window_index]
         requests += 1
+        list_pages_read += 1
         try:
-            batch = await workflow.list_process_instance_ids(
-                process_code=codes[template_index],
-                start_time=first,
-                end_time=last,
-                next_token=page_token,
-                max_results=20,
-                user_ids=(user_id,),
-                statuses=("COMPLETED", "RUNNING", "TERMINATED"),
-            )
-        except ApiError:
-            partial = True
-            incomplete_reasons.add("list")
+            batch = await read_id_page(codes[template_index], first, last, page_token)
+        except ApiError as exc:
+            paused = _record_read_failure(exc, batch_reasons, "list")
+            if paused:
+                break
         else:
             for instance_id in batch.instance_ids:
                 ids.setdefault(instance_id, codes[template_index])
@@ -231,32 +411,42 @@ async def find_general_approvals(
                 page_token = batch.next_token
                 continue
             if batch.next_token is not None:
-                partial = True
-                incomplete_reasons.add("pagination")
+                batch_reasons.add("pagination")
         page_token = 0
         template_index += 1
         if template_index == len(codes):
             template_index = 0
             window_index += 1
 
+    limit_reached = (
+        bool(codes) and window_index < len(windows)
+        and list_pages_read >= list_page_limit
+    )
+    if limit_reached:
+        batch_reasons.add("limit")
+
     upstream_limit = asyncio.Semaphore(4)
 
     async def read(instance_id: str) -> WorkflowApprovalSummary | None:
+        nonlocal paused
         try:
             async with upstream_limit:
-                instance = await workflow.get_process_instance_summary(instance_id)
-            return instance if instance.instance_id == instance_id else None
+                if paused:
+                    return None
+                instance = await read_summary(instance_id)
+            if instance.instance_id != instance_id:
+                batch_reasons.add("detail")
+                return None
+            return instance
         except ApiError as exc:
-            logger.warning(
-                "General approval detail could not be read",
-                extra={"error_code": exc.code},
-            )
+            paused = _record_read_failure(exc, batch_reasons, "detail") or paused
             return None
 
     details = await asyncio.gather(*(read(instance_id) for instance_id in ids))
-    partial = partial or any(item is None for item in details)
-    if any(item is None for item in details):
-        incomplete_reasons.add("detail")
+    incomplete_reasons = sorted(set(position.incomplete_reasons) | batch_reasons)
+    if "directoryLimit" in position.incomplete_reasons:
+        batch_reasons.discard("directoryLimit")
+    partial = position.partial or bool(incomplete_reasons)
     owned = [
         item
         for item in details
@@ -279,7 +469,7 @@ async def find_general_approvals(
     ]
     matches.sort(key=lambda item: (item.created_at, item.instance_id), reverse=True)
     matched_codes = {ids[item.instance_id] for item in owned}
-    has_more = bool(codes) and window_index < len(windows)
+    has_more = bool(codes) and window_index < len(windows) and not (paused or limit_reached)
     return {
         "templates": [
             {"processCode": code, "name": names.get(code) or "未命名审批单"}
@@ -289,7 +479,8 @@ async def find_general_approvals(
             {**approval_summary(item), "processCode": ids[item.instance_id]} for item in matches
         ],
         "complete": not has_more and not partial,
-        "incompleteReasons": sorted(incomplete_reasons),
+        "incompleteReasons": incomplete_reasons,
+        "batchIncompleteReasons": sorted(batch_reasons),
         **(
             {
                 "nextCursor": ApprovalSearchPosition(
@@ -297,7 +488,12 @@ async def find_general_approvals(
                     template_index,
                     page_token,
                     partial,
-                    tuple(sorted(incomplete_reasons)),
+                    tuple(incomplete_reasons),
+                    expires_at=(
+                        int(cursor_clock()) + _CURSOR_IDLE_SECONDS
+                        if cursor_clock is not None else None
+                    ),
+                    list_pages_read=list_pages_read,
                 ).encode(scope, secret)
             }
             if has_more

@@ -7,6 +7,7 @@ import pytest
 from browser_smoke_server import create_smoke_app
 from conftest import mock_login
 from fastapi.testclient import TestClient
+from test_general_reimbursement import PURCHASE_CODE
 
 
 def test_browser_smoke_uses_disposable_configuration_and_blocks_submission(tmp_path, monkeypatch):
@@ -35,11 +36,15 @@ def test_browser_smoke_uses_disposable_configuration_and_blocks_submission(tmp_p
         assert client.get("/synthetic.pdf").status_code == 404
         assert client.post("/api/reimbursements/drafts/unused/submit").status_code == 403
         mock_login(client)
+        directory = client.get("/api/oa/general-approvals").json()["data"]
+        assert directory["items"] == []
+        assert len(directory["templates"]) == 2
         seen = {}
         cursor = None
         for _ in range(5):
             response = client.get(
-                "/api/oa/general-approvals", params={"cursor": cursor} if cursor else {}
+                "/api/oa/general-approvals",
+                params={"processCode": PURCHASE_CODE, **({"cursor": cursor} if cursor else {})},
             )
             assert response.status_code == 200
             page = response.json()["data"]
@@ -50,7 +55,7 @@ def test_browser_smoke_uses_disposable_configuration_and_blocks_submission(tmp_p
                 break
         else:
             raise AssertionError("Synthetic approval query did not finish")
-        assert len(seen) == 122
+        assert len(seen) == 121
         assert "synthetic-other-user" not in seen
         assert {item["status"] for item in seen.values()} == {"RUNNING", "COMPLETED", "TERMINATED"}
         assert any(item["result"] == "refuse" for item in seen.values())

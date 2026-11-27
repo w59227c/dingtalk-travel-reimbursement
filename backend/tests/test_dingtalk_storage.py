@@ -9,8 +9,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.core.errors import ApiError
+from app.core.logging import JsonFormatter
+from app.core.request_id import bind_request_id, reset_request_id
 from app.database.base import Base
-from app.integrations.dingtalk.client import DingTalkOpenAPIClient
+from app.integrations.dingtalk.client import DingTalkOpenAPIClient, DingTalkOpenAPIError
 from app.integrations.dingtalk.storage import (
     ApprovalAttachment,
     ApprovalFile,
@@ -223,7 +225,7 @@ async def test_uploads_file_to_approval_space_and_returns_verified_oa_metadata(
                 "parentId": "0",
                 "option": {"size": 17, "conflictStrategy": "AUTO_RENAME"},
             }
-            return httpx.Response(200, json=dentry_payload())
+            return httpx.Response(200, json={**dentry_payload(), "code": "OK", "success": True})
         if request.url.path.endswith("/dentries/file-1/query"):
             calls.append("probe")
             assert request.method == "POST"
@@ -847,8 +849,54 @@ async def test_malformed_commit_metadata_is_unknown_and_preserves_safe_probe_ids
 
 
 @pytest.mark.asyncio
-async def test_definitive_commit_permission_rejection_is_not_retried(
-    settings_factory,
+@pytest.mark.parametrize("failure", [
+    {"code": "systemError"}, {"success": False}, {"success": "false"},
+    {"code": 0, "errorCode": "systemError"}, {"code": False},
+])
+async def test_commit_with_valid_dentry_and_business_failure_stays_uncertain(
+    settings_factory, failure,
+) -> None:
+    calls = {"commit": 0}
+    content = b"private-file-data"
+
+    def openapi_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/token"):
+            return token_response()
+        if request.url.path.endswith("/files/uploadInfos/query"):
+            return httpx.Response(200, json=upload_info_payload())
+        calls["commit"] += 1
+        return httpx.Response(200, json={
+            **dentry_payload(
+                file_id="file-possible-1", name="票据.pdf", size=len(content), extension="pdf",
+            ),
+            **failure,
+        })
+
+    openapi, storage = storage_clients(
+        settings_factory, openapi_handler, lambda _request: httpx.Response(200),
+    )
+    try:
+        with pytest.raises(DingTalkStorageCommitOutcomeUnknown) as caught:
+            await complete_upload(
+                storage, space=ApprovalSpace("space-1"), union_id="union-1",
+                file=ApprovalFile("票据.pdf", "pdf", content),
+            )
+    finally:
+        await storage.close()
+        await openapi.close()
+
+    assert caught.value.possible_space_id == "space-1"
+    assert caught.value.possible_file_id == "file-possible-1"
+    assert calls["commit"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "upstream_code", "code", "message"), [
+    (403, "Forbidden.Private", "DINGTALK_PERMISSION_MISSING", "权限不足"),
+    (401, "Forbidden.AccessDenied.IpNotInWhiteList", "DINGTALK_IP_NOT_ALLOWED", "白名单"),
+])
+async def test_definitive_commit_rejection_preserves_the_reason_without_retry(
+    settings_factory, caplog, status, upstream_code, code, message,
 ) -> None:
     calls = {"commit": 0}
 
@@ -859,8 +907,8 @@ async def test_definitive_commit_permission_rejection_is_not_retried(
             return httpx.Response(200, json=upload_info_payload())
         calls["commit"] += 1
         return httpx.Response(
-            403,
-            json={"code": "Forbidden.Private", "message": "private diagnostic"},
+            status,
+            json={"code": 0, "errorCode": upstream_code, "message": "private diagnostic"},
         )
 
     openapi, storage = storage_clients(
@@ -868,6 +916,7 @@ async def test_definitive_commit_permission_rejection_is_not_retried(
         openapi_handler,
         lambda _request: httpx.Response(200),
     )
+    request_id = bind_request_id("oa-synthetic-storage")
     try:
         with pytest.raises(ApiError) as caught:
             await complete_upload(
@@ -876,11 +925,21 @@ async def test_definitive_commit_permission_rejection_is_not_retried(
                 union_id="union-1",
                 file=ApprovalFile("票据.pdf", "pdf", b"private-file-data"),
             )
+        diagnostics = [
+            json.loads(JsonFormatter().format(record)) for record in caplog.records
+            if getattr(record, "upstream_operation", None) == "storage_file_commit"
+            and record.levelname == "WARNING"
+        ]
+        assert len(diagnostics) == 1
+        assert diagnostics[0]["upstreamErrorCode"] == upstream_code
+        assert diagnostics[0]["requestId"] == "oa-synthetic-storage"
     finally:
+        reset_request_id(request_id)
         await storage.close()
         await openapi.close()
 
-    assert caught.value.code == "DINGTALK_STORAGE_COMMIT_REJECTED"
+    assert caught.value.code == code
+    assert message in caught.value.message
     assert calls["commit"] == 1
     assert "private" not in str(caught.value)
     assert "private" not in repr(caught.value)
@@ -888,19 +947,26 @@ async def test_definitive_commit_permission_rejection_is_not_retried(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("status_code", "upstream_code"),
+    ("status_code", "upstream_code", "reported_dentry"),
     [
-        (400, "invalidParameter"),
-        (404, "dentryNotExist"),
-        (409, "Conflict"),
-        (422, "UnprocessableEntity"),
-        (500, "systemError"),
+        (400, "invalidParameter", None),
+        (404, "dentryNotExist", None),
+        (409, "Conflict", None),
+        (422, "UnprocessableEntity", None),
+        (500, "systemError", None),
+        (429, "Forbidden.AccessDenied.PermissionDenied", None),
+        (503, "Forbidden.AccessDenied.PermissionDenied", None),
+        (200, "Forbidden.AccessDenied.PermissionDenied", {"id": "private-dentry"}),
+        (403, "Forbidden.AccessDenied.PermissionDenied", {"id": "private-dentry"}),
+        (401, "InvalidToken", {}),
+        (401, "InvalidToken", False),
     ],
 )
 async def test_unknown_commit_rejections_are_uncertain_and_never_retried(
     settings_factory,
     status_code: int,
     upstream_code: str,
+    reported_dentry: object,
 ) -> None:
     calls = {"commit": 0}
 
@@ -910,10 +976,10 @@ async def test_unknown_commit_rejections_are_uncertain_and_never_retried(
         if request.url.path.endswith("/files/uploadInfos/query"):
             return httpx.Response(200, json=upload_info_payload())
         calls["commit"] += 1
-        return httpx.Response(
-            status_code,
-            json={"code": upstream_code, "message": "private diagnostic"},
-        )
+        payload: dict[str, object] = {"code": upstream_code, "message": "private diagnostic"}
+        if reported_dentry is not None:
+            payload["dentry"] = reported_dentry
+        return httpx.Response(status_code, json=payload)
 
     openapi, storage = storage_clients(
         settings_factory,
@@ -974,7 +1040,7 @@ async def test_commit_unauthorized_response_is_not_replayed_with_a_new_token(
         await storage.close()
         await openapi.close()
 
-    assert caught.value.code == "DINGTALK_STORAGE_COMMIT_REJECTED"
+    assert caught.value.code == "DINGTALK_APP_TOKEN_INVALID"
     assert calls == {"token": 1, "commit": 1}
 
 
@@ -1263,3 +1329,45 @@ async def test_recycle_attachment_reports_unknown_when_final_probe_cannot_comple
     assert "private" not in str(caught.value)
     assert "private" not in repr(caught.value)
     assert calls == {"probe": 4, "delete": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["before_delete", "delete", "after_delete"])
+@pytest.mark.parametrize("status,upstream_code,error_code", [
+    (429, "Forbidden.AccessDenied.PermissionDenied", "DINGTALK_PERMISSION_MISSING"),
+    (503, "Forbidden.AccessDenied.IpNotInWhiteList", "DINGTALK_IP_NOT_ALLOWED"),
+])
+async def test_recycle_preserves_configuration_error_and_stops_requests(
+    settings_factory, phase, status, upstream_code, error_code,
+):
+    calls = []
+    upstream_id = "a5" * 16
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/token"):
+            return token_response()
+        if request.method == "DELETE":
+            action = "delete"
+        else:
+            action = "after_delete" if calls else "before_delete"
+        calls.append(action)
+        if action == phase:
+            return httpx.Response(status, json={"code": upstream_code, "requestId": upstream_id})
+        if action == "delete":
+            return httpx.Response(202, json={"taskId": "synthetic-task"})
+        return httpx.Response(200, json=dentry_payload(name="票据.pdf", extension="pdf"))
+
+    openapi, storage = storage_clients(
+        settings_factory, handler, lambda _request: httpx.Response(500),
+    )
+    try:
+        with pytest.raises(DingTalkOpenAPIError) as caught:
+            await storage.recycle_attachment(union_id="union-1", attachment=expected_attachment())
+        assert caught.value.code == error_code
+        assert caught.value.upstream_code == upstream_code
+        assert caught.value.upstream_request_id == upstream_id
+        expected_calls = ["before_delete", "delete", "after_delete"]
+        assert calls == expected_calls[:expected_calls.index(phase) + 1]
+    finally:
+        await storage.close()
+        await openapi.close()

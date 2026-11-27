@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import date
 from typing import Annotated
 
@@ -7,23 +8,26 @@ from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.orm import Session
 
 from app.core.errors import ApiError
+from app.core.request_id import request_id_for
+from app.core.security import token_hash
 from app.database.session import get_db
 from app.integrations.dingtalk.workflow import DingTalkWorkflowClient
 from app.models.reimbursement import ReimbursementKind
 from app.schemas.common import success
 from app.services.attendance_calendar import attendance_calendar
-from app.services.general_approvals import find_general_approvals, general_approval_date_range
+from app.services.general_approval_query_policy import get_general_approval_query_policy
+from app.services.general_approvals import general_approval_date_range
 from app.services.general_reimbursement import (
     general_options,
-    refresh_general_catalog,
+    get_general_catalog,
     subject_category,
 )
-from app.services.oa_template_profiles import load_fresh_submission_catalog
+from app.services.oa_template_profiles import require_submission_ready_catalog
 from app.services.reimbursement_context import (
     get_reimbursement_session,
     require_live_reimbursement_actor,
 )
-from app.services.sessions import CurrentSession
+from app.services.sessions import CurrentSession, get_current_session
 from app.services.travel_approvals import (
     list_current_user_travel_approvals,
     requested_query_window,
@@ -38,15 +42,25 @@ async def get_reimbursement_options(
     request: Request,
     _current: Annotated[CurrentSession, Depends(get_reimbursement_session)],
     kind: ReimbursementKind = ReimbursementKind.TRAVEL,
+    reuse_recent: Annotated[bool, Query(alias="reuseRecent")] = False,
+    stored_only: Annotated[bool, Query(alias="storedOnly")] = False,
 ) -> dict[str, object]:
     if kind == "general" and _current.beneficiary is not None:
         raise ApiError("OA_GENERAL_SELF_ONLY", "普通费用暂只支持本人报销", 403)
-    refresh_catalog = (
-        refresh_general_catalog if kind == "general" else load_fresh_submission_catalog
-    )
-    catalog = await refresh_catalog(
-        request.app.state.database_session_factory, request.app.state.dingtalk_workflow
-    )
+    factory = request.app.state.database_session_factory
+    if stored_only:
+        # A finished preview already checked the remote options. Its display sync
+        # must not make another Schema request, even if workbook generation took time.
+        read_catalog = (
+            get_general_catalog
+            if kind == ReimbursementKind.GENERAL else require_submission_ready_catalog
+        )
+        with factory() as database:
+            catalog = read_catalog(database)
+    else:
+        catalog = await request.app.state.reimbursement_options_reader.load(
+            factory, request.app.state.dingtalk_workflow, kind=kind, reuse_recent=reuse_recent,
+        )
     if catalog.is_general:
         return success(
             {
@@ -65,7 +79,7 @@ async def get_reimbursement_options(
                 "travelProfiles": [],
             }
         )
-    with request.app.state.database_session_factory() as database:
+    with factory() as database:
         calendar = attendance_calendar(database)
     return success({**runtime_options(catalog), "attendanceCalendar": calendar})
 
@@ -75,30 +89,55 @@ async def get_current_user_general_approvals(
     request: Request,
     database: Annotated[Session, Depends(get_db)],
     current: Annotated[CurrentSession, Depends(get_reimbursement_session)],
-    days: Annotated[int, Query(ge=1, le=365)] = 183,
+    days: Annotated[int, Query(ge=1, le=365)] = 120,
     from_date: Annotated[date | None, Query(alias="from")] = None,
     to_date: Annotated[date | None, Query(alias="to")] = None,
     query: Annotated[str, Query(alias="q", max_length=100)] = "",
     process_code: Annotated[str, Query(alias="processCode", max_length=256)] = "",
-    cursor: Annotated[str | None, Query(min_length=1, max_length=256)] = None,
+    cursor: Annotated[str | None, Query(min_length=1, max_length=320)] = None,
+    refresh: bool = False,
 ) -> dict[str, object]:
     if current.beneficiary is not None:
         raise ApiError("OA_GENERAL_SELF_ONLY", "普通费用暂只支持本人报销", 403)
     date_range = general_approval_date_range(from_date, to_date, days=days)
     session_id = current.record.session_id_hash
     user_id = current.reimbursement_user_id
+    union_id = current.reimbursement_union_id
+    corp_id, client_id = current.record.corp_id, request.app.state.settings.dingtalk_client_id
+    policy = get_general_approval_query_policy(database, corp_id, client_id)
+    policy.require_valid()
     database.rollback()
-    result = await find_general_approvals(
+    result = await request.app.state.general_approval_browser.find(
         request.app.state.dingtalk_workflow,
         user_id=user_id,
         date_range=date_range,
         keyword=query.strip(),
         session_id=session_id,
         secret=request.app.state.settings.session_secret,
+        application_scope=token_hash(
+            json.dumps([
+                request.app.state.settings.dingtalk_corp_id,
+                request.app.state.settings.dingtalk_client_id,
+                request.app.state.settings.dingtalk_client_secret,
+            ]),
+            request.app.state.settings.session_secret,
+        ),
         cursor=cursor,
         process_code=process_code.strip(),
+        refresh=refresh,
+        excluded_codes=policy.excluded_codes,
+        policy_revision=policy.revision,
     )
-    require_live_reimbursement_actor(database, current, session_id)
+    database.expire_all()
+    live = get_current_session(request, database)
+    if (
+        live.record.session_id_hash != session_id
+        or live.reimbursement_user_id != user_id
+        or live.reimbursement_union_id != union_id
+    ):
+        raise ApiError("UNAUTHORIZED", "登录状态已失效，请重新进入", 401)
+    if result["batchIncompleteReasons"]:
+        result["requestId"] = request_id_for(request)
     return success(result)
 
 
@@ -110,15 +149,20 @@ async def get_current_user_travel_approvals(
     from_date: Annotated[date | None, Query(alias="from")] = None,
     to_date: Annotated[date | None, Query(alias="to")] = None,
     query: Annotated[str, Query(alias="q", max_length=100)] = "",
+    reuse_recent_options: Annotated[bool, Query(alias="reuseRecentOptions")] = False,
 ) -> dict[str, object]:
     query_window = requested_query_window(from_date, to_date)
     session_id_hash = current.record.session_id_hash
+    session_user_id = current.record.dingtalk_user_id
+    session_union_id = current.record.dingtalk_union_id
     current_user_id = current.reimbursement_user_id
     operator_id = current.reimbursement_operator_user_id
     database.rollback()
-    catalog = await load_fresh_submission_catalog(
+    catalog = await request.app.state.reimbursement_options_reader.load(
         request.app.state.database_session_factory,
         request.app.state.dingtalk_workflow,
+        kind=ReimbursementKind.TRAVEL,
+        reuse_recent=reuse_recent_options,
     )
     workflow: DingTalkWorkflowClient = request.app.state.dingtalk_workflow
     candidates = await list_current_user_travel_approvals(
@@ -129,6 +173,14 @@ async def get_current_user_travel_approvals(
         query=query,
         required_cc_user_id=operator_id,
     )
+    database.expire_all()
+    live = get_current_session(request, database)
+    if (
+        live.record.session_id_hash != session_id_hash
+        or live.record.dingtalk_user_id != session_user_id
+        or live.record.dingtalk_union_id != session_union_id
+    ):
+        raise ApiError("UNAUTHORIZED", "登录状态已失效，请重新进入", 401)
     require_live_reimbursement_actor(database, current, session_id_hash)
     calendar = attendance_calendar(database)
     return success(

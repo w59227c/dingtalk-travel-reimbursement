@@ -2,16 +2,17 @@ import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { downloadBlob } from '@/api/excel'
+import { ReportedApiError } from '@/api/errors'
 import {
   createReimbursementDraft,
   deleteReimbursementDraft,
   deleteReimbursementDraftFile,
   getReimbursementDraft,
   getReimbursementDraftExcelPreview,
+  getNativeExcelPreviewFailure,
   getOaReimbursementOptions,
   listOaTravelApprovals,
   listReimbursementDraftFiles,
-  listReimbursementDrafts,
   markReimbursementDraftReviewReady,
   recognizeReimbursementDraftFile,
   requestReimbursementDraftExcelPreviewTicket,
@@ -38,10 +39,10 @@ vi.mock('@/api/reimbursements', () => ({
   deleteReimbursementDraftFile: vi.fn(),
   getReimbursementDraft: vi.fn(),
   getReimbursementDraftExcelPreview: vi.fn(),
+  getNativeExcelPreviewFailure: vi.fn(),
   getOaReimbursementOptions: vi.fn(),
   listOaTravelApprovals: vi.fn(),
   listReimbursementDraftFiles: vi.fn(),
-  listReimbursementDrafts: vi.fn(),
   markReimbursementDraftReviewReady: vi.fn(),
   recognizeReimbursementDraftFile: vi.fn(),
   requestReimbursementDraftExcelPreviewTicket: vi.fn(),
@@ -282,9 +283,6 @@ describe('persistent reimbursement draft store', () => {
     input = manualExpenseInputFixture()
     setActivePinia(createPinia())
     vi.clearAllMocks()
-    vi.mocked(listReimbursementDrafts).mockResolvedValue({
-      items: [], offset: 0, limit: 50, total: 0,
-    })
   })
 
   it('aborts superseded OA option loads and discards their late responses', async () => {
@@ -332,6 +330,7 @@ describe('persistent reimbursement draft store', () => {
     { code: null, status: 429, preserve: true },
     { code: 'DINGTALK_OPENAPI_FAILED', status: 502, preserve: true },
     { code: 'DINGTALK_RATE_LIMITED', status: 503, preserve: true },
+    { code: 'DINGTALK_API_QUOTA_EXCEEDED', status: 503, preserve: true },
     { code: 'INTERNAL_ERROR', status: 500, preserve: true },
     { code: null, status: 401, preserve: false },
     { code: null, status: 403, preserve: false },
@@ -366,6 +365,20 @@ describe('persistent reimbursement draft store', () => {
     vi.mocked(getOaReimbursementOptions).mockRejectedValueOnce(new Error('Synthetic network timeout'))
     await store.loadReimbursementOptions({ background })
     expect(store.reimbursementOptionsError).toBe('Synthetic network timeout')
+  })
+
+  it.each([false, true])('reports quota errors for explicit loading or missing options, background=%s', async (background) => {
+    const store = useReimbursementDraftStore()
+    if (!background) store.reimbursementOptions = {
+      templateConfigVersion: 12, reimbursementProcessCode: 'PROC-REIMBURSEMENT',
+      companyOptions: [], budgetCodeOptions: [], travelProfiles: [],
+    }
+    vi.mocked(getOaReimbursementOptions).mockRejectedValueOnce(
+      responseError('DINGTALK_API_QUOTA_EXCEEDED', '钉钉企业 API 调用额度已达上限', 503),
+    )
+    await store.loadReimbursementOptions({ background })
+    expect(store.reimbursementOptionsErrorCode).toBe('DINGTALK_API_QUOTA_EXCEEDED')
+    expect(store.reimbursementOptionsError).toContain('调用额度')
   })
 
   it('adopts budget options from the approval query without changing saved input or files', async () => {
@@ -577,8 +590,6 @@ describe('persistent reimbursement draft store', () => {
     })
     const store = useReimbursementDraftStore()
     await store.loadDraft('draft-a')
-    store.drafts = [draft('draft-a'), draft('draft-b')]
-    store.draftListTotal = 2
     vi.mocked(getReimbursementDraft).mockRejectedValueOnce(responseError(
       'REIMBURSEMENT_DRAFT_NOT_FOUND',
       '草稿不存在',
@@ -592,12 +603,9 @@ describe('persistent reimbursement draft store', () => {
 
     expect(store.currentDraft).toBeNull()
     expect(store.files).toEqual([])
-    expect(store.drafts.map((item) => item.id)).toEqual(['draft-a', 'draft-b'])
     await openingB
     expect(store.currentDraft).toBeNull()
     expect(store.files).toEqual([])
-    expect(store.drafts.map((item) => item.id)).toEqual(['draft-a'])
-    expect(store.draftListTotal).toBe(1)
   })
 
   it('tombstones the current draft when an ordinary reload confirms it is missing', async () => {
@@ -620,8 +628,6 @@ describe('persistent reimbursement draft store', () => {
 
     expect(store.currentDraft).toBeNull()
     expect(store.files).toEqual([])
-    expect(store.drafts).toEqual([])
-    expect(store.draftListTotal).toBe(0)
   })
 
   it('does not let an older create response replace a draft opened afterward', async () => {
@@ -904,30 +910,6 @@ describe('persistent reimbursement draft store', () => {
     expect(store.files).toEqual([serverFile()])
   })
 
-  it('discards a list snapshot made stale by a completed mutation', async () => {
-    vi.mocked(createReimbursementDraft).mockResolvedValue(draft('draft-1', 1))
-    const listing = deferred<{
-      items: ReimbursementDraft[]
-      offset: number
-      limit: number
-      total: number
-    }>()
-    vi.mocked(listReimbursementDrafts).mockReturnValue(listing.promise)
-    vi.mocked(updateReimbursementDraft).mockResolvedValue(draft('draft-1', 2))
-    const store = useReimbursementDraftStore()
-    await store.createDraft(input)
-
-    const loading = store.loadDrafts()
-    await store.saveDraft(input)
-    listing.resolve({
-      items: [draft('draft-1', 1)], offset: 0, limit: 50, total: 1,
-    })
-    await loading
-
-    expect(store.currentDraft?.revision).toBe(2)
-    expect(store.drafts[0]?.revision).toBe(2)
-  })
-
   it('refreshes after a revision conflict without replaying the write', async () => {
     vi.mocked(createReimbursementDraft).mockResolvedValue(draft())
     vi.mocked(updateReimbursementDraft).mockRejectedValue({
@@ -994,7 +976,6 @@ describe('persistent reimbursement draft store', () => {
       1,
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     )
-    expect(store.drafts).toEqual([])
     expect(store.currentDraft).toBeNull()
     expect(store.files).toEqual([])
   })
@@ -1040,8 +1021,6 @@ describe('persistent reimbursement draft store', () => {
     })
     const store = useReimbursementDraftStore()
     await store.createDraft(input)
-    store.drafts = [draft('draft-current'), draft('draft-target')]
-    store.draftListTotal = 2
 
     const deleting = store.deleteDraft('draft-target', 1)
     await store.loadDraft('draft-target')
@@ -1052,31 +1031,6 @@ describe('persistent reimbursement draft store', () => {
 
     expect(store.currentDraft).toBeNull()
     expect(store.files).toEqual([])
-    expect(store.drafts.map((item) => item.id)).toEqual(['draft-current'])
-    expect(store.draftListTotal).toBe(1)
-  })
-
-  it('does not decrement an authoritative list total twice when delete settles later', async () => {
-    vi.mocked(createReimbursementDraft).mockResolvedValue(draft('draft-current'))
-    const deletion = deferred<Awaited<ReturnType<typeof deleteReimbursementDraft>>>()
-    vi.mocked(deleteReimbursementDraft).mockReturnValue(deletion.promise)
-    vi.mocked(listReimbursementDrafts).mockResolvedValue({
-      items: [draft('draft-current')], offset: 0, limit: 50, total: 1,
-    })
-    const store = useReimbursementDraftStore()
-    await store.createDraft(input)
-    store.drafts = [draft('draft-current'), draft('draft-target')]
-    store.draftListTotal = 2
-
-    const deleting = store.deleteDraft('draft-target', 1)
-    await store.loadDrafts()
-    expect(store.draftListTotal).toBe(1)
-
-    deletion.resolve({ deletedDraftId: 'draft-target' })
-    await deleting
-
-    expect(store.drafts.map((item) => item.id)).toEqual(['draft-current'])
-    expect(store.draftListTotal).toBe(1)
   })
 
   it('reloads a conflicting draft deletion once without replaying DELETE', async () => {
@@ -1135,7 +1089,7 @@ describe('persistent reimbursement draft store', () => {
     expect(store.mutationError).toContain('已同步报销内容最新状态')
   })
 
-  it('refreshes a non-current summary after any draft deletion failure', async () => {
+  it('checks a failed deletion without altering the currently open draft', async () => {
     vi.mocked(createReimbursementDraft).mockResolvedValue(draft('draft-current'))
     const failure = responseError(
       'REIMBURSEMENT_STORAGE_ERROR',
@@ -1148,8 +1102,6 @@ describe('persistent reimbursement draft store', () => {
     })
     const store = useReimbursementDraftStore()
     await store.createDraft(input)
-    store.drafts = [draft('draft-current'), draft('draft-list')]
-    store.draftListTotal = 2
     store.files = [serverFile('current-file')]
 
     await expect(store.deleteDraft('draft-list', 1)).rejects.toBe(failure)
@@ -1161,15 +1113,11 @@ describe('persistent reimbursement draft store', () => {
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     )
     expect(listReimbursementDraftFiles).not.toHaveBeenCalled()
-    expect(store.drafts.find((item) => item.id === 'draft-list')).toMatchObject({
-      revision: 2,
-      status: 'EXPIRED',
-    })
     expect(store.currentDraft?.id).toBe('draft-current')
     expect(store.currentDraft?.revision).toBe(1)
     expect(store.files.map((file) => file.id)).toEqual(['current-file'])
     expect(store.mutationError).toContain('删除结果确认失败')
-    expect(store.mutationError).toContain('已同步报销内容最新状态')
+    expect(store.mutationError).toContain('最新状态同步失败')
   })
 
   it('tombstones a draft opened after its non-current deletion began', async () => {
@@ -1193,8 +1141,6 @@ describe('persistent reimbursement draft store', () => {
     })
     const store = useReimbursementDraftStore()
     await store.createDraft(input)
-    store.drafts = [draft('draft-current'), draft('draft-target')]
-    store.draftListTotal = 2
 
     const deleting = store.deleteDraft('draft-target', 1)
     await store.loadDraft('draft-target')
@@ -1205,50 +1151,9 @@ describe('persistent reimbursement draft store', () => {
     expect(deleteReimbursementDraft).toHaveBeenCalledOnce()
     expect(store.currentDraft).toBeNull()
     expect(store.files).toEqual([])
-    expect(store.drafts.map((item) => item.id)).toEqual(['draft-current'])
-    expect(store.draftListTotal).toBe(1)
   })
 
-  it('removes a non-current summary confirmed missing without accepting a stale list', async () => {
-    vi.mocked(createReimbursementDraft).mockResolvedValue(draft('draft-current'))
-    const failure = responseError(
-      'REIMBURSEMENT_DRAFT_NOT_FOUND',
-      '草稿不存在',
-      404,
-    )
-    const staleList = deferred<Awaited<ReturnType<typeof listReimbursementDrafts>>>()
-    vi.mocked(deleteReimbursementDraft).mockRejectedValue(failure)
-    vi.mocked(getReimbursementDraft).mockRejectedValue(responseError(
-      'REIMBURSEMENT_DRAFT_NOT_FOUND',
-      '草稿不存在',
-      404,
-    ))
-    vi.mocked(listReimbursementDrafts).mockReturnValue(staleList.promise)
-    const store = useReimbursementDraftStore()
-    await store.createDraft(input)
-    store.drafts = [draft('draft-current'), draft('draft-list')]
-    store.draftListTotal = 2
-
-    const listing = store.loadDrafts()
-    await expect(store.deleteDraft('draft-list', 1)).rejects.toBe(failure)
-    staleList.resolve({
-      items: [draft('draft-current'), draft('draft-list')],
-      offset: 0,
-      limit: 50,
-      total: 2,
-    })
-    await listing
-
-    expect(deleteReimbursementDraft).toHaveBeenCalledOnce()
-    expect(getReimbursementDraft).toHaveBeenCalledOnce()
-    expect(listReimbursementDraftFiles).not.toHaveBeenCalled()
-    expect(store.drafts.map((item) => item.id)).toEqual(['draft-current'])
-    expect(store.draftListTotal).toBe(1)
-    expect(store.currentDraft?.id).toBe('draft-current')
-    expect(store.loadingDrafts).toBe(false)
-  })
-
-  it('does not discard a current save when an unrelated summary is tombstoned', async () => {
+  it('does not discard a current save when an unrelated draft is confirmed missing', async () => {
     vi.mocked(createReimbursementDraft).mockResolvedValue(draft('draft-current'))
     const saved = deferred<ReimbursementDraft>()
     const deletionFailure = responseError(
@@ -1265,8 +1170,6 @@ describe('persistent reimbursement draft store', () => {
     ))
     const store = useReimbursementDraftStore()
     await store.createDraft(input)
-    store.drafts = [draft('draft-current'), draft('draft-list')]
-    store.draftListTotal = 2
 
     const saving = store.saveDraft(input)
     await expect(store.deleteDraft('draft-list', 1)).rejects.toBe(deletionFailure)
@@ -1275,11 +1178,9 @@ describe('persistent reimbursement draft store', () => {
 
     expect(store.currentDraft?.id).toBe('draft-current')
     expect(store.currentDraft?.revision).toBe(2)
-    expect(store.drafts.map((item) => item.id)).toEqual(['draft-current'])
-    expect(store.draftListTotal).toBe(1)
   })
 
-  it('does not resurrect a tombstoned summary from an older failure refresh', async () => {
+  it('ignores a late deletion check after that draft is removed', async () => {
     vi.mocked(createReimbursementDraft).mockResolvedValue(draft('draft-current'))
     const staleSummary = deferred<ReimbursementDraft>()
     const deletionFailure = responseError(
@@ -1293,8 +1194,6 @@ describe('persistent reimbursement draft store', () => {
     vi.mocked(getReimbursementDraft).mockReturnValue(staleSummary.promise)
     const store = useReimbursementDraftStore()
     await store.createDraft(input)
-    store.drafts = [draft('draft-current'), draft('draft-list')]
-    store.draftListTotal = 2
 
     const staleDeletion = store.deleteDraft('draft-list', 1)
     await vi.waitFor(() => expect(getReimbursementDraft).toHaveBeenCalledOnce())
@@ -1302,23 +1201,19 @@ describe('persistent reimbursement draft store', () => {
     staleSummary.resolve(draft('draft-list', 1))
     await expect(staleDeletion).rejects.toBe(deletionFailure)
 
-    expect(store.drafts.map((item) => item.id)).toEqual(['draft-current'])
-    expect(store.draftListTotal).toBe(1)
     expect(store.currentDraft?.id).toBe('draft-current')
   })
 
-  it('tombstones a missing current draft without accepting stale list or detail reads', async () => {
+  it('tombstones a missing current draft without accepting a stale detail read', async () => {
     vi.mocked(createReimbursementDraft).mockResolvedValue(draft())
     const failure = responseError(
       'REIMBURSEMENT_STORAGE_ERROR',
       '删除结果确认失败',
       500,
     )
-    const staleList = deferred<Awaited<ReturnType<typeof listReimbursementDrafts>>>()
     const staleDraft = deferred<ReimbursementDraft>()
     const staleFiles = deferred<Awaited<ReturnType<typeof listReimbursementDraftFiles>>>()
     vi.mocked(deleteReimbursementDraft).mockRejectedValue(failure)
-    vi.mocked(listReimbursementDrafts).mockReturnValue(staleList.promise)
     vi.mocked(getReimbursementDraft)
       .mockReturnValueOnce(staleDraft.promise)
       .mockRejectedValueOnce(responseError(
@@ -1333,29 +1228,21 @@ describe('persistent reimbursement draft store', () => {
     await store.createDraft(input)
     store.files = [serverFile('local-file')]
 
-    const listing = store.loadDrafts()
     const loading = store.loadDraft('draft-1')
     await expect(store.deleteCurrentDraft()).rejects.toBe(failure)
 
     expect(deleteReimbursementDraft).toHaveBeenCalledOnce()
     expect(store.currentDraft).toBeNull()
     expect(store.files).toEqual([])
-    expect(store.drafts).toEqual([])
-    expect(store.draftListTotal).toBe(0)
 
-    staleList.resolve({
-      items: [draft()], offset: 0, limit: 50, total: 1,
-    })
     staleDraft.resolve(draft('draft-1', 1))
     staleFiles.resolve({
       draftId: 'draft-1', revision: 1, items: [serverFile('stale-file')],
     })
-    await Promise.all([listing, loading])
+    await loading
 
     expect(store.currentDraft).toBeNull()
     expect(store.files).toEqual([])
-    expect(store.drafts).toEqual([])
-    expect(store.draftListTotal).toBe(0)
   })
 
   it.each([false, true].flatMap((changed) => [
@@ -1626,20 +1513,32 @@ describe('persistent reimbursement draft store', () => {
     })
   })
 
-  it('refreshes a conflicted preview without replaying its POST', async () => {
+  it.each([false, true])('reports a conflicted preview reference without replaying it, mobile=%s', async (mobile) => {
     vi.mocked(createReimbursementDraft).mockResolvedValue(draft())
-    vi.mocked(getReimbursementDraftExcelPreview).mockRejectedValue({
+    const error = {
       isAxiosError: true,
       response: {
         status: 409,
         data: {
+          requestId: 'synthetic-preview-conflict',
           error: {
             code: 'REIMBURSEMENT_DRAFT_REVISION_CONFLICT',
             message: '草稿已更新',
           },
         },
       },
-    })
+    }
+    if (mobile) {
+      vi.mocked(requestReimbursementDraftExcelPreviewTicket).mockResolvedValueOnce({
+        downloadUrl: '/synthetic.xlsx', downloadToken: 'synthetic-ticket', fileType: 'xlsx',
+      })
+      vi.mocked(downloadAndOpenDingTalkDocument).mockRejectedValueOnce(new Error('下载失败'))
+      vi.mocked(getNativeExcelPreviewFailure).mockResolvedValueOnce(new ReportedApiError(
+        error.response.data.error.code, error.response.data.error.message, error.response.data.requestId,
+      ))
+    } else {
+      vi.mocked(getReimbursementDraftExcelPreview).mockRejectedValueOnce(error)
+    }
     vi.mocked(getReimbursementDraft).mockResolvedValue(draft('draft-1', 2))
     vi.mocked(listReimbursementDraftFiles).mockResolvedValue({
       draftId: 'draft-1', revision: 2, items: [serverFile()],
@@ -1647,14 +1546,16 @@ describe('persistent reimbursement draft store', () => {
     const store = useReimbursementDraftStore()
     await store.createDraft(input)
 
-    await expect(store.downloadExcelPreview()).rejects.toBeTruthy()
+    await expect(mobile ? store.openExcelPreviewInDingTalk() : store.downloadExcelPreview()).rejects.toBeTruthy()
 
-    expect(getReimbursementDraftExcelPreview).toHaveBeenCalledOnce()
+    expect(getReimbursementDraftExcelPreview).toHaveBeenCalledTimes(mobile ? 0 : 1)
+    expect(downloadAndOpenDingTalkDocument).toHaveBeenCalledTimes(mobile ? 1 : 0)
     expect(getReimbursementDraft).toHaveBeenCalledOnce()
     expect(listReimbursementDraftFiles).toHaveBeenCalledOnce()
     expect(downloadBlob).not.toHaveBeenCalled()
     expect(store.currentDraft?.revision).toBe(2)
     expect(store.revisionConflict).toBe(true)
+    expect(store.mutationError).toContain('请求编号 synthetic-preview-conflict')
   })
 
   it.each(['desktop', 'mobile-ticket', 'mobile-download'] as const)(
@@ -1684,10 +1585,13 @@ describe('persistent reimbursement draft store', () => {
         })
         const nativeError = new Error('文件下载失败')
         vi.mocked(downloadAndOpenDingTalkDocument).mockRejectedValueOnce(nativeError)
+        vi.mocked(getNativeExcelPreviewFailure).mockResolvedValueOnce(null)
         await expect(store.openExcelPreviewInDingTalk()).rejects.toBe(nativeError)
       }
       expect(getOaReimbursementOptions).toHaveBeenCalledOnce()
-      expect(getOaReimbursementOptions).toHaveBeenCalledWith({ kind: 'general', signal: expect.any(AbortSignal) })
+      expect(getOaReimbursementOptions).toHaveBeenCalledWith({
+        kind: 'general', storedOnly: true, signal: expect.any(AbortSignal),
+      })
       expect(store.reimbursementOptions?.budgetCodeOptions).toEqual(options.budgetCodeOptions)
       expect(store.currentDraft?.input.budgetCodeValue).toBe(input.budgetCodeValue)
     },
@@ -1717,9 +1621,35 @@ describe('persistent reimbursement draft store', () => {
       expect(downloadAndOpenDingTalkDocument).toHaveBeenCalledOnce()
     }
     expect(getOaReimbursementOptions).toHaveBeenCalledOnce()
+    expect(getOaReimbursementOptions).toHaveBeenCalledWith({
+      kind: 'general', storedOnly: true, signal: expect.any(AbortSignal),
+    })
     expect(store.reimbursementOptions?.budgetCodeOptions).toEqual([budget])
     expect(store.currentDraft?.input.budgetCodeValue).toBe(budget.value)
     expect(updateReimbursementDraft).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['DINGTALK_API_QUOTA_EXCEEDED', '钉钉企业 API 调用额度已达上限，请联系管理员'],
+    ['INTERNAL_ERROR', '服务暂时不可用'],
+  ])('shows native download %s and its reference without repeating a Schema read', async (code, message) => {
+    const store = useReimbursementDraftStore()
+    store.reimbursementKind = 'general'
+    store.currentDraft = { ...draft(), kind: 'general' }
+    const ticket = { downloadUrl: '/synthetic.xlsx', downloadToken: 'synthetic-ticket', fileType: 'xlsx' as const }
+    vi.mocked(requestReimbursementDraftExcelPreviewTicket).mockResolvedValueOnce(ticket)
+    vi.mocked(downloadAndOpenDingTalkDocument).mockRejectedValueOnce(new Error('下载失败'))
+    const error = new ReportedApiError(code, message, 'synthetic-native-ref')
+    vi.mocked(getNativeExcelPreviewFailure).mockResolvedValueOnce(error)
+
+    await expect(store.openExcelPreviewInDingTalk()).rejects.toBe(error)
+
+    expect(getNativeExcelPreviewFailure).toHaveBeenCalledExactlyOnceWith(
+      'draft-1', ticket.downloadToken, expect.any(AbortSignal),
+    )
+    expect(store.mutationError).toBe(`${error.message}（请求编号 synthetic-native-ref）`)
+    expect(downloadAndOpenDingTalkDocument).toHaveBeenCalledOnce()
+    expect(getOaReimbursementOptions).not.toHaveBeenCalled()
   })
 
   it('sends each operation with the latest adopted revision', async () => {

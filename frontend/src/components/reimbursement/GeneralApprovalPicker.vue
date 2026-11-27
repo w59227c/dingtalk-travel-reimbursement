@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
-import { apiErrorCode, apiErrorMessage } from '@/api/errors'
-import { getSavedGeneralApprovals, listGeneralApprovals } from '@/api/reimbursements'
-import type { GeneralApproval, GeneralApprovalIncompleteReason, GeneralApprovalTemplate } from '@/types/reimbursements'
-import { approvalQueryDateError } from '@/utils/approvalQueryDates'
+import { apiErrorCode, apiErrorMessage, withRequestId } from '@/api/errors'
+import { getGeneralApprovalTemplates, getSavedGeneralApprovals, listGeneralApprovals } from '@/api/reimbursements'
+import type { GeneralApproval, GeneralApprovalIncompleteReason, GeneralApprovalTemplate, GeneralApprovalSearchResult } from '@/types/reimbursements'
+import { approvalQueryDateError, shanghaiToday } from '@/utils/approvalQueryDates'
 import ApprovalSelectorPanel from './ApprovalSelectorPanel.vue'
 
 const props = defineProps<{
@@ -23,11 +23,10 @@ const toDate = ref('')
 const keyword = ref('')
 const processCode = ref('')
 const templates = ref<GeneralApprovalTemplate[]>([])
-const queryTemplates = ref<GeneralApprovalTemplate[]>([])
 const visibleRange = computed(() => ({
   from: fromDate.value, to: toDate.value,
 }))
-const activeRange = ref<{ from: string; to: string } | null>(null)
+const activeRange = ref<{ from: string; to: string; defaultRangeEnd: string } | null>(null)
 const rangeChanged = computed(() => {
   const applied = activeRange.value
   const visible = visibleRange.value
@@ -40,32 +39,78 @@ const resultScope = computed(() => JSON.stringify([
 ]))
 const dateError = computed(() => approvalQueryDateError(fromDate.value, toDate.value, undefined, 365))
 const loading = ref(false)
+const loadingTemplates = ref(false)
+const templatesLoaded = ref(false)
 const complete = ref(false)
+const reusedResults = ref(false)
+const queryPolicy = ref<GeneralApprovalSearchResult['queryPolicy']>()
 const error = ref('')
+const errorCode = ref('')
+const templateInvalid = computed(() => [
+  'GENERAL_APPROVAL_TEMPLATE_UNAVAILABLE', 'GENERAL_APPROVAL_TEMPLATE_EXCLUDED',
+].includes(errorCode.value))
 const incomplete = ref(false)
 const incompleteReasons = ref<GeneralApprovalIncompleteReason[]>([])
-const incompleteDescription = computed(() => {
-  const descriptions: Record<GeneralApprovalIncompleteReason, string> = {
-    directory: '部分审批模板目录未能读取。',
-    list: '部分审批列表未能读取。',
-    detail: '部分审批详情未能读取。',
-    pagination: '部分审批的分页进度异常。',
-  }
-  return incompleteReasons.value.map(reason => descriptions[reason]).join('')
-    + '当前仅展示已查到的审批，可重新加载。'
-})
+const failedBatches = ref<Array<{
+  reasons: GeneralApprovalIncompleteReason[]; requestId?: string
+}>>([])
+const quotaExceeded = computed(() => errorCode.value === 'DINGTALK_API_QUOTA_EXCEEDED'
+  || incompleteReasons.value.includes('quota'))
+const queryNeedsAdjustment = computed(() => Boolean(dateError.value)
+  || incompleteReasons.value.includes('date') || incompleteReasons.value.includes('limit'))
+const directoryLimitOnly = computed(() => errorCode.value === 'GENERAL_APPROVAL_TEMPLATE_DIRECTORY_LIMIT'
+  || (incompleteReasons.value.length === 1 && incompleteReasons.value.includes('directoryLimit')))
+const rateLimited = computed(() => errorCode.value === 'DINGTALK_RATE_LIMITED'
+  || incompleteReasons.value.includes('rate'))
+const failureDescriptions: Record<GeneralApprovalIncompleteReason, string> = {
+  directory: '部分审批模板目录未能读取。',
+  directoryLimit: '审批模板目录达到读取上限。可查询已加载的类别，完整目录请联系管理员。',
+  list: '部分审批列表未能读取。',
+  detail: '部分审批详情未能读取。',
+  pagination: '部分审批的分页进度异常。',
+  limit: '已达到本轮审批查询上限。请缩小日期范围后再查询。',
+  quota: '钉钉企业 API 调用额度已达上限，请管理员核对调用量与额度，额度恢复后再重试。',
+  rate: '钉钉接口触发短时限流，请稍后重试。',
+  permission: '钉钉应用缺少审批读取权限，请联系管理员开通后再试。',
+  date: '钉钉拒绝当前查询日期。请检查起止日期，普通费用可查最近 365 个自然日；日期无误仍失败时请联系管理员。',
+  ip: '服务器出口 IP 不在钉钉应用白名单，请联系管理员检查后再试。',
+  credentials: '钉钉应用凭证暂不可用，请联系管理员检查应用配置。',
+  timeout: '等待钉钉响应超时，请稍后重试。',
+  connection: '暂时无法连接钉钉，请稍后重试。',
+  busy: '钉钉服务繁忙，请稍后重试。',
+}
+const failedBatchDescriptions = computed(() => failedBatches.value.map(({ reasons, requestId }) =>
+  withRequestId(reasons.map(reason => failureDescriptions[reason]).join(''), requestId),
+))
 const nextCursor = ref('')
 const items = ref<GeneralApproval[]>([])
+const queryItemIds = new Set<string>()
 const emptyDescription = computed(() => {
   if (props.readonly) return '未关联审批'
+  if (quotaExceeded.value) return '钉钉 API 调用额度不足，暂时无法继续查询审批'
+  if (errorCode.value === 'GENERAL_APPROVAL_TEMPLATE_DIRECTORY_LIMIT') return '请选择已加载的审批类别'
   if (error.value) return '审批查询未完成，请重试'
+  if (!processCode.value) {
+    if (loadingTemplates.value) return '正在加载审批类别'
+    if (directoryLimitOnly.value) return '请选择已加载的审批类别'
+    if (incomplete.value) return '审批类别加载未完成，请重新加载'
+    return templatesLoaded.value && !templates.value.length ? '当前没有可查询的审批类别' : '请选择审批类别'
+  }
   if (rangeChanged.value) return '日期范围已修改，请查询审批'
   if (loading.value || nextCursor.value) return '已加载结果中暂无匹配审批，正在继续查询'
+  if (incompleteReasons.value.includes('limit')) return '请缩小日期范围后再查询'
+  if (directoryLimitOnly.value) return '当前类别暂无匹配审批，模板目录未读完'
   if (incomplete.value) return '审批查询未完成，请重新加载'
+  if (queryPolicy.value?.restricted) return '管理员设置的查询范围内暂无符合条件的审批'
   return '当前查询范围内没有符合条件的审批'
 })
 const known = reactive(new Map<string, GeneralApproval>())
 const saved = computed(() => new Map(props.savedApprovals?.map(entry => [entry.processInstanceId, entry])))
+const missingSavedIds = computed(() => props.modelValue.filter(id => !saved.value.has(id) && !known.has(id)))
+const savedDetailErrors = ref(new Map<string, string>())
+const savedDetailError = ref('')
+const loadingSavedDetails = ref(false)
+let savedDetailRequest: AbortController | undefined
 const pendingIds = ref<string[] | null>(null)
 const selectedIds = computed(() => new Set(pendingIds.value ?? props.modelValue))
 function approvalRow(processInstanceId: string, entry: GeneralApproval | undefined, linkedOnly: boolean) {
@@ -81,10 +126,10 @@ function approvalRow(processInstanceId: string, entry: GeneralApproval | undefin
   }
 }
 const filteredItems = computed(() => items.value.filter(entry => (
-  !processCode.value || entry.processCode === processCode.value
-) && (!normalizedKeyword.value || [entry.title, entry.businessId,
+  !normalizedKeyword.value || [entry.title, entry.businessId,
   ...(entry.summaryFields?.slice(0, 3).map(field => `${field.label} ${field.value}`) ?? []),
-].join(' ').toLowerCase().includes(normalizedKeyword.value))))
+].join(' ').toLowerCase().includes(normalizedKeyword.value)
+)))
 const rows = computed(() => [
   ...filteredItems.value.map(entry => approvalRow(entry.processInstanceId, entry, false)),
   ...props.modelValue.filter(id => !filteredItems.value.some(entry => entry.processInstanceId === id))
@@ -92,6 +137,7 @@ const rows = computed(() => [
 ])
 const limit = 20
 let request: AbortController | undefined
+let templateRequest: AbortController | undefined
 const queryAvailable = computed(() => expanded.value && props.active && !props.readonly)
 function cancelSearch(): void {
   const previous = request
@@ -99,17 +145,109 @@ function cancelSearch(): void {
   previous?.abort()
   loading.value = false
 }
-async function search(cursor?: string): Promise<void> {
-  if (!queryAvailable.value || props.busy || (cursor && rangeChanged.value)) return
-  if (!cursor && dateError.value) { error.value = dateError.value; return }
+function cancelTemplateLoad(): void {
+  templateRequest?.abort()
+  templateRequest = undefined
+  loadingTemplates.value = false
+}
+
+function resetResults(): void {
   cancelSearch()
-  if (!cursor) {
-    activeRange.value = visibleRange.value
+  activeRange.value = null
+  nextCursor.value = ''
+  complete.value = false
+  reusedResults.value = false
+  error.value = ''
+  errorCode.value = ''
+  incomplete.value = false
+  incompleteReasons.value = []
+  failedBatches.value = []
+  items.value = []
+}
+
+function recordQueryFailures(response: GeneralApprovalSearchResult): void {
+  const allReasons = response.incompleteReasons ?? []
+  const batchReasons = response.batchIncompleteReasons
+    ?? allReasons.filter(reason => !incompleteReasons.value.includes(reason))
+  incompleteReasons.value = [...new Set([...incompleteReasons.value, ...allReasons])]
+  if (batchReasons.length) failedBatches.value.push({ reasons: batchReasons, requestId: response.requestId })
+}
+
+async function loadTemplates(refresh = false): Promise<void> {
+  if (!queryAvailable.value || props.busy || templateRequest) return
+  if (refresh) resetResults()
+  error.value = ''
+  errorCode.value = ''
+  const controller = new AbortController()
+  templateRequest = controller
+  loadingTemplates.value = true
+  try {
+    const response = await getGeneralApprovalTemplates(controller.signal, refresh)
+    if (templateRequest !== controller) return
+    if (response.complete && !response.templates?.some(item => item.processCode === processCode.value)) {
+      processCode.value = ''
+    }
+    templates.value = response.templates ?? []
+    templatesLoaded.value = response.complete
+    queryPolicy.value = response.queryPolicy
+    incompleteReasons.value = []
+    failedBatches.value = []
+    recordQueryFailures(response)
+    incomplete.value = !response.complete
+  } catch (err) {
+    if (templateRequest !== controller) return
+    errorCode.value = apiErrorCode(err) ?? ''
+    error.value = apiErrorMessage(err, '暂时无法加载审批类别，请重试')
+  } finally {
+    if (templateRequest === controller) {
+      templateRequest = undefined
+      loadingTemplates.value = false
+    }
+  }
+  if (refresh && processCode.value && !error.value && templates.value.some(
+    template => template.processCode === processCode.value,
+  )) await search()
+}
+
+function chooseTemplate(value: string | undefined): void {
+  resetResults()
+  processCode.value = value ?? ''
+  if (processCode.value) void search()
+}
+
+function searchOrRefresh(): void {
+  if (!processCode.value || templateInvalid.value) void loadTemplates(true)
+  else void search(undefined, Boolean(activeRange.value && !rangeChanged.value))
+}
+
+function retryQuery(): void {
+  if (templateInvalid.value) void loadTemplates(true)
+  else if (!processCode.value) void loadTemplates()
+  else void search(nextCursor.value || undefined)
+}
+
+async function search(cursor?: string, refresh = false, recoverExpiredCursor = true): Promise<void> {
+  const category = processCode.value
+  if (!queryAvailable.value || props.busy || !category || (cursor && rangeChanged.value)) return
+  const visible = visibleRange.value
+  const defaultRangeEnd = !visible.from && !visible.to ? shanghaiToday() : ''
+  const previousDefaultEnd = activeRange.value?.defaultRangeEnd
+  const defaultRangeRolled = !!previousDefaultEnd && !!defaultRangeEnd && previousDefaultEnd !== defaultRangeEnd
+  const resumeCursor = defaultRangeRolled ? undefined : cursor
+  if (!resumeCursor && dateError.value) { errorCode.value = ''; error.value = dateError.value; return }
+  cancelSearch()
+  if (!resumeCursor) {
+    if (!activeRange.value || rangeChanged.value || defaultRangeRolled) {
+      items.value = []
+      queryPolicy.value = undefined
+    }
+    activeRange.value = { ...visible, defaultRangeEnd }
     querySequence.value += 1
     nextCursor.value = ''
-    items.value = []
-    queryTemplates.value = []
+    queryItemIds.clear()
     incompleteReasons.value = []
+    failedBatches.value = []
+    reusedResults.value = false
   }
   const range = activeRange.value
   if (!range) return
@@ -117,16 +255,19 @@ async function search(cursor?: string): Promise<void> {
   const draftId = props.draftId
   request = controller
   const acceptsResponse = () => request === controller && !controller.signal.aborted
-    && queryAvailable.value && props.draftId === draftId && !rangeChanged.value
+    && queryAvailable.value && props.draftId === draftId && processCode.value === category && !rangeChanged.value
+  const defaultRangeExpired = () => Boolean(range.defaultRangeEnd && shanghaiToday() !== range.defaultRangeEnd)
   loading.value = true
   complete.value = false
   error.value = ''
+  errorCode.value = ''
   incomplete.value = false
+  let pageCursor = resumeCursor
   try {
-    let pageCursor = cursor
     const seenCursors = new Set<string>()
     while (acceptsResponse()) {
       if (pageCursor) {
+        if (defaultRangeExpired()) return search(undefined, refresh, recoverExpiredCursor)
         if (seenCursors.has(pageCursor)) {
           nextCursor.value = ''
           throw new Error('审批查询进度异常，请重新查询')
@@ -134,36 +275,45 @@ async function search(cursor?: string): Promise<void> {
         seenCursors.add(pageCursor)
       }
       const response = await listGeneralApprovals({
+        processCode: category,
         ...(range.from ? { from: range.from, to: range.to } : {}),
         ...(pageCursor ? { cursor: pageCursor } : {}),
+        ...(refresh && !pageCursor ? { refresh: true } : {}),
       }, controller.signal)
       if (!acceptsResponse()) return
-      if (response.templates) {
-        queryTemplates.value = [...new Map([...queryTemplates.value, ...response.templates]
-          .map(template => [template.processCode, template])).values()]
+      reusedResults.value ||= Boolean(response.reused)
+      if (response.queryPolicy) queryPolicy.value = response.queryPolicy
+      if (response.templates) templates.value = response.templates
+      const byId = new Map(items.value.map(entry => [entry.processInstanceId, entry]))
+      for (const entry of response.items) {
+        known.set(entry.processInstanceId, entry)
+        byId.set(entry.processInstanceId, entry)
+        queryItemIds.add(entry.processInstanceId)
       }
-      for (const entry of response.items) known.set(entry.processInstanceId, entry)
-      const byId = new Map([...items.value, ...response.items].map(entry => [entry.processInstanceId, entry]))
-      items.value = [...byId.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt)
-        || b.processInstanceId.localeCompare(a.processInstanceId))
       nextCursor.value = response.nextCursor ?? ''
-      incompleteReasons.value = [...new Set([...incompleteReasons.value, ...(response.incompleteReasons ?? [])])]
+      recordQueryFailures(response)
       complete.value = response.complete && !nextCursor.value && !incompleteReasons.value.length
       incomplete.value = !nextCursor.value && !complete.value
-      // Only a complete range disproves previously discovered types. Failed
-      // searches and cursor resumes keep both the options and selection usable.
-      templates.value = complete.value ? [...queryTemplates.value]
-        : [...new Map([...templates.value, ...queryTemplates.value]
-          .map(template => [template.processCode, template])).values()]
-      if (complete.value && !templates.value.some(template => template.processCode === processCode.value)) {
-        processCode.value = ''
-      }
+      // The server already confirmed the selected category is still available.
+      items.value = [...byId.values()]
+        .filter(entry => !complete.value || queryItemIds.has(entry.processInstanceId))
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt)
+          || b.processInstanceId.localeCompare(a.processInstanceId))
       if (!nextCursor.value) break
       pageCursor = nextCursor.value
     }
   } catch (err) {
     if (!acceptsResponse()) return
-    if (apiErrorCode(err) === 'GENERAL_APPROVAL_SEARCH_CURSOR_INVALID') nextCursor.value = ''
+    errorCode.value = apiErrorCode(err) ?? ''
+    if (errorCode.value === 'GENERAL_APPROVAL_SEARCH_CURSOR_EXPIRED') {
+      nextCursor.value = ''
+      if (pageCursor && recoverExpiredCursor) return search(undefined, false, false)
+    }
+    if (errorCode.value === 'GENERAL_APPROVAL_SEARCH_CURSOR_INVALID') {
+      if (pageCursor && defaultRangeExpired()) return search(undefined, refresh, recoverExpiredCursor)
+      nextCursor.value = ''
+    }
+    if (templateInvalid.value) { nextCursor.value = ''; items.value = [] }
     error.value = apiErrorMessage(err, '暂时无法查询审批，请重试')
   } finally {
     if (request === controller) {
@@ -184,6 +334,39 @@ function isApproved(entry: GeneralApproval | undefined): boolean {
   return entry?.status === 'COMPLETED' && entry.result === 'agree'
 }
 
+async function loadSavedDetails(): Promise<void> {
+  if (!expanded.value || !props.active || savedDetailRequest || !missingSavedIds.value.length) return
+  const controller = new AbortController()
+  const draftId = props.draftId
+  savedDetailRequest = controller
+  loadingSavedDetails.value = true
+  const acceptsResponse = () => !controller.signal.aborted && props.draftId === draftId
+  try {
+    const response = await getSavedGeneralApprovals(draftId, missingSavedIds.value, controller.signal)
+    if (!acceptsResponse()) return
+    for (const entry of response.items) known.set(entry.processInstanceId, entry)
+    savedDetailErrors.value = new Map(response.failures.map(failure => [
+      failure.processInstanceId, withRequestId(failure.message, response.requestId),
+    ]))
+    savedDetailError.value = ''
+  } catch (err) {
+    if (acceptsResponse()) {
+      savedDetailError.value = apiErrorMessage(err, '暂时无法读取已关联审批，请稍后重试')
+    }
+  } finally {
+    if (savedDetailRequest === controller) {
+      savedDetailRequest = undefined
+      loadingSavedDetails.value = false
+    }
+  }
+}
+
+function cancelSavedDetails(): void {
+  savedDetailRequest?.abort()
+  savedDetailRequest = undefined
+  loadingSavedDetails.value = false
+}
+
 function statusLabel(entry: GeneralApproval): string {
   if (entry.status === 'RUNNING') return '审批中'
   if (entry.status === 'TERMINATED') return '已终止'
@@ -194,33 +377,30 @@ function statusLabel(entry: GeneralApproval): string {
 
 watch(() => props.busy, (busy) => { if (!busy) pendingIds.value = null })
 watch([queryAvailable, () => props.busy, rangeChanged], ([available, busy, changed]) => {
-  if (!available || changed) { cancelSearch(); return }
-  if (!busy && !request && !complete.value && !error.value && !incomplete.value) {
+  if (!available) { cancelSearch(); cancelTemplateLoad(); return }
+  if (changed) { cancelSearch(); return }
+  if (busy || request || templateRequest || error.value || incomplete.value) return
+  if (!templatesLoaded.value && !processCode.value) void loadTemplates()
+  else if (processCode.value && !complete.value) {
     void search(nextCursor.value || undefined)
   }
 }, { immediate: true })
 watch(() => props.draftId, () => {
-  cancelSearch()
-  activeRange.value = null
+  resetResults()
+  cancelTemplateLoad()
   fromDate.value = ''; toDate.value = ''; keyword.value = ''; processCode.value = ''; templates.value = []
-  queryTemplates.value = []
-  complete.value = false
-  error.value = ''; incomplete.value = false; incompleteReasons.value = []
-  nextCursor.value = ''; items.value = []; known.clear(); pendingIds.value = null
-  if (queryAvailable.value && !props.busy) void search()
+  templatesLoaded.value = false
+  queryPolicy.value = undefined
+  known.clear(); pendingIds.value = null
+  savedDetailErrors.value.clear()
+  savedDetailError.value = ''
+  if (queryAvailable.value && !props.busy) void loadTemplates()
 })
-watch([expanded, () => props.active, () => props.modelValue, saved, () => props.draftId], ([open, active, ids], _previous, onCleanup) => {
-  if (!open || !active || ids.every(id => saved.value.has(id) || known.has(id))) return
-  const controller = new AbortController()
-  const draftId = props.draftId
-  onCleanup(() => controller.abort())
-  void getSavedGeneralApprovals(draftId, controller.signal).then(entries => {
-    if (!controller.signal.aborted && props.draftId === draftId) {
-      for (const entry of entries) known.set(entry.processInstanceId, entry)
-    }
-  }).catch(() => { /* Keep unavailable saved rows visible and removable. */ })
+watch([expanded, () => props.active, () => props.modelValue, saved, () => props.draftId], (_value, _previous, onCleanup) => {
+  onCleanup(cancelSavedDetails)
+  void loadSavedDetails()
 }, { immediate: true })
-onBeforeUnmount(cancelSearch)
+onBeforeUnmount(() => { cancelSearch(); cancelTemplateLoad() })
 </script>
 
 <template>
@@ -234,16 +414,16 @@ onBeforeUnmount(cancelSearch)
     :mobile="mobile"
     :readonly="readonly"
     :busy="busy"
-    :loading="loading"
-    :query-needs-adjustment="Boolean(dateError)"
+    :loading="loading || loadingTemplates"
+    :query-needs-adjustment="queryNeedsAdjustment"
     :empty-description="emptyDescription"
     :rows="rows"
     :selected-ids="selectedIds"
     :result-scope="resultScope"
-    :search-label="rangeChanged ? '查询审批' : '刷新审批'"
+    :search-label="!processCode || templateInvalid ? '刷新类别' : !activeRange || rangeChanged ? '查询审批' : '刷新审批'"
     :max-selections="limit"
     selection-help="可关联本人发起的各状态审批，选中或取消后自动保存。"
-    @search="search()"
+    @search="searchOrRefresh"
     @toggle="(row, checked) => toggle(row.processInstanceId, checked)"
   >
     <template #category-filter>
@@ -252,16 +432,14 @@ onBeforeUnmount(cancelSearch)
         class="approval-category-filter"
       >
         <el-select
-          v-model="processCode"
+          :model-value="processCode"
           aria-label="审批类别"
-          placeholder="全部审批单"
-          :disabled="busy"
+          placeholder="选择审批类别"
+          :disabled="busy || loadingTemplates"
           filterable
+          clearable
+          @change="chooseTemplate"
         >
-          <el-option
-            label="全部审批单"
-            value=""
-          />
           <el-option
             v-for="item in templates"
             :key="item.processCode"
@@ -272,6 +450,20 @@ onBeforeUnmount(cancelSearch)
       </div>
     </template>
     <template #notifications>
+      <p
+        v-if="queryPolicy?.restricted && !readonly"
+        class="field-help"
+        data-testid="general-approval-policy-help"
+      >
+        按管理员设置的模板范围查询，部分审批类型已排除；已有审批关联保留。
+      </p>
+      <p
+        v-if="reusedResults && !rangeChanged && !readonly"
+        class="field-help"
+        data-testid="general-approval-reused"
+      >
+        已复用近 5 分钟内的审批目录或结果，点击「刷新审批」可获取最新信息。
+      </p>
       <p
         v-if="loading"
         role="status"
@@ -304,24 +496,35 @@ onBeforeUnmount(cancelSearch)
       />
       <el-alert
         v-if="dateError || ((error || incomplete) && !rangeChanged)"
-        :title="dateError || error || '审批查询未完成，已保留当前结果。'"
+        :title="dateError || error || (processCode ? '审批查询未完成，已保留当前结果。' : '审批类别加载未完成。')"
         :type="dateError || error ? 'error' : 'warning'"
         :closable="false"
         class="travel-query-alert"
         show-icon
       >
-        <p v-if="!dateError && !error">
-          {{ incompleteDescription }}
+        <div
+          v-if="!dateError && failedBatchDescriptions.length"
+          class="approval-query-failures"
+        >
+          <p
+            v-for="(description, index) in failedBatchDescriptions"
+            :key="index"
+          >
+            {{ description }}
+          </p>
+        </div>
+        <p v-if="!dateError && (incomplete || failedBatchDescriptions.length)">
+          当前仅展示已查到的审批。
         </p>
         <el-button
-          v-if="!readonly && !dateError"
+          v-if="!readonly && !queryNeedsAdjustment && !directoryLimitOnly"
           link
           type="primary"
           :disabled="busy"
-          :loading="loading"
-          @click="search(rangeChanged ? undefined : nextCursor || undefined)"
+          :loading="loading || loadingTemplates"
+          @click="retryQuery"
         >
-          重新加载
+          {{ quotaExceeded ? '额度恢复后重试' : rateLimited ? '稍后重试' : processCode && !templateInvalid ? '重试查询' : '重新加载' }}
         </el-button>
       </el-alert>
       <el-alert
@@ -332,6 +535,24 @@ onBeforeUnmount(cancelSearch)
         class="travel-query-alert"
         show-icon
       />
+      <el-alert
+        v-if="missingSavedIds.length && savedDetailError"
+        :title="savedDetailError"
+        type="error"
+        :closable="false"
+        class="travel-query-alert"
+        show-icon
+      />
+      <el-button
+        v-if="missingSavedIds.some(id => savedDetailError || savedDetailErrors.has(id))"
+        link
+        type="primary"
+        :disabled="busy"
+        :loading="loadingSavedDetails"
+        @click="loadSavedDetails"
+      >
+        重试关联详情
+      </el-button>
     </template>
     <template #status="{ row }">
       <span
@@ -356,7 +577,10 @@ onBeforeUnmount(cancelSearch)
         v-if="row.entry"
         class="approval-created-at"
       >发起日期：{{ row.entry.createdAt.slice(0, 10) }}</small>
-      <small v-else>审批详情暂不可用</small>
+      <small v-else>
+        {{ savedDetailErrors.get(row.processInstanceId)
+          || (loadingSavedDetails ? '正在读取审批详情' : '审批详情暂不可用') }}
+      </small>
     </template>
   </ApprovalSelectorPanel>
 </template>
@@ -367,6 +591,7 @@ onBeforeUnmount(cancelSearch)
 .approval-summary-fields { display: grid; gap: 4px; min-width: 0; }
 .approval-summary-fields small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--el-text-color-secondary); }
 .approval-created-at { margin-top: 3px; }
+.approval-query-failures { max-block-size: 10rem; overflow-y: auto; }
 .approval-category-filter .el-select {
   width: 100%;
 }

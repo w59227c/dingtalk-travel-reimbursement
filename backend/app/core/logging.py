@@ -34,7 +34,14 @@ class JsonFormatter(logging.Formatter):
             ("upstream_operation", "upstreamOperation"),
             ("upstream_http_status", "upstreamHttpStatus"),
             ("upstream_error_code", "upstreamErrorCode"),
+            ("upstream_subcode", "upstreamSubcode"),
+            ("upstream_request_id", "upstreamRequestId"),
+            ("source_request_id", "sourceRequestId"),
             ("failure_kind", "failureKind"),
+            ("api_trigger", "apiTrigger"),
+            ("api_retry", "apiRetry"),
+            ("api_attempt_count", "apiAttemptCount"),
+            ("cache_outcome", "cacheOutcome"),
         ):
             if hasattr(record, attribute):
                 payload[field_name] = getattr(record, attribute)

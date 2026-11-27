@@ -7,12 +7,16 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import and_, delete, exists, func, or_, select, update
+from sqlalchemy import and_, delete, exists, func, or_, select, tuple_, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased
 from sqlalchemy.sql import ColumnElement
 
 from app.core.errors import ApiError
+from app.integrations.dingtalk.client import (
+    MAX_OA_PROCESS_INSTANCE_ID_LENGTH,
+    normalize_workflow_identifier,
+)
 from app.models.reimbursement import (
     ReimbursementDraft,
     ReimbursementDraftFile,
@@ -38,6 +42,7 @@ from app.services.reimbursement_drafts import (
     require_general_draft_options,
 )
 from app.services.reimbursement_quota import SubmissionLease
+from app.services.sessions import SessionIdentity
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _CLAIMABLE_STATUSES = frozenset(
@@ -103,6 +108,10 @@ def request_submission_recheck(
         return current
     if current.status != "MANUAL_REVIEW" or not current.process_instance_id:
         raise ApiError("OA_RECHECK_NOT_ALLOWED", "没有可重新核对的已创建审批，请联系管理员", 409)
+    if normalize_workflow_identifier(
+        current.process_instance_id, max_length=MAX_OA_PROCESS_INSTANCE_ID_LENGTH,
+    ) != current.process_instance_id:
+        raise ApiError("OA_INSTANCE_ID_INVALID", "已保存的审批编号格式无效，请联系管理员核对", 409)
     if (
         not current.oa_request_json
         or not current.oa_request_hash
@@ -154,7 +163,11 @@ def admin_resume_manual_review_with_instance(
 
     normalized_corp = _required_text(corp_id, maximum=128)
     normalized_submission = _required_text(submission_id, maximum=36)
-    normalized_instance = _required_text(process_instance_id, maximum=128)
+    normalized_instance = normalize_workflow_identifier(
+        process_instance_id, max_length=MAX_OA_PROCESS_INSTANCE_ID_LENGTH,
+    )
+    if normalized_instance is None:
+        raise ApiError("OA_INSTANCE_ID_INVALID", "审批编号格式无效，请重新填写后再核对", 422)
     normalized_admin = _required_text(admin_user_id, maximum=128)
     normalized_note = _required_text(verification_note, maximum=500)
     current = database.scalar(
@@ -501,6 +514,7 @@ def create_submission(
     schema_fingerprint: str,
     form_snapshot_json: str,
     snapshot_sha256: str,
+    session_identity: SessionIdentity | None = None,
     now: datetime | None = None,
 ) -> SubmissionCreateResult:
     """Lock one review-ready draft and persist its immutable submit snapshot.
@@ -513,6 +527,8 @@ def create_submission(
 
     _require_actor(actor)
     actor.require_current_delegation(database)
+    if session_identity is not None:
+        session_identity.require_active(database)
     normalized_draft_id = _required_text(draft_id, maximum=36)
     idempotency_hash = _idempotency_hash(idempotency_key)
 
@@ -665,6 +681,9 @@ def create_submission(
                 general_options(catalog, "subjects"),
                 ((item.subject_value, item.category) for item in snapshot.input.items),
             )
+        # Check the caller again while holding the draft CAS write lock.
+        if session_identity is not None:
+            session_identity.require_active(database)
         actor.require_current_delegation(database)
         if snapshot is not None:
             from app.services.oa_reimbursement_payload import (
@@ -946,24 +965,30 @@ def renew_submission_lease(
     return _updated_lease(lease, expected_status_version=new_version)
 
 
-def release_submission_lease(
+def reschedule_oa_reconciliation(
     database: Session,
     *,
     lease: SubmissionLease,
     worker_id: str,
-    next_attempt_at: datetime | None = None,
+    next_attempt_at: datetime,
+    error_code: str,
+    error_message: str,
     now: datetime | None = None,
 ) -> int:
     normalized_worker = _required_text(worker_id, maximum=128)
     released_at = _naive_utc(now) if now is not None else utc_now()
-    next_attempt = _naive_utc(next_attempt_at) if next_attempt_at is not None else None
     new_version = lease.expected_status_version + 1
     result = database.execute(
         update(ReimbursementSubmission)
-        .where(*_lease_conditions(lease, worker_id=normalized_worker, now=released_at))
+        .where(
+            *_lease_conditions(lease, worker_id=normalized_worker, now=released_at),
+            ReimbursementSubmission.status == ReimbursementSubmissionStatus.RECONCILING.value,
+        )
         .values(
             status_version=new_version,
-            next_attempt_at=next_attempt,
+            next_attempt_at=_naive_utc(next_attempt_at),
+            last_error_code=_required_text(error_code, maximum=128),
+            last_error_message=_required_text(error_message, maximum=500),
             lease_owner=None,
             lease_token=None,
             lease_expires_at=None,
@@ -1127,30 +1152,49 @@ def record_oa_instance(
         ReimbursementSubmissionStatus.RECONCILING.value,
     }:
         raise ValueError("OA instance can only be recorded after create or reconciliation")
-    return _leased_submission_update(
-        database,
-        lease=lease,
-        worker_id=worker_id,
-        now=changed_at,
-        values={
-            "status": ReimbursementSubmissionStatus.VERIFYING.value,
-            "process_instance_id": _required_text(process_instance_id, maximum=128),
-            "next_attempt_at": None,
-            "last_error_code": None,
-            "last_error_message": None,
-        },
+    instance_id = normalize_workflow_identifier(
+        process_instance_id, max_length=MAX_OA_PROCESS_INSTANCE_ID_LENGTH,
     )
+    if instance_id is None:
+        raise ApiError("OA_INSTANCE_ID_INVALID", "钉钉返回的审批编号无效，请人工核对", 502)
+    try:
+        return _leased_submission_update(
+            database,
+            lease=lease,
+            worker_id=worker_id,
+            now=changed_at,
+            values={
+                "status": ReimbursementSubmissionStatus.VERIFYING.value,
+                "process_instance_id": instance_id,
+                "next_attempt_at": None,
+                "last_error_code": None,
+                "last_error_message": None,
+            },
+        )
+    except IntegrityError:
+        database.rollback()
+        if database.scalar(select(ReimbursementSubmission.id).where(
+            ReimbursementSubmission.process_instance_id == instance_id,
+            ReimbursementSubmission.id != lease.submission_id,
+        )) is not None:
+            raise ApiError(
+                "OA_INSTANCE_ALREADY_BOUND", "该审批编号已关联其他提交记录，请人工核对", 409,
+            ) from None
+        raise
 
 
-def mark_submission_submitted(
+def complete_verified_submission(
     database: Session,
     *,
     lease: SubmissionLease,
     worker_id: str,
+    process_instance_id: str,
     business_id: str,
-    approval_url: str | None = None,
+    approval_url: str | None,
     now: datetime | None = None,
 ) -> int:
+    """Finish strict readback and link the frozen attachment manifest in one transaction."""
+
     submitted_at = _naive_utc(now) if now is not None else utc_now()
     current = _require_leased_submission(
         database,
@@ -1160,34 +1204,79 @@ def mark_submission_submitted(
     )
     if current.status != ReimbursementSubmissionStatus.VERIFYING.value:
         raise ValueError("only a verified OA can be submitted")
+    if current.process_instance_id != process_instance_id:
+        raise ReimbursementSubmissionConflict("verified OA identity changed")
     uploads = database.scalars(
         select(ReimbursementUpload).where(
             ReimbursementUpload.submission_id == current.id,
             ReimbursementUpload.draft_id == current.draft_id,
         )
     ).all()
-    if not uploads or any(
-        item.upload_status != ReimbursementUploadStatus.LINKED.value for item in uploads
-    ):
+    allowed_upload_statuses = {
+        ReimbursementUploadStatus.COMMITTED.value,
+        ReimbursementUploadStatus.LINKED.value,
+    }
+    if not uploads or any(item.upload_status not in allowed_upload_statuses for item in uploads):
         raise ReimbursementSubmissionConflict(
-            "submission cannot finish before every upload is linked"
+            "submission cannot finish before every attachment is committed"
         )
     _require_bundle_manifest(current, uploads)
+    normalized_business_id = normalize_workflow_identifier(business_id, max_length=128)
+    if normalized_business_id is None:
+        raise ApiError(
+            "OA_READBACK_BUSINESS_ID_INVALID", "钉钉返回的业务编号无法保存，请人工核对", 502,
+        )
+    try:
+        normalized_approval_url = _required_text(approval_url, maximum=2048)
+    except ValueError:
+        raise ApiError(
+            "OA_READBACK_APPROVAL_URL_INVALID", "审批链接无法保存，请联系管理员核对", 502,
+        ) from None
     values: dict[str, object] = {
-        "business_id": _required_text(business_id, maximum=128),
-        "approval_url": _required_text(approval_url, maximum=2048),
+        "business_id": normalized_business_id,
+        "approval_url": normalized_approval_url,
         "submitted_at": submitted_at,
         "last_error_code": None,
         "last_error_message": None,
     }
-    return _finish_submission(
-        database,
-        lease=lease,
-        worker_id=worker_id,
-        now=submitted_at,
-        status=ReimbursementSubmissionStatus.SUBMITTED,
-        values=values,
-    )
+    committed = [
+        (item.id, item.status_version) for item in uploads
+        if item.upload_status == ReimbursementUploadStatus.COMMITTED.value
+    ]
+    try:
+        if committed:
+            result = database.execute(
+                update(ReimbursementUpload)
+                .where(
+                    ReimbursementUpload.submission_id == lease.submission_id,
+                    ReimbursementUpload.upload_status == ReimbursementUploadStatus.COMMITTED.value,
+                    tuple_(ReimbursementUpload.id, ReimbursementUpload.status_version)
+                    .in_(committed),
+                    exists(select(ReimbursementSubmission.id).where(
+                        *_lease_conditions(lease, worker_id=worker_id, now=submitted_at)
+                    )),
+                )
+                .values(
+                    upload_status=ReimbursementUploadStatus.LINKED.value,
+                    status_version=ReimbursementUpload.status_version + 1,
+                    linked_at=submitted_at,
+                    updated_at=submitted_at,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            if result.rowcount != len(committed):
+                raise ReimbursementSubmissionConflict("upload checkpoint changed")
+        return _finish_submission(
+            database,
+            lease=lease,
+            worker_id=worker_id,
+            now=submitted_at,
+            status=ReimbursementSubmissionStatus.SUBMITTED,
+            values=values,
+        )
+    except Exception:
+        database.rollback()
+        raise
 
 
 def fail_submission_retryable(
@@ -1539,7 +1628,7 @@ def reset_rejected_upload_commit(
     error_code: str,
     now: datetime | None = None,
 ) -> UploadCheckpoint:
-    """Reset only a definitively rejected commit so a new ticket may be used."""
+    """Release the commit checkpoint and preserve the definitive rejection."""
 
     changed_at = _naive_utc(now) if now is not None else utc_now()
     upload = _require_leased_upload(
@@ -1691,40 +1780,6 @@ def mark_upload_commit_uncertain(
         database.rollback()
         raise
     return new_submission_version
-
-
-def mark_upload_linked(
-    database: Session,
-    *,
-    lease: SubmissionLease,
-    worker_id: str,
-    upload_id: str,
-    expected_status_version: int,
-    now: datetime | None = None,
-) -> UploadCheckpoint:
-    linked_at = _naive_utc(now) if now is not None else utc_now()
-    upload = _require_leased_upload(
-        database,
-        lease=lease,
-        worker_id=worker_id,
-        upload_id=upload_id,
-        expected_status_version=expected_status_version,
-        submission_status=ReimbursementSubmissionStatus.VERIFYING,
-        now=linked_at,
-    )
-    if upload.upload_status != ReimbursementUploadStatus.COMMITTED.value:
-        raise ValueError("only a committed file can be linked")
-    return _upload_update(
-        database,
-        upload=upload,
-        lease=lease,
-        worker_id=worker_id,
-        now=linked_at,
-        values={
-            "upload_status": ReimbursementUploadStatus.LINKED.value,
-            "linked_at": linked_at,
-        },
-    )
 
 
 def begin_upload_cleanup(

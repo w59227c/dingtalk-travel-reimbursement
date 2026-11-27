@@ -42,6 +42,37 @@ describe('authentication request ownership', () => {
     setActivePinia(createPinia())
   })
 
+  it.each([
+    {
+      error: { isAxiosError: true, response: { status: 503, data: {
+        error: { code: 'DINGTALK_RATE_LIMITED', message: '钉钉接口繁忙，请稍后重试' },
+        requestId: 'synthetic-login-support',
+      } } },
+      expected: '钉钉接口繁忙，请稍后重试（请求编号 synthetic-login-support）',
+    },
+    {
+      error: { isAxiosError: true, code: 'ECONNABORTED' },
+      expected: '等待服务响应超时，请稍后重试',
+    },
+    {
+      error: { isAxiosError: true, code: 'ERR_NETWORK' },
+      expected: '暂时无法连接报销服务，请检查网络后重试',
+    },
+  ])('shows the next step when authentication cannot be loaded', async ({ error, expected }) => {
+    vi.mocked(getPublicConfig).mockResolvedValue({
+      corpId: 'synthetic-corp', clientId: 'synthetic-client', authMockEnabled: false, oaSubmissionEnabled: true,
+      uploadLimits: { maxFiles: 8, maxFileBytes: 1000, maxSessionBytes: 2000 },
+      expenseLimits: { maxItems: 8 },
+    })
+    vi.mocked(getMe).mockRejectedValue(error)
+
+    const auth = useAuthStore()
+    await auth.bootstrap()
+
+    expect(auth.status).toBe('error')
+    expect(auth.errorMessage).toBe(expected)
+  })
+
   it('restores the selected employee only within the authenticated operator tab', async () => {
     const own = { ...session(), canDelegateReimbursements: true }
     const delegate: AuthSession = {

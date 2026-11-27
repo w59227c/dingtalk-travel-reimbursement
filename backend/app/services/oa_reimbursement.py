@@ -14,7 +14,15 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.errors import ApiError
-from app.integrations.dingtalk.client import DingTalkOpenAPIError
+from app.core.request_id import bind_request_id, reset_request_id, submission_request_id
+from app.integrations.dingtalk.client import (
+    DINGTALK_ACCESS_CONFIGURATION_ERRORS,
+    MAX_OA_PROCESS_INSTANCE_ID_LENGTH,
+    DingTalkOpenAPIError,
+    dingtalk_failure_cause,
+    guard_dingtalk_sends,
+    normalize_workflow_identifier,
+)
 from app.integrations.dingtalk.storage import (
     ApprovalAttachment,
     ApprovalFile,
@@ -23,6 +31,7 @@ from app.integrations.dingtalk.storage import (
     AttachmentRecycleOutcome,
     DingTalkStorageClient,
     DingTalkStorageCommitOutcomeUnknown,
+    DingTalkStorageCommitRejected,
     DingTalkStorageRecycleOutcomeUnknown,
     DingTalkStorageUploadError,
 )
@@ -105,6 +114,7 @@ from app.services.reimbursement_submissions import (
     checkpoint_oa_create,
     claim_due_submission,
     complete_orphan_cleanup,
+    complete_verified_submission,
     fail_submission_final,
     fail_submission_retryable,
     finalize_bundled_source_release,
@@ -113,16 +123,14 @@ from app.services.reimbursement_submissions import (
     list_due_linked_local_release_candidates,
     mark_oa_create_uncertain,
     mark_submission_manual_review,
-    mark_submission_submitted,
     mark_upload_commit_uncertain,
-    mark_upload_linked,
     record_oa_instance,
     record_upload_cleaned,
     record_upload_committed,
     record_upload_put_done,
-    release_submission_lease,
     remove_discarded_generated_upload,
     renew_submission_lease,
+    reschedule_oa_reconciliation,
     reset_rejected_upload_commit,
 )
 from app.services.travel_approvals import (
@@ -193,6 +201,7 @@ class SubmissionUpload:
     source_draft_file_id: str | None = None
     space_id: str | None = None
     file_id: str | None = None
+    last_error_code: str | None = None
 
     def as_approval_file(self, content: bytes) -> ApprovalFile:
         if self.size_bytes is None or self.sha256 is None:
@@ -252,6 +261,8 @@ class SubmissionJob:
     attempt_count: int
     uploads: tuple[SubmissionUpload, ...]
     operator_user_id: str | None = None
+    orphan_confirmation_code: str | None = None
+    last_error_code: str | None = None
 
 
 class SubmissionStatePort(Protocol):
@@ -335,6 +346,7 @@ class SubmissionStatePort(Protocol):
         upload: SubmissionUpload,
         *,
         error_code: str,
+        error_message: str = "附件提交结果需要人工核对",
     ) -> None: ...
 
     def confirm_orphan_cleanup(
@@ -1058,6 +1070,8 @@ class DatabaseSubmissionState:
                 attempt_count=submission.attempt_count,
                 uploads=uploads,
                 operator_user_id=submission.operator_user_id,
+                orphan_confirmation_code=submission.orphan_confirmation_code,
+                last_error_code=submission.last_error_code,
             )
 
     def transition(
@@ -1122,11 +1136,13 @@ class DatabaseSubmissionState:
                 elif lease.status is not ReimbursementSubmissionStatus.RECONCILING:
                     raise ValueError("only OA_CREATING or RECONCILING may reconcile")
                 retry_at = next_attempt_at or now + timedelta(seconds=1)
-                version = release_submission_lease(
+                version = reschedule_oa_reconciliation(
                     database,
                     lease=changed,
                     worker_id=self._worker_id,
                     next_attempt_at=retry_at,
+                    error_code=code,
+                    error_message=message,
                     now=now,
                 )
                 return replace_lease_terminal(lease, to_status, version)
@@ -1369,6 +1385,7 @@ class DatabaseSubmissionState:
         upload: SubmissionUpload,
         *,
         error_code: str,
+        error_message: str = "附件提交结果需要人工核对",
     ) -> None:
         with self._session_factory() as database:
             mark_upload_commit_uncertain(
@@ -1378,7 +1395,7 @@ class DatabaseSubmissionState:
                 upload_id=upload.id,
                 expected_status_version=upload.status_version,
                 error_code=error_code,
-                error_message="附件提交结果需要人工核对",
+                error_message=error_message,
             )
 
     def confirm_orphan_cleanup(
@@ -1515,29 +1532,15 @@ class DatabaseSubmissionState:
         approval_url: str | None,
         now: datetime,
     ) -> None:
-        job = self.load_job(lease)
-        if job.process_instance_id != process_instance_id:
-            raise ReimbursementSubmissionConflict("verified OA identity changed")
-        for upload in job.uploads:
-            if upload.status is ReimbursementUploadStatus.LINKED:
-                continue
-            with self._session_factory() as database:
-                mark_upload_linked(
-                    database,
-                    lease=_quota_lease(lease),
-                    worker_id=self._worker_id,
-                    upload_id=upload.id,
-                    expected_status_version=upload.status_version,
-                    now=now,
-                )
         with self._session_factory() as database:
-            mark_submission_submitted(
+            complete_verified_submission(
                 database,
                 lease=_quota_lease(lease),
                 worker_id=self._worker_id,
+                process_instance_id=process_instance_id,
                 business_id=business_id,
                 approval_url=approval_url,
-                now=now,
+                now=max(_utc_now(), _as_utc(now)),
             )
 
     def _release_failed_generated(
@@ -1703,6 +1706,7 @@ class DurableOAReimbursementWorker:
         )
         if lease is None:
             return False
+        request_context = bind_request_id(submission_request_id(lease.submission_id))
         try:
             await self._processor.process(lease)
         except asyncio.CancelledError:
@@ -1717,6 +1721,8 @@ class DurableOAReimbursementWorker:
                     "exception_type": type(exc).__name__,
                 },
             )
+        finally:
+            reset_request_id(request_context)
         return True
 
     async def run(self, stop: asyncio.Event) -> None:
@@ -1832,7 +1838,7 @@ class OAReimbursementProcessor:
                     lease,
                     resume_status=ReimbursementSubmissionStatus.VALIDATING,
                     code=exc.code,
-                    message="正在重新核对钉钉审批信息",
+                    message=_with_dingtalk_cause("正在重新核对钉钉审批信息", exc),
                     attempt_count=job.attempt_count,
                 )
                 return
@@ -1885,9 +1891,18 @@ class OAReimbursementProcessor:
     ) -> None:
         try:
             lease = await self._renew(lease)
-            initiator = self._materializer.approval_initiator(job)
-            space = await self._storage.get_approval_space(initiator.user_id)
             job = await self._state_call(self._state.load_job, lease)
+            # A rejected commit is checkpointed before the job enters cleanup or fails.
+            # Resume that outcome if the previous worker stopped between the two writes.
+            for upload in job.uploads:
+                code = upload.last_error_code
+                if (
+                    upload.status is ReimbursementUploadStatus.PENDING and code
+                    and (code == "DINGTALK_STORAGE_COMMIT_REJECTED" or dingtalk_failure_cause(code))
+                ):
+                    raise DingTalkStorageCommitRejected(code)
+            initiator = self._materializer.approval_initiator(job)
+            space = None
             for upload in job.uploads:
                 if upload.status is ReimbursementUploadStatus.COMMITTED:
                     outcome = await self._storage.probe_attachment(
@@ -1919,6 +1934,8 @@ class OAReimbursementProcessor:
                         error_message="附件提交结果需要人工核对",
                     )
                     return
+                if space is None:
+                    space = await self._storage.get_approval_space(initiator.user_id)
                 lease = await self._upload_one(lease, job, upload, space, initiator.union_id)
         except _UploadCommitUncertain:
             return
@@ -2027,11 +2044,12 @@ class OAReimbursementProcessor:
                 lease,
                 upload,
                 error_code=exc.code,
+                error_message=exc.message,
             )
             raise _UploadCommitUncertain from None
         except ApiError as exc:
-            # A definitive commit rejection created no dentry. A fresh signed
-            # ticket and PUT may be acquired safely on the next attempt.
+            # A definitive rejection created no dentry. Persist the reason
+            # before deciding how to finish the parent task.
             await self._state_call(
                 self._state.mark_upload_retryable,
                 lease,
@@ -2069,7 +2087,7 @@ class OAReimbursementProcessor:
                 lease,
                 to_status=ReimbursementSubmissionStatus.RECONCILING,
                 error_code=exc.code,
-                error_message="审批创建结果需要核对",
+                error_message=exc.message,
             )
             return
         except DingTalkProcessInstanceCreateRejected as exc:
@@ -2094,13 +2112,28 @@ class OAReimbursementProcessor:
             job = await self._state_call(self._state.load_job, lease)
             await self._run_orphan_cleanup(lease, job)
             return
-        lease = await self._state_call(
-            self._state.record_oa_instance,
-            lease,
-            process_instance_id=created.instance_id,
-        )
-        job = await self._state_call(self._state.load_job, lease)
-        await self._run_verification(lease, job)
+        bound = await self._bind_oa_instance(lease, created.instance_id)
+        if bound is not None:
+            job = await self._state_call(self._state.load_job, bound)
+            await self._run_verification(bound, job)
+
+    async def _bind_oa_instance(
+        self, lease: SubmissionLease, instance_id: str,
+    ) -> SubmissionLease | None:
+        try:
+            return await self._state_call(
+                self._state.record_oa_instance, lease, process_instance_id=instance_id,
+            )
+        except ApiError as exc:
+            if exc.code not in {"OA_INSTANCE_ALREADY_BOUND", "OA_INSTANCE_ID_INVALID"}:
+                raise
+            await self._transition(
+                lease,
+                to_status=ReimbursementSubmissionStatus.MANUAL_REVIEW,
+                error_code=exc.code,
+                error_message=exc.message,
+            )
+            return None
 
     async def _run_reconciliation(
         self,
@@ -2115,16 +2148,9 @@ class OAReimbursementProcessor:
                 error_message="审批创建核对信息不完整",
             )
             return
-        deadline = _as_utc(job.reconciliation_deadline_at)
 
         async def heartbeat() -> None:
             nonlocal lease
-            if self._clock() >= deadline:
-                raise ApiError(
-                    "OA_RECONCILIATION_DEADLINE_REACHED",
-                    "审批创建安全核对期已结束",
-                    409,
-                )
             lease = await self._renew(lease)
 
         try:
@@ -2142,19 +2168,29 @@ class OAReimbursementProcessor:
                 job,
                 command,
                 heartbeat=heartbeat,
+                deadline=_as_utc(job.reconciliation_deadline_at),
             )
         except ApiError as exc:
             await self._reschedule_reconciliation(lease, job, exc.code)
             return
 
         if len(candidates) == 1:
-            lease = await self._state_call(
-                self._state.record_oa_instance,
-                lease,
-                process_instance_id=candidates[0].instance_id,
+            instance_id = normalize_workflow_identifier(
+                candidates[0].instance_id, max_length=MAX_OA_PROCESS_INSTANCE_ID_LENGTH,
             )
-            resolved = await self._state_call(self._state.load_job, lease)
-            await self._verify_loaded_instance(lease, resolved, candidates[0], command)
+            if instance_id is None:
+                await self._transition(
+                    lease,
+                    to_status=ReimbursementSubmissionStatus.MANUAL_REVIEW,
+                    error_code="OA_RECONCILIATION_INSTANCE_INVALID",
+                    error_message="找到了可能匹配的审批，但审批编号无法保存，请人工核对",
+                    increment_reconciliation=True,
+                )
+                return
+            bound = await self._bind_oa_instance(lease, instance_id)
+            if bound is not None:
+                resolved = await self._state_call(self._state.load_job, bound)
+                await self._verify_loaded_instance(bound, resolved, candidates[0], command)
             return
         if len(candidates) > 1:
             await self._transition(
@@ -2173,7 +2209,26 @@ class OAReimbursementProcessor:
         command: CreateProcessInstanceCommand,
         *,
         heartbeat: WorkHeartbeat,
+        deadline: datetime,
     ) -> tuple[WorkflowProcessInstance, ...]:
+        def require_open_window() -> None:
+            if self._clock() >= deadline:
+                raise ApiError(
+                    "OA_RECONCILIATION_DEADLINE_REACHED", "审批创建安全核对期已结束", 409,
+                )
+
+        async def read_within_window(operation: Callable[[], Awaitable[_T]]) -> _T:
+            async def read() -> _T:
+                require_open_window()
+                with guard_dingtalk_sends(require_open_window):
+                    return await operation()
+
+            # Renew after a failed read without replacing its error with expiry.
+            # Lease loss still takes precedence, and late results cannot be adopted.
+            result = await _call_with_heartbeat(heartbeat, read)
+            require_open_window()
+            return result
+
         started = _as_utc(job.oa_create_started_at)
         query_start = started - _RECONCILIATION_CLOCK_SKEW
         query_end = min(
@@ -2184,8 +2239,7 @@ class OAReimbursementProcessor:
         matches: list[WorkflowProcessInstance] = []
         seen: set[str] = set()
         for _ in range(_MAX_RECONCILIATION_PAGES):
-            page = await _call_with_heartbeat(
-                heartbeat,
+            page = await read_within_window(
                 lambda token=next_token: self._workflow.list_process_instance_ids(
                     process_code=job.process_code,
                     start_time=_epoch_millis(query_start),
@@ -2200,8 +2254,7 @@ class OAReimbursementProcessor:
                 if instance_id in seen:
                     continue
                 seen.add(instance_id)
-                instance = await _call_with_heartbeat(
-                    heartbeat,
+                instance = await read_within_window(
                     lambda candidate_id=instance_id: self._workflow.get_process_instance(
                         candidate_id
                     ),
@@ -2226,12 +2279,30 @@ class OAReimbursementProcessor:
         error_code: str,
     ) -> None:
         deadline = job.reconciliation_deadline_at
-        if deadline is None or self._clock() >= _as_utc(deadline):
+        cause_code = (
+            job.last_error_code
+            if error_code == "OA_RECONCILIATION_DEADLINE_REACHED" else error_code
+        )
+        cause = dingtalk_failure_cause(cause_code)
+        if cause_code in DINGTALK_ACCESS_CONFIGURATION_ERRORS:
             await self._transition(
                 lease,
                 to_status=ReimbursementSubmissionStatus.MANUAL_REVIEW,
-                error_code=error_code,
-                error_message="在安全核对期内未找到唯一审批，请人工处理",
+                error_code=cause_code,
+                error_message=f"{cause}。请联系管理员检查应用配置并核对审批结果",
+                increment_reconciliation=True,
+            )
+            return
+        if deadline is None or self._clock() >= _as_utc(deadline):
+            message = (
+                f"{cause}。安全核对期已结束，请联系管理员核对审批结果"
+                if cause else "在安全核对期内未找到唯一审批，请人工处理"
+            )
+            await self._transition(
+                lease,
+                to_status=ReimbursementSubmissionStatus.MANUAL_REVIEW,
+                error_code=cause_code if cause else error_code,
+                error_message=message,
                 increment_reconciliation=True,
             )
             return
@@ -2240,12 +2311,15 @@ class OAReimbursementProcessor:
             base=self._retry_base_seconds,
             maximum=self._retry_max_seconds,
         )
+        message = "审批创建结果仍在核对"
+        if cause_code == "DINGTALK_API_QUOTA_EXCEEDED":
+            message = "审批创建结果仍在核对，请管理员检查额度。额度恢复后系统将继续核对"
         await self._transition(
             lease,
             to_status=ReimbursementSubmissionStatus.RECONCILING,
             next_attempt_at=min(self._clock() + timedelta(seconds=delay), _as_utc(deadline)),
             error_code=error_code,
-            error_message="审批创建结果仍在核对",
+            error_message=f"{cause}。{message}" if cause else message,
             increment_attempt=True,
             increment_reconciliation=True,
         )
@@ -2261,6 +2335,16 @@ class OAReimbursementProcessor:
                 to_status=ReimbursementSubmissionStatus.MANUAL_REVIEW,
                 error_code="OA_INSTANCE_ID_MISSING",
                 error_message="审批编号缺失，需要人工核对",
+            )
+            return
+        if normalize_workflow_identifier(
+            job.process_instance_id, max_length=MAX_OA_PROCESS_INSTANCE_ID_LENGTH,
+        ) != job.process_instance_id:
+            await self._transition(
+                lease,
+                to_status=ReimbursementSubmissionStatus.MANUAL_REVIEW,
+                error_code="OA_INSTANCE_ID_INVALID",
+                error_message="已保存的审批编号格式无效，请联系管理员核对",
             )
             return
         try:
@@ -2281,7 +2365,7 @@ class OAReimbursementProcessor:
                     lease,
                     resume_status=ReimbursementSubmissionStatus.VERIFYING,
                     code=exc.code,
-                    message="审批已创建，正在重新核对内容",
+                    message=_with_dingtalk_cause("审批已创建，正在重新核对内容", exc),
                     attempt_count=job.attempt_count,
                 )
             else:
@@ -2289,7 +2373,9 @@ class OAReimbursementProcessor:
                     lease,
                     to_status=ReimbursementSubmissionStatus.MANUAL_REVIEW,
                     error_code=exc.code,
-                    error_message="审批已创建但无法继续自动回读，需要人工核对",
+                    error_message=_with_dingtalk_cause(
+                        "审批已创建但无法继续自动回读，需要人工核对", exc,
+                    ),
                 )
             return
         await self._verify_loaded_instance(lease, job, instance, command)
@@ -2317,22 +2403,30 @@ class OAReimbursementProcessor:
                 error_message="审批编号核对不一致",
             )
             return
-        await self._state_call(
-            self._state.complete_submission,
-            lease,
-            process_instance_id=instance.instance_id,
-            business_id=instance.business_id,
-            approval_url=self._materializer.approval_url(instance.instance_id),
-            now=self._clock(),
-        )
+        try:
+            await self._state_call(
+                self._state.complete_submission,
+                lease,
+                process_instance_id=instance.instance_id,
+                business_id=instance.business_id,
+                approval_url=self._materializer.approval_url(instance.instance_id),
+                now=self._clock(),
+            )
+        except ApiError as exc:
+            await self._transition(
+                lease,
+                to_status=ReimbursementSubmissionStatus.MANUAL_REVIEW,
+                error_code=exc.code,
+                error_message=exc.message,
+            )
 
     async def _run_orphan_cleanup(
         self,
         lease: SubmissionLease,
         job: SubmissionJob,
         *,
-        final_error_code: str = "OA_CREATE_REJECTED",
-        final_error_message: str = "审批未发起，已清理未关联附件",
+        final_error_code: str | None = None,
+        final_error_message: str | None = None,
     ) -> None:
         if job.process_instance_id is not None:
             await self._transition(
@@ -2342,6 +2436,19 @@ class OAReimbursementProcessor:
                 error_message="审批已经存在，禁止清理附件",
             )
             return
+        # The confirmation code survives cleanup retries and worker restarts.
+        if (
+            job.orphan_confirmation_code == "DINGTALK_PERMISSION_MISSING"
+            and job.oa_create_started_at is not None
+        ):
+            reason = "钉钉应用缺少发起审批权限，请联系管理员检查配置"
+        else:
+            cause = dingtalk_failure_cause(job.orphan_confirmation_code)
+            reason = f"{cause}，请联系管理员核对" if cause else None
+
+        def with_rejection(message: str) -> str:
+            return f"{message}。{reason}" if reason else message
+
         # Historical personal jobs already have the upload identity on the row,
         # even if their older form snapshot cannot be rendered by this worker.
         union_id = job.originator_union_id if job.operator_user_id is None else None
@@ -2375,15 +2482,18 @@ class OAReimbursementProcessor:
                         lease,
                         resume_status=ReimbursementSubmissionStatus.ORPHAN_CLEANUP,
                         code=exc.code,
-                        message="孤儿附件清理失败，稍后重试",
+                        message=with_rejection("未关联附件清理失败，系统将稍后重试"),
                         attempt_count=job.attempt_count,
                     )
                 else:
+                    message = "未关联附件无法继续自动清理，需要人工核对"
+                    if exc.code in DINGTALK_ACCESS_CONFIGURATION_ERRORS:
+                        message = f"{exc.message}。{message}"
                     await self._transition(
                         lease,
                         to_status=ReimbursementSubmissionStatus.MANUAL_REVIEW,
                         error_code=exc.code,
-                        error_message="孤儿附件无法继续自动清理，需要人工核对",
+                        error_message=with_rejection(message),
                     )
                 return
             if outcome is AttachmentRecycleOutcome.RETRY_LATER:
@@ -2391,7 +2501,7 @@ class OAReimbursementProcessor:
                     lease,
                     resume_status=ReimbursementSubmissionStatus.ORPHAN_CLEANUP,
                     code="DINGTALK_STORAGE_CLEANUP_PENDING",
-                    message="孤儿附件仍在清理，稍后重试",
+                    message=with_rejection("未关联附件仍在清理，系统将稍后重试"),
                     attempt_count=job.attempt_count,
                 )
                 return
@@ -2404,8 +2514,10 @@ class OAReimbursementProcessor:
         await self._transition(
             lease,
             to_status=ReimbursementSubmissionStatus.FAILED_FINAL,
-            error_code=final_error_code,
-            error_message=final_error_message,
+            error_code=final_error_code or (
+                job.orphan_confirmation_code if reason else "OA_CREATE_REJECTED"
+            ),
+            error_message=final_error_message or with_rejection("审批未发起，已清理未关联附件"),
         )
 
     def _checkpointed_command(self, job: SubmissionJob) -> CreateProcessInstanceCommand:
@@ -2435,7 +2547,7 @@ class OAReimbursementProcessor:
                 lease,
                 resume_status=resume_status,
                 code=error.code,
-                message="报销提交暂时失败，正在稍后重试",
+                message=_with_dingtalk_cause("报销提交暂时失败，正在稍后重试", error),
                 attempt_count=attempt_count,
             )
             return
@@ -2752,12 +2864,17 @@ def _strict_json_value(raw: str) -> object:
         raise ValueError("invalid JSON form value") from None
 
 
+def _with_dingtalk_cause(message: str, error: ApiError) -> str:
+    cause = dingtalk_failure_cause(error.code)
+    return f"{cause}。{message}" if cause else message
+
+
 def _is_retryable_validation_error(error: ApiError) -> bool:
     if error.code == "TRAVEL_APPROVAL_CC_UNVERIFIED":
         return True
     if not isinstance(error, DingTalkOpenAPIError):
         return False
-    if error.code == "DINGTALK_PERMISSION_MISSING":
+    if error.code in DINGTALK_ACCESS_CONFIGURATION_ERRORS:
         return False
     if error.code == "DINGTALK_RATE_LIMITED":
         return True
@@ -2789,7 +2906,7 @@ def _is_retryable_remote_error(error: ApiError) -> bool:
         ),
     ):
         return False
-    if error.code == "DINGTALK_PERMISSION_MISSING":
+    if error.code in DINGTALK_ACCESS_CONFIGURATION_ERRORS:
         return False
     if error.code == "DINGTALK_RATE_LIMITED":
         return True
@@ -2900,6 +3017,7 @@ def _work_upload(upload: ReimbursementUpload) -> SubmissionUpload:
         source_draft_file_id=upload.source_draft_file_id,
         space_id=upload.space_id,
         file_id=upload.file_id,
+        last_error_code=upload.last_error_code,
     )
 
 

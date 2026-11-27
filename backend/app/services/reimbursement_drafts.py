@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
@@ -16,6 +18,7 @@ from app.domain.categories import ExpenseCategory
 from app.domain.expenses import calculate_expense_totals
 from app.domain.material_classification import material_classification
 from app.domain.reimbursement_proofs import payment_proof_required
+from app.integrations.dingtalk.client import DINGTALK_ACCESS_CONFIGURATION_ERRORS
 from app.integrations.dingtalk.workflow import DingTalkWorkflowClient, FormOption
 from app.models.reimbursement import (
     ReimbursementDraft,
@@ -70,6 +73,8 @@ _MUTABLE_STATUSES = (
     ReimbursementDraftStatus.DRAFT.value,
     ReimbursementDraftStatus.REVIEW_READY.value,
 )
+_LEGACY_APPROVAL_READ_TIMEOUT_SECONDS = 45
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,6 +130,18 @@ class CatalogBinding:
             config_version=catalog.config_version,
             schema_fingerprint=catalog.reimbursement.schema.fingerprint,
         )
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedInitialTravel:
+    binding: CatalogBinding
+    selection: VerifiedTravelSelection
+
+
+def require_empty_travel_workspace(database: Session, actor: DraftActor) -> None:
+    actor.require_current_delegation(database)
+    if database.scalar(_workspace_drafts(actor).with_only_columns(ReimbursementDraft.id).limit(1)):
+        raise ApiError("REIMBURSEMENT_CURRENT_EXISTS", "已有当前差旅报销，请先核对当前报销", 409)
 
 
 def draft_actor(current: CurrentSession) -> DraftActor:
@@ -292,7 +309,11 @@ def create_reimbursement_draft(
     departments: tuple[DepartmentIdentity, ...] = (),
     expected_department_id: str | None = None,
     expected_department_name: str | None = None,
+    initial_travel: VerifiedInitialTravel | None = None,
 ) -> dict[str, object]:
+    """Return a draft, or only its ID for an atomic first travel association."""
+    if initial_travel is not None and (kind != "travel" or reuse_existing or replaces_draft_id):
+        raise ValueError("An initial travel approval requires an empty travel workspace")
     if kind == "general" and actor.operator_user_id is not None:
         raise ApiError("OA_GENERAL_SELF_ONLY", "普通费用暂只支持本人报销", 403)
     if _draft_file_reference_ids(draft_input) or any(
@@ -319,6 +340,11 @@ def create_reimbursement_draft(
     catalog = (get_general_catalog if kind == "general" else require_submission_ready_catalog)(
         database
     )
+    if initial_travel is not None:
+        if CatalogBinding.from_catalog(catalog) != initial_travel.binding:
+            raise _template_changed_error()
+        draft_input = _travel_accounting_input(draft_input, initial_travel.selection)
+    bound_union_id = bind_department_for.dingtalk_union_id if bind_department_for else None
     # Calculating subsidies can seed settings and commit on an empty database.
     calculation = validate_and_calculate_input(
         database,
@@ -330,13 +356,30 @@ def create_reimbursement_draft(
     try:
         # Serialize current-record selection, retirement and creation across tabs.
         database.connection().exec_driver_sql("BEGIN IMMEDIATE")
-        actor.require_current_delegation(database)
-        require_resolved_workspace(database, actor, kind=kind)
+        if initial_travel is None:
+            actor.require_current_delegation(database)
+            require_resolved_workspace(database, actor, kind=kind)
+        else:
+            require_empty_travel_workspace(database, actor)
         catalog = (get_general_catalog if kind == "general" else require_submission_ready_catalog)(
             database
         )
         created_at = now or utc_now()
         binding = CatalogBinding.from_catalog(catalog)
+        if initial_travel is not None:
+            if binding != initial_travel.binding:
+                raise _template_changed_error()
+            if bind_department_for is not None:
+                bind_department_for = database.get(
+                    UserSession, bind_department_for.session_id_hash, populate_existing=True
+                )
+                if (
+                    bind_department_for is None or bind_department_for.expires_at <= utc_now()
+                    or bind_department_for.corp_id != actor.corp_id
+                    or bind_department_for.dingtalk_user_id != actor.user_id
+                    or bind_department_for.dingtalk_union_id != bound_union_id
+                ):
+                    raise ApiError("UNAUTHORIZED", "登录状态已失效，请重新进入", 401)
         if replaces_draft_id:
             # Replacement retires the owned workspace record; it does not edit
             # its old department, expiry or frozen submission contents.
@@ -369,7 +412,7 @@ def create_reimbursement_draft(
                 raise ApiError(
                     "REIMBURSEMENT_DRAFT_REVISION_CONFLICT", "当前报销已变化，请刷新后再新开", 409
                 )
-        else:
+        elif initial_travel is None:
             existing = database.scalar(
                 _workspace_drafts(actor, kind=kind)
                 .where(
@@ -412,6 +455,7 @@ def create_reimbursement_draft(
                 )
                 .values(workspace_retired=True, updated_at=ReimbursementDraft.updated_at)
             )
+        approvals = initial_travel.selection.approvals if initial_travel is not None else ()
         draft = ReimbursementDraft(
             kind=kind,
             corp_id=actor.corp_id,
@@ -425,15 +469,26 @@ def create_reimbursement_draft(
             template_config_version=binding.config_version,
             schema_fingerprint=binding.schema_fingerprint,
             input_json=calculation.canonical_json,
-            related_instance_ids_json="[]",
+            related_instance_ids_json=json.dumps(
+                [item.instance.instance_id for item in approvals], separators=(",", ":")
+            ),
             expires_at=created_at + timedelta(days=ttl_days),
             created_at=created_at,
             updated_at=created_at,
         )
         database.add(draft)
+        if initial_travel is not None:
+            database.flush()
+            _add_verified_travel_rows(
+                database, draft.id, actor, binding, initial_travel.selection, created_at
+            )
         if bind_department_for is not None:
             bind_department_for.current_department_id = actor.department_id
             bind_department_for.current_department_name = actor.department_name
+        if initial_travel is not None:
+            created_id = draft.id
+            database.commit()
+            return {"id": created_id}
         database.commit()
         database.refresh(draft)
     except Exception:
@@ -955,36 +1010,86 @@ async def replace_general_approvals(
 
 
 async def read_general_approval_summaries(
-    database: Session, workflow: DingTalkWorkflowClient, *, actor: DraftActor, draft_id: str
-) -> list[dict[str, object]]:
+    database: Session,
+    workflow: DingTalkWorkflowClient,
+    *,
+    actor: DraftActor,
+    draft_id: str,
+    requested_ids: frozenset[str] | None = None,
+) -> tuple[list[dict[str, object]], list[dict[str, str]]]:
     draft = require_owned_draft(database, draft_id=draft_id, actor=actor)
     if draft.kind != "general" or actor.operator_user_id is not None:
         raise _not_found_error()
     revision = draft.revision
     draft_input = _stored_input(draft)
+    instance_ids = [
+        instance_id for instance_id in draft_input.general_approval_ids
+        if requested_ids is None or instance_id in requested_ids
+    ]
     saved = {
         entry.process_instance_id: entry.model_dump(by_alias=True)
         for entry in draft_input.general_approval_summaries
     }
     database.rollback()
-    for instance_id in draft_input.general_approval_ids:
-        if instance_id in saved:
-            continue
-        try:
-            (instance,) = await verify_general_approvals(
-                workflow, user_id=actor.user_id, instance_ids=[instance_id]
-            )
-            saved[instance_id] = approval_summary(instance)
-        except ApiError:
-            continue
+    errors: dict[str, ApiError] = {}
+    unread_error = None
+    timeout = asyncio.timeout(_LEGACY_APPROVAL_READ_TIMEOUT_SECONDS)
+    try:
+        async with timeout:
+            for instance_id in instance_ids:
+                if instance_id in saved:
+                    continue
+                try:
+                    (instance,) = await verify_general_approvals(
+                        workflow, user_id=actor.user_id, instance_ids=[instance_id]
+                    )
+                    saved[instance_id] = approval_summary(instance)
+                except ApiError as error:
+                    errors[instance_id] = error
+                    if error.code in DINGTALK_ACCESS_CONFIGURATION_ERRORS:
+                        unread_error = ApiError(
+                            error.code, f"{error.message}。本次未读取这张审批", error.status_code,
+                        )
+                        break
+                    if error.code == "DINGTALK_API_QUOTA_EXCEEDED":
+                        unread_error = ApiError(
+                            error.code,
+                            "钉钉企业 API 调用额度已达上限，本次未读取这张审批。额度恢复后请重试",
+                            503,
+                        )
+                        break
+    except TimeoutError:
+        if not timeout.expired():
+            raise
+        logger.warning("Saved approval detail read reached its deadline", extra={
+            "error_code": "GENERAL_APPROVAL_DETAIL_READ_DEFERRED",
+        })
+        unread_error = ApiError(
+            "GENERAL_APPROVAL_DETAIL_READ_DEFERRED",
+            "本次读取审批详情已到等待上限，请稍后重试",
+            503,
+        )
+    if unread_error is not None:
+        for instance_id in instance_ids:
+            if instance_id not in saved:
+                errors.setdefault(instance_id, unread_error)
     current = require_owned_draft(database, draft_id=draft_id, actor=actor)
     if current.revision != revision:
         raise _revision_conflict_error()
-    return [
-        saved[instance_id]
-        for instance_id in draft_input.general_approval_ids
-        if instance_id in saved
+    summaries = [saved[instance_id] for instance_id in instance_ids if instance_id in saved]
+    failures = [
+        {
+            "processInstanceId": instance_id,
+            "code": error.code,
+            "message": (
+                "无法确认这张审批由本人发起，请取消关联"
+                if error.code == "OA_GENERAL_APPROVAL_NOT_OWNED"
+                else error.message
+            ),
+        }
+        for instance_id, error in errors.items()
     ]
+    return summaries, failures
 
 
 def validate_and_calculate_input(
@@ -1638,16 +1743,7 @@ def _store_related_approvals(
     )
     approvals = verified.approvals if verified is not None else ()
     instance_ids = [item.instance.instance_id for item in approvals]
-    derived_input = _stored_input(current_draft).model_copy(
-        update={
-            "company_value": verified.company_option.value if verified else "",
-            "accounting_source_verified": verified is not None,
-            "budget_code_value": verified.budget_code_option.value if verified else "",
-            "project": BudgetProjectInput(mode="manual", text=verified.budget_code_option.label)
-            if verified
-            else None,
-        }
-    )
+    derived_input = _travel_accounting_input(_stored_input(current_draft), verified)
     try:
         bump_owned_draft_revision(
             database,
@@ -1661,31 +1757,9 @@ def _store_related_approvals(
                 ReimbursementDraftRelatedApproval.draft_id == draft_id
             )
         )
-        for sort_order, approval in enumerate(approvals):
-            database.add(
-                ReimbursementDraftRelatedApproval(
-                    draft_id=draft_id,
-                    corp_id=actor.corp_id,
-                    owner_user_id=actor.user_id,
-                    sort_order=sort_order,
-                    process_instance_id=approval.instance.instance_id,
-                    travel_profile_key=approval.listed.profile_key,
-                    process_code=approval.listed.source_process_code,
-                    catalog_config_version=current_binding.config_version,
-                    travel_schema_fingerprint=approval.listed.schema_fingerprint,
-                    listed_from_ms=approval.listed.query_window.start_time_ms,
-                    listed_to_ms=approval.listed.query_window.end_time_ms,
-                    travel_start_date=approval.start_date,
-                    travel_end_date=approval.end_date,
-                    source_travel_type_value=approval.listed.source_travel_type_value,
-                    originator_department_id=approval.instance.originator_department_id,
-                    title=approval.instance.title,
-                    business_id=approval.instance.business_id,
-                    instance_created_at=_upstream_datetime(approval.instance.created_at),
-                    verified_at=changed_at,
-                    created_at=changed_at,
-                    updated_at=changed_at,
-                )
+        if verified is not None:
+            _add_verified_travel_rows(
+                database, draft_id, actor, current_binding, verified, changed_at
             )
         database.execute(
             update(ReimbursementDraft)
@@ -1716,6 +1790,54 @@ def _store_related_approvals(
         raise
     updated = require_owned_draft(database, draft_id=draft_id, actor=destination)
     return draft_data(database, updated, now=changed_at)
+
+
+def _travel_accounting_input(
+    draft_input: ReimbursementDraftInput, verified: VerifiedTravelSelection | None,
+) -> ReimbursementDraftInput:
+    return draft_input.model_copy(update={
+        "company_value": verified.company_option.value if verified else "",
+        "accounting_source_verified": verified is not None,
+        "budget_code_value": verified.budget_code_option.value if verified else "",
+        "project": BudgetProjectInput(mode="manual", text=verified.budget_code_option.label)
+        if verified else None,
+    })
+
+
+def _add_verified_travel_rows(
+    database: Session,
+    draft_id: str,
+    actor: DraftActor,
+    binding: CatalogBinding,
+    verified: VerifiedTravelSelection,
+    changed_at: datetime,
+) -> None:
+    for sort_order, approval in enumerate(verified.approvals):
+        database.add(
+            ReimbursementDraftRelatedApproval(
+                draft_id=draft_id,
+                corp_id=actor.corp_id,
+                owner_user_id=actor.user_id,
+                sort_order=sort_order,
+                process_instance_id=approval.instance.instance_id,
+                travel_profile_key=approval.listed.profile_key,
+                process_code=approval.listed.source_process_code,
+                catalog_config_version=binding.config_version,
+                travel_schema_fingerprint=approval.listed.schema_fingerprint,
+                listed_from_ms=approval.listed.query_window.start_time_ms,
+                listed_to_ms=approval.listed.query_window.end_time_ms,
+                travel_start_date=approval.start_date,
+                travel_end_date=approval.end_date,
+                source_travel_type_value=approval.listed.source_travel_type_value,
+                originator_department_id=approval.instance.originator_department_id,
+                title=approval.instance.title,
+                business_id=approval.instance.business_id,
+                instance_created_at=_upstream_datetime(approval.instance.created_at),
+                verified_at=changed_at,
+                created_at=changed_at,
+                updated_at=changed_at,
+            )
+        )
 
 
 def _canonical_input_data(draft_input: ReimbursementDraftInput) -> dict[str, object]:

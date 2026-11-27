@@ -14,6 +14,9 @@ import {
   getReimbursementDraftExcelPreview,
   getOaReimbursementOptions,
   listOaTravelApprovals,
+  getGeneralApprovalTemplates,
+  getSavedGeneralApprovals,
+  listGeneralApprovals,
   listReimbursementDraftFiles,
   listReimbursementDrafts,
   markReimbursementDraftReviewReady,
@@ -60,6 +63,29 @@ describe('persistent reimbursement API', () => {
     vi.clearAllMocks()
   })
 
+  it('separates explicit approval refresh from passive option reuse', async () => {
+    vi.mocked(http.get).mockResolvedValue({ data: { data: {} } })
+    const signal = new AbortController().signal
+    await getGeneralApprovalTemplates(signal, true)
+    expect(http.get).toHaveBeenLastCalledWith('/oa/general-approvals', {
+      params: { from: undefined, to: undefined, q: undefined, cursor: undefined,
+        processCode: undefined, refresh: true }, timeout: 120_000, signal,
+    })
+    await listGeneralApprovals({ processCode: 'synthetic-category', cursor: 'synthetic-cursor' }, signal)
+    expect(http.get).toHaveBeenLastCalledWith('/oa/general-approvals', {
+      params: { from: undefined, to: undefined, q: undefined, cursor: 'synthetic-cursor',
+        processCode: 'synthetic-category' }, timeout: 120_000, signal,
+    })
+    await getOaReimbursementOptions({ kind: 'general', reuseRecent: true, signal })
+    expect(http.get).toHaveBeenLastCalledWith('/oa/reimbursements/options', {
+      params: { kind: 'general', reuseRecent: true }, signal,
+    })
+    await getOaReimbursementOptions({ kind: 'general', storedOnly: true, signal })
+    expect(http.get).toHaveBeenLastCalledWith('/oa/reimbursements/options', {
+      params: { kind: 'general', storedOnly: true }, signal,
+    })
+  })
+
   it('requests a short-lived native Excel download ticket', async () => {
     const ticket = {
       downloadUrl: '/api/reimbursements/drafts/draft%2F%E4%B8%80/excel-preview/native',
@@ -74,6 +100,24 @@ describe('persistent reimbursement API', () => {
       { expectedRevision: 9 },
       { signal: undefined, timeout: 60_000 },
     )
+  })
+
+  it('preserves saved approval diagnostics and still accepts responses containing summaries alone', async () => {
+    const failures = [{ processInstanceId: 'synthetic-approval', code: 'DINGTALK_PERMISSION_MISSING',
+      message: '钉钉应用权限不足，请联系管理员' }]
+    vi.mocked(http.get)
+      .mockResolvedValueOnce({ data: { data: [], failures, requestId: 'synthetic-original' } })
+      .mockResolvedValueOnce({ data: { data: [] } })
+    const signal = new AbortController().signal
+    await expect(getSavedGeneralApprovals('draft/一', ['first', 'second'], signal)).resolves.toEqual({
+      items: [], failures, requestId: 'synthetic-original',
+    })
+    expect(http.get).toHaveBeenCalledWith('/reimbursements/drafts/draft%2F%E4%B8%80/general-approvals', {
+      params: new URLSearchParams('instanceId=first&instanceId=second'), timeout: 60_000, signal,
+    })
+    await expect(getSavedGeneralApprovals('draft/一', ['second'], signal)).resolves.toEqual({
+      items: [], failures: [], requestId: undefined,
+    })
   })
 
   it('fetches an original attachment as a blob through the authenticated API client', async () => {

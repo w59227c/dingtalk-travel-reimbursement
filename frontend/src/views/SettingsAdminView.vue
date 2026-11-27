@@ -3,6 +3,7 @@ import { ref, watch } from 'vue'
 import { useAuthStore } from '@/stores/auth'
 import AttendanceCalendarSettingsCard from '@/components/settings/AttendanceCalendarSettingsCard.vue'
 import ApprovalDiagnosticsCard from '@/components/settings/ApprovalDiagnosticsCard.vue'
+import ApprovalTemplateExclusionsCard from '@/components/settings/ApprovalTemplateExclusionsCard.vue'
 import ReceiptDiagnosticsCard from '@/components/settings/ReceiptDiagnosticsCard.vue'
 import OaTemplateSettingsCard from '@/components/settings/OaTemplateSettingsCard.vue'
 import GeneralOaTemplateSettingsCard from '@/components/settings/GeneralOaTemplateSettingsCard.vue'
@@ -51,6 +52,7 @@ watch(() => props.initialTemplateTab, (tab) => { templateTab.value = tab })
           <a href="#attendance-calendar">节假日与调休</a>
           <a href="#submission-recovery">异常提交恢复</a>
           <a href="#oa-template-catalog">OA 模板目录</a>
+          <a href="#general-approval-query-policy">审批查询范围</a>
         </nav>
         <h1>系统设置</h1>
       </div>
@@ -59,6 +61,7 @@ watch(() => props.initialTemplateTab, (tab) => { templateTab.value = tab })
     <ReceiptKeywordSettingsCard />
     <SubsidyRateSettingsCard />
     <ReimbursementDelegationSettingsCard />
+    <ApprovalTemplateExclusionsCard :mobile="props.mobile" />
     <AttendanceCalendarSettingsCard :mobile="props.mobile" />
     <SubmissionRecoveryCard :mobile="props.mobile" />
     <ApprovalDiagnosticsCard :mobile="props.mobile" />

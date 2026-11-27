@@ -1,17 +1,95 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import date
+import json
+from datetime import UTC, date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
+from conftest import mock_login
 
 from app.core.errors import ApiError
+from app.integrations.dingtalk.client import DingTalkOpenAPIError
 from app.integrations.dingtalk.workflow import (
     WorkflowApprovalSummary,
     WorkflowInstanceIdPage,
     WorkflowVisibleTemplate,
 )
+from app.services import general_approvals
 from app.services.general_approvals import find_general_approvals
+
+
+def test_signed_cursor_with_accumulated_failures_fits_route_limit():
+    position = general_approvals.ApprovalSearchPosition(
+        window_index=3,
+        page_token=2**63 - 1,
+        partial=True,
+        incomplete_reasons=(
+            "busy", "connection", "detail", "directory", "directoryLimit",
+            "list", "pagination", "timeout",
+        ),
+        expires_at=1_999_999_999,
+        list_pages_read=1999,
+        id_snapshot="b" * 32,
+    )
+    cursor = position.encode("synthetic-scope", "synthetic-secret")
+    assert len(cursor) <= 320
+    assert general_approvals.ApprovalSearchPosition.decode(
+        cursor, "synthetic-scope", "synthetic-secret",
+    ) == position
+
+
+@pytest.mark.parametrize(
+    ("filters", "span", "status"),
+    [
+        ({}, 120, 200),
+        ({"from": "2025-11-27", "to": "2026-11-26"}, 365, 200),
+        ({"days": 365}, 365, 200),
+        ({"from": "2025-11-26", "to": "2026-11-26"}, 366, 422),
+        ({"from": "2026-11-26", "to": "2026-11-27"}, 2, 422),
+        ({"from": "2026-11-01"}, None, 422),
+    ],
+)
+def test_general_query_defaults_to_120_days_and_accepts_a_full_year(
+    client_factory, monkeypatch, filters, span, status,
+):
+    # UTC is still on the previous date: the default must include Shanghai today.
+    class ShanghaiClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            fixed = datetime(2026, 11, 25, 16, 30, tzinfo=UTC)
+            return fixed.astimezone(tz) if tz else fixed.replace(tzinfo=None)
+
+    class EmptyWorkflow(SearchWorkflow):
+        async def list_process_instance_ids(self, **query):
+            self.list_queries.append(query)
+            return WorkflowInstanceIdPage((), None)
+
+    monkeypatch.setattr(general_approvals, "datetime", ShanghaiClock)
+    client = client_factory(auth_mock_enabled=True)
+    mock_login(client)
+    workflow = EmptyWorkflow()
+    client.app.state.dingtalk_workflow = workflow
+    response = client.get("/api/oa/general-approvals", params={"processCode": "PROC-A", **filters})
+    assert response.status_code == status, response.text
+    if status != 200:
+        assert response.json()["error"]["code"] == "GENERAL_APPROVAL_QUERY_WINDOW_INVALID"
+        assert workflow.list_queries == []
+        return
+    assert response.json()["data"]["complete"] is True
+    windows = sorted((q["start_time"], q["end_time"]) for q in workflow.list_queries)
+    shanghai = ZoneInfo("Asia/Shanghai")
+    today = date(2026, 11, 26)
+    start = datetime.combine(today - timedelta(days=span - 1), time.min, shanghai)
+    end = datetime.combine(today + timedelta(days=1), time.min, shanghai)
+    assert windows[0][0] == int(start.timestamp() * 1000)
+    assert windows[-1][1] == int(end.timestamp() * 1000) - 1
+    assert len(windows) == (span + 119) // 120
+    assert all(last - first + 1 <= 120 * 86400000 for first, last in windows)
+    assert all(
+        left[1] + 1 == right[0]
+        for left, right in zip(windows[:-1], windows[1:], strict=True)
+    )
 
 
 class SearchWorkflow:
@@ -27,6 +105,9 @@ class SearchWorkflow:
 
     async def list_enterprise_templates(self):
         return self.templates, True
+
+    async def list_visible_templates(self, user_id):
+        return await self.list_enterprise_templates()
 
     async def list_process_instance_ids(self, **query):
         self.list_queries.append(query)
@@ -67,6 +148,91 @@ def search_options():
         "session_id": "synthetic-session",
         "secret": "synthetic-secret",
     }
+
+
+@pytest.mark.parametrize(("error_code", "reason"), [
+    ("DINGTALK_RATE_LIMITED", "rate"),
+    ("DINGTALK_PERMISSION_MISSING", "permission"),
+    ("DINGTALK_QUERY_TIME_INVALID", "date"),
+])
+def test_browse_preserves_specific_failure_and_support_reference(
+    client_factory, capsys, error_code, reason,
+):
+    class FailingWorkflow(SearchWorkflow):
+        async def list_process_instance_ids(self, **query):
+            self.list_queries.append(query)
+            error = DingTalkOpenAPIError(http_status=403, upstream_code="SyntheticUpstreamCode")
+            error.code = error_code
+            raise error
+
+    client = client_factory(auth_mock_enabled=True)
+    mock_login(client)
+    workflow = FailingWorkflow()
+    client.app.state.dingtalk_workflow = workflow
+    response = client.get(
+        "/api/oa/general-approvals", params={"processCode": "PROC-A"},
+        headers={"X-Request-ID": "synthetic-browse-reference"},
+    )
+
+    assert response.status_code == 200, response.text
+    page = response.json()["data"]
+    assert page["incompleteReasons"] == sorted(["list", reason])
+    assert page["complete"] is False
+    assert page["requestId"] == response.headers["X-Request-ID"] == "synthetic-browse-reference"
+    assert not page.get("nextCursor")
+    assert len(workflow.list_queries) == 1
+    assert "SyntheticUpstreamCode" not in response.text
+    logs = [json.loads(line) for line in capsys.readouterr().err.splitlines()
+            if line.startswith("{")]
+    assert any(
+        log.get("requestId") == page["requestId"]
+        and log.get("upstreamErrorCode") == "SyntheticUpstreamCode"
+        for log in logs
+    )
+
+
+def test_browse_numbers_only_failures_from_the_current_batch(client_factory):
+    class PagedFailures(SearchWorkflow):
+        async def list_process_instance_ids(self, **query):
+            token = query["next_token"]
+            if token == 240:
+                raise DingTalkOpenAPIError._quota_exceeded(
+                    http_status=403, upstream_code="Forbidden.AccessDenied.ApiCountLimitForOrg",
+                )
+            end = token + query["max_results"]
+            return WorkflowInstanceIdPage(tuple(f"synthetic-{i}" for i in range(token, end)), end)
+
+        async def get_process_instance_summary(self, instance_id):
+            if instance_id == "synthetic-0":
+                raise DingTalkOpenAPIError(http_status=504, failure_kind="timeout")
+            return await super().get_process_instance_summary(instance_id)
+
+    client = client_factory(auth_mock_enabled=True, auth_mock_user_id="synthetic-employee")
+    mock_login(client)
+    client.app.state.dingtalk_workflow = PagedFailures()
+
+    def read(request_id, cursor=None):
+        params = {"processCode": "PROC-A"}
+        if cursor:
+            params["cursor"] = cursor
+        response = client.get("/api/oa/general-approvals", params=params,
+                              headers={"X-Request-ID": request_id})
+        assert response.status_code == 200, response.text
+        return response.json()["data"]
+
+    first = read("synthetic-timeout")
+    assert first["requestId"] == "synthetic-timeout"
+    assert first["batchIncompleteReasons"] == ["detail", "timeout"]
+    second = read("synthetic-healthy", first["nextCursor"])
+    assert second["items"]
+    assert second["incompleteReasons"] == ["detail", "timeout"]
+    assert second["batchIncompleteReasons"] == []
+    assert "requestId" not in second
+    third = read("synthetic-quota", second["nextCursor"])
+    assert third["requestId"] == "synthetic-quota"
+    assert third["incompleteReasons"] == ["detail", "list", "quota", "timeout"]
+    assert third["batchIncompleteReasons"] == ["list", "quota"]
+    assert "nextCursor" not in third
 
 
 @pytest.mark.asyncio
@@ -138,14 +304,21 @@ async def test_canceling_search_cancels_all_pending_detail_reads():
 
 
 @pytest.mark.asyncio
-async def test_continuation_issued_before_module_extraction_remains_valid():
-    # Issued by the previous implementation with search_options() and synthetic fixtures.
+async def test_continuation_without_expiry_requires_a_restart():
+    # Issued before cursor deadlines and refresh generations were signed.
     cursor = (
         "WzAsIDAsIDEyMCwgZmFsc2UsIFtdXQ."
         "71589cf8f5270ae2a645cf0afca5f4a3f5300cc0e23a567871e1b17c54a019dd"
     )
     workflow = SearchWorkflow()
-    page = await find_general_approvals(workflow, **search_options(), cursor=cursor)
-    assert page["complete"] is True
-    assert [item["processInstanceId"] for item in page["items"]] == ["synthetic-120"]
-    assert workflow.list_queries[0]["next_token"] == 120
+    options = search_options()
+    with pytest.raises(ApiError) as error:
+        await find_general_approvals(workflow, **options, cursor=cursor)
+    assert error.value.code == "GENERAL_APPROVAL_SEARCH_CURSOR_INVALID"
+    assert not workflow.list_queries
+    first = await find_general_approvals(workflow, **options)
+    assert len(first["items"]) == 120
+    assert workflow.list_queries[0]["next_token"] == 0
+    last = await find_general_approvals(workflow, **options, cursor=first["nextCursor"])
+    assert last["complete"] is True
+    assert [item["processInstanceId"] for item in last["items"]] == ["synthetic-120"]

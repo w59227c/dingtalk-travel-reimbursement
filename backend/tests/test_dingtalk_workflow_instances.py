@@ -7,13 +7,15 @@ import httpx
 import pytest
 
 from app.core.errors import ApiError
-from app.integrations.dingtalk.client import DingTalkOpenAPIClient
+from app.integrations.dingtalk import workflow as workflow_module
+from app.integrations.dingtalk.client import DingTalkOpenAPIClient, DingTalkOpenAPIError
 from app.integrations.dingtalk.workflow import (
     CreateProcessInstanceCommand,
     CreateWorkflowFormValue,
     DingTalkProcessInstanceCreateOutcomeUnknown,
     DingTalkProcessInstanceCreateRejected,
     DingTalkWorkflowClient,
+    WorkflowTemplateDirectoryInterrupted,
     normalize_process_instance,
     normalize_process_instance_summary,
 )
@@ -41,8 +43,9 @@ def token_response() -> httpx.Response:
 
 
 @pytest.mark.asyncio
-async def test_enterprise_templates_use_modern_directory_without_employee_visibility_filter(
-    settings_factory,
+@pytest.mark.parametrize("employee", [None, "synthetic-employee"])
+async def test_workflow_template_directory_uses_the_requested_visibility_scope(
+    settings_factory, employee,
 ):
     pages = []
 
@@ -54,7 +57,10 @@ async def test_enterprise_templates_use_modern_directory_without_employee_visibi
         assert request.method == "GET"
         assert request.url.path == "/v1.0/workflow/processes/userVisibilities/templates"
         assert request.headers["x-acs-dingtalk-access-token"] == "private-access-token"
-        assert set(request.url.params) == {"nextToken", "maxResults"}
+        employee_params = {"userId": employee} if employee else {}
+        assert dict(request.url.params) == {
+            "nextToken": request.url.params["nextToken"], "maxResults": "100", **employee_params,
+        }
         assert request.url.params["maxResults"] == "100"
         cursor = int(request.url.params["nextToken"])
         pages.append(cursor)
@@ -66,7 +72,10 @@ async def test_enterprise_templates_use_modern_directory_without_employee_visibi
 
     client, workflow = workflow_client(settings_factory, handler)
     try:
-        templates, complete = await workflow.list_enterprise_templates()
+        templates, complete = await (
+            workflow.list_visible_templates(employee) if employee is not None
+            else workflow.list_enterprise_templates()
+        )
         assert pages == [0, 100]
         assert [(entry.process_code, entry.name) for entry in templates] == [
             ("PROC-SYNTHETIC-0", "合成类型0"), ("PROC-SYNTHETIC-100", "合成类型100"),
@@ -74,6 +83,121 @@ async def test_enterprise_templates_use_modern_directory_without_employee_visibi
         assert complete is True
     finally:
         await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("employee", [None, "synthetic-employee"])
+@pytest.mark.parametrize("last_token", [0, 3, "9" * 50])
+async def test_template_directory_returns_known_rows_at_the_page_limit(
+    settings_factory, monkeypatch, employee, last_token,
+):
+    monkeypatch.setattr(workflow_module, "_MAX_TEMPLATE_DIRECTORY_PAGES", 3)
+    cursors = []
+    last_page_index = 1 if isinstance(last_token, str) else 2
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/token"):
+            return token_response()
+        cursor = int(request.url.params["nextToken"])
+        cursors.append(cursor)
+        next_token = last_token if cursor == last_page_index else cursor + 1
+        return httpx.Response(200, json={"result": {
+            "processList": [{"processCode": "PROC-SYNTHETIC-REPEATED", "name": "合成重复模板"}],
+            "nextToken": next_token,
+        }})
+
+    client, workflow = workflow_client(settings_factory, handler)
+    try:
+        read = (
+            workflow.list_visible_templates(employee) if employee is not None
+            else workflow.list_enterprise_templates()
+        )
+        if last_token == 3:
+            with pytest.raises(WorkflowTemplateDirectoryInterrupted) as caught:
+                await read
+            templates, complete = caught.value.templates, False
+            assert caught.value.code == "GENERAL_APPROVAL_TEMPLATE_DIRECTORY_LIMIT"
+        else:
+            templates, complete = await read
+        assert cursors == list(range(last_page_index + 1))
+        assert [template.process_code for template in templates] == ["PROC-SYNTHETIC-REPEATED"]
+        assert complete is (last_token == 0)
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["directory", "directory_next_page", "list", "detail"])
+async def test_general_search_explains_quota_and_stops_further_reads(settings_factory, stage):
+    detail_calls = []
+
+    def quota():
+        return httpx.Response(403, json={"code": "Forbidden.AccessDenied.ApiCountLimitForOrg"})
+
+    def handler(request):
+        if request.url.path.endswith("/token"):
+            return token_response()
+        if request.url.path.endswith("/userVisibilities/templates"):
+            if stage == "directory" or (
+                stage == "directory_next_page" and request.url.params["nextToken"] != "0"
+            ):
+                return quota()
+            return httpx.Response(
+                200,
+                json={
+                    "result": {
+                        "processList": [{"processCode": "PROC-SYNTHETIC", "name": "合成审批"}],
+                        **({"nextToken": 100} if stage == "directory_next_page" else {}),
+                    }
+                },
+            )
+        if request.url.path == LIST_PATH:
+            if stage == "list":
+                return quota()
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "result": {
+                        "list": ["instance-1", *[f"synthetic-{index}" for index in range(12)]],
+                    },
+                },
+            )
+        assert request.url.path == INSTANCE_PATH
+        instance_id = request.url.params["processInstanceId"]
+        detail_calls.append(instance_id)
+        if instance_id != "instance-1":
+            return quota()
+        return httpx.Response(200, json=process_instance_payload())
+
+    client, workflow = workflow_client(settings_factory, handler)
+    try:
+        options = dict(
+            workflow=workflow,
+            user_id="employee-1",
+            date_range=(date(2026, 9, 1), date(2026, 9, 1)),
+            keyword="",
+            session_id="synthetic-session",
+            secret="synthetic-secret",
+        )
+        if stage.startswith("directory"):
+            with pytest.raises(ApiError) as caught:
+                await find_general_approvals(**options)
+            assert caught.value.code == "DINGTALK_API_QUOTA_EXCEEDED"
+            assert "额度" in caught.value.message
+        else:
+            page = await find_general_approvals(**options)
+            assert page["complete"] is False
+            assert "quota" in page["incompleteReasons"]
+            assert "nextCursor" not in page
+            if stage == "detail":
+                assert [item["processInstanceId"] for item in page["items"]] == ["instance-1"]
+                assert len(detail_calls) <= 5
+            else:
+                assert detail_calls == []
+    finally:
+        await client.close()
+
 
 
 @pytest.mark.asyncio
@@ -92,7 +216,7 @@ async def test_enterprise_templates_keep_successful_pages_when_incomplete(
                 "nextToken": 100,
             }})
         if failure == "request":
-            return httpx.Response(403, json={"code": "Forbidden.AccessDenied.PermissionDenied"})
+            return httpx.Response(502, json={"code": "UnexpectedGatewayError"})
         if failure == "result":
             return httpx.Response(200, json={"result": {}})
         if failure == "row":
@@ -115,6 +239,28 @@ async def test_enterprise_templates_keep_successful_pages_when_incomplete(
         templates, complete = await workflow.list_enterprise_templates()
         assert templates[0].process_code == "PROC-SYNTHETIC-FIRST"
         assert complete is False
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_enterprise_directory_keeps_permission_failure_on_later_page(settings_factory):
+    def handler(request):
+        if request.url.path.endswith("/token"):
+            return token_response()
+        if request.url.params["nextToken"] == "0":
+            return httpx.Response(200, json={"result": {
+                "processList": [{"processCode": "PROC-SYNTHETIC-FIRST", "name": "合成类型"}],
+                "nextToken": 100,
+            }})
+        return httpx.Response(403, json={"code": "Forbidden.AccessDenied.PermissionDenied"})
+
+    client, workflow = workflow_client(settings_factory, handler)
+    try:
+        with pytest.raises(DingTalkOpenAPIError) as caught:
+            await workflow.list_enterprise_templates()
+        assert caught.value.code == "DINGTALK_PERMISSION_MISSING"
+        assert caught.value.upstream_code == "Forbidden.AccessDenied.PermissionDenied"
     finally:
         await client.close()
 
@@ -238,6 +384,27 @@ async def test_list_process_instance_ids_missing_next_token_means_last_page(
 
     assert page.instance_ids == ()
     assert page.next_token is None
+
+
+@pytest.mark.asyncio
+async def test_instance_list_rejects_more_ids_than_requested(settings_factory):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/token"):
+            return token_response()
+        return httpx.Response(
+            200, json={"success": True, "result": {"list": ["instance-1", "instance-2"]}},
+        )
+
+    client, workflow = workflow_client(settings_factory, handler)
+    try:
+        with pytest.raises(ApiError) as caught:
+            await workflow.list_process_instance_ids(
+                process_code="PROC-TRAVEL", start_time=1, end_time=2, next_token=0,
+                max_results=1, user_ids=("employee-1",), statuses=("COMPLETED",),
+            )
+        assert caught.value.code == "DINGTALK_WORKFLOW_LIST_INVALID"
+    finally:
+        await client.close()
 
 
 @pytest.mark.asyncio
@@ -919,7 +1086,11 @@ async def test_create_process_instance_maps_explicit_precondition_rejection_code
         await client.close()
 
     assert calls["create"] == 1
-    assert caught.value.code == "OA_CREATE_REJECTED"
+    if upstream_code in {"needAuth", "processSetupNoPermission"}:
+        assert caught.value.code == "DINGTALK_PERMISSION_MISSING"
+        assert "请联系管理员" in caught.value.message
+    else:
+        assert caught.value.code == "OA_CREATE_REJECTED"
     assert caught.value.http_status == 400
     assert caught.value.upstream_code == upstream_code
     assert "private" not in str(caught.value)
@@ -971,8 +1142,13 @@ async def test_create_process_instance_treats_other_4xx_as_unknown_outcome(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("upstream_code", "expected_code"), [
+    ("InvalidParameter", "OA_CREATE_REJECTED"),
+    ("processSetupNoPermission", "DINGTALK_PERMISSION_MISSING"),
+    ("needAuth", "DINGTALK_PERMISSION_MISSING"),
+])
 async def test_create_process_instance_maps_explicit_200_rejection_payload(
-    settings_factory,
+    settings_factory, upstream_code, expected_code,
 ) -> None:
     calls = {"create": 0}
 
@@ -982,7 +1158,7 @@ async def test_create_process_instance_maps_explicit_200_rejection_payload(
         calls["create"] += 1
         return httpx.Response(
             200,
-            json={"success": False, "code": "InvalidParameter"},
+            json={"success": False, "code": upstream_code},
         )
 
     client, workflow = workflow_client(settings_factory, handler)
@@ -993,9 +1169,89 @@ async def test_create_process_instance_maps_explicit_200_rejection_payload(
         await client.close()
 
     assert calls["create"] == 1
-    assert caught.value.code == "OA_CREATE_REJECTED"
+    assert caught.value.code == expected_code
     assert caught.value.http_status == 200
-    assert caught.value.upstream_code == "InvalidParameter"
+    assert caught.value.upstream_code == upstream_code
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,upstream_code,reason,instance_id", [
+    (429, "Forbidden.AccessDenied.PermissionDenied", "钉钉应用权限不足", None),
+    (503, "Forbidden.AccessDenied.PermissionDenied", "钉钉应用权限不足", None),
+    (429, "Forbidden.AccessDenied.IpNotInWhiteList", "IP 不在钉钉应用白名单", None),
+    (503, "Forbidden.AccessDenied.IpNotInWhiteList", "IP 不在钉钉应用白名单", None),
+    (200, "Forbidden.AccessDenied.PermissionDenied", "钉钉应用权限不足", "private-instance\x00"),
+    (403, "Forbidden.AccessDenied.PermissionDenied", "钉钉应用权限不足", "private-instance\x00"),
+    (401, "InvalidAuthentication", "钉钉应用凭证已失效", "private-instance\x00"),
+    (200, "processSetupNoPermission", "钉钉应用权限不足", "private-instance\x00"),
+    (200, "needAuth", "钉钉应用权限不足", "private-instance\x00"),
+    (200, "needAuth", "钉钉应用权限不足", 0),
+    (200, "processSetupNoPermission", "钉钉应用权限不足", []),
+    (403, "Forbidden.AccessDenied.PermissionDenied", "钉钉应用权限不足", False),
+    (401, "InvalidAuthentication", "钉钉应用凭证已失效", {}),
+    (403, "Forbidden.AccessDenied.PermissionDenied", "钉钉应用权限不足", "x" * 129),
+    (200, "processSetupNoPermission", "钉钉应用权限不足", "x" * 129),
+    (403, "Forbidden.AccessDenied.PermissionDenied", "钉钉应用权限不足", "x\ud800"),
+])
+async def test_create_with_conflicting_access_error_stays_uncertain(
+    settings_factory, status, upstream_code, reason, instance_id,
+):
+    creates = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal creates
+        if request.url.path.endswith("/token"):
+            return token_response()
+        creates += 1
+        payload = {"code": upstream_code}
+        if instance_id is not None:
+            payload["instanceId"] = instance_id
+        return httpx.Response(
+            status, content=json.dumps(payload), headers={"Content-Type": "application/json"},
+        )
+
+    client, workflow = workflow_client(settings_factory, handler)
+    try:
+        with pytest.raises(DingTalkProcessInstanceCreateOutcomeUnknown) as caught:
+            await workflow.create_process_instance(create_command())
+        assert creates == 1
+        assert reason in caught.value.message
+        assert "private-instance" not in str(caught.value)
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,upstream_code", [
+    (200, "processSetupNoPermission"),
+    (200, "needAuth"),
+    (200, "Forbidden.AccessDenied.PermissionDenied"),
+    (403, "Forbidden.AccessDenied.PermissionDenied"),
+    (401, "InvalidAuthentication"),
+    (503, "Forbidden.AccessDenied.IpNotInWhiteList"),
+])
+async def test_create_with_reported_valid_instance_returns_it_for_readback(
+    settings_factory, status, upstream_code, caplog,
+):
+    calls = []
+    instance_id = "synthetic-private-instance".ljust(128, "x")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if request.url.path.endswith("/token"):
+            return token_response()
+        return httpx.Response(status, json={
+            "code": upstream_code, "instanceId": instance_id,
+        })
+
+    client, workflow = workflow_client(settings_factory, handler)
+    try:
+        created = await workflow.create_process_instance(create_command())
+        assert created.instance_id == instance_id
+        assert calls.count(INSTANCE_PATH) == 1
+        assert "synthetic-private-instance" not in caplog.text
+    finally:
+        await client.close()
 
 
 @pytest.mark.asyncio
@@ -1019,8 +1275,36 @@ async def test_create_process_instance_preserves_401_and_never_replays_mutation(
         await client.close()
 
     assert calls == {"token": 1, "create": 1}
-    assert caught.value.code == "DINGTALK_OPENAPI_FAILED"
+    assert caught.value.code == "DINGTALK_APP_TOKEN_INVALID"
     assert getattr(caught.value, "http_status", None) == 401
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "code", "cause"), [
+    (400, "InvalidAuthentication", "钉钉应用凭证已失效"),
+    (403, "Forbidden.AccessDenied.ApiCountLimitForOrg", "调用额度已用尽"),
+])
+async def test_create_explains_uncertainty_without_replaying(
+    settings_factory, status, code, cause,
+):
+    calls = []
+
+    def handler(request):
+        if request.url.path.endswith("/token"):
+            return token_response()
+        calls.append(request.url.path)
+        return httpx.Response(status, json={"code": code, "message": "synthetic-private-detail"})
+
+    client, workflow = workflow_client(settings_factory, handler)
+    try:
+        with pytest.raises(DingTalkProcessInstanceCreateOutcomeUnknown) as caught:
+            await workflow.create_process_instance(create_command())
+        assert cause in caught.value.message
+        assert "请勿重复提交" in caught.value.message
+        assert "synthetic-private-detail" not in caught.value.message
+        assert calls == [INSTANCE_PATH]
+    finally:
+        await client.close()
 
 
 @pytest.mark.asyncio

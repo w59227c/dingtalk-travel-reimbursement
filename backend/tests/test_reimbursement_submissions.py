@@ -5,7 +5,8 @@ from dataclasses import replace
 from datetime import timedelta
 
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.errors import ApiError
@@ -35,15 +36,14 @@ from app.services.reimbursement_submissions import (
     checkpoint_oa_create,
     claim_due_submission,
     complete_orphan_cleanup,
+    complete_verified_submission,
     create_submission,
     fail_submission_retryable,
     finalize_local_upload_release,
     find_owned_submission_for_draft,
     list_due_linked_local_release_candidates,
     mark_oa_create_uncertain,
-    mark_submission_submitted,
     mark_upload_commit_uncertain,
-    mark_upload_linked,
     record_oa_instance,
     record_upload_committed,
     record_upload_put_done,
@@ -783,7 +783,10 @@ def test_explicit_commit_uncertainty_atomically_stops_parent(database: Session) 
     )
 
 
-def test_oa_result_can_be_reconciled_and_submitted_only_after_linking(database: Session) -> None:
+@pytest.mark.parametrize("already_linked", [0, 1, 2])
+def test_verified_submission_links_attachments_atomically_and_resumes_partial_linking(
+    database: Session, already_linked: int,
+) -> None:
     now = utc_now()
     draft, _ = _new_ready_draft(database)
     result, lease = _claim_to_uploading(database, draft, now=now)
@@ -825,36 +828,61 @@ def test_oa_result_can_be_reconciled_and_submitted_only_after_linking(database: 
         now=now,
     )
 
-    with pytest.raises(ReimbursementSubmissionConflict):
-        mark_submission_submitted(
+    upload_ids = (original.id, generated.id)
+    submission_id = submission.id
+    for upload_id in upload_ids[:already_linked]:
+        historic = database.get(ReimbursementUpload, upload_id)
+        historic.upload_status = ReimbursementUploadStatus.LINKED.value
+        historic.linked_at = now - timedelta(seconds=1)
+        historic.status_version += 1
+    database.commit()
+
+    def upload_state():
+        rows = [database.get(ReimbursementUpload, upload_id) for upload_id in upload_ids]
+        return [(row.upload_status, row.linked_at, row.status_version) for row in rows]
+
+    before = upload_state()
+
+    def finish(process_instance_id: str = "oa-instance-1"):
+        return complete_verified_submission(
             database,
             lease=lease,
             worker_id="worker-1",
+            process_instance_id=process_instance_id,
             business_id="business-1",
             approval_url="dingtalk://oa-instance-1",
             now=now,
         )
-    for upload in (original, generated):
-        persisted = database.get(ReimbursementUpload, upload.id)
-        mark_upload_linked(
-            database,
-            lease=lease,
-            worker_id="worker-1",
-            upload_id=upload.id,
-            expected_status_version=persisted.status_version,
-            now=now,
-        )
-    mark_submission_submitted(
-        database,
-        lease=lease,
-        worker_id="worker-1",
-        business_id="business-1",
-        approval_url="dingtalk://oa-instance-1",
-        now=now,
-    )
 
-    persisted = database.get(ReimbursementSubmission, submission.id)
+    with pytest.raises(ReimbursementSubmissionConflict, match="verified OA identity changed"):
+        finish("some-other-instance")
+    assert upload_state() == before
+
+    database.execute(text("""
+        CREATE TRIGGER synthetic_finalize_failure
+        BEFORE UPDATE OF status ON reimbursement_submissions
+        WHEN NEW.status = 'SUBMITTED'
+        BEGIN
+            SELECT RAISE(ABORT, 'synthetic finalize failure');
+        END
+    """))
+    database.commit()
+    with pytest.raises(IntegrityError, match="synthetic finalize failure"):
+        finish()
+    assert upload_state() == before
+    assert database.get(ReimbursementSubmission, submission_id).status == "VERIFYING"
+    database.execute(text("DROP TRIGGER synthetic_finalize_failure"))
+    database.commit()
+
+    finish()
+    assert upload_state() == [
+        *before[:already_linked],
+        *[("LINKED", now, version + 1) for _, _, version in before[already_linked:]],
+    ]
+    persisted = database.get(ReimbursementSubmission, submission_id)
     assert persisted.status == ReimbursementSubmissionStatus.SUBMITTED.value
+    assert persisted.process_instance_id == "oa-instance-1"
+    assert persisted.business_id == "business-1"
     assert persisted.lease_token is None
     assert persisted.approval_url == "dingtalk://oa-instance-1"
 

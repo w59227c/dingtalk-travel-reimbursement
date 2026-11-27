@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, Request, Response
@@ -12,7 +13,7 @@ from app.core.errors import ApiError
 from app.database.session import get_db
 from app.integrations.dingtalk.workflow import DingTalkWorkflowClient
 from app.schemas.common import success
-from app.schemas.reimbursements import RelatedApprovalSelectionInput
+from app.schemas.reimbursements import ReimbursementDraftInput, RelatedApprovalSelectionInput
 from app.services.application_settings import get_admin_department_ids, get_app_title
 from app.services.dingtalk import DepartmentIdentity, DingTalkIdentity, DingTalkService
 from app.services.file_coordination import (
@@ -35,6 +36,12 @@ from app.services.reimbursement_context import (
 from app.services.reimbursement_delegation_policy import (
     normalize_directory_id,
     require_delegation_permission_for_session,
+)
+from app.services.reimbursement_drafts import (
+    CatalogBinding,
+    VerifiedInitialTravel,
+    create_reimbursement_draft,
+    require_empty_travel_workspace,
 )
 from app.services.reimbursement_recovery import workspace_reimbursements
 from app.services.reimbursement_workspaces import workspace_actor
@@ -67,6 +74,7 @@ class DingTalkLoginRequest(BaseModel):
 
 class DepartmentFromTravelApprovalRequest(RelatedApprovalSelectionInput):
     keep_current_workspace: bool = Field(default=False, alias="keepCurrentWorkspace")
+    open_first_draft: bool = Field(default=False, alias="openFirstDraft")
     current_department_id: str | None = Field(
         default=None, alias="currentDepartmentId", min_length=1, max_length=128
     )
@@ -328,6 +336,9 @@ async def select_department_from_travel_approval(
 ) -> dict[str, object]:
     """Resolve the current reimbursement department from a verified travel OA."""
 
+    open_first_draft = body.open_first_draft and not body.keep_current_workspace
+    if open_first_draft:
+        require_empty_travel_workspace(database, workspace_actor(current))
     catalog = require_submission_ready_catalog(database)
     workflow: DingTalkWorkflowClient = request.app.state.dingtalk_workflow
     selection = TravelApprovalSelection(
@@ -339,7 +350,9 @@ async def select_department_from_travel_approval(
         ),
     )
     session_id_hash = current.record.session_id_hash
+    corp_id = current.record.corp_id
     current_user_id = current.reimbursement_user_id
+    current_union_id = current.reimbursement_union_id
     operator_id = current.reimbursement_operator_user_id
     database.rollback()
     verified = await reverify_travel_approval_selection(
@@ -359,8 +372,15 @@ async def select_department_from_travel_approval(
         get_current_session(request, database),
         request.headers.get(REIMBURSEMENT_CONTEXT_HEADER),
     )
-    if fresh_current.record.session_id_hash != session_id_hash:
+    if (
+        fresh_current.record.session_id_hash != session_id_hash
+        or fresh_current.record.corp_id != corp_id
+        or fresh_current.reimbursement_user_id != current_user_id
+        or fresh_current.reimbursement_union_id != current_union_id
+        or fresh_current.reimbursement_operator_user_id != operator_id
+    ):
         raise ApiError("UNAUTHORIZED", "登录状态已失效，请重新进入", 401)
+    actor = workspace_actor(fresh_current)
     departments = fresh_current.reimbursement_departments
     source_department = next(
         (item for item in departments if item.id == verified.department_id),
@@ -390,6 +410,8 @@ async def select_department_from_travel_approval(
                 422,
             )
     if selected is None:
+        if open_first_draft:
+            require_empty_travel_workspace(database, actor)
         return success(
             {
                 "selectedDepartment": None,
@@ -400,26 +422,39 @@ async def select_department_from_travel_approval(
 
     # Existing content must be corrected through the draft CAS endpoint. Legacy
     # clients cannot reserve another department's slot or silently replace it.
-    actor = workspace_actor(fresh_current)
-    existing = workspace_reimbursements(database, actor=actor)["items"]
+    existing = [] if open_first_draft else workspace_reimbursements(database, actor=actor)["items"]
     if existing and any(item["department"]["id"] != selected.id for item in existing):
         raise ApiError(
             "REIMBURSEMENT_DEPARTMENT_CORRECTION_REQUIRED",
             "请在当前报销中更正办理部门，原内容和材料会保留",
             409,
         )
-    if fresh_current.beneficiary is None:
+    reserved_draft_id = None
+    if open_first_draft:
+        settings = request.app.state.settings
+        created = create_reimbursement_draft(
+            database,
+            actor=replace(actor, department_id=selected.id, department_name=selected.name),
+            draft_input=ReimbursementDraftInput(items=[]),
+            ttl_days=settings.reimbursement_draft_ttl_days,
+            max_items=settings.expense_max_items,
+            bind_department_for=fresh_current.record if fresh_current.beneficiary is None else None,
+            initial_travel=VerifiedInitialTravel(CatalogBinding.from_catalog(catalog), verified),
+        )
+        reserved_draft_id = created["id"]
+    elif fresh_current.beneficiary is None:
         record = fresh_current.record
         record.current_department_id = selected.id
         record.current_department_name = selected.name
         database.commit()
-    elif fresh_current.beneficiary is not None:
+    if fresh_current.beneficiary is not None:
         fresh_current = with_reimbursement_department(fresh_current, selected, request)
     return success(
         {
             "selectedDepartment": {"id": selected.id, "name": selected.name},
             "selectionRequired": False,
             "departments": [{"id": item.id, "name": item.name} for item in departments],
+            **({"reservedDraftId": reserved_draft_id} if reserved_draft_id else {}),
             **(
                 {"reimbursementContext": fresh_current.reimbursement_context}
                 if fresh_current.reimbursement_context

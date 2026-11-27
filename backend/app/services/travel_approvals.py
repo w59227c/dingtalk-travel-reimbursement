@@ -85,7 +85,7 @@ class TravelApprovalQueryWindow:
     def latest(cls, *, today: date | None = None) -> TravelApprovalQueryWindow:
         end_date = today or datetime.now(_DINGTALK_TIME_ZONE).date()
         return cls.from_dates(
-            end_date - timedelta(days=_MAX_WINDOW_DAYS - 1),
+            end_date - timedelta(days=_DINGTALK_MAX_QUERY_DAYS - 1),
             end_date,
         )
 

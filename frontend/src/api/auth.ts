@@ -51,6 +51,7 @@ export async function selectDepartmentFromTravelApproval(
   selectedDepartmentId?: string,
   keepCurrentWorkspace?: boolean,
   currentDepartmentId?: string,
+  openFirstDraft?: boolean,
 ): Promise<ReimbursementDepartmentResolution> {
   const response = await http.post<ApiEnvelope<ReimbursementDepartmentResolution>>(
     '/me/department/from-travel-approval',
@@ -59,6 +60,7 @@ export async function selectDepartmentFromTravelApproval(
       ...(selectedDepartmentId ? { selectedDepartmentId } : {}),
       ...(keepCurrentWorkspace ? { keepCurrentWorkspace: true } : {}),
       ...(currentDepartmentId ? { currentDepartmentId } : {}),
+      ...(openFirstDraft ? { openFirstDraft: true } : {}),
     },
     { timeout: 60_000 },
   )

@@ -1,11 +1,17 @@
 const DAY_MS = 86400000
-export const APPROVAL_QUERY_HINT = '按审批发起日期查询：默认最近 180 天，可查最近 365 个自然日，单次最多 180 天。'
-export const GENERAL_APPROVAL_QUERY_HINT = '查询本人发起的各状态审批。按审批发起日期查询：默认近半年，可查最近 365 个自然日。类别和关键词即时筛选已加载结果；刷新可更新审批。'
+const DEFAULT_APPROVAL_QUERY_DAYS = 120
+export const APPROVAL_QUERY_HINT = '按审批发起日期查询：默认最近 120 天，可查最近 365 个自然日，单次最多 180 天。关键词即时筛选已加载结果。'
+export const GENERAL_APPROVAL_QUERY_HINT = '选择一个类别查询本人发起的各状态审批。默认查询近 120 天，较早审批可调整日期，最长可查最近 365 个自然日。关键词即时筛选已加载结果。'
 
 export function shanghaiToday(now = new Date()): string {
   const parts = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(now)
   const part = (name: string) => parts.find((value) => value.type === name)!.value
   return `${part('year')}-${part('month')}-${part('day')}`
+}
+
+export function defaultApprovalQueryWindow(today = shanghaiToday()): { from: string; to: string } {
+  const from = new Date(Date.parse(today) - (DEFAULT_APPROVAL_QUERY_DAYS - 1) * DAY_MS).toISOString().slice(0, 10)
+  return { from, to: today }
 }
 
 function dateKey(date: Date): string {

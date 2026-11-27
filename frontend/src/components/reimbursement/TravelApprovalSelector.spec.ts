@@ -2,7 +2,7 @@ import ElementPlus from 'element-plus'
 import { createPinia, setActivePinia } from 'pinia'
 import { mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { nextTick } from 'vue'
+import { h, nextTick, ref } from 'vue'
 
 import { useReimbursementDraftStore } from '@/stores/reimbursementDraft'
 import type {
@@ -135,8 +135,103 @@ describe.each([false, true])('approval query bounds, mobile=%s', (mobile) => {
     await wrapper.get('.travel-query-alert button').trigger('click')
     await nextTick()
     expect(calls).toEqual(['options', 'approvals'])
-    expect(load).toHaveBeenCalledWith({ query: '合肥' })
+    expect(load).toHaveBeenCalledExactlyOnceWith({ reuseRecentOptions: true })
     wrapper.unmount()
+  })
+
+  it('filters cached titles and approval numbers and keeps selections visible until explicit refresh', async () => {
+    const drafts = useReimbursementDraftStore()
+    const load = vi.spyOn(drafts, 'loadTravelApprovals').mockResolvedValue(undefined)
+    drafts.travelApprovalQueryWindow = { from: '2026-07-02', to: '2026-10-29' }
+    drafts.travelApprovals = [
+      candidate,
+      { ...candidate, processInstanceId: 'travel-2', title: '无锡出差申请', businessId: 'DEMO-02' },
+      { ...candidate, processInstanceId: 'travel-3', title: '北京出差申请', businessId: 'DEMO-03' },
+    ]
+    const selected = ref([selection])
+    const wrapper = mount(() => h(TravelApprovalSelector, { modelValue: selected.value, mobile }), {
+      global: { plugins: [ElementPlus] },
+    })
+    if (mobile) await wrapper.get('button[aria-label="筛选审批"]').trigger('click')
+    const keyword = wrapper.get('input[aria-label="搜索出差审批"]')
+    const action = wrapper.get('.travel-query-button')
+    const rows = () => wrapper.findAll('.travel-approval-row')
+    expect(action.text()).toBe('刷新审批')
+    await keyword.setValue('无锡')
+    expect(rows().map(row => row.text())).toEqual([
+      expect.stringContaining('合肥出差申请'), expect.stringContaining('无锡出差申请'),
+    ])
+    await keyword.setValue(' demo-03 ')
+    await keyword.trigger('keyup.enter')
+    expect(rows().map(row => row.text())).toEqual([
+      expect.stringContaining('合肥出差申请'), expect.stringContaining('北京出差申请'),
+    ])
+    expect(rows()[0]!.classes()).toContain('is-selected')
+    await keyword.setValue('不存在的审批')
+    expect(rows()).toHaveLength(1)
+    selected.value = []
+    await nextTick()
+    expect(wrapper.text()).toContain('当前已加载的审批中没有匹配结果')
+    expect(load).not.toHaveBeenCalled()
+    await keyword.setValue('')
+    expect(rows()).toHaveLength(3)
+    await action.trigger('click')
+    expect(load).toHaveBeenCalledExactlyOnceWith({})
+    wrapper.unmount()
+  })
+
+  it('reuses an empty successful search and still queries when the dates change', async () => {
+    const drafts = useReimbursementDraftStore()
+    drafts.travelApprovalQueryWindow = { from: '2026-07-02', to: '2026-10-29' }
+    const load = vi.spyOn(drafts, 'loadTravelApprovals').mockResolvedValue(undefined)
+    const wrapper = mount(TravelApprovalSelector, {
+      props: { modelValue: [], mobile }, global: { plugins: [ElementPlus] },
+    })
+    if (mobile) await wrapper.get('button[aria-label="筛选审批"]').trigger('click')
+    const keyword = wrapper.get('input[aria-label="搜索出差审批"]')
+    await keyword.setValue('合肥')
+    expect(load).not.toHaveBeenCalled()
+
+    const pickers = wrapper.findAllComponents({ name: 'ElDatePicker' })
+    pickers[0]!.vm.$emit('update:modelValue', '2026-08-01')
+    pickers[1]!.vm.$emit('update:modelValue', '2026-09-04')
+    await nextTick()
+    const action = wrapper.get('.travel-query-button')
+    expect(action.text()).toBe('查询审批')
+    await action.trigger('click')
+    expect(load).toHaveBeenCalledExactlyOnceWith({ from: '2026-08-01', to: '2026-09-04' })
+    expect(wrapper.get<HTMLInputElement>('input[aria-label="搜索出差审批"]').element.value).toBe('合肥')
+    wrapper.unmount()
+  })
+
+  it('queries the new default window if an empty result is from before Shanghai midnight', () => {
+    const drafts = useReimbursementDraftStore()
+    drafts.travelApprovalQueryWindow = { from: '2026-07-01', to: '2026-10-28' }
+    const load = vi.spyOn(drafts, 'loadTravelApprovals').mockResolvedValue(undefined)
+    const wrapper = mount(TravelApprovalSelector, {
+      props: { modelValue: [], mobile }, global: { plugins: [ElementPlus] },
+    })
+    expect(load).toHaveBeenCalledExactlyOnceWith({ reuseRecentOptions: true })
+    wrapper.unmount()
+  })
+
+  it('stops approval recovery when the new template check fails', async () => {
+    const drafts = useReimbursementDraftStore()
+    drafts.travelApprovalsError = '审批模板配置已更新'
+    drafts.travelApprovalsErrorCode = 'OA_TEMPLATE_CONFIGURATION_CHANGED'
+    vi.spyOn(drafts, 'loadReimbursementOptions').mockImplementation(async () => {
+      drafts.reimbursementOptionsError = '审批模板配置需要重新确认'
+    })
+    const load = vi.spyOn(drafts, 'loadTravelApprovals').mockResolvedValue(undefined)
+    const wrapper = mount(TravelApprovalSelector, {
+      props: { modelValue: [], mobile }, global: { plugins: [ElementPlus] },
+    })
+    try {
+      await wrapper.get('.travel-query-alert button').trigger('click')
+      await nextTick()
+      expect(drafts.loadReimbursementOptions).toHaveBeenCalledOnce()
+      expect(load).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
   })
 
   it('keeps upstream date rejections actionable instead of offering blind retries', () => {
@@ -397,7 +492,7 @@ describe('TravelApprovalSelector', () => {
     wrapper.unmount()
   })
 
-  it('loads candidates by an explicit date range and keyword', async () => {
+  it('loads all candidates for an explicit date range and keeps the keyword as a display filter', async () => {
     const drafts = useReimbursementDraftStore()
     drafts.travelApprovals = [candidate]
     const load = vi.spyOn(drafts, 'loadTravelApprovals').mockResolvedValue(undefined)
@@ -422,7 +517,6 @@ describe('TravelApprovalSelector', () => {
     expect(load).toHaveBeenCalledWith({
       from: '2026-07-01',
       to: '2026-09-04',
-      query: '合肥',
     })
     wrapper.unmount()
   })

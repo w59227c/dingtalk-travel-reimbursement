@@ -43,7 +43,7 @@ def upgrade() -> None:
     _replace_manifest_guards(upgrading=True)
 
 
-def downgrade() -> None:
+def _preflight_downgrade(*, starting_revision: str = revision) -> None:
     connection = op.get_bind()
     if not connection.connection.driver_connection.in_transaction:
         connection.exec_driver_sql("BEGIN IMMEDIATE")
@@ -54,7 +54,19 @@ def downgrade() -> None:
             "Cannot downgrade numbered submission snapshots; preserve their audit history"
         )
     context = op.get_context()
-    if context.opts.get("destination_rev") not in {down_revision, "-1"}:
-        previous = ScriptDirectory.from_config(context.config).get_revision(down_revision)
+    scripts = ScriptDirectory.from_config(context.config)
+    steps = tuple(scripts.iterate_revisions(
+        starting_revision, context.opts.get("destination_rev"), select_for_downgrade=True,
+    ))
+    destination = steps[-1].down_revision or "base"
+    # Older guards run again after each Alembic stamp. Use the same resolved
+    # destination for the whole command.
+    context.opts["destination_rev"] = destination
+    if destination != down_revision:
+        previous = scripts.get_revision(down_revision)
         previous.module._preflight_downgrade()
+
+
+def downgrade() -> None:
+    _preflight_downgrade()
     _replace_manifest_guards(upgrading=False)

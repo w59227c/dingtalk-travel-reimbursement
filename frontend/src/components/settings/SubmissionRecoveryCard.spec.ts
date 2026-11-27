@@ -79,6 +79,13 @@ describe('SubmissionRecoveryCard', () => {
     expect(recoverReimbursementSubmission).not.toHaveBeenCalled()
 
     await wrapper.get('[data-testid="verification-note"]').setValue('已按发起人、时间和全部表单字段核对')
+    expect(inputs[1]!.attributes('maxlength')).toBeUndefined()
+    await inputs[1]!.setValue('x'.repeat(129))
+    await wrapper.findAll('button').find((button) => button.text().includes('绑定审批'))!.trigger('click')
+    expect(error).toHaveBeenCalledWith('钉钉审批实例 ID 最多 128 字符，请核对后重新填写')
+    expect(recoverReimbursementSubmission).not.toHaveBeenCalled()
+
+    await inputs[1]!.setValue('oa-1')
     await wrapper.findAll('button').find((button) => button.text().includes('绑定审批'))!.trigger('click')
     await flushPromises()
 

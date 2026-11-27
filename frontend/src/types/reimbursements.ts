@@ -22,7 +22,13 @@ export interface GeneralApproval {
   summaryFields?: { label: string; value: string }[]
 }
 
-export type GeneralApprovalIncompleteReason = 'directory' | 'list' | 'detail' | 'pagination'
+export interface SavedGeneralApprovalDiagnostics {
+  failures?: { processInstanceId: string; code: string; message: string }[]
+  requestId?: string
+}
+
+export type GeneralApprovalIncompleteReason = 'directory' | 'directoryLimit' | 'list' | 'detail' | 'pagination' | 'limit' | 'quota'
+  | 'rate' | 'permission' | 'date' | 'ip' | 'credentials' | 'timeout' | 'connection' | 'busy'
 
 export interface GeneralApprovalTemplate {
   processCode: string
@@ -30,11 +36,15 @@ export interface GeneralApprovalTemplate {
 }
 
 export interface GeneralApprovalSearchResult {
+  requestId?: string
+  queryPolicy?: { revision: string; restricted: boolean; excludedTemplateCount: number }
+  reused?: boolean
   templates?: GeneralApprovalTemplate[]
   items: GeneralApproval[]
   complete: boolean
   nextCursor?: string
   incompleteReasons?: GeneralApprovalIncompleteReason[]
+  batchIncompleteReasons?: GeneralApprovalIncompleteReason[]
 }
 
 export type ReimbursementDraftStatus =
@@ -362,6 +372,7 @@ export type ReimbursementSubmissionStatus =
 export interface ReimbursementSubmissionError {
   code: string
   message: string
+  requestId?: string
 }
 
 export interface ReimbursementSubmission {

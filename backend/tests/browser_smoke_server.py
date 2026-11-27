@@ -20,6 +20,8 @@ from fastapi.staticfiles import StaticFiles
 
 import app.core.config as config
 from app.core.config import Settings
+from app.core.errors import ApiError
+from app.core.request_id import current_request_id
 from app.integrations.dingtalk.approval_summary import ApprovalSummaryField
 from app.integrations.dingtalk.workflow import WorkflowInstanceIdPage, WorkflowVisibleTemplate
 
@@ -78,6 +80,8 @@ def create_smoke_app(root: Path, dist: Path):
     from test_oa_reimbursement_integration import TRAVEL_INSTANCE_ID, TRAVEL_PROCESS_CODE
     from test_receipt_bundle import image_bytes, pdf_bytes
 
+    approval_reads = {"lists": 0, "details": 0}
+
     class SmokeWorkflow(GeneralWorkflow):
         ids = tuple(f"synthetic-browser-{index:03d}" for index in range(121))
 
@@ -87,11 +91,16 @@ def create_smoke_app(root: Path, dist: Path):
                 WorkflowVisibleTemplate(TRAVEL_PROCESS_CODE, "合成出差申请"),
             ), True
 
+        async def list_visible_templates(self, user_id):
+            assert user_id == "mock-user"
+            return await self.list_enterprise_templates()
+
         async def list_process_instance_ids(self, *, process_code, next_token, **query):
             if process_code != PURCHASE_CODE:
                 return await super().list_process_instance_ids(
                     process_code=process_code, next_token=next_token, **query
                 )
+            approval_reads["lists"] += 1
             created_ms = int(self.approval_time.timestamp() * 1000)
             if not query["start_time"] <= created_ms <= query["end_time"]:
                 return WorkflowInstanceIdPage((), None)
@@ -116,23 +125,37 @@ def create_smoke_app(root: Path, dist: Path):
                 )
             instance = await super().get_process_instance(instance_id)
             if instance_id == TRAVEL_INSTANCE_ID:
+                # Keep both categories in the browser's default 120-day query.
+                created = self.approval_time - timedelta(days=7)
                 today = self.approval_time.date()
                 values = {
                     "travel-start-id": (today - timedelta(days=3)).isoformat(),
                     "travel-end-id": (today - timedelta(days=1)).isoformat(),
                 }
-                return replace(instance, form_values=tuple(
-                    replace(field, value=values[field.component_id])
-                    if field.component_id in values else field for field in instance.form_values
-                ))
+                return replace(
+                    instance,
+                    created_at=created.isoformat(),
+                    finished_at=(created + timedelta(hours=1)).isoformat(),
+                    form_values=tuple(
+                        replace(field, value=values[field.component_id])
+                        if field.component_id in values else field for field in instance.form_values
+                    ),
+                )
             return instance
 
         async def get_process_instance_summary(self, instance_id):
+            approval_reads["details"] += 1
+            if (
+                instance_id == self.ids[42]
+                and current_request_id() == "synthetic-browser-detail-timeout"
+            ):
+                raise ApiError("DINGTALK_REQUEST_TIMEOUT", "合成审批详情超时", 503)
             summary = await super().get_process_instance_summary(instance_id)
             if instance_id in self.ids:
+                index = self.ids.index(instance_id)
                 return replace(summary, summary_fields=(
                     ApprovalSummaryField("所属公司", "合成验收公司"),
-                    ApprovalSummaryField("预算项目", "SYNTHETIC-SEARCH-42"),
+                    ApprovalSummaryField("预算项目", f"SYNTHETIC-SEARCH-{index:03d}"),
                     ApprovalSummaryField("申请事项", "合成办公耗材采购"),
                 ))
             return summary
@@ -164,7 +187,7 @@ def create_smoke_app(root: Path, dist: Path):
     (root / "synthetic.png").write_bytes(image_bytes(size=(360, 480)))
     (root / "synthetic-proof.png").write_bytes(image_bytes(size=(361, 480)))
     application.add_api_route("/__browser_smoke__", lambda: {
-        "fixture": "isolated-browser-smoke", "date": today,
+        "fixture": "isolated-browser-smoke", "date": today, "approvalReads": approval_reads,
     })
     for route in ("/", "/m", "/admin/settings", "/m/settings"):
         application.add_api_route(route, lambda: FileResponse(dist / "index.html"), methods=["GET"])

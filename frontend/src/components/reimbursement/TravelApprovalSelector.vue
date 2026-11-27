@@ -8,7 +8,7 @@ import type {
   ReimbursementRelatedApprovalSelection,
 } from '@/types/reimbursements'
 import { mappedTravelTypeOption } from '@/utils/travelTypes'
-import { approvalQueryDateError } from '@/utils/approvalQueryDates'
+import { approvalQueryDateError, defaultApprovalQueryWindow } from '@/utils/approvalQueryDates'
 import ApprovalAccountingLine from './ApprovalAccountingLine.vue'
 import ApprovalSelectorPanel from './ApprovalSelectorPanel.vue'
 
@@ -55,6 +55,7 @@ const fromDate = ref('')
 const toDate = ref('')
 const keyword = ref('')
 const localError = ref('')
+const normalizedKeyword = computed(() => keyword.value.trim().toLowerCase())
 const queryNeedsAdjustment = computed(() => !!approvalQueryDateError(fromDate.value, toDate.value) || [
   'TRAVEL_APPROVAL_QUERY_HISTORY_UNAVAILABLE', 'TRAVEL_APPROVAL_QUERY_FUTURE',
   'TRAVEL_APPROVAL_QUERY_WINDOW_INVALID', 'DINGTALK_QUERY_TIME_INVALID',
@@ -67,8 +68,28 @@ const candidateCache = new Map<string, OaTravelApproval>()
 const selectedIds = computed(() => new Set(
   props.modelValue.map((selection) => selection.processInstanceId),
 ))
+const hasLoadedRange = computed(() => {
+  const loaded = drafts.travelApprovalQueryWindow
+  const range = fromDate.value || toDate.value
+    ? { from: fromDate.value, to: toDate.value }
+    : defaultApprovalQueryWindow()
+  return loaded?.from === range.from && loaded.to === range.to
+})
+const emptyDescription = computed(() => {
+  if (localError.value || drafts.travelApprovalsError) {
+    return queryNeedsAdjustment.value ? '请调整查询日期后重新查询' : '审批查询未完成，请重试'
+  }
+  if (normalizedKeyword.value && drafts.travelApprovals.length) return '当前已加载的审批中没有匹配结果'
+  return props.delegated ? '当前查询范围内没有抄送给你的可关联审批' : '当前查询范围内没有已通过的出差审批'
+})
 const rows = computed<ApprovalRow[]>(() => {
-  const result: ApprovalRow[] = drafts.travelApprovals.map((approval) => ({
+  const query = normalizedKeyword.value
+  const candidates = drafts.travelApprovals.filter((approval) => (
+    !query || selectedIds.value.has(approval.processInstanceId)
+    || approval.title.toLowerCase().includes(query)
+    || approval.businessId.toLowerCase().includes(query)
+  ))
+  const result: ApprovalRow[] = candidates.map((approval) => ({
     processInstanceId: approval.processInstanceId,
     profileKey: approval.profileKey,
     title: approval.title,
@@ -129,13 +150,14 @@ watch(
 
 onMounted(() => {
   if (
-    drafts.travelApprovals.length === 0
+    !hasLoadedRange.value
+    && drafts.travelApprovals.length === 0
     && !drafts.loadingTravelApprovals
     && !drafts.travelApprovalsError
-  ) void search()
+  ) void search(true)
 })
 
-async function search(): Promise<void> {
+async function search(reuseRecentOptions = false): Promise<void> {
   if (props.readonly) return
   localError.value = ''
   const hasFrom = Boolean(fromDate.value)
@@ -143,7 +165,7 @@ async function search(): Promise<void> {
   if (dateError) { localError.value = dateError; return }
   await drafts.loadTravelApprovals({
     ...(hasFrom ? { from: fromDate.value, to: toDate.value } : {}),
-    ...(keyword.value.trim() ? { query: keyword.value.trim() } : {}),
+    ...(reuseRecentOptions ? { reuseRecentOptions: true } : {}),
   })
 }
 
@@ -153,6 +175,8 @@ async function retrySearch(): Promise<void> {
     await drafts.loadReimbursementOptions()
     await nextTick()
     if (drafts.reimbursementOptionsError) return
+    await search(true)
+    return
   }
   await search()
 }
@@ -279,10 +303,10 @@ function departmentLabelFor(row: ApprovalRow): string {
     :busy="busy"
     :loading="drafts.loadingTravelApprovals"
     :query-needs-adjustment="queryNeedsAdjustment"
-    :empty-description="localError || drafts.travelApprovalsError
-      ? queryNeedsAdjustment ? '请调整查询日期后重新查询' : '审批查询未完成，请重试'
-      : props.delegated ? '当前查询范围内没有抄送给你的可关联审批' : '当前查询范围内没有已通过的出差审批'"
+    :empty-description="emptyDescription"
     :rows="rows"
+    :result-scope="normalizedKeyword"
+    :search-label="hasLoadedRange ? '刷新审批' : '查询审批'"
     :selected-ids="selectedIds"
     :unavailable-reason="unavailableReason"
     :selection-help="departmentChoices ? '选择审批并确认后更换部门。找不到时可筛选日期或标题。' : undefined"
@@ -331,7 +355,7 @@ function departmentLabelFor(row: ApprovalRow): string {
     </template>
     <template #empty-actions>
       <el-button
-        v-if="!readonly && !queryNeedsAdjustment"
+        v-if="!readonly && !queryNeedsAdjustment && (!normalizedKeyword || !drafts.travelApprovals.length)"
         :loading="drafts.loadingReimbursementOptions || drafts.loadingTravelApprovals"
         @click="retrySearch"
       >

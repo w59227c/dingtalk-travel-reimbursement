@@ -31,14 +31,16 @@ from app.core.errors import ApiError, error_response, install_error_handlers
 from app.core.logging import configure_logging
 from app.core.request_id import bind_request_id, request_id_from_header, reset_request_id
 from app.database.session import create_database_engine, create_session_factory
-from app.integrations.dingtalk.client import DingTalkOpenAPIClient
+from app.integrations.dingtalk.client import DingTalkOpenAPIClient, api_call_trigger
 from app.integrations.dingtalk.storage import DingTalkStorageClient
 from app.integrations.dingtalk.workflow import DingTalkWorkflowClient
 from app.ocr.engine import FakeOcrEngine
 from app.ocr.types import LocalOcrEngine
 from app.services.attendance_calendar_sync import AttendanceCalendarSync
 from app.services.dingtalk import DingTalkService
+from app.services.excel_preview_tickets import NativeExcelPreviewFailures
 from app.services.file_coordination import SessionFileCoordinator
+from app.services.general_approval_browser import GeneralApprovalBrowser
 from app.services.multipart_uploads import prepare_spool_directory
 from app.services.oa_reimbursement import (
     DatabaseSubmissionState,
@@ -49,6 +51,7 @@ from app.services.oa_reimbursement import (
 )
 from app.services.ocr_service import OcrService
 from app.services.process_jobs import KillableProcessRunner
+from app.services.reimbursement_options_reader import ReimbursementOptionsReader
 from app.services.reimbursement_quota import ReimbursementQuotaCoordinator
 from app.services.reimbursement_staging import ReimbursementStaging
 from app.services.sessions import SessionCleanupGate, purge_expired_sessions
@@ -307,6 +310,9 @@ def create_app(
     application.state.dingtalk_service = dingtalk_service
     application.state.dingtalk_client = dingtalk_client
     application.state.dingtalk_workflow = dingtalk_workflow
+    application.state.general_approval_browser = GeneralApprovalBrowser()
+    application.state.reimbursement_options_reader = ReimbursementOptionsReader()
+    application.state.native_excel_preview_failures = NativeExcelPreviewFailures()
     application.state.approval_diagnostics_lock = asyncio.Lock()
     application.state.dingtalk_storage = dingtalk_storage
     application.state.reimbursement_staging = reimbursement_staging
@@ -328,6 +334,12 @@ def create_app(
         request_id = request_id_from_header(request.headers.get("X-Request-ID"))
         request.state.request_id = request_id
         token = bind_request_id(request_id)
+        trigger = {
+            "/api/oa/general-approvals": "approval_browse",
+            "/api/oa/travel-approvals": "approval_browse",
+            "/api/oa/reimbursements/options": "display_options",
+        }.get(request.url.path, "business_request")
+        usage_token = api_call_trigger.set(trigger)
         started_at = perf_counter()
         try:
             path_parts = request.url.path.split("/")
@@ -384,6 +396,7 @@ def create_app(
             )
             return response
         finally:
+            api_call_trigger.reset(usage_token)
             reset_request_id(token)
 
     install_error_handlers(application)

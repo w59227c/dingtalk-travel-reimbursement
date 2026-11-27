@@ -2,7 +2,7 @@ import axios from 'axios'
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 
-import { apiErrorCode, apiErrorMessage } from '@/api/errors'
+import { apiErrorCode, apiErrorMessage, withApiErrorRequestId } from '@/api/errors'
 import {
   createReimbursementDraft,
   recoverReimbursementDraft,
@@ -11,10 +11,10 @@ import {
   clearReimbursementDraftFiles,
   getReimbursementDraft,
   getReimbursementDraftExcelPreview,
+  getNativeExcelPreviewFailure,
   getOaReimbursementOptions,
   listOaTravelApprovals,
   listReimbursementDraftFiles,
-  listReimbursementDrafts,
   markReimbursementDraftReviewReady,
   recognizeReimbursementDraftFile,
   requestReimbursementDraftExcelPreviewTicket,
@@ -41,7 +41,7 @@ import type {
   ReimbursementDraftFileRole,
   ReimbursementDraftFileUpdate,
   ReimbursementDraftInput,
-  ReimbursementDraftSummary,
+  ReimbursementExcelPreviewTicket,
   ReimbursementKind,
   ReimbursementPendingUpload,
   ReimbursementRelatedApprovalSelection,
@@ -158,10 +158,6 @@ export async function readConsistentDraft(
 
 export const useReimbursementDraftStore = defineStore('reimbursementDraft', () => {
   const reimbursementKind = ref<ReimbursementKind>('travel')
-  const drafts = ref<ReimbursementDraftSummary[]>([])
-  const draftListOffset = ref(0)
-  const draftListLimit = ref(50)
-  const draftListTotal = ref(0)
   const reimbursementOptions = ref<OaReimbursementOptions | null>(null)
   const travelApprovals = ref<OaTravelApproval[]>([])
   const travelApprovalQueryWindow = ref<OaTravelApprovalQueryWindow | null>(null)
@@ -169,7 +165,6 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
   const currentDraft = ref<ReimbursementDraft | null>(null)
   const files = ref<ReimbursementDraftFile[]>([])
   const pendingUploads = ref<ReimbursementPendingUpload[]>([])
-  const loadingDrafts = ref(false)
   const loadingCurrentDraft = ref(false)
   const loadingReimbursementOptions = ref(false)
   const loadingTravelApprovals = ref(false)
@@ -179,7 +174,6 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
   const processingFiles = ref(false)
   const filePipelineActive = ref(false)
   const uploadProgress = ref<number | null>(null)
-  const listError = ref('')
   const loadError = ref('')
   const reimbursementOptionsError = ref('')
   const reimbursementOptionsErrorCode = ref('')
@@ -194,8 +188,6 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
   let filePipeline: FilePipeline | null = null
   let filePipelineSequence = 0
   let currentIntentVersion = 0
-  let draftCollectionVersion = 0
-  let listRequestVersion = 0
   let detailRequestVersion = 0
   let reimbursementOptionsRequestVersion = 0
   let optionObservationVersion = 0
@@ -204,7 +196,6 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
   let previewRequestVersion = 0
   let uploadRequestVersion = 0
   const draftStateGenerations = new Map<string, number>()
-  let activeListController: AbortController | null = null
   let activeDetailRead: ActiveDetailRead | null = null
   let activeReimbursementOptionsController: AbortController | null = null
   let activeTravelApprovalsController: AbortController | null = null
@@ -213,8 +204,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
   const controllers = new Set<AbortController>()
 
   const busy = computed(() =>
-    loadingDrafts.value
-    || loadingCurrentDraft.value
+    loadingCurrentDraft.value
     || loadingReimbursementOptions.value
     || loadingTravelApprovals.value
     || pendingMutations.value > 0
@@ -378,17 +368,9 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     }
   }
 
-  function tombstoneDraft(draftId: string, decrementTotalIfAbsent = false): void {
+  function tombstoneDraft(draftId: string): void {
     const affectsCurrentIntent = currentDraft.value?.id === draftId
       || activeDetailRead?.draftId === draftId
-    const previousLength = drafts.value.length
-    drafts.value = drafts.value.filter((draft) => draft.id !== draftId)
-    const removedCount = previousLength - drafts.value.length
-    draftListTotal.value = Math.max(
-      0,
-      draftListTotal.value - Math.max(removedCount, decrementTotalIfAbsent ? 1 : 0),
-    )
-    draftCollectionVersion += 1
     if (affectsCurrentIntent) currentIntentVersion += 1
     advanceDraftState(draftId)
     if (currentDraft.value?.id === draftId) {
@@ -423,7 +405,6 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     // Update access metadata only; keep the employee's unsaved form and file list.
     const status = currentDraft.value.status === 'EXPIRED' ? 'EXPIRED' : state.status ?? currentDraft.value.status
     currentDraft.value = { ...currentDraft.value, ...state, status }
-    upsertSummary(summaryFromDraft(currentDraft.value))
     mutationError.value = message
     if (filePipeline?.draftId === guard.draftId) cancelFilePipeline(filePipeline.id)
     return true
@@ -453,29 +434,6 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
       || (error instanceof DOMException && error.name === 'AbortError')
   }
 
-  function summaryFromDraft(draft: ReimbursementDraft): ReimbursementDraftSummary {
-    return {
-      id: draft.id,
-      status: draft.status,
-      revision: draft.revision,
-      department: draft.department,
-      templateConfigVersion: draft.templateConfigVersion,
-      relatedApprovalCount: draft.relatedApprovalCount,
-      expiresAt: draft.expiresAt,
-      createdAt: draft.createdAt,
-      updatedAt: draft.updatedAt,
-      lockedAt: draft.lockedAt,
-    }
-  }
-
-  function upsertSummary(summary: ReimbursementDraftSummary): void {
-    const next = drafts.value.filter((item) => item.id !== summary.id)
-    next.unshift(summary)
-    drafts.value = next
-    draftListTotal.value = Math.max(draftListTotal.value, next.length)
-    draftCollectionVersion += 1
-  }
-
   function adoptDraft(
     draft: ReimbursementDraft,
     context: RequestContext,
@@ -488,7 +446,6 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
       && currentDraft.value.revision > draft.revision
     ) return false
     currentDraft.value = draft
-    upsertSummary(summaryFromDraft(draft))
     return true
   }
 
@@ -515,15 +472,6 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
       ...currentDraft.value,
       status: 'DRAFT',
       revision,
-    }
-    draftCollectionVersion += 1
-    const index = drafts.value.findIndex((item) => item.id === draftId)
-    if (index >= 0) {
-      drafts.value[index] = {
-        ...drafts.value[index]!,
-        status: 'DRAFT',
-        revision,
-      }
     }
     return true
   }
@@ -553,7 +501,9 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
   }
 
   async function loadReimbursementOptions(
-    { background = false }: { background?: boolean } = {},
+    { background = false, reuseRecent = false, storedOnly = false }: {
+      background?: boolean; reuseRecent?: boolean; storedOnly?: boolean
+    } = {},
   ): Promise<void> {
     const requestVersion = ++reimbursementOptionsRequestVersion
     const observation = ++optionObservationVersion
@@ -566,6 +516,8 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     try {
       const result = await getOaReimbursementOptions({
         signal: context.controller.signal,
+        ...(!storedOnly && (background || reuseRecent) ? { reuseRecent: true } : {}),
+        ...(storedOnly ? { storedOnly: true } : {}),
         ...(reimbursementKind.value === 'general' ? { kind: reimbursementKind.value } : {}),
       })
       if (
@@ -583,7 +535,11 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
         const code = apiErrorCode(error)
         const status = axios.isAxiosError(error) ? error.response?.status : undefined
         const transient = status !== 401 && status !== 403 && (code
-          ? ['DINGTALK_OPENAPI_FAILED', 'DINGTALK_RATE_LIMITED', 'INTERNAL_ERROR'].includes(code)
+          ? [
+              'DINGTALK_OPENAPI_FAILED', 'DINGTALK_RATE_LIMITED',
+              'DINGTALK_API_QUOTA_EXCEEDED', 'INTERNAL_ERROR',
+              'DINGTALK_REQUEST_TIMEOUT', 'DINGTALK_CONNECTION_FAILED', 'DINGTALK_UPSTREAM_BUSY',
+            ].includes(code)
           : status === undefined || status === 429 || status >= 500)
         // A passive outage is not evidence that the last validated options are
         // invalid. Keep resumed editors/pickers intact; explicit reads and the
@@ -670,45 +626,6 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
         if (activeTravelApprovalsController === context.controller) {
           activeTravelApprovalsController = null
         }
-      }
-    }
-  }
-
-  async function loadDrafts(offset = 0, limit = 50, expectedDepartment?: ReimbursementDraftDepartment): Promise<void> {
-    const collectionVersion = draftCollectionVersion
-    const requestVersion = ++listRequestVersion
-    activeListController?.abort()
-    const context = requestContext()
-    activeListController = context.controller
-    loadingDrafts.value = true
-    listError.value = ''
-    try {
-      const result = await listReimbursementDrafts({
-        offset,
-        limit,
-        ...(reimbursementKind.value === 'general' ? { kind: reimbursementKind.value } : {}),
-        ...(expectedDepartment ? { expectedDepartment } : {}),
-        signal: context.controller.signal,
-      })
-      if (
-        !accepts(context)
-        || collectionVersion !== draftCollectionVersion
-        || requestVersion !== listRequestVersion
-      ) return
-      drafts.value = result.items
-      draftListOffset.value = result.offset
-      draftListLimit.value = result.limit
-      draftListTotal.value = result.total
-      draftCollectionVersion += 1
-    } catch (error) {
-      if (accepts(context) && requestVersion === listRequestVersion && !isCancellation(error)) {
-        listError.value = apiErrorMessage(error, '报销内容列表加载失败，请重试')
-      }
-    } finally {
-      releaseRequest(context)
-      if (requestVersion === listRequestVersion) {
-        loadingDrafts.value = false
-        if (activeListController === context.controller) activeListController = null
       }
     }
   }
@@ -918,38 +835,18 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     }
   }
 
-  async function reloadDraftSummary(
-    draftId: string,
-    context: RequestContext,
-  ): Promise<boolean> {
+  async function confirmMissingDraft(draftId: string, context: RequestContext): Promise<boolean> {
     if (!accepts(context)) return false
     const stateGeneration = draftStateGeneration(draftId)
-    const collectionVersion = draftCollectionVersion
     const refresh = requestContext()
-    const acceptsSummaryReload = () => accepts(context)
-      && accepts(refresh)
-      && stateGeneration === draftStateGeneration(draftId)
-      && collectionVersion === draftCollectionVersion
     try {
-      const draft = await getReimbursementDraft(draftId, {
-        signal: refresh.controller.signal,
-      })
-      if (
-        !acceptsSummaryReload()
-        || draft.id !== draftId
-      ) return false
-      upsertSummary(summaryFromDraft(draft))
-      return true
-    } catch (error) {
-      if (
-        acceptsSummaryReload()
-        && !isCancellation(error)
-        && apiErrorCode(error) === 'REIMBURSEMENT_DRAFT_NOT_FOUND'
-      ) {
-        tombstoneDraft(draftId)
-        return true
-      }
+      await getReimbursementDraft(draftId, { signal: refresh.controller.signal })
       return false
+    } catch (error) {
+      if (!accepts(context) || !accepts(refresh) || stateGeneration !== draftStateGeneration(draftId)
+        || apiErrorCode(error) !== 'REIMBURSEMENT_DRAFT_NOT_FOUND') return false
+      tombstoneDraft(draftId)
+      return true
     } finally {
       releaseRequest(refresh)
     }
@@ -1193,7 +1090,6 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     expectedRevision: number,
   ): Promise<ReimbursementDraftDeletion> {
     const intentVersion = currentIntentVersion
-    const collectionVersion = draftCollectionVersion
     advanceDraftState(draftId)
     const refreshGuard = draftReadGuard(draftId, intentVersion)
     const context = requestContext()
@@ -1210,7 +1106,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
         throw new Error('报销内容删除响应无效，请刷新后确认报销内容状态')
       }
       if (!accepts(context)) return result
-      tombstoneDraft(draftId, collectionVersion === draftCollectionVersion)
+      tombstoneDraft(draftId)
       return result
     } catch (error) {
       const cancelled = isCancellation(error)
@@ -1220,7 +1116,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
       const refreshed = !cancelled
         ? targetsCurrentDraft
           ? await reloadAuthoritativeDraft(context, refreshGuard)
-          : await reloadDraftSummary(draftId, context)
+          : await confirmMissingDraft(draftId, context)
         : false
       if (accepts(context) && !cancelled) {
         if (conflict) {
@@ -1451,12 +1347,12 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
       'REIMBURSEMENT_DRAFT_TEMPLATE_CHANGED', 'REIMBURSEMENT_COMPANY_OPTION_INVALID',
       'REIMBURSEMENT_BUDGET_OPTION_INVALID', 'REIMBURSEMENT_SUBJECT_OPTION_INVALID',
       'REIMBURSEMENT_PREVIEW_CHANGED',
-    ].includes(code ?? '')) await loadReimbursementOptions()
+    ].includes(code ?? '')) await loadReimbursementOptions({ storedOnly: true })
   }
 
   function syncOptionsAfterPreview(target: ReimbursementDraft): void {
     if (target.kind === 'general' && target.status !== 'LOCKED') {
-      void loadReimbursementOptions({ background: true })
+      void loadReimbursementOptions({ background: true, storedOnly: true })
     }
   }
 
@@ -1502,9 +1398,9 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
           && currentDraft.value?.id === draftId
         ) {
           revisionConflict.value = true
-          mutationError.value = refreshed
+          mutationError.value = withApiErrorRequestId(refreshed
             ? '报销内容在操作期间已更新，已加载最新内容；请检查后重新操作'
-            : '报销内容在操作期间已更新，但最新内容加载失败；请手动重新加载'
+            : '报销内容在操作期间已更新，但最新内容加载失败；请手动重新加载', error)
         }
       } else if (
         accepts(context)
@@ -1545,14 +1441,14 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     const isCurrent = () => accepts(context) && intentVersion === currentIntentVersion
       && requestVersion === previewRequestVersion && currentDraft.value?.id === draftId
       && currentDraft.value.revision === revision
-    let nativeDownloadStarted = false
+    let nativeTicket: ReimbursementExcelPreviewTicket | undefined
     try {
       const ticket = await requestReimbursementDraftExcelPreviewTicket(draftId, revision, {
         signal: context.controller.signal,
         ...(history ? { history } : {}),
       })
       if (!isCurrent()) return
-      nativeDownloadStarted = true
+      nativeTicket = ticket
       await downloadAndOpenDingTalkDocument({
         url: new URL(ticket.downloadUrl, window.location.origin).href,
         headers: { 'X-Reimbursement-Download-Token': ticket.downloadToken },
@@ -1561,7 +1457,12 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
         isCurrent,
       })
       if (isCurrent()) syncOptionsAfterPreview(target)
-    } catch (error) {
+    } catch (nativeError) {
+      const reported = nativeTicket && isCurrent() && !isCancellation(nativeError)
+        ? await getNativeExcelPreviewFailure(draftId, nativeTicket.downloadToken, context.controller.signal)
+          .catch(() => null)
+        : null
+      const error = reported ?? nativeError
       if (observeReadOnlyFailure(error, context, refreshGuard)) throw error
       if (
         accepts(context)
@@ -1575,9 +1476,9 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
           && currentDraft.value?.id === draftId
         ) {
           revisionConflict.value = true
-          mutationError.value = refreshed
+          mutationError.value = withApiErrorRequestId(refreshed
             ? '报销内容在操作期间已更新，已加载最新内容；请检查后重新操作'
-            : '报销内容在操作期间已更新，但最新内容加载失败；请手动重新加载'
+            : '报销内容在操作期间已更新，但最新内容加载失败；请手动重新加载', error)
         }
       } else if (
         accepts(context)
@@ -1586,7 +1487,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
         && currentDraft.value?.id === draftId
         && !isCancellation(error)
       ) {
-        if (isCurrent()) await refreshGeneralPreviewOptions(target, error, nativeDownloadStarted)
+        if (isCurrent()) await refreshGeneralPreviewOptions(target, error, Boolean(nativeTicket && !reported))
         if (isCurrent()) mutationError.value = apiErrorMessage(error, 'Excel 预览打开失败，请重试')
       }
       throw error
@@ -1608,8 +1509,6 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     unconfirmedSave = null
     mutationQueue = null
     currentIntentVersion += 1
-    draftCollectionVersion += 1
-    listRequestVersion += 1
     detailRequestVersion += 1
     reimbursementOptionsRequestVersion += 1
     travelApprovalsRequestVersion += 1
@@ -1618,21 +1517,15 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     for (const controller of controllers) controller.abort()
     controllers.clear()
     draftStateGenerations.clear()
-    activeListController = null
     activeDetailRead = null
     activeReimbursementOptionsController = null
     activeTravelApprovalsController = null
     activePreviewController = null
-    drafts.value = []
-    draftListOffset.value = 0
-    draftListLimit.value = 50
-    draftListTotal.value = 0
     reimbursementOptions.value = null
     clearTravelApprovals()
     currentDraft.value = null
     files.value = []
     pendingUploads.value = []
-    loadingDrafts.value = false
     loadingCurrentDraft.value = false
     loadingReimbursementOptions.value = false
     loadingTravelApprovals.value = false
@@ -1641,7 +1534,6 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     uploading.value = false
     processingFiles.value = false
     uploadProgress.value = null
-    listError.value = ''
     loadError.value = ''
     reimbursementOptionsError.value = ''
     reimbursementOptionsErrorCode.value = ''
@@ -1657,7 +1549,6 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     reimbursementOptionsError.value = options.status === 'rejected'
       ? apiErrorMessage(options.reason, '报销选项加载失败，请重试') : ''
     currentDraft.value = read.draft
-    upsertSummary(summaryFromDraft(read.draft))
     files.value = read.files
     pendingUploads.value = read.pendingUploads
   }
@@ -1665,10 +1556,6 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
   return {
     reimbursementKind,
     saveGeneralApprovals,
-    drafts,
-    draftListOffset,
-    draftListLimit,
-    draftListTotal,
     reimbursementOptions,
     travelApprovals,
     travelApprovalQueryWindow,
@@ -1676,7 +1563,6 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     currentDraft,
     files,
     pendingUploads,
-    loadingDrafts,
     loadingCurrentDraft,
     loadingReimbursementOptions,
     loadingTravelApprovals,
@@ -1685,7 +1571,6 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     uploading,
     processingFiles,
     uploadProgress,
-    listError,
     loadError,
     reimbursementOptionsError,
     reimbursementOptionsErrorCode,
@@ -1697,7 +1582,6 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     currentRevision,
     loadReimbursementOptions,
     loadTravelApprovals,
-    loadDrafts,
     loadDraft,
     restoreWorkspace,
     refreshCurrentFiles,

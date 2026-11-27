@@ -25,6 +25,7 @@ import {
   getOaReimbursementSubmission,
   getOaReimbursementSubmissionForDraft,
   getReimbursementDraft,
+  getGeneralApprovalTemplates,
   listGeneralApprovals,
   getSavedGeneralApprovals,
   listOaTravelApprovals,
@@ -83,6 +84,7 @@ vi.mock('@/api/reimbursements', () => ({
   getOaReimbursementSubmissionForDraft: vi.fn(),
   getReimbursementDraft: vi.fn(),
   getReimbursementDraftExcelPreview: vi.fn(),
+  getGeneralApprovalTemplates: vi.fn(),
   listGeneralApprovals: vi.fn(),
   getSavedGeneralApprovals: vi.fn(),
   listOaTravelApprovals: vi.fn(),
@@ -221,8 +223,11 @@ function installServerMocks(): void {
   })
   vi.mocked(calculateTotals).mockResolvedValue(serverDraft.totals)
   vi.mocked(getOaReimbursementOptions).mockResolvedValue(options)
+  vi.mocked(getGeneralApprovalTemplates).mockReset().mockResolvedValue({
+    items: [], complete: true, templates: [{ processCode: 'synthetic-type', name: '合成审批类型' }],
+  })
   vi.mocked(listGeneralApprovals).mockReset().mockResolvedValue({ items: [], complete: true })
-  vi.mocked(getSavedGeneralApprovals).mockResolvedValue([])
+  vi.mocked(getSavedGeneralApprovals).mockResolvedValue({ items: [], failures: [], requestId: undefined })
   vi.mocked(listReimbursementDrafts).mockImplementation(async () => ({
     items: [serverDraft],
     offset: 0,
@@ -231,9 +236,9 @@ function installServerMocks(): void {
   }))
   vi.mocked(listReimbursementSubmissionHistory).mockResolvedValue([])
   vi.mocked(listWorkspaceReimbursements).mockImplementation(async (request) => {
-    const list = await vi.mocked(listReimbursementDrafts).mock.results.at(-1)?.value
-    const items = list?.items.filter((d: ReimbursementDraft) => (d.kind ?? 'travel') === (request?.kind ?? 'travel')) ?? []
-    return { items: items.slice(0, 1), total: items.length ? 1 : 0 }
+    const items = useAuthStore().session?.selectedDepartment
+      && (serverDraft.kind ?? 'travel') === (request?.kind ?? 'travel') ? [serverDraft] : []
+    return { items, total: items.length }
   })
   vi.mocked(openReimbursementWorkspace).mockImplementation(async () => ({ selectedDepartment: serverDraft.department }))
   vi.mocked(correctReimbursementDepartment).mockImplementation(async (_id, revision, departmentId, approval) => {
@@ -526,12 +531,16 @@ describe('ReimburseView single-form OA flow', () => {
         const section = wrapper.get('[data-testid="general-approval-section"]')
         section.findComponent({ name: 'ElSwitch' }).vm.$emit('update:modelValue', true)
         await flushPromises()
+      expect(listGeneralApprovals).not.toHaveBeenCalled()
+      section.getComponent({ name: 'ElSelect' }).vm.$emit('change', 'synthetic-type')
+      await flushPromises()
         expect(section.text()).toContain('审批查询未完成，已保留当前结果')
         expect(section.text()).toContain({ directory: '部分审批模板目录未能读取', list: '部分审批列表未能读取', detail: '部分审批详情未能读取' }[reason]!)
         expect(section.text()).toContain(approval.title)
         expect(section.text()).not.toContain('暂未查到')
-        await visibleButton(wrapper, '重新加载').trigger('click')
+        await visibleButton(wrapper, '重试查询').trigger('click')
         await flushPromises()
+        expect(listGeneralApprovals).toHaveBeenLastCalledWith({ processCode: 'synthetic-type' }, expect.any(AbortSignal))
         expect(section.text()).not.toContain('审批查询未完成')
         expect(section.text()).toContain(approval.title)
       } finally { wrapper.unmount() }
@@ -558,6 +567,9 @@ describe('ReimburseView single-form OA flow', () => {
     try {
       const section = wrapper.get('[data-testid="general-approval-section"]')
       section.findComponent({ name: 'ElSwitch' }).vm.$emit('update:modelValue', true)
+      await flushPromises()
+      expect(listGeneralApprovals).not.toHaveBeenCalled()
+      section.getComponent({ name: 'ElSelect' }).vm.$emit('change', 'synthetic-type')
       await flushPromises()
       expect(section.text()).toContain(passed.title)
       expect(section.text()).toContain('合成已终止审批')
@@ -612,6 +624,9 @@ describe('ReimburseView single-form OA flow', () => {
       const section = wrapper.get('[data-testid="general-approval-section"]')
       section.findComponent({ name: 'ElSwitch' }).vm.$emit('update:modelValue', true)
       await flushPromises()
+      expect(listGeneralApprovals).not.toHaveBeenCalled()
+      section.getComponent({ name: 'ElSelect' }).vm.$emit('change', 'synthetic-type')
+      await flushPromises()
       expect(listGeneralApprovals).toHaveBeenCalledTimes(2)
       expect(section.text()).toContain('正在查询审批')
       expect(section.text()).not.toContain('当前查询范围内没有符合条件的审批')
@@ -628,7 +643,7 @@ describe('ReimburseView single-form OA flow', () => {
     const oldId = 'old-instance-with-internal-id'
     serverDraft = makeDraft({ kind: 'general', input: { ...baseInput, items: [], generalApprovalIds: [oldId] } })
     const old = { processInstanceId: oldId, title: '历史采购审批', businessId: 'PUR-OLD', status: 'COMPLETED', createdAt: '2026-01-10T02:00:00Z', result: 'agree' }
-    vi.mocked(getSavedGeneralApprovals).mockResolvedValue([old])
+    vi.mocked(getSavedGeneralApprovals).mockResolvedValue({ items: [old], failures: [], requestId: undefined })
     vi.mocked(listGeneralApprovals).mockResolvedValueOnce({ items: [], complete: false, nextCursor: 'next-demo-page' })
       .mockRejectedValueOnce(new Error('审批目录暂不可用，已保留查询进度'))
       .mockResolvedValueOnce({ items: [{ ...old, processInstanceId: 'new-result', title: '后续查询结果' }], complete: true })
@@ -637,15 +652,18 @@ describe('ReimburseView single-form OA flow', () => {
       const section = wrapper.get('[data-testid="general-approval-section"]')
       section.findComponent({ name: 'ElSwitch' }).vm.$emit('update:modelValue', true)
       await flushPromises()
+      expect(listGeneralApprovals).not.toHaveBeenCalled()
+      section.getComponent({ name: 'ElSelect' }).vm.$emit('change', 'synthetic-type')
+      await flushPromises()
       expect(section.text()).toContain('历史采购审批')
       expect(section.text()).toContain('PUR-OLD')
       expect(section.text()).not.toContain(oldId)
       expect(listGeneralApprovals).toHaveBeenCalledTimes(2)
       expect(section.text()).toContain('审批目录暂不可用，已保留查询进度')
       expect(section.text()).toContain('历史采购审批')
-      await visibleButton(wrapper, '重新加载').trigger('click')
+      await visibleButton(wrapper, '重试查询').trigger('click')
       await flushPromises()
-      expect(listGeneralApprovals).toHaveBeenLastCalledWith({ cursor: 'next-demo-page' }, expect.any(AbortSignal))
+      expect(listGeneralApprovals).toHaveBeenLastCalledWith({ processCode: 'synthetic-type', cursor: 'next-demo-page' }, expect.any(AbortSignal))
       expect(section.text()).toContain('后续查询结果')
       expect(section.text()).toContain('已选 1 张')
     } finally { wrapper.unmount() }
@@ -662,6 +680,9 @@ describe('ReimburseView single-form OA flow', () => {
       const section = wrapper.get('[data-testid="general-approval-section"]')
       section.findComponent({ name: 'ElSwitch' }).vm.$emit('update:modelValue', true)
       await flushPromises()
+      expect(listGeneralApprovals).not.toHaveBeenCalled()
+      section.getComponent({ name: 'ElSelect' }).vm.$emit('change', 'synthetic-type')
+      await flushPromises()
       if (mobile) await visibleButton(wrapper, '筛选审批').trigger('click')
       await section.get('input[aria-label="搜索本人审批"]').setValue('差旅申请')
       expect(section.text()).not.toContain('筛选条件已修改')
@@ -676,7 +697,7 @@ describe('ReimburseView single-form OA flow', () => {
       expect(vi.mocked(listGeneralApprovals).mock.calls[1]![1].aborted).toBe(true)
       await visibleButton(wrapper, '查询审批').trigger('click')
       await flushPromises()
-      expect(listGeneralApprovals).toHaveBeenLastCalledWith({ from: '2026-08-01', to: '2026-09-04' }, expect.any(AbortSignal))
+      expect(listGeneralApprovals).toHaveBeenLastCalledWith({ processCode: 'synthetic-type', from: '2026-08-01', to: '2026-09-04' }, expect.any(AbortSignal))
       oldPage.resolve({ items: [], complete: false, nextCursor: 'stale-page' })
       await flushPromises()
       expect(listGeneralApprovals).toHaveBeenCalledTimes(3)
@@ -1288,8 +1309,11 @@ describe('ReimburseView single-form OA flow', () => {
       expect(listGeneralApprovals).not.toHaveBeenCalled()
       toggle.vm.$emit('update:modelValue', true)
       await flushPromises()
+      expect(listGeneralApprovals).not.toHaveBeenCalled()
+      section.getComponent({ name: 'ElSelect' }).vm.$emit('change', 'synthetic-type')
+      await flushPromises()
       expect(section.text()).toContain('已通过')
-      expect(listGeneralApprovals).toHaveBeenCalledWith({}, expect.any(AbortSignal))
+      expect(listGeneralApprovals).toHaveBeenCalledWith({ processCode: 'synthetic-type' }, expect.any(AbortSignal))
       const filters = section.get('#general-approval-filters')
       expect(filters.isVisible()).toBe(!mobile)
       const checkbox = () => section.findAll<HTMLInputElement>('.travel-approval-list input[type="checkbox"]')[0]!
@@ -1324,7 +1348,7 @@ describe('ReimburseView single-form OA flow', () => {
       await filters.get('input[aria-label="搜索本人审批"]').setValue('示例差旅')
       await filters.get('.travel-query-button').trigger('click')
       await flushPromises()
-      expect(listGeneralApprovals).toHaveBeenLastCalledWith({
+      expect(listGeneralApprovals).toHaveBeenLastCalledWith({ processCode: 'synthetic-type',
         from: '2026-08-01', to: '2026-09-04',
       }, expect.any(AbortSignal))
       expect(section.text()).toContain(approval.title)
@@ -2117,7 +2141,7 @@ describe('ReimburseView single-form OA flow', () => {
     'derives a multi-department user scope from the selected travel approval without showing a submission-stage state (mobile=%s)',
     async (mobile) => {
     const businessDepartment = { id: '200', name: '示例业务部门' }
-    serverDraft.department = businessDepartment
+    serverDraft = { ...serverDraft, department: businessDepartment, relatedApprovals: [linkedApproval] }
     const { wrapper } = await mountView((auth) => {
       auth.status = 'department_required'
       auth.session!.selectedDepartment = null
@@ -2130,6 +2154,7 @@ describe('ReimburseView single-form OA flow', () => {
     vi.mocked(selectDepartmentFromTravelApproval).mockReturnValue(departmentResolution.promise)
     const resolvedDepartment = {
       selectedDepartment: businessDepartment,
+      reservedDraftId: serverDraft.id,
       selectionRequired: false,
       departments: [
         { id: '100', name: '示例管理部门' },
@@ -2153,16 +2178,11 @@ describe('ReimburseView single-form OA flow', () => {
     departmentResolution.resolve(resolvedDepartment)
     await flushPromises()
 
-    expect(selectDepartmentFromTravelApproval).toHaveBeenCalledWith(selection, undefined, false, undefined)
+    expect(selectDepartmentFromTravelApproval).toHaveBeenCalledWith(selection, undefined, false, undefined, true)
     expect(useAuthStore().session?.selectedDepartment).toEqual({
       id: '200', name: '示例业务部门',
     })
-    expect(replaceReimbursementRelatedApprovals).toHaveBeenCalledWith(
-      'draft-1',
-      expect.any(Number),
-      [selection],
-      { signal: expect.any(AbortSignal) },
-    )
+    expect(replaceReimbursementRelatedApprovals).not.toHaveBeenCalled()
     expect(headerActions()).toEqual(['报销记录', '新开一笔'])
     const confirm = vi.spyOn(ElMessageBox, 'confirm')
       .mockRejectedValueOnce('cancel')
@@ -2191,6 +2211,80 @@ describe('ReimburseView single-form OA flow', () => {
     },
   )
 
+  it.each([false, true].flatMap(mobile => [false, true].map(removed => ({ mobile, removed }))))(
+    'adopts the authoritative first travel draft without resaving approvals, mobile=$mobile removed=$removed',
+    async ({ mobile, removed }) => {
+    const department = { id: '200', name: '示例业务部门' }
+    vi.mocked(listWorkspaceReimbursements).mockResolvedValueOnce({ items: [], total: 0 })
+    const { wrapper, drafts } = await mountView(auth => {
+      auth.status = 'department_required'
+      auth.session!.selectedDepartment = null
+      auth.session!.departments = [{ id: '100', name: '测试部门' }, department]
+    }, false, mobile)
+    try {
+      expect(listReimbursementDrafts).not.toHaveBeenCalled()
+      expect(createReimbursementDraft).not.toHaveBeenCalled()
+      vi.mocked(selectDepartmentFromTravelApproval).mockImplementationOnce(async () => {
+        serverDraft = makeDraft({
+          department, revision: removed ? 2 : 1,
+          relatedApprovals: removed ? [] : [{ ...linkedApproval, processInstanceId: selection.processInstanceId }],
+        })
+        return {
+          selectedDepartment: department, selectionRequired: false, reservedDraftId: serverDraft.id,
+          departments: [{ id: '100', name: '测试部门' }, department],
+        }
+      })
+      wrapper.findComponent(TravelApprovalSelectorStub).vm.$emit('update:modelValue', [selection])
+      await flushPromises()
+      expect(selectDepartmentFromTravelApproval).toHaveBeenCalledExactlyOnceWith(selection, undefined, false, undefined, true)
+      expect(drafts.currentDraft?.id).toBe(serverDraft.id)
+      expect(drafts.currentDraft?.relatedApprovals.map(approval => approval.processInstanceId))
+        .toEqual(removed ? [] : [selection.processInstanceId])
+      expect(getOaReimbursementOptions).toHaveBeenLastCalledWith({
+        reuseRecent: true, signal: expect.any(AbortSignal),
+      })
+      expect(replaceReimbursementRelatedApprovals).not.toHaveBeenCalled()
+      expect(createReimbursementDraft).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
+  })
+
+  it.each([false, true].flatMap(mobile =>
+    ['REIMBURSEMENT_CURRENT_EXISTS', 'REIMBURSEMENT_DEPARTMENT_CORRECTION_REQUIRED', 'lost-response', 'read-error']
+      .map(scenario => ({ mobile, scenario })),
+  ))('recovers the current draft through reads after first travel selection, mobile=$mobile scenario=$scenario', async ({ mobile, scenario }) => {
+    const department = { id: '200', name: '示例业务部门' }
+    const { wrapper, drafts } = await mountView(auth => {
+      auth.status = 'department_required'
+      auth.session!.selectedDepartment = null
+      auth.session!.departments = [{ id: '100', name: '测试部门' }, department]
+    }, false, mobile)
+    try {
+      serverDraft = makeDraft({ department, id: 'existing-travel', revision: 2, relatedApprovals: [] })
+      const uncertain = scenario === 'lost-response' || scenario === 'read-error'
+      vi.mocked(selectDepartmentFromTravelApproval).mockRejectedValueOnce(
+        uncertain ? new Error('合成响应丢失') : {
+          isAxiosError: true, response: { status: 409, data: { error: { code: scenario, message: '已有当前报销' } } },
+        },
+      )
+      if (scenario === 'read-error') {
+        vi.mocked(listWorkspaceReimbursements).mockRejectedValueOnce(new Error('合成读取失败'))
+      }
+      vi.mocked(listWorkspaceReimbursements).mockResolvedValueOnce({ items: [serverDraft], total: 1 })
+      wrapper.getComponent(TravelApprovalSelectorStub).vm.$emit('update:modelValue', [selection])
+      await flushPromises()
+      if (scenario === 'read-error') {
+        expect(wrapper.getComponent(TravelApprovalSelectorStub).props('busy')).toBe(true)
+        await visibleButton(wrapper, '重新加载报销').trigger('click')
+        await flushPromises()
+      }
+      expect(openReimbursementWorkspace).toHaveBeenCalledOnce()
+      expect(drafts.currentDraft).toMatchObject({ id: 'existing-travel', revision: 2, relatedApprovals: [] })
+      expect(selectDepartmentFromTravelApproval).toHaveBeenCalledOnce()
+      expect(createReimbursementDraft).not.toHaveBeenCalled()
+      expect(replaceReimbursementRelatedApprovals).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
+  })
+
   it.each([false, true])(
     'asks for a filtered current department when the approval department is historical (mobile=%s)',
     async (mobile) => {
@@ -2208,6 +2302,7 @@ describe('ReimburseView single-form OA flow', () => {
         async (_selection, selectedDepartmentId) => selectedDepartmentId
           ? {
               selectedDepartment: { id: '400', name: '产品开发部' },
+              reservedDraftId: serverDraft.id,
               selectionRequired: false,
               departments: [
                 { id: '100', name: '示例管理部门' },
@@ -2241,7 +2336,8 @@ describe('ReimburseView single-form OA flow', () => {
       )).toEqual(['示例管理部门', '产品开发部'])
       wrapper.findComponent({ name: 'ElSelect' }).vm.$emit('update:modelValue', '400')
       await nextTick()
-      serverDraft = { ...serverDraft, department: { id: '400', name: '产品开发部' } }
+      serverDraft = { ...serverDraft, department: { id: '400', name: '产品开发部' },
+        relatedApprovals: [linkedApproval] }
       await visibleButton(wrapper, '确认部门').trigger('click')
       await flushPromises()
 
@@ -2251,6 +2347,7 @@ describe('ReimburseView single-form OA flow', () => {
         undefined,
         false,
         undefined,
+        true,
       )
       expect(selectDepartmentFromTravelApproval).toHaveBeenNthCalledWith(
         2,
@@ -2258,17 +2355,13 @@ describe('ReimburseView single-form OA flow', () => {
         '400',
         false,
         undefined,
+        true,
       )
       expect(useAuthStore().session?.selectedDepartment).toEqual({
         id: '400',
         name: '产品开发部',
       })
-      expect(replaceReimbursementRelatedApprovals).toHaveBeenCalledWith(
-        'draft-1',
-        expect.any(Number),
-        [selection],
-        { signal: expect.any(AbortSignal) },
-      )
+      expect(replaceReimbursementRelatedApprovals).not.toHaveBeenCalled()
       wrapper.unmount()
     },
   )
@@ -2549,11 +2642,11 @@ describe('ReimburseView single-form OA flow', () => {
     wrapper.unmount()
   })
 
-  it.each([false, true].flatMap(mobile => [false, true].map(lateFailure => ({ mobile, lateFailure }))))(
-    'loads first-entry approvals after newer workspace options, mobile=$mobile lateFailure=$lateFailure',
-    async ({ mobile, lateFailure }) => {
+  it.each([false, true].flatMap(mobile => [false, true].map(optionsFirst => ({ mobile, optionsFirst }))))(
+    'queries first-entry approvals once after workspace and options are ready, mobile=$mobile optionsFirst=$optionsFirst',
+    async ({ mobile, optionsFirst }) => {
       const optionsRead = deferred<typeof options>()
-      const initialQuery = deferred<OaTravelApprovalList>()
+      const workspaceRead = deferred<{ items: []; total: number }>()
       const result: OaTravelApprovalList = {
         templateConfigVersion: 12, reimbursementOptions: options, queryWindow: selection.queryWindow,
         items: [{ ...linkedApproval, profileDisplayName: '合成出差', createdAt: '2026-09-01T08:00:00Z', finishedAt: '2026-09-01T09:00:00Z',
@@ -2562,26 +2655,53 @@ describe('ReimburseView single-form OA flow', () => {
           budgetCodeOption: { value: 'DEMO-001', label: '示例项目', key: null } }],
       }
       vi.mocked(getOaReimbursementOptions).mockReturnValueOnce(optionsRead.promise)
-      vi.mocked(listWorkspaceReimbursements).mockResolvedValue({ items: [], total: 0 })
-      vi.mocked(listOaTravelApprovals).mockReturnValueOnce(initialQuery.promise).mockResolvedValue(result)
+      vi.mocked(listWorkspaceReimbursements).mockReturnValueOnce(workspaceRead.promise)
+      vi.mocked(listOaTravelApprovals).mockResolvedValue(result)
       const { wrapper, drafts } = await mountView(auth => {
         auth.session!.selectedDepartment = null
         auth.status = 'department_required'
       }, false, mobile, false, true)
       try {
-        expect(listOaTravelApprovals).toHaveBeenCalledTimes(1)
-        optionsRead.resolve(options)
+        expect(listOaTravelApprovals).not.toHaveBeenCalled()
+        expect(wrapper.find('[aria-label="正在恢复当前报销"]').exists()).toBe(true)
+        if (optionsFirst) optionsRead.resolve(options)
+        else workspaceRead.resolve({ items: [], total: 0 })
         await flushPromises()
-        expect(listOaTravelApprovals).toHaveBeenCalledTimes(2)
-        if (lateFailure) initialQuery.reject(new Error('旧审批查询失败'))
-        else initialQuery.resolve({ ...result, items: [] })
+        expect(listOaTravelApprovals).not.toHaveBeenCalled()
+        if (optionsFirst) workspaceRead.resolve({ items: [], total: 0 })
+        else optionsRead.resolve(options)
         await flushPromises()
+        expect(listOaTravelApprovals).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ reuseRecentOptions: true }),
+        )
         const gate = wrapper.get('[data-testid="reimbursement-department-gate"]')
         expect(gate.text()).toContain(linkedApproval.title)
         expect(gate.text()).not.toContain('当前查询范围内没有')
-        expect(gate.text()).not.toContain('旧审批查询失败')
         expect(drafts.travelApprovals.map(a => a.processInstanceId)).toEqual([linkedApproval.processInstanceId])
         expect(createReimbursementDraft).not.toHaveBeenCalled()
+      } finally { wrapper.unmount() }
+    },
+  )
+
+  it.each([false, true].flatMap(mobile => ['workspace', 'options'].map(failedRead => ({ mobile, failedRead }))))(
+    'retries first-entry initialization before querying approvals, mobile=$mobile failedRead=$failedRead',
+    async ({ mobile, failedRead }) => {
+      const message = '合成初始化失败，请重试'
+      vi.mocked(listWorkspaceReimbursements).mockResolvedValue({ items: [], total: 0 })
+      if (failedRead === 'workspace') vi.mocked(listWorkspaceReimbursements).mockRejectedValueOnce(new Error(message))
+      else vi.mocked(getOaReimbursementOptions).mockRejectedValueOnce(new Error(message))
+      const { wrapper } = await mountView(auth => {
+        auth.session!.selectedDepartment = null
+        auth.status = 'department_required'
+      }, false, mobile, false, true)
+      try {
+        const gate = wrapper.get('[data-testid="reimbursement-department-gate"]')
+        expect(gate.text()).toContain(message)
+        expect(listOaTravelApprovals).not.toHaveBeenCalled()
+        await gate.get('.workspace-alert button').trigger('click')
+        await flushPromises()
+        expect(listOaTravelApprovals).toHaveBeenCalledTimes(1)
+        expect(gate.text()).not.toContain(message)
       } finally { wrapper.unmount() }
     },
   )
@@ -2630,6 +2750,32 @@ describe('ReimburseView single-form OA flow', () => {
       await flushPromises()
       expect(getOaReimbursementOptions).toHaveBeenCalledTimes(initialCalls + 1)
     } finally {
+      if (originalVisibility) Object.defineProperty(document, 'visibilityState', originalVisibility)
+      else Reflect.deleteProperty(document, 'visibilityState')
+    }
+  })
+
+  it.each([false, true])('keeps the form editable when foreground option sync hits the API quota, mobile=%s', async (mobile) => {
+    const { wrapper, expense, drafts } = await mountView(undefined, false, mobile)
+    const initialCalls = vi.mocked(getOaReimbursementOptions).mock.calls.length
+    const originalVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState')
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+    vi.mocked(getOaReimbursementOptions).mockRejectedValueOnce({
+      isAxiosError: true,
+      response: { status: 503, data: { error: {
+        code: 'DINGTALK_API_QUOTA_EXCEEDED', message: '钉钉企业 API 调用额度已达上限',
+      } } },
+    })
+    try {
+      window.dispatchEvent(new Event('focus'))
+      await flushPromises()
+
+      expect(getOaReimbursementOptions).toHaveBeenCalledTimes(initialCalls + 1)
+      expect(drafts.reimbursementOptions).toEqual(options)
+      expect(wrapper.getComponent(ExpenseItemsCardStub).props('readonly')).toBe(false)
+      expect(expense.items).toHaveLength(1)
+    } finally {
+      wrapper.unmount()
       if (originalVisibility) Object.defineProperty(document, 'visibilityState', originalVisibility)
       else Reflect.deleteProperty(document, 'visibilityState')
     }
@@ -2725,7 +2871,7 @@ describe('ReimburseView single-form OA flow', () => {
   })
 
   it('automatically provisions an empty form before company, budget or receipts are entered', async () => {
-    vi.mocked(listReimbursementDrafts).mockResolvedValue({ items: [], offset: 0, limit: 50, total: 0 })
+    vi.mocked(listWorkspaceReimbursements).mockResolvedValue({ items: [], total: 0 })
     const { wrapper, drafts } = await mountView()
     expect(createReimbursementDraft).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -4702,6 +4848,7 @@ describe('ReimburseView single-form OA flow', () => {
     serverDraft = makeDraft({ status: 'LOCKED', revision: 5 })
     vi.mocked(getOaReimbursementSubmissionForDraft).mockResolvedValue(submissionResult({
       status: 'MANUAL_REVIEW', statusVersion: 6, pollAfterMs: 0,
+      error: { code: 'OA_CREATE_OUTCOME_UNKNOWN', message: '审批创建结果需要核验', requestId: 'oa-synthetic-ref' },
     }))
     vi.mocked(getOaReimbursementSubmission).mockResolvedValue(submissionResult({
       status: 'SUBMITTED', statusVersion: 7, processInstanceId: 'oa-process-1', pollAfterMs: 0,
@@ -4711,6 +4858,7 @@ describe('ReimburseView single-form OA flow', () => {
     const panel = wrapper.get('.manual-review-panel')
     expect(panel.get('h2').text()).toBe('提交结果待人工核对')
     expect(panel.get('dd').text()).toBe('submission-1')
+    expect(panel.text()).toContain('审批创建结果需要核验（请求编号 oa-synthetic-ref）')
     expect(panel.get('.manual-review-actions').element.contains(refresh.element)).toBe(true)
     expect(refresh.isVisible()).toBe(true)
     expect(wrapper.text()).not.toContain('返回报销')
@@ -4720,6 +4868,33 @@ describe('ReimburseView single-form OA flow', () => {
     expect(getOaReimbursementSubmission).toHaveBeenCalledOnce()
     expect(submitOaReimbursement).not.toHaveBeenCalled()
     wrapper.unmount()
+  })
+
+  it.each([false, true])('shows OA reconciliation quota and reference before and after deadline, mobile=%s', async (mobile) => {
+    serverDraft = makeDraft({ status: 'LOCKED', revision: 5 })
+    const requestId = 'oa-synthetic-quota-ref'
+    const quota = '钉钉企业 API 调用额度已用尽'
+    const waitingMessage = `${quota}。审批创建结果仍在核对，请管理员检查额度。额度恢复后系统将继续核对`
+    const manualMessage = `${quota}。安全核对期已结束，请联系管理员核对审批结果`
+    vi.mocked(getOaReimbursementSubmissionForDraft).mockResolvedValue(submissionResult({
+      status: 'RECONCILING', statusVersion: 5,
+      error: { code: 'DINGTALK_API_QUOTA_EXCEEDED', message: waitingMessage, requestId },
+    }))
+    vi.mocked(getOaReimbursementSubmission).mockResolvedValue(submissionResult({
+      status: 'MANUAL_REVIEW', statusVersion: 6,
+      error: { code: 'DINGTALK_API_QUOTA_EXCEEDED', message: manualMessage, requestId },
+    }))
+    const { wrapper } = await mountView(undefined, false, mobile)
+    try {
+      expect(wrapper.get('[data-testid="submission-status"]').text())
+        .toContain(`${waitingMessage}（请求编号 ${requestId}）`)
+      await visibleButton(wrapper, '刷新提交进度').trigger('click')
+      await flushPromises()
+      expect(wrapper.get('.manual-review-panel').text())
+        .toContain(`${manualMessage}（请求编号 ${requestId}）`)
+      expect(getOaReimbursementSubmission).toHaveBeenCalledOnce()
+      expect(submitOaReimbursement).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
   })
 
   it.each([false, true])('offers a read-only retry after a remembered submission request fails, mobile=%s', async (mobile) => {
@@ -4893,12 +5068,7 @@ describe('ReimburseView single-form OA flow', () => {
 
   it.each([false, true])('shows successful submissions and returns to the original draft, mobile=%s', async (mobile) => {
     serverDraft.input = canonicalNoSubsidyInput()
-    const unused = makeDraft({ id: 'other-draft' })
-    const expired = makeDraft({ id: 'expired-draft', status: 'EXPIRED' })
     const submitted = makeDraft({ id: 'older-submission', status: 'LOCKED', revision: 5 })
-    vi.mocked(listReimbursementDrafts).mockResolvedValue({
-      items: [serverDraft, unused, expired], offset: 0, limit: 50, total: 3,
-    })
     vi.mocked(listReimbursementSubmissionHistory).mockResolvedValue([
       { id: submitted.id, lockedAt: '2026-09-04T00:03:00Z', relatedApprovalCount: 1, totalAmount: '1280.50', budgetLabel: 'DEMO-001 · 合成项目' },
     ])
@@ -5052,9 +5222,7 @@ describe('ReimburseView single-form OA flow', () => {
     const editable = makeDraft({ id: 'editable-draft', revision: 4, input: canonicalNoSubsidyInput() })
     const submitted = makeDraft({ id: 'older-submission', status: 'LOCKED', revision: 5 })
     const pendingUpload = { id: 'upload-1', name: '演示材料.pdf', status: 'WRITING' } as const
-    vi.mocked(listReimbursementDrafts).mockResolvedValue({
-      items: [submitted, editable], offset: 0, limit: 50, total: 2,
-    })
+    vi.mocked(listWorkspaceReimbursements).mockResolvedValue({ items: [submitted], total: 1 })
     vi.mocked(getReimbursementDraft).mockImplementation(async (id) => id === submitted.id ? submitted : editable)
     vi.mocked(listReimbursementDraftFiles).mockImplementation(async (id) => id === submitted.id
       ? { draftId: id, revision: submitted.revision, items: [] }
@@ -5078,7 +5246,6 @@ describe('ReimburseView single-form OA flow', () => {
     expect(drafts.files).toEqual([activeFile])
     expect(drafts.pendingUploads).toEqual([pendingUpload])
     expect(expense.items).toHaveLength(1)
-    expect(drafts.drafts.map((draft) => draft.id).sort()).toEqual([editable.id, submitted.id].sort())
     expect(submitOaReimbursement).not.toHaveBeenCalled()
     wrapper.unmount()
   })
@@ -5498,9 +5665,7 @@ describe('ReimburseView single-form OA flow', () => {
   it.each([false, true])('keeps the current form on settings return despite an older pending task, mobile=%s', async (mobile) => {
     serverDraft.input = canonicalNoSubsidyInput()
     const editing = serverDraft
-    const pending = makeDraft({ id: 'older-pending', status: 'LOCKED', revision: 5 })
     vi.mocked(listWorkspaceReimbursements).mockResolvedValue({ items: [editing], total: 1 })
-    vi.mocked(listReimbursementDrafts).mockResolvedValue({ items: [pending, editing], offset: 0, limit: 50, total: 2 })
     const { wrapper, drafts, router } = await mountView(undefined, false, mobile)
     expect(drafts.currentDraft?.id).toBe(editing.id)
     await router.push(mobile ? '/m/settings' : '/admin/settings')

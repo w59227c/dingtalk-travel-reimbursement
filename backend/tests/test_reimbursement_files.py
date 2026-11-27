@@ -5,15 +5,17 @@ import io
 import json
 import stat
 from contextlib import asynccontextmanager
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from conftest import mock_login
+from fastapi.testclient import TestClient
 from openpyxl import load_workbook
 from PIL import Image
 from sqlalchemy import delete, func, select, update
+from sqlalchemy.orm import Session
 
 from app.api import reimbursement_files as reimbursement_files_api
 from app.core.errors import ApiError
@@ -1475,6 +1477,90 @@ def test_excel_preview_native_ticket_rejects_tampering_without_session_cookie(
 
     assert response.status_code == 401
     assert response.json()["error"]["code"] == "EXCEL_PREVIEW_TICKET_INVALID"
+
+
+def test_expired_excel_preview_ticket_explains_failure_to_its_issuing_session(client_factory):
+    from app.core.security import token_hash
+    from app.services.excel_preview_tickets import issue_excel_preview_ticket
+
+    client = client_factory(auth_mock_enabled=True)
+    mock_login(client)
+    settings = client.app.state.settings
+    draft_id = _insert_draft(client)
+    session_cookie = client.cookies[settings.session_cookie_name]
+    credential = issue_excel_preview_ticket(
+        draft_id=draft_id, expected_revision=1,
+        session_id_hash=token_hash(session_cookie, settings.session_secret),
+        secret=settings.session_secret, now=datetime.now(UTC) - timedelta(seconds=61),
+    )
+    base = f"/api/reimbursements/drafts/{draft_id}/excel-preview"
+    headers = {"X-Reimbursement-Download-Token": credential}
+    original = client.get(f"{base}/native", headers=headers)
+    assert original.status_code == 401
+    assert original.json()["error"]["code"] == "EXCEL_PREVIEW_TICKET_INVALID"
+    reference = original.json()["requestId"]
+    recovered = client.get(f"{base}/native-failure", headers=headers)
+    assert recovered.json()["data"] == {**original.json()["error"], "requestId": reference}
+    client.cookies.clear()
+    assert client.get(f"{base}/native-failure", headers=headers).status_code == 401
+    mock_login(client)
+    assert client.get(f"{base}/native-failure", headers=headers).json()["data"] is None
+
+
+@pytest.mark.parametrize("failure_stage", ["session", "generation"])
+def test_native_excel_500_reuses_safe_error_and_original_reference(
+    client_factory, monkeypatch, synthetic_preview_catalog, failure_stage,
+):
+    client = client_factory(auth_mock_enabled=True)
+    token = mock_login(client)["csrfToken"]
+    draft_id = _insert_draft(client)
+    base = f"/api/reimbursements/drafts/{draft_id}/excel-preview"
+    issued = client.post(f"{base}-ticket", headers={"X-CSRF-Token": token},
+                         json={"expectedRevision": 1})
+    assert issued.status_code == 200, issued.text
+    download_token = issued.json()["data"]["downloadToken"]
+
+    generation_calls = 0
+
+    async def failed_generation(**kwargs):
+        nonlocal generation_calls
+        generation_calls += 1
+        raise OSError("synthetic-private-filesystem-error")
+
+    monkeypatch.setattr(reimbursement_files_api, "generate_draft_excel_preview", failed_generation)
+    requests = TestClient(client.app, raise_server_exceptions=False)
+    requests.cookies.update(dict(client.cookies))
+    try:
+        desktop = requests.post(base, headers={"X-CSRF-Token": token}, json={"expectedRevision": 1})
+        if failure_stage == "session":
+            get = Session.get
+            fail_next_session = True
+
+            def read_session(self, entity, *args, **kwargs):
+                nonlocal fail_next_session
+                if entity is UserSession and fail_next_session:
+                    fail_next_session = False
+                    raise OSError("synthetic-private-session-storage-error")
+                return get(self, entity, *args, **kwargs)
+
+            monkeypatch.setattr(Session, "get", read_session)
+
+        headers = {"X-Reimbursement-Download-Token": download_token}
+        native = requests.get(f"{base}/native", headers={
+            **headers, "X-Request-ID": "synthetic-native-500",
+        })
+        assert desktop.status_code == native.status_code == 500
+        assert desktop.json()["error"] == native.json()["error"] == {
+            "code": "INTERNAL_ERROR", "message": "服务暂时不可用",
+        }
+        recovered = requests.get(f"{base}/native-failure", headers=headers)
+        assert recovered.json()["data"] == {
+            **native.json()["error"], "requestId": "synthetic-native-500",
+        }
+        assert "synthetic-private" not in desktop.text + native.text + recovered.text
+        assert generation_calls == (1 if failure_stage == "session" else 2)
+    finally:
+        requests.close()
 
 
 def test_excel_preview_releases_sync_session_before_generation(

@@ -328,12 +328,12 @@ async def test_selection_rejects_different_companies_even_with_same_travel_type(
     assert error.value.code == "TRAVEL_APPROVAL_ACCOUNTING_MISMATCH"
 
 
-def test_query_window_defaults_to_180_calendar_days_and_rejects_a_larger_span() -> None:
+def test_query_window_defaults_to_120_calendar_days_and_rejects_a_span_over_180() -> None:
     window = requested_query_window(None, None, today=date(2026, 9, 4))
 
-    assert window.from_date == date(2026, 3, 9)
+    assert window.from_date == date(2026, 5, 8)
     assert window.to_date == date(2026, 9, 4)
-    assert window.end_time_ms - window.start_time_ms < 180 * 24 * 60 * 60 * 1000
+    assert window.end_time_ms - window.start_time_ms < 120 * 24 * 60 * 60 * 1000
 
     with pytest.raises(ApiError) as caught:
         TravelApprovalQueryWindow.from_dates(date(2026, 3, 8), date(2026, 9, 4))
@@ -355,7 +355,7 @@ async def test_listing_splits_a_180_day_window_into_dingtalk_safe_requests() -> 
         {},
         {"older": _instance("older"), "newer": _instance("newer")},
     )
-    window = requested_query_window(None, None, today=date(2026, 9, 4))
+    window = TravelApprovalQueryWindow.from_dates(date(2026, 3, 9), date(2026, 9, 4))
 
     candidates = await list_current_user_travel_approvals(
         workflow,

@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 import pytest
 
 from app.core.errors import ApiError
+from app.core.request_id import current_request_id, submission_request_id
 from app.integrations.dingtalk.client import DingTalkOpenAPIError
 from app.integrations.dingtalk.storage import (
     ApprovalAttachment,
@@ -22,6 +23,7 @@ from app.integrations.dingtalk.workflow import (
     CreateProcessInstanceCommand,
     CreateWorkflowFormValue,
     DingTalkProcessInstanceCreateOutcomeUnknown,
+    DingTalkProcessInstanceCreateRejected,
     WorkflowFormValue,
     WorkflowInstanceIdPage,
     WorkflowProcessInstance,
@@ -278,7 +280,10 @@ class FakeState:
 
     def confirm_orphan_cleanup(self, lease, *, confirmation_code, **_kwargs):
         self.events.append(f"orphan:{confirmation_code}")
-        self.job = replace(self.job, status=ReimbursementSubmissionStatus.ORPHAN_CLEANUP)
+        self.job = replace(
+            self.job, status=ReimbursementSubmissionStatus.ORPHAN_CLEANUP,
+            orphan_confirmation_code=confirmation_code,
+        )
         return replace(lease, status=ReimbursementSubmissionStatus.ORPHAN_CLEANUP)
 
     def begin_upload_cleanup(self, _lease, upload):
@@ -534,10 +539,10 @@ class FakeMaintenance:
         return 0
 
 
-def _processor(state, workflow, storage) -> OAReimbursementProcessor:
+def _processor(state, workflow, storage, *, materializer=None) -> OAReimbursementProcessor:
     return OAReimbursementProcessor(
         state=state,
-        materializer=FakeMaterializer(),
+        materializer=materializer or FakeMaterializer(),
         workflow=workflow,
         storage=storage,
         lease_seconds=30,
@@ -562,6 +567,27 @@ async def test_upload_checkpoints_precede_remote_mutations_and_oa_is_verified() 
     assert storage.events == ["space", "prepare", "put", "commit"]
 
 
+@pytest.mark.parametrize("probe", list(AttachmentProbe))
+async def test_resumed_committed_upload_probes_the_file_without_requesting_space(
+    probe: AttachmentProbe,
+) -> None:
+    upload = _upload(ReimbursementUploadStatus.COMMITTED)
+    state = FakeState(_job(ReimbursementSubmissionStatus.UPLOADING, upload=upload))
+    workflow = FakeWorkflow()
+    storage = FakeStorage(probe=probe)
+    processor = _processor(state, workflow, storage)
+
+    await processor.process(_lease(ReimbursementSubmissionStatus.UPLOADING))
+
+    assert storage.events == ["probe"]
+    if probe is AttachmentProbe.EXACT:
+        assert state.job.status is ReimbursementSubmissionStatus.SUBMITTED
+        assert workflow.created == 1
+    else:
+        assert state.job.status is ReimbursementSubmissionStatus.MANUAL_REVIEW
+        assert workflow.created == 0
+
+
 async def test_unknown_create_enters_reconciliation_and_is_never_replayed() -> None:
     state = FakeState(_job(ReimbursementSubmissionStatus.UPLOADING))
     workflow = FakeWorkflow(
@@ -581,6 +607,66 @@ async def test_unknown_create_enters_reconciliation_and_is_never_replayed() -> N
     await processor.process(_lease(ReimbursementSubmissionStatus.OA_CREATING))
     assert state.job.status is ReimbursementSubmissionStatus.RECONCILING
     assert workflow.created == 1
+
+
+@pytest.mark.parametrize(("rejection", "code", "explanation", "before_create"), [
+    (ApiError("DINGTALK_PERMISSION_MISSING", "合成错误", 502),
+     "DINGTALK_PERMISSION_MISSING", "缺少发起审批权限", False),
+    (ApiError("DINGTALK_APP_TOKEN_INVALID", "合成错误", 502),
+     "DINGTALK_APP_TOKEN_INVALID", "应用凭证已失效", False),
+    (
+        DingTalkProcessInstanceCreateRejected(
+            http_status=200, upstream_code="processSetupNoPermission",
+        ),
+        "DINGTALK_PERMISSION_MISSING", "缺少发起审批权限", False,
+    ),
+    (
+        DingTalkProcessInstanceCreateRejected(http_status=400, upstream_code="needAuth"),
+        "DINGTALK_PERMISSION_MISSING", "缺少发起审批权限", False,
+    ),
+    (ApiError("DINGTALK_API_QUOTA_EXCEEDED", "合成错误", 503),
+     "DINGTALK_API_QUOTA_EXCEEDED", "额度已用尽", True),
+    (ApiError("DINGTALK_PERMISSION_MISSING", "合成错误", 502),
+     "DINGTALK_PERMISSION_MISSING", "应用权限不足", True),
+    (ApiError("DINGTALK_IP_NOT_ALLOWED", "合成错误", 502),
+     "DINGTALK_IP_NOT_ALLOWED", "白名单", True),
+])
+async def test_create_rejection_explanation_survives_orphan_cleanup_retry(
+    rejection, code, explanation, before_create,
+):
+    class RecordingState(FakeState):
+        def transition(self, lease, *, to_status, error_code=None, error_message=None, **kwargs):
+            self.error = (error_code, error_message)
+            return super().transition(lease, to_status=to_status, **kwargs)
+
+    class Materializer(FakeMaterializer):
+        async def validate_before_create(self, job, *, heartbeat):
+            if before_create:
+                raise rejection
+            await super().validate_before_create(job, heartbeat=heartbeat)
+
+    state = RecordingState(_job(ReimbursementSubmissionStatus.UPLOADING))
+    workflow = FakeWorkflow(create_error=None if before_create else rejection)
+    storage = FakeStorage(
+        recycle_error=DingTalkOpenAPIError(http_status=None, failure_kind="transport"),
+    )
+    processor = _processor(state, workflow, storage, materializer=Materializer())
+    await processor.process(_lease(ReimbursementSubmissionStatus.UPLOADING))
+    assert state.job.status is ReimbursementSubmissionStatus.FAILED_RETRYABLE
+    assert state.job.resume_status is ReimbursementSubmissionStatus.ORPHAN_CLEANUP
+    assert explanation in state.error[1]
+    assert "请联系管理员" in state.error[1]
+
+    storage.recycle_error = None
+    await _processor(state, workflow, storage).process(
+        _lease(ReimbursementSubmissionStatus.FAILED_RETRYABLE)
+    )
+    assert state.job.status is ReimbursementSubmissionStatus.FAILED_FINAL
+    assert state.error[0] == code
+    assert "已清理未关联附件" in state.error[1]
+    assert explanation in state.error[1]
+    assert "请联系管理员" in state.error[1]
+    assert workflow.created == (0 if before_create else 1)
 
 
 async def test_unknown_commit_becomes_manual_review_and_is_not_replayed() -> None:
@@ -623,15 +709,20 @@ async def test_untrusted_commit_metadata_stops_for_manual_review(
     assert state.job.status is ReimbursementSubmissionStatus.MANUAL_REVIEW
 
 
-async def test_definitive_nontransient_commit_rejection_is_not_retried() -> None:
-    state = FakeState(_job(ReimbursementSubmissionStatus.UPLOADING))
-    storage = FakeStorage(
-        commit_error=ApiError(
-            "DINGTALK_STORAGE_COMMIT_REJECTED",
-            "permission was definitively rejected",
-            403,
-        )
-    )
+@pytest.mark.parametrize(("code", "message"), [
+    ("DINGTALK_STORAGE_COMMIT_REJECTED", "钉钉拒绝提交附件"),
+    ("DINGTALK_PERMISSION_MISSING", "钉钉应用权限不足"),
+    ("DINGTALK_IP_NOT_ALLOWED", "服务器出口 IP 不在钉钉应用白名单"),
+    ("DINGTALK_APP_TOKEN_INVALID", "钉钉应用凭证已失效"),
+])
+async def test_definitive_nontransient_commit_rejection_is_not_retried(code, message) -> None:
+    class RecordingState(FakeState):
+        def transition(self, lease, *, to_status, error_code=None, error_message=None, **kwargs):
+            self.error = (error_code, error_message)
+            return super().transition(lease, to_status=to_status, **kwargs)
+
+    state = RecordingState(_job(ReimbursementSubmissionStatus.UPLOADING))
+    storage = FakeStorage(commit_error=ApiError(code, message, 502))
     workflow = FakeWorkflow()
 
     await _processor(state, workflow, storage).process(
@@ -641,6 +732,7 @@ async def test_definitive_nontransient_commit_rejection_is_not_retried() -> None
     assert workflow.created == 0
     assert storage.events.count("commit") == 1
     assert state.job.status is ReimbursementSubmissionStatus.FAILED_FINAL
+    assert state.error == (code, message)
 
 
 async def test_transient_staging_failure_keeps_bounded_retry_behavior() -> None:
@@ -815,8 +907,15 @@ async def test_permanent_locked_file_error_fails_once_without_reupload(code: str
     assert storage.events == ["space"]
 
 
-@pytest.mark.parametrize("candidate_count", [0, 1, 2])
-async def test_reconciliation_handles_zero_one_or_many_candidates(candidate_count: int) -> None:
+@pytest.mark.parametrize(("candidate_ids", "expected_status"), [
+    ((), ReimbursementSubmissionStatus.RECONCILING),
+    (("instance-0",), ReimbursementSubmissionStatus.SUBMITTED),
+    (("instance-0", "instance-1"), ReimbursementSubmissionStatus.MANUAL_REVIEW),
+    (("x" * 129,), ReimbursementSubmissionStatus.MANUAL_REVIEW),
+])
+async def test_reconciliation_requires_one_candidate_with_a_storable_id(
+    candidate_ids: tuple[str, ...], expected_status: ReimbursementSubmissionStatus,
+) -> None:
     committed = _upload(ReimbursementUploadStatus.COMMITTED)
     state = FakeState(
         _job(
@@ -825,19 +924,18 @@ async def test_reconciliation_handles_zero_one_or_many_candidates(candidate_coun
             checkpointed=True,
         )
     )
-    candidates = tuple(_instance(f"instance-{index}") for index in range(candidate_count))
+    candidates = tuple(_instance(instance_id) for instance_id in candidate_ids)
     workflow = FakeWorkflow(candidates=candidates)
+    storage = FakeStorage()
 
-    await _processor(state, workflow, FakeStorage()).process(
+    await _processor(state, workflow, storage).process(
         _lease(ReimbursementSubmissionStatus.RECONCILING)
     )
 
-    if candidate_count == 0:
-        assert state.job.status is ReimbursementSubmissionStatus.RECONCILING
-    elif candidate_count == 1:
-        assert state.job.status is ReimbursementSubmissionStatus.SUBMITTED
-    else:
-        assert state.job.status is ReimbursementSubmissionStatus.MANUAL_REVIEW
+    assert state.job.status is expected_status
+    if expected_status is not ReimbursementSubmissionStatus.SUBMITTED:
+        assert state.job.process_instance_id is None
+    assert storage.events == []
     assert workflow.created == 0
 
 
@@ -904,10 +1002,72 @@ async def test_reconciliation_deadline_stops_between_page_and_detail_calls() -> 
     assert workflow.created == 0
 
 
-async def test_worker_claims_from_database_and_keeps_one_lease_across_phases() -> None:
+@pytest.mark.parametrize("first_error_crosses_deadline", [False, True])
+async def test_quota_blocking_oa_reconciliation_stays_visible_through_deadline(
+    first_error_crosses_deadline,
+) -> None:
+    clock = [NOW]
+
+    class RecordingState(FakeState):
+        def transition(self, lease, *, to_status, error_code=None, error_message=None, **kwargs):
+            self.error_message = error_message
+            changed = super().transition(lease, to_status=to_status, **kwargs)
+            self.job = replace(self.job, last_error_code=error_code)
+            return changed
+
+    class QuotaWorkflow(FakeWorkflow):
+        async def list_process_instance_ids(self, **kwargs):
+            self.queried += 1
+            if first_error_crosses_deadline:
+                clock[0] += timedelta(seconds=1)
+            raise DingTalkOpenAPIError._quota_exceeded(
+                http_status=403, upstream_code="Forbidden.AccessDenied.ApiCountLimitForOrg",
+            )
+
+    state = RecordingState(_job(ReimbursementSubmissionStatus.UPLOADING))
+    workflow = QuotaWorkflow(create_error=DingTalkProcessInstanceCreateOutcomeUnknown(
+        http_status=None, upstream_code=None,
+    ))
+    processor = OAReimbursementProcessor(
+        state=state, materializer=FakeMaterializer(), workflow=workflow, storage=FakeStorage(),
+        lease_seconds=30, clock=lambda: clock[0],
+    )
+    await processor.process(_lease(ReimbursementSubmissionStatus.UPLOADING))
+    assert state.job.status is ReimbursementSubmissionStatus.RECONCILING
+    deadline = state.job.reconciliation_deadline_at
+    assert deadline is not None
+    if first_error_crosses_deadline:
+        clock[0] = deadline - timedelta(seconds=1)
+
+    await processor.process(_lease(ReimbursementSubmissionStatus.RECONCILING))
+    assert state.job.last_error_code == "DINGTALK_API_QUOTA_EXCEEDED"
+    assert "钉钉企业 API 调用额度已用尽" in state.error_message
+    if not first_error_crosses_deadline:
+        assert state.job.status is ReimbursementSubmissionStatus.RECONCILING
+        assert "额度恢复后系统将继续核对" in state.error_message
+        clock[0] = deadline
+        await processor.process(_lease(ReimbursementSubmissionStatus.RECONCILING))
+
+    assert state.job.status is ReimbursementSubmissionStatus.MANUAL_REVIEW
+    assert state.job.last_error_code == "DINGTALK_API_QUOTA_EXCEEDED"
+    assert "钉钉企业 API 调用额度已用尽" in state.error_message
+    assert "请联系管理员核对审批结果" in state.error_message
+    assert workflow.queried == 1
+    assert workflow.created == 1
+
+
+async def test_worker_claims_from_database_and_keeps_one_lease_across_phases(monkeypatch) -> None:
     state = FakeState(_job(ReimbursementSubmissionStatus.VALIDATING))
-    state.claims.append(_lease(ReimbursementSubmissionStatus.VALIDATING))
+    lease = _lease(ReimbursementSubmissionStatus.VALIDATING)
+    state.claims.append(lease)
     processor = _processor(state, FakeWorkflow(), FakeStorage())
+    process = processor.process
+
+    async def check_request_id(lease):
+        assert current_request_id() == submission_request_id(lease.submission_id)
+        await process(lease)
+
+    monkeypatch.setattr(processor, "process", check_request_id)
     worker = DurableOAReimbursementWorker(
         worker_id="worker-1",
         state=state,
@@ -919,6 +1079,7 @@ async def test_worker_claims_from_database_and_keeps_one_lease_across_phases() -
     )
 
     assert await worker.run_once() is True
+    assert current_request_id() == ""
     assert state.job.status is ReimbursementSubmissionStatus.SUBMITTED
     assert state.events[:4] == [
         "renew",

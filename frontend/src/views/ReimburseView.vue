@@ -18,7 +18,7 @@ import ReimbursementAttentionNotice from '@/components/reimbursement/Reimburseme
 import TravelApprovalSelector from '@/components/reimbursement/TravelApprovalSelector.vue'
 import TripSubsidyCard from '@/components/reimbursement/TripSubsidyCard.vue'
 import GeneralApprovalPicker from '@/components/reimbursement/GeneralApprovalPicker.vue'
-import { apiErrorCode, apiErrorMessage } from '@/api/errors'
+import { apiErrorCode, apiErrorMessage, withRequestId } from '@/api/errors'
 import { getMe, prepareReimbursementContext, selectDepartmentForGeneralReimbursement } from '@/api/auth'
 import {
   correctReimbursementDepartment,
@@ -73,7 +73,7 @@ const drafts = useReimbursementDraftStore()
 const submission = useReimbursementSubmissionStore()
 const expenseItemsCard = ref<InstanceType<typeof ExpenseItemsCard> | null>(null)
 const approvalSelector = ref<InstanceType<typeof TravelApprovalSelector> | null>(null)
-const departmentApprovalSelector = ref<InstanceType<typeof TravelApprovalSelector> | null>(null)
+const departmentWorkspaceReady = ref(false)
 const mobileFooterDock = ref<HTMLElement | null>(null)
 const mobileFooterHeight = ref(0)
 const mobileStep = ref(0)
@@ -113,6 +113,7 @@ let reimbursementSwitchRequest: AbortController | undefined
 const bindingApprovalDepartment = ref(false)
 const pendingDepartmentApproval = ref<ReimbursementRelatedApprovalSelection | null>(null)
 const retryDepartmentApproval = ref<ReimbursementRelatedApprovalSelection | null>(null)
+const firstTravelReadbackPending = ref(false)
 const recheckApprovalDepartment = ref(false)
 const selectedDepartmentChoiceId = ref('')
 const saving = ref(false)
@@ -704,6 +705,7 @@ async function correctCurrentDepartment(
 
 async function openSavedWorkspace(
   chosen: ReimbursementDraftSummary, candidates: ReimbursementDraftSummary[], confirm = false,
+  restoreExisting = false,
 ): Promise<void> {
   const origin = auth.session
   const scope = sessionScope()
@@ -728,7 +730,7 @@ async function openSavedWorkspace(
     // The previous read belongs to the old department scope; start a fresh one.
     initializationScope = ''
     initializationPromise = null
-    await initializeWorkspace(true)
+    await initializeWorkspace(true, restoreExisting)
   } catch (error) {
     if (!disposed && auth.session?.user.userId === origin.user.userId && error !== 'cancel' && error !== 'close') {
       initializationError.value = apiErrorMessage(error, '无法打开保留的报销，请重新加载后核对')
@@ -1357,46 +1359,40 @@ function openReimbursementEmployeePicker(): void {
 function chooseReimbursementEmployee(employee: ReimbursementEmployee): void {
   void switchReimbursementEmployee(employee.userId === auth.session?.operator?.userId ? null : employee.userId)
 }
-async function runWorkspaceInitialization(scope: string, reservedDraftId?: string): Promise<void> {
+async function runWorkspaceInitialization(scope: string, restoreExisting: boolean): Promise<void> {
   const context = workspaceReader.begin()
   if (context.scope !== scope) return
   initializingWorkspace.value = true
   initializationError.value = ''
   try {
-    const [, , , workspace] = await Promise.all([
-      expense.loadCategories(), drafts.loadReimbursementOptions(),
-      auth.session?.selectedDepartment ? drafts.loadDrafts(0, 50, auth.session.selectedDepartment) : Promise.resolve(),
-      workspaceReader.list(context),
+    const loadDisplayOptions = () => Promise.all([
+      expense.loadCategories(), drafts.loadReimbursementOptions({ reuseRecent: restoreExisting }),
     ])
+    const workspace = restoreExisting ? await workspaceReader.list(context)
+      : (await Promise.all([loadDisplayOptions(), workspaceReader.list(context)]))[1]
     if (workspace.kind === 'stale' || !workspaceReader.accepts(context)) return
-    if (drafts.listError) throw new Error(drafts.listError)
     // Only the current reimbursement is restored; replaced work is never
     // rediscovered merely because a background submission changed status.
     legacyDrafts.value = workspace.kind === 'legacy' ? workspace.items : []
-    if (workspace.kind === 'legacy') return
     const recent = workspace.kind === 'current' ? workspace.draft : undefined
+    if (workspace.kind === 'legacy') return
     const currentDepartment = selectableDepartments.value.find(d => d.id === recent?.department.id)
     if (recent && (!auth.session?.selectedDepartment || (currentDepartment
       && (currentDepartment.id !== auth.session.selectedDepartment.id
         || currentDepartment.name !== auth.session.selectedDepartment.name)))) {
-      await openSavedWorkspace(recent, [recent])
+      await openSavedWorkspace(recent, [recent], false, restoreExisting)
       return
     }
     if (recent) generalDepartmentConfirmed.value = true
-    if (!recent && (auth.status === 'department_required' || generalDepartmentRequired.value)) {
-      // The gate can mount before workspace options finish loading. A newer
-      // options observation correctly invalidates that first query; perform the
-      // initial lookup after initialization rather than showing a false empty list.
-      if (!isGeneral.value && !drafts.reimbursementOptionsError
-        && !drafts.travelApprovals.length && !drafts.travelApprovalsError) {
-        await nextTick()
-        if (!workspaceReader.accepts(context)) return
-        await departmentApprovalSelector.value?.search()
-      }
-      return
+    if (restoreExisting) {
+      if (!recent) return
+      await loadDisplayOptions()
+      if (!workspaceReader.accepts(context)) return
     }
-    if (reservedDraftId && recent?.id !== reservedDraftId) {
-      throw new Error('目标部门的报销已在其他页面更新，请确认后重新加载')
+    if (!recent && (auth.status === 'department_required' || generalDepartmentRequired.value)) {
+      if (!isGeneral.value && drafts.reimbursementOptionsError) throw new Error(drafts.reimbursementOptionsError)
+      departmentWorkspaceReady.value = true
+      return
     }
     if (recent) {
       const loaded = await workspaceReader.load(context, recent.id)
@@ -1419,17 +1415,30 @@ async function runWorkspaceInitialization(scope: string, reservedDraftId?: strin
     if (workspaceReader.accepts(context)) { initializingWorkspace.value = false; scheduleAutosave() }
   }
 }
-function initializeWorkspace(force = false, reservedDraftId?: string): Promise<void> {
+function initializeWorkspace(force = false, restoreExisting = false): Promise<void> {
   const scope = sessionScope()
   if (!scope || disposed || changingDepartment.value
     || (!force && initializedScope === scope)) return Promise.resolve()
-  if (initializationPromise && initializationScope === scope) return initializationPromise
+  if (!restoreExisting && initializationPromise && initializationScope === scope) return initializationPromise
   initializationScope = scope
-  const running = runWorkspaceInitialization(scope, reservedDraftId).finally(() => {
+  const running = runWorkspaceInitialization(scope, restoreExisting).finally(() => {
     if (initializationPromise === running) initializationPromise = null
   })
   initializationPromise = running
   return running
+}
+async function readCurrentAfterFirstApproval(): Promise<void> {
+  const scope = sessionScope()
+  firstTravelReadbackPending.value = true
+  await initializeWorkspace(true, true)
+  if (disposed || sessionScope() !== scope || initializationError.value) return
+  firstTravelReadbackPending.value = false
+  departmentBindingError.value = ''
+  acceptAuthoritativeRelatedApprovals()
+}
+
+function retryWorkspaceInitialization(): Promise<void> {
+  return firstTravelReadbackPending.value ? readCurrentAfterFirstApproval() : initializeWorkspace(true)
 }
 async function openCurrentWorkspace(): Promise<void> {
   const draftId = drafts.currentDraft?.id
@@ -1779,7 +1788,7 @@ async function refreshFormOptions(): Promise<void> {
     ElMessage.warning(auth.isAdmin ? 'OA 表单仍需确认，请前往系统设置处理' : 'OA 表单仍需管理员确认，请联系管理员处理')
   }
   if (scope === sessionScope() && !disposed && !formReadOnly.value) {
-    await approvalSelector.value?.search?.()
+    await approvalSelector.value?.search?.(true)
   }
 }
 
@@ -2106,7 +2115,7 @@ async function resolveDepartmentForApproval(
   selection: ReimbursementRelatedApprovalSelection,
   selectedDepartmentId?: string,
 ): Promise<void> {
-  if (bindingApprovalDepartment.value) return
+  if (bindingApprovalDepartment.value || firstTravelReadbackPending.value) return
   if (drafts.currentDraft && !newEntryOpen.value && (!formReadOnly.value || draftDepartmentInvalid.value)) {
     await correctCurrentDepartment(selectedDepartmentId, selection)
     return
@@ -2115,6 +2124,7 @@ async function resolveDepartmentForApproval(
   let scope = sessionScope()
   const acceptsBinding = () => !disposed && generation === departmentBindingGeneration && scope === sessionScope()
   const requestedSelections = [selection]
+  const openFirstDraft = !drafts.currentDraft && !newEntryOpen.value
   const explicitSwitch = changingDepartment.value && !isGeneral.value
   const saveSource = explicitSwitch ? !formReadOnly.value && formDirty.value : inputDirty.value
   saveCoordinator.cancelScheduled()
@@ -2135,6 +2145,7 @@ async function resolveDepartmentForApproval(
       selection,
       selectedDepartmentId,
       Boolean(drafts.currentDraft && !newEntryOpen.value),
+      openFirstDraft,
     )
     if (disposed || generation !== departmentBindingGeneration || !resolution.isCurrent()) return
     // Selecting the approval can legitimately change the department. Adopt only
@@ -2150,6 +2161,10 @@ async function resolveDepartmentForApproval(
     recheckApprovalDepartment.value = false
     pendingDepartmentApproval.value = null
     selectedDepartmentChoiceId.value = ''
+    if (openFirstDraft || resolution.reservedDraftId) {
+      await readCurrentAfterFirstApproval()
+      return
+    }
     if (explicitSwitch) {
       changingDepartment.value = false
         mobileStep.value = 0
@@ -2157,7 +2172,7 @@ async function resolveDepartmentForApproval(
     }
     if (!drafts.currentDraft || sessionScope() !== previousScope) {
       initializedScope = ''
-      await initializeWorkspace(true, resolution.reservedDraftId)
+      await initializeWorkspace(true)
       if (!acceptsBinding()) return
     }
     const opened = drafts.currentDraft
@@ -2191,11 +2206,24 @@ async function resolveDepartmentForApproval(
     await verifyRelatedApprovals(requestedSelections)
   } catch (error) {
     if (!acceptsBinding()) return
+    const code = apiErrorCode(error)
+    if (openFirstDraft && (code === null || [
+      'REIMBURSEMENT_CURRENT_EXISTS', 'REIMBURSEMENT_DEPARTMENT_CORRECTION_REQUIRED',
+      'REIMBURSEMENT_WORKSPACE_SELECTION_REQUIRED', 'INTERNAL_ERROR',
+    ].includes(code))) {
+      // Manual fallback may still be open when another tab creates a draft.
+      pendingDepartmentApproval.value = null
+      selectedDepartmentChoiceId.value = ''
+      await readCurrentAfterFirstApproval()
+      if (!acceptsBinding() || drafts.currentDraft || legacyDrafts.value.length) return
+      if (firstTravelReadbackPending.value) {
+        departmentBindingError.value = '暂时无法确认当前报销，请重新加载后继续'
+        return
+      }
+    }
     if (!explicitSwitch) acceptAuthoritativeRelatedApprovals()
     verifyingRelatedApprovals.value = false
-    const message = error instanceof Error
-      ? error.message
-      : '无法读取出差审批的所在部门，请重试'
+    const message = apiErrorMessage(error, '无法读取出差审批的所在部门，请重试')
     if (auth.status === 'authenticated' && !drafts.currentDraft) {
       initializationError.value = message
       if (newEntryOpen.value) retryDepartmentApproval.value = selection
@@ -2245,6 +2273,7 @@ function confirmDepartmentChoice(): void {
 function cancelDepartmentChoice(): void {
   pendingDepartmentApproval.value = null
   retryDepartmentApproval.value = null
+  firstTravelReadbackPending.value = false
   selectedDepartmentChoiceId.value = ''
   acceptAuthoritativeRelatedApprovals()
   verifyingRelatedApprovals.value = false
@@ -2330,11 +2359,13 @@ watch([sessionScope, reimbursementSubject], ([currentScope, subject], [, previou
   const resolvingTravelDepartment = subject === previousSubject
     && bindingApprovalDepartment.value
   saveCoordinator.reset()
+  departmentWorkspaceReady.value = false
   saving.value = false
   verifyingRelatedApprovals.value = false
   bindingApprovalDepartment.value = false
   pendingDepartmentApproval.value = null
   retryDepartmentApproval.value = null
+  firstTravelReadbackPending.value = false
   recheckApprovalDepartment.value = false
   selectedDepartmentChoiceId.value = ''
   departmentBindingError.value = ''
@@ -2721,7 +2752,7 @@ onBeforeUnmount(() => {
       </div>
       <el-button
         :disabled="choosingLegacyDraft"
-        @click="initializeWorkspace(true)"
+        @click="retryWorkspaceInitialization"
       >
         重新加载核对
       </el-button>
@@ -2800,15 +2831,21 @@ onBeforeUnmount(() => {
         </el-form>
         <template v-else>
           <TravelApprovalSelector
-            ref="departmentApprovalSelector"
+            v-if="departmentWorkspaceReady || drafts.currentDraft"
             :key="reimbursementSubject"
             :model-value="newEntryOpen && !bindingApprovalDepartment ? [] : selectedRelatedApprovals"
             :mobile="props.mobile"
-            :busy="bindingApprovalDepartment || switchingReimbursement"
+            :busy="bindingApprovalDepartment || switchingReimbursement || firstTravelReadbackPending"
             :delegated="Boolean(auth.session?.operator)"
             single
             class="department-gate-approvals"
             @update:model-value="chooseTravelApprovalForDepartment"
+          />
+          <el-skeleton
+            v-else-if="!departmentGateError"
+            :rows="3"
+            animated
+            aria-label="正在恢复当前报销"
           />
         </template>
         <el-alert
@@ -2820,11 +2857,29 @@ onBeforeUnmount(() => {
           class="workspace-alert"
         >
           <el-button
-            v-if="retryDepartmentApproval"
+            v-if="firstTravelReadbackPending"
+            link
+            type="primary"
+            :disabled="bindingApprovalDepartment || initializingWorkspace"
+            @click="readCurrentAfterFirstApproval"
+          >
+            重新加载报销
+          </el-button>
+          <el-button
+            v-else-if="retryDepartmentApproval"
             link
             type="primary"
             :disabled="bindingApprovalDepartment"
             @click="resolveDepartmentForApproval(retryDepartmentApproval, auth.session?.selectedDepartment?.id)"
+          >
+            重新加载报销
+          </el-button>
+          <el-button
+            v-else-if="initializationError"
+            link
+            type="primary"
+            :disabled="initializingWorkspace"
+            @click="retryWorkspaceInitialization"
           >
             重新加载报销
           </el-button>
@@ -2875,7 +2930,7 @@ onBeforeUnmount(() => {
                 v-if="initializationError"
                 link
                 type="primary"
-                @click="initializeWorkspace(true)"
+                @click="retryWorkspaceInitialization"
               >
                 重新加载
               </el-button>
@@ -2906,7 +2961,7 @@ onBeforeUnmount(() => {
           >
             <el-button
               type="primary"
-              @click="initializeWorkspace(true)"
+              @click="retryWorkspaceInitialization"
             >
               重新加载报销
             </el-button>
@@ -3272,13 +3327,14 @@ onBeforeUnmount(() => {
                   <h2 id="manual-review-title">
                     提交结果待人工核对
                   </h2>
-                  <p>请将提交编号发给管理员核对。核对后可在这里刷新进度。</p>
+                  <p>请将提交编号和状态说明发给管理员。核对后可在这里刷新进度。</p>
                 </div>
               </header>
               <dl class="manual-review-details">
                 <dt>提交编号</dt><dd>{{ submission.submission.submissionId }}</dd>
                 <template v-if="submission.submission.error?.message">
-                  <dt>状态说明</dt><dd>{{ submission.submission.error.message }}</dd>
+                  <dt>状态说明</dt>
+                  <dd>{{ withRequestId(submission.submission.error.message, submission.submission.error.requestId) }}</dd>
                 </template>
               </dl>
               <p

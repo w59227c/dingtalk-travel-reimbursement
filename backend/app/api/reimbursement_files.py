@@ -10,7 +10,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings
-from app.core.errors import ApiError
+from app.core.errors import ApiError, internal_api_error
+from app.core.request_id import request_id_for
 from app.database.session import get_db
 from app.models.reimbursement import ReimbursementAttachmentKind, ReimbursementDraftFileRole
 from app.models.session import UserSession, utc_now
@@ -18,6 +19,7 @@ from app.schemas.common import success
 from app.schemas.reimbursements import DraftRevisionRequest, ReimbursementDraftInput
 from app.services.excel_generator import XLSX_MEDIA_TYPE, content_disposition
 from app.services.excel_preview_tickets import (
+    ExpiredExcelPreviewTicket,
     InvalidExcelPreviewTicket,
     issue_excel_preview_ticket,
     verify_excel_preview_ticket,
@@ -28,7 +30,7 @@ from app.services.file_coordination import (
     UploadBusy,
 )
 from app.services.general_approvals import verify_general_approvals
-from app.services.general_reimbursement import get_general_catalog, refresh_general_catalog
+from app.services.general_reimbursement import refresh_general_catalog
 from app.services.multipart_uploads import parse_upload_files
 from app.services.oa_template_profiles import load_fresh_submission_catalog
 from app.services.ocr_service import OcrService
@@ -48,7 +50,6 @@ from app.services.reimbursement_context import (
 from app.services.reimbursement_drafts import (
     draft_actor,
     history_draft_actor,
-    require_general_draft_options,
     require_owned_draft,
     require_previewable_draft,
 )
@@ -77,7 +78,9 @@ from app.services.reimbursement_staging import (
 )
 from app.services.sessions import (
     CurrentSession,
+    SessionIdentity,
     deserialize_departments,
+    get_current_session,
     require_fresh_active_file_session,
 )
 from app.services.temp_files import close_upload_file, new_upload_budget
@@ -537,33 +540,13 @@ async def create_excel_preview_ticket(
     history: bool = False,
 ) -> dict[str, object]:
     actor = history_draft_actor(database, current, draft_id) if history else draft_actor(current)
-    draft = require_previewable_draft(
+    require_previewable_draft(
         database,
         draft_id=draft_id,
         actor=actor,
         expected_revision=body.expected_revision,
     )
-    if draft.kind == "general" and draft.status != "LOCKED":
-        database.rollback()
-        await refresh_general_catalog(
-            request.app.state.database_session_factory, request.app.state.dingtalk_workflow
-        )
-        draft = require_previewable_draft(
-            database, draft_id=draft_id, actor=actor, expected_revision=body.expected_revision
-        )
-        require_general_draft_options(draft, get_general_catalog(database))
-        general_ids = ReimbursementDraftInput.model_validate_json(
-            draft.input_json
-        ).general_approval_ids
-        if general_ids:
-            database.rollback()
-            await verify_general_approvals(
-                request.app.state.dingtalk_workflow, user_id=actor.user_id, instance_ids=general_ids
-            )
-            draft = require_previewable_draft(
-                database, draft_id=draft_id, actor=actor, expected_revision=body.expected_revision
-            )
-            require_general_draft_options(draft, get_general_catalog(database))
+    # Mutable OA options and approval ownership are checked by the actual download.
     token = issue_excel_preview_ticket(
         draft_id=draft_id,
         expected_revision=body.expected_revision,
@@ -595,50 +578,85 @@ async def download_native_excel_preview(
     ] = None,
 ) -> StreamingResponse:
     settings: Settings = request.app.state.settings
+    token = download_token or ""
+    failures = request.app.state.native_excel_preview_failures
     try:
         ticket = verify_excel_preview_ticket(
-            download_token or "",
+            token,
             secret=settings.session_secret,
         )
     except InvalidExcelPreviewTicket as exc:
-        raise ApiError(
+        error = ApiError(
             "EXCEL_PREVIEW_TICKET_INVALID",
             "Excel 预览凭证已失效，请返回钉钉重新打开",
             401,
-        ) from exc
+        )
+        if isinstance(exc, ExpiredExcelPreviewTicket) and exc.ticket.draft_id == draft_id:
+            failures.remember(token, exc.ticket, error, request_id_for(request))
+        raise error from exc
     if ticket.draft_id != draft_id:
         raise ApiError(
             "EXCEL_PREVIEW_TICKET_INVALID",
             "Excel 预览凭证已失效，请返回钉钉重新打开",
             401,
         )
-    record = database.get(UserSession, ticket.session_id_hash)
-    if (
-        record is None
-        or record.expires_at <= utc_now()
-        or record.corp_id != settings.dingtalk_corp_id
-        or not str(record.dingtalk_union_id or "").strip()
-    ):
-        raise ApiError(
-            "EXCEL_PREVIEW_TICKET_INVALID",
-            "登录状态已失效，请从公司钉钉工作台重新进入",
-            401,
+    try:
+        record = database.get(UserSession, ticket.session_id_hash)
+        if (
+            record is None
+            or record.expires_at <= utc_now()
+            or record.corp_id != settings.dingtalk_corp_id
+            or not str(record.dingtalk_union_id or "").strip()
+        ):
+            raise ApiError(
+                "EXCEL_PREVIEW_TICKET_INVALID",
+                "登录状态已失效，请从公司钉钉工作台重新进入",
+                401,
+            )
+        current = CurrentSession(
+            record=record,
+            departments=deserialize_departments(record.departments_json),
         )
-    current = CurrentSession(
-        record=record,
-        departments=deserialize_departments(record.departments_json),
-    )
-    current = await restore_reimbursement_context(
-        request, database, current, ticket.reimbursement_context
-    )
-    return await _excel_preview_response(
-        draft_id=draft_id,
-        expected_revision=ticket.expected_revision,
-        request=request,
-        database=database,
-        current=current,
-        history=ticket.history,
-    )
+        current = await restore_reimbursement_context(
+            request, database, current, ticket.reimbursement_context
+        )
+        preview = await _excel_preview_response(
+            draft_id=draft_id,
+            expected_revision=ticket.expected_revision,
+            request=request,
+            database=database,
+            current=current,
+            history=ticket.history,
+        )
+    except ApiError as error:
+        failures.remember(token, ticket, error, request_id_for(request))
+        raise
+    except Exception:
+        failures.remember(token, ticket, internal_api_error(), request_id_for(request))
+        raise
+    failures.discard(token)
+    return preview
+
+
+@router.get("/reimbursements/drafts/{draft_id}/excel-preview/native-failure")
+async def read_native_excel_preview_failure(
+    draft_id: str,
+    request: Request,
+    response: Response,
+    current: Annotated[CurrentSession, Depends(get_current_session)],
+    download_token: Annotated[str | None, Header(alias="X-Reimbursement-Download-Token")] = None,
+) -> dict[str, object]:
+    response.headers["Cache-Control"] = "no-store"
+    token = download_token or ""
+    try:
+        ticket = verify_excel_preview_ticket(
+            token, secret=request.app.state.settings.session_secret, for_failure_lookup=True,
+        )
+    except InvalidExcelPreviewTicket:
+        return success(None)
+    if ticket.draft_id != draft_id or ticket.session_id_hash != current.record.session_id_hash:
+        return success(None)
+    return success(request.app.state.native_excel_preview_failures.read(token))
 
 
 async def _excel_preview_response(
@@ -650,6 +668,7 @@ async def _excel_preview_response(
     current: CurrentSession,
     history: bool = False,
 ) -> StreamingResponse:
+    login = SessionIdentity.from_record(current.record)
     actor = history_draft_actor(database, current, draft_id) if history else draft_actor(current)
     employee_name = current.reimbursement_name
     draft = require_previewable_draft(
@@ -693,6 +712,7 @@ async def _excel_preview_response(
         settings=request.app.state.settings,
         session_factory=request.app.state.database_session_factory,
     )
+    login.require_active(database)
     return StreamingResponse(
         iter((result.content,)),
         media_type=XLSX_MEDIA_TYPE,

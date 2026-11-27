@@ -2,14 +2,19 @@ from __future__ import annotations
 
 import base64
 import json
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 
+from app.core.errors import ApiError
 from app.core.security import random_token, token_hash, tokens_match
 
 _TICKET_VERSION = 1
 _MAX_TICKET_LENGTH = 2048
 _MAX_TICKET_LIFETIME = timedelta(minutes=5)
+_FAILURE_READ_GRACE = timedelta(seconds=90)
+_MAX_PREVIEW_FAILURES = 256
 
 
 class InvalidExcelPreviewTicket(ValueError):
@@ -24,6 +29,50 @@ class ExcelPreviewTicket:
     expires_at: datetime
     reimbursement_context: str | None = None
     history: bool = False
+
+
+class ExpiredExcelPreviewTicket(InvalidExcelPreviewTicket):
+    """A verified ticket that can still identify a failed download."""
+
+    def __init__(self, ticket: ExcelPreviewTicket) -> None:
+        super().__init__("ticket has expired")
+        self.ticket = ticket
+
+
+class NativeExcelPreviewFailures:
+    """Short-lived diagnostics for native downloads that cannot return JSON to the page."""
+
+    def __init__(self) -> None:
+        self._failures: OrderedDict[str, tuple[datetime, dict[str, str]]] = OrderedDict()
+
+    def remember(
+        self, token: str, ticket: ExcelPreviewTicket, error: ApiError, request_id: str,
+    ) -> None:
+        self._prune()
+        deadline = ticket.expires_at + _FAILURE_READ_GRACE
+        if deadline <= datetime.now(UTC):
+            return
+        key = sha256(token.encode()).hexdigest()
+        self._failures[key] = (deadline, {
+            "code": error.code, "message": error.message, "requestId": request_id,
+        })
+        self._failures.move_to_end(key)
+        if len(self._failures) > _MAX_PREVIEW_FAILURES:
+            self._failures.popitem(last=False)
+
+    def read(self, token: str) -> dict[str, str] | None:
+        self._prune()
+        entry = self._failures.get(sha256(token.encode()).hexdigest())
+        return entry[1] if entry else None
+
+    def discard(self, token: str) -> None:
+        self._failures.pop(sha256(token.encode()).hexdigest(), None)
+
+    def _prune(self) -> None:
+        now = datetime.now(UTC)
+        for key, (expires_at, _) in list(self._failures.items()):
+            if expires_at <= now:
+                del self._failures[key]
 
 
 def issue_excel_preview_ticket(
@@ -71,6 +120,7 @@ def verify_excel_preview_ticket(
     *,
     secret: str,
     now: datetime | None = None,
+    for_failure_lookup: bool = False,
 ) -> ExcelPreviewTicket:
     checked_at = _as_utc(now or datetime.now(UTC))
     if not token or len(token) > _MAX_TICKET_LENGTH:
@@ -122,9 +172,11 @@ def verify_excel_preview_ticket(
     ):
         raise InvalidExcelPreviewTicket("ticket expiry is invalid")
     expires_at = datetime.fromtimestamp(expires_at_seconds, UTC)
-    if expires_at <= checked_at or expires_at - checked_at > _MAX_TICKET_LIFETIME:
+    if expires_at <= checked_at - _FAILURE_READ_GRACE:
         raise InvalidExcelPreviewTicket("ticket has expired")
-    return ExcelPreviewTicket(
+    if expires_at - checked_at > _MAX_TICKET_LIFETIME:
+        raise InvalidExcelPreviewTicket("ticket expiry is invalid")
+    ticket = ExcelPreviewTicket(
         draft_id=draft_id,
         expected_revision=revision,
         session_id_hash=session_id_hash,
@@ -132,6 +184,9 @@ def verify_excel_preview_ticket(
         reimbursement_context=reimbursement_context,
         history=history,
     )
+    if expires_at <= checked_at and not for_failure_lookup:
+        raise ExpiredExcelPreviewTicket(ticket)
+    return ticket
 
 
 def _encode_payload(payload: dict[str, object]) -> str:

@@ -738,7 +738,7 @@ def test_upstream_http_and_oapi_errors_are_safe(client_factory) -> None:
         "/api/auth/dingtalk", json={"authCode": "one-time-code"}
     )
     assert failed.status_code == 502
-    assert failed.json()["error"]["code"] == "DINGTALK_AUTH_FAILED"
+    assert failed.json()["error"]["code"] == "DINGTALK_APP_TOKEN_INVALID"
     assert "secret" not in failed.text
 
     def oapi_failure(request: httpx.Request) -> httpx.Response:
@@ -822,9 +822,57 @@ def test_one_time_auth_code_exchange_does_not_retry_ambiguous_failures(
     response = client.post("/api/auth/dingtalk", json={"authCode": "single-use-code"})
 
     assert response.status_code == 502
-    assert response.json()["error"]["code"] == "DINGTALK_AUTH_FAILED"
+    assert response.json()["error"]["code"] == (
+        "DINGTALK_CONNECTION_FAILED" if failure_kind == "transport" else "DINGTALK_OPENAPI_FAILED"
+    )
     assert token_calls == 1
     assert user_info_calls == 1
+
+
+@pytest.mark.parametrize(("stage", "payload", "public_code"), [
+    ("token", {"code": "InvalidClient", "message": "synthetic-private-detail"},
+     "DINGTALK_APP_CREDENTIALS_UNAVAILABLE"),
+    ("legacy", {"errcode": 90018, "errmsg": "synthetic-private-detail"}, "DINGTALK_RATE_LIMITED"),
+    ("legacy", {"errcode": 90020}, "DINGTALK_API_QUOTA_EXCEEDED"),
+    ("legacy", {"errcode": 60020}, "DINGTALK_IP_NOT_ALLOWED"),
+    ("legacy", {"errcode": 88}, "DINGTALK_REQUEST_TIMEOUT"),
+    ("legacy", {"errcode": 15, "subCode": "isp.top-remote-connection-timeout"},
+     "DINGTALK_REQUEST_TIMEOUT"),
+])
+def test_dingtalk_login_preserves_classification_and_logged_original_code(
+    client_factory, capsys, stage, payload, public_code,
+):
+    vendor_request_id = "12345678-abcd-4ef0-8abc-1234567890ab"
+
+    def handler(request):
+        if request.url.path.endswith("/token") and stage != "token":
+            return httpx.Response(200, json={"access_token": "synthetic-private-token"})
+        return httpx.Response(
+            400 if stage == "token" else 200,
+            json={**payload, "requestId": vendor_request_id},
+        )
+
+    client = client_factory(transport=httpx.MockTransport(handler))
+    result = client.post(
+        "/api/auth/dingtalk", json={"authCode": "synthetic-private-login"},
+        headers={"X-Request-ID": "synthetic-login-support"},
+    )
+    assert result.status_code in {502, 503}, result.text
+    body = result.json()
+    assert body["error"]["code"] == public_code
+    assert body["requestId"] == "synthetic-login-support"
+    assert vendor_request_id not in result.text
+    assert "synthetic-private" not in result.text
+    diagnostics = capsys.readouterr().err
+    logs = [json.loads(line) for line in diagnostics.splitlines() if line.startswith("{")]
+    upstream_code = str(payload.get("code", payload.get("errcode")))
+    assert any(
+        log.get("requestId") == body["requestId"]
+        and log.get("upstreamErrorCode") == upstream_code
+        and log.get("upstreamRequestId") == vendor_request_id
+        for log in logs
+    )
+    assert "synthetic-private" not in diagnostics
 
 
 def test_dingtalk_permission_error_43007_is_mapped(client_factory) -> None:

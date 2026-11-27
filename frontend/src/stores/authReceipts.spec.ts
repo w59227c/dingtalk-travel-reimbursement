@@ -47,7 +47,6 @@ vi.mock('@/api/reimbursements', () => ({
   getReimbursementDraftExcelPreview: vi.fn(),
   listOaTravelApprovals: vi.fn(),
   listReimbursementDraftFiles: vi.fn(),
-  listReimbursementDrafts: vi.fn(),
   markReimbursementDraftReviewReady: vi.fn(),
   recognizeReimbursementDraftFile: vi.fn(),
   replaceReimbursementRelatedApprovals: vi.fn(),
@@ -87,7 +86,7 @@ function session(userId = 'user-a', departmentId = '100', csrfToken = 'csrf-a') 
 
 function seedDraftMemory(): ReturnType<typeof useReimbursementDraftStore> {
   const drafts = useReimbursementDraftStore()
-  drafts.drafts = [{
+  drafts.currentDraft = {
     id: 'draft-a',
     status: 'DRAFT',
     revision: 1,
@@ -98,7 +97,14 @@ function seedDraftMemory(): ReturnType<typeof useReimbursementDraftStore> {
     createdAt: '2026-09-04T00:00:00Z',
     updatedAt: '2026-09-04T00:00:00Z',
     lockedAt: null,
-  }]
+    template: { processCode: 'PROC-REIMBURSEMENT', configVersion: 12, schemaFingerprint: 'a'.repeat(64) },
+    input: { companyValue: '', budgetCodeValue: '', trip: null, items: [],
+      ocrDispositionVersion: 1, dismissedOcrFileIds: [] },
+    totals: { expenseTotal: '0.00', subsidyTotal: '0.00', totalAmount: '0.00',
+      receiptCount: 0, uppercaseAmount: '零元整', subsidy: null },
+    relatedApprovals: [],
+    relatedApprovalSummary: null,
+  }
   drafts.reimbursementOptions = {
     templateConfigVersion: 12,
     reimbursementProcessCode: 'PROC-REIMBURSEMENT',
@@ -148,7 +154,7 @@ describe('authentication clears scoped client memory', () => {
 
     expect(signal?.aborted).toBe(true)
     expect(expense.items).toEqual([])
-    expect(drafts.drafts).toEqual([])
+    expect(drafts.currentDraft).toBeNull()
     expect(drafts.reimbursementOptions).toBeNull()
     expect(submission.submission).toBeNull()
   })
@@ -194,7 +200,7 @@ describe('authentication clears scoped client memory', () => {
 
     expect(logoutRequest).toHaveBeenCalledOnce()
     expect(expense.items).toEqual([])
-    expect(drafts.drafts).toEqual([])
+    expect(drafts.currentDraft).toBeNull()
     expect(drafts.reimbursementOptions).toBeNull()
   })
 
@@ -206,7 +212,7 @@ describe('authentication clears scoped client memory', () => {
 
     await expect(auth.logout()).rejects.toThrow('network unavailable')
 
-    expect(drafts.drafts).toEqual([])
+    expect(drafts.currentDraft).toBeNull()
     expect(auth.session).toBeNull()
     expect(auth.status).toBe('unauthorized')
   })
@@ -240,7 +246,7 @@ describe('authentication clears scoped client memory', () => {
       { id: '100', name: '测试部门' },
       { id: '200', name: '示例业务部门' },
     ])
-    expect(drafts.drafts.map(d => d.id)).toEqual(['draft-a'])
+    expect(drafts.currentDraft?.id).toBe('draft-a')
   })
 
   it('keeps the current scope intact while a historical approval needs a choice', async () => {
@@ -267,7 +273,7 @@ describe('authentication clears scoped client memory', () => {
     expect(resolution.selectionRequired).toBe(true)
     expect(auth.status).toBe('department_required')
     expect(auth.session?.selectedDepartment).toBeNull()
-    expect(drafts.drafts).not.toEqual([])
+    expect(drafts.currentDraft?.id).toBe('draft-a')
   })
 
   it('clears reimbursement state when refresh discovers a different user', async () => {
@@ -280,7 +286,7 @@ describe('authentication clears scoped client memory', () => {
     await auth.refreshMe()
 
     expect(auth.session?.user.userId).toBe('user-b')
-    expect(drafts.drafts).toEqual([])
+    expect(drafts.currentDraft).toBeNull()
   })
 
   it('preserves reimbursement state for a CSRF-only session refresh', async () => {
@@ -293,6 +299,6 @@ describe('authentication clears scoped client memory', () => {
     await auth.refreshMe()
 
     expect(auth.session?.csrfToken).toBe('rotated-csrf')
-    expect(drafts.drafts.map((draft) => draft.id)).toEqual(['draft-a'])
+    expect(drafts.currentDraft?.id).toBe('draft-a')
   })
 })

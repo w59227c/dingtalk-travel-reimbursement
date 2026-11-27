@@ -65,6 +65,38 @@ class CurrentSession:
         return self.record.dingtalk_user_id if self.beneficiary else None
 
 
+@dataclass(frozen=True, slots=True)
+class SessionIdentity:
+    """Keep the authenticated identity across work that releases the transaction."""
+
+    session_id_hash: str
+    corp_id: str
+    user_id: str
+    union_id: str
+
+    @classmethod
+    def from_record(cls, record: UserSession) -> SessionIdentity:
+        union_id = record.dingtalk_union_id
+        if not union_id or not union_id.strip():
+            raise ApiError("UNAUTHORIZED", "登录身份数据已更新，请重新进入", 401)
+        return cls(
+            record.session_id_hash, record.corp_id, record.dingtalk_user_id, union_id,
+        )
+
+    def require_active(self, database: Session) -> None:
+        identity = database.scalar(
+            select(UserSession.session_id_hash).where(
+                UserSession.session_id_hash == self.session_id_hash,
+                UserSession.corp_id == self.corp_id,
+                UserSession.dingtalk_user_id == self.user_id,
+                UserSession.dingtalk_union_id == self.union_id,
+                UserSession.expires_at > utc_now(),
+            )
+        )
+        if identity is None:
+            raise ApiError("UNAUTHORIZED", "登录状态已失效，请重新进入", 401)
+
+
 class SessionCleanupGate:
     """Limit opportunistic expiry cleanup without a scheduler or worker thread."""
 

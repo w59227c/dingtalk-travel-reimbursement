@@ -1,0 +1,225 @@
+import ElementPlus from 'element-plus'
+import { DOMWrapper, flushPromises, mount, type VueWrapper } from '@vue/test-utils'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { DefineComponent } from 'vue'
+import {
+  getGeneralApprovalQueryPolicy, getGeneralApprovalQueryTemplates, updateGeneralApprovalQueryPolicy,
+  type GeneralApprovalQueryPolicy,
+} from '@/api/generalApprovalQueryPolicy'
+import ApprovalTemplateExclusionsCard from './ApprovalTemplateExclusionsCard.vue'
+
+vi.mock('@/api/generalApprovalQueryPolicy', () => ({
+  getGeneralApprovalQueryPolicy: vi.fn(), getGeneralApprovalQueryTemplates: vi.fn(),
+  updateGeneralApprovalQueryPolicy: vi.fn(),
+}))
+const templates = [
+  { processCode: 'PROC-A', name: '合成采购申请' },
+  { processCode: 'PROC-B', name: '同名模板' },
+  { processCode: 'PROC-C', name: '同名模板' },
+]
+const empty: GeneralApprovalQueryPolicy = { excludedTemplates: [], revision: 'a'.repeat(64), valid: true }
+const saved: GeneralApprovalQueryPolicy = { excludedTemplates: [templates[0]!], revision: 'b'.repeat(64), valid: true }
+const mounted: VueWrapper[] = []
+function checkbox(code: string) {
+  const input = document.querySelector<HTMLInputElement>(`[data-template-code="${code}"] input[type="checkbox"]`)
+  if (!input) throw new Error(`Missing checkbox ${code}`)
+  return new DOMWrapper(input)
+}
+async function open(mobile: boolean) {
+  const wrapper = mount(ApprovalTemplateExclusionsCard as DefineComponent<{ mobile: boolean }>, {
+    props: { mobile }, attachTo: document.body, global: { plugins: [ElementPlus] },
+  })
+  mounted.push(wrapper)
+  await flushPromises()
+  expect(getGeneralApprovalQueryTemplates).not.toHaveBeenCalled()
+  await wrapper.get('[data-testid="choose-excluded-templates"]').trigger('click')
+  await flushPromises()
+  return wrapper
+}
+function dialogButton(testId: string) {
+  const node = document.querySelector<HTMLElement>(`[data-testid="${testId}"]`)
+  if (!node) throw new Error(`Missing button ${testId}`)
+  return new DOMWrapper(node)
+}
+async function refreshDirectory() {
+  const refresh = [...document.querySelectorAll('.approval-exclusions-dialog button')]
+    .find(button => button.textContent?.trim() === '更新模板')!
+  await new DOMWrapper(refresh).trigger('click')
+  await flushPromises()
+}
+beforeEach(() => {
+  vi.resetAllMocks()
+  vi.mocked(getGeneralApprovalQueryPolicy).mockResolvedValue(empty)
+  vi.mocked(getGeneralApprovalQueryTemplates).mockResolvedValue({ items: templates, complete: true })
+  vi.mocked(updateGeneralApprovalQueryPolicy).mockResolvedValue(saved)
+  window.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} }
+})
+afterEach(() => {
+  for (const wrapper of mounted.splice(0)) wrapper.unmount()
+  document.body.innerHTML = ''
+})
+
+describe.each([false, true])('approval template exclusions, mobile=%s', mobile => {
+  it('opens all templates on demand, searches without merging same-name templates, and saves codes', async () => {
+    const wrapper = await open(mobile)
+    expect(getGeneralApprovalQueryTemplates).toHaveBeenCalledTimes(1)
+    expect(wrapper.getComponent({ name: 'ElDialog' }).props('width')).toBe(mobile ? 'calc(100% - 24px)' : '680px')
+    expect(document.querySelectorAll('[data-template-code]')).toHaveLength(3)
+    const search = document.querySelector<HTMLInputElement>('input[aria-label="搜索审批模板"]')!
+    await new DOMWrapper(search).setValue('同名模板')
+    expect(document.querySelectorAll('[data-template-code]')).toHaveLength(2)
+    expect(checkbox('PROC-B').exists()).toBe(true)
+    expect(checkbox('PROC-C').exists()).toBe(true)
+    await new DOMWrapper(search).setValue('')
+    await checkbox('PROC-A').setValue(true)
+    await dialogButton('save-template-exclusions').trigger('click')
+    await flushPromises()
+    expect(updateGeneralApprovalQueryPolicy).toHaveBeenCalledWith(['PROC-A'], empty.revision, expect.any(AbortSignal))
+    expect(wrapper.getComponent({ name: 'ElDialog' }).props('modelValue')).toBe(false)
+    expect(wrapper.text()).toContain('已排除 1 个模板')
+    expect(wrapper.text()).toContain(templates[0]!.name)
+  })
+
+  it('cancels draft selections and resets them when reopened', async () => {
+    const wrapper = await open(mobile)
+    await checkbox('PROC-A').setValue(true)
+    const cancel = [...document.querySelectorAll<HTMLButtonElement>('.approval-exclusions-dialog button')].find(button => button.textContent?.trim() === '取消')!
+    await new DOMWrapper(cancel).trigger('click')
+    expect(updateGeneralApprovalQueryPolicy).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('当前未排除任何模板')
+    await wrapper.get('[data-testid="choose-excluded-templates"]').trigger('click')
+    await flushPromises()
+    expect(checkbox('PROC-A').element.checked).toBe(false)
+  })
+
+  it('retains missing templates and can restore exclusions despite a directory failure', async () => {
+    vi.mocked(getGeneralApprovalQueryPolicy).mockResolvedValue(saved)
+    vi.mocked(getGeneralApprovalQueryTemplates).mockRejectedValue(new Error('合成目录读取失败'))
+    vi.mocked(updateGeneralApprovalQueryPolicy).mockResolvedValue({ ...empty, revision: 'c'.repeat(64) })
+    const wrapper = await open(mobile)
+    expect(checkbox('PROC-A').element.checked).toBe(true)
+    expect(checkbox('PROC-A').element.disabled).toBe(false)
+    await dialogButton('restore-all-templates').trigger('click')
+    await dialogButton('save-template-exclusions').trigger('click')
+    await flushPromises()
+    expect(updateGeneralApprovalQueryPolicy).toHaveBeenCalledWith([], saved.revision, expect.any(AbortSignal))
+    expect(wrapper.text()).toContain('当前未排除任何模板')
+  })
+
+  it.each([false, true])('can remove exclusions with an incomplete directory, limit=%s', async (limitReached) => {
+    vi.mocked(getGeneralApprovalQueryPolicy).mockResolvedValue(saved)
+    vi.mocked(getGeneralApprovalQueryTemplates).mockResolvedValue({
+      items: templates.slice(1), complete: false, limitReached, requestId: 'synthetic-directory-reference',
+    })
+    const wrapper = await open(mobile)
+    expect(checkbox('PROC-B').element.disabled).toBe(true)
+    expect(checkbox('PROC-A').element.disabled).toBe(false)
+    await checkbox('PROC-A').setValue(false)
+    expect(dialogButton('save-template-exclusions').attributes('disabled')).toBeUndefined()
+    expect(wrapper.getComponent({ name: 'ElDialog' }).props('modelValue')).toBe(true)
+    const dialog = document.querySelector('.approval-exclusions-dialog')!
+    expect(dialog.textContent).toContain(limitReached ? '达到读取上限' : '尚未读取完整')
+    expect(dialog.textContent).toContain('请求编号 synthetic-directory-reference')
+  })
+
+  it('shows unavailable exclusions separately without losing their selection', async () => {
+    vi.mocked(getGeneralApprovalQueryPolicy).mockResolvedValue(saved)
+    vi.mocked(getGeneralApprovalQueryTemplates).mockResolvedValue({ items: templates.slice(1), complete: true })
+    const wrapper = await open(mobile)
+    expect(checkbox('PROC-A').element.checked).toBe(true)
+    expect(wrapper.getComponent({ name: 'ElDialog' }).props('modelValue')).toBe(true)
+    expect(document.querySelector('.approval-exclusions-dialog')!.textContent).toContain('当前目录未找到')
+    expect(dialogButton('save-template-exclusions').attributes('disabled')).toBeDefined()
+  })
+
+  it('drops only missing unsaved picks after a complete refresh and keeps saved exclusions', async () => {
+    vi.mocked(getGeneralApprovalQueryPolicy).mockResolvedValue(saved)
+    vi.mocked(getGeneralApprovalQueryTemplates)
+      .mockResolvedValueOnce({ items: templates, complete: true })
+      .mockResolvedValueOnce({ items: [templates[2]!], complete: true })
+    vi.mocked(updateGeneralApprovalQueryPolicy).mockResolvedValue({
+      excludedTemplates: [templates[0]!, templates[2]!], revision: 'c'.repeat(64), valid: true,
+    })
+    await open(mobile)
+    await checkbox('PROC-B').setValue(true)
+    await checkbox('PROC-C').setValue(true)
+    await refreshDirectory()
+    expect(document.querySelector('[data-template-code="PROC-B"]')).toBeNull()
+    expect(checkbox('PROC-A').element.checked).toBe(true)
+    expect(checkbox('PROC-C').element.checked).toBe(true)
+    expect(document.querySelector('.approval-exclusions-dialog')!.textContent).toContain('已移除 1 个未保存的选择')
+    await dialogButton('save-template-exclusions').trigger('click')
+    await flushPromises()
+    expect(updateGeneralApprovalQueryPolicy).toHaveBeenCalledWith(
+      ['PROC-A', 'PROC-C'], saved.revision, expect.any(AbortSignal),
+    )
+  })
+
+  it('keeps unsaved picks removable if a partial refresh does not return them', async () => {
+    vi.mocked(getGeneralApprovalQueryPolicy).mockResolvedValue(saved)
+    vi.mocked(getGeneralApprovalQueryTemplates)
+      .mockResolvedValueOnce({ items: templates, complete: true })
+      .mockResolvedValueOnce({ items: [templates[0]!], complete: false })
+    await open(mobile)
+    await checkbox('PROC-A').setValue(false)
+    await checkbox('PROC-B').setValue(true)
+    await refreshDirectory()
+    expect(dialogButton('save-template-exclusions').attributes('disabled')).toBeDefined()
+    expect(checkbox('PROC-B').element.checked).toBe(true)
+    await checkbox('PROC-B').setValue(false)
+    expect(checkbox('PROC-B').element.disabled).toBe(true)
+    expect(dialogButton('save-template-exclusions').attributes('disabled')).toBeUndefined()
+  })
+
+  it('recovers a successful save whose response was lost by comparing real readback codes', async () => {
+    vi.mocked(updateGeneralApprovalQueryPolicy).mockRejectedValueOnce(new Error('合成连接中断'))
+    vi.mocked(getGeneralApprovalQueryPolicy).mockResolvedValueOnce(empty).mockResolvedValueOnce(saved)
+    const wrapper = await open(mobile)
+    await checkbox('PROC-A').setValue(true)
+    await dialogButton('save-template-exclusions').trigger('click')
+    await flushPromises()
+    expect(updateGeneralApprovalQueryPolicy).toHaveBeenCalledTimes(1)
+    expect(getGeneralApprovalQueryPolicy).toHaveBeenCalledTimes(2)
+    expect(wrapper.getComponent({ name: 'ElDialog' }).props('modelValue')).toBe(false)
+    expect(wrapper.text()).toContain('已排除 1 个模板')
+  })
+
+  it('keeps local selection after a failed save and does not overwrite different readback', async () => {
+    vi.mocked(updateGeneralApprovalQueryPolicy).mockRejectedValueOnce(new Error('合成连接中断'))
+    vi.mocked(getGeneralApprovalQueryPolicy).mockResolvedValueOnce(empty).mockResolvedValueOnce({ ...saved, excludedTemplates: [templates[1]!] })
+    const wrapper = await open(mobile)
+    await checkbox('PROC-A').setValue(true)
+    await dialogButton('save-template-exclusions').trigger('click')
+    await flushPromises()
+    expect(checkbox('PROC-A').element.checked).toBe(true)
+    expect(wrapper.getComponent({ name: 'ElDialog' }).props('modelValue')).toBe(true)
+  })
+
+  it('can reset invalid persisted settings even if no directory can be read', async () => {
+    vi.mocked(getGeneralApprovalQueryPolicy).mockResolvedValue({ ...empty, valid: false })
+    vi.mocked(getGeneralApprovalQueryTemplates).mockRejectedValue(new Error('合成目录读取失败'))
+    vi.mocked(updateGeneralApprovalQueryPolicy).mockResolvedValue(empty)
+    const wrapper = await open(mobile)
+    await dialogButton('restore-all-templates').trigger('click')
+    await dialogButton('save-template-exclusions').trigger('click')
+    await flushPromises()
+    expect(updateGeneralApprovalQueryPolicy).toHaveBeenCalledWith([], empty.revision, expect.any(AbortSignal))
+    expect(wrapper.text()).toContain('当前未排除任何模板')
+  })
+
+  it('cancels directory reads on close and ignores late results from a previous window', async () => {
+    let resolve!: (value: { items: typeof templates; complete: boolean }) => void
+    vi.mocked(getGeneralApprovalQueryTemplates).mockReturnValueOnce(new Promise(done => { resolve = done }))
+    const wrapper = await open(mobile)
+    const signal = vi.mocked(getGeneralApprovalQueryTemplates).mock.calls[0]![0]!
+    const cancel = [...document.querySelectorAll<HTMLButtonElement>('.approval-exclusions-dialog button')].find(button => button.textContent?.trim() === '取消')!
+    await new DOMWrapper(cancel).trigger('click')
+    expect(signal.aborted).toBe(true)
+    await wrapper.get('[data-testid="choose-excluded-templates"]').trigger('click')
+    await flushPromises()
+    resolve({ items: [{ processCode: 'PROC-OLD', name: '合成过时模板' }], complete: true })
+    await flushPromises()
+    expect(document.querySelector('[data-template-code="PROC-OLD"]')).toBeNull()
+    expect(checkbox('PROC-A').exists()).toBe(true)
+  })
+})

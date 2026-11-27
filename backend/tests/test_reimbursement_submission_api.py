@@ -2,12 +2,18 @@ from __future__ import annotations
 
 import hashlib
 from datetime import datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from alembic import command
+from alembic.config import Config
 from conftest import mock_login
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 
 from app.api import reimbursement_submissions as api
+from app.core.config import get_settings
 from app.models.reimbursement import (
     ReimbursementDraft,
     ReimbursementDraftFile,
@@ -88,6 +94,17 @@ def test_admin_can_attach_known_instance_to_manual_review_submission(client_fact
         headers={"X-CSRF-Token": login["csrfToken"]},
     )
     assert without_note.status_code == 422
+    malformed = client.post(
+        url, json={**payload, "processInstanceId": "invalid\tinstance"},
+        headers={"X-CSRF-Token": login["csrfToken"]},
+    )
+    assert malformed.status_code == 422
+    assert malformed.json()["error"]["code"] == "OA_INSTANCE_ID_INVALID"
+    with client.app.state.database_session_factory() as database:
+        task = database.get(ReimbursementSubmission, submission_id)
+        assert task.status == "MANUAL_REVIEW"
+        assert task.process_instance_id is None
+        assert database.query(ReimbursementSubmissionRecoveryAudit).count() == 0
     response = client.post(
         url,
         json=payload,
@@ -115,6 +132,84 @@ def test_admin_can_attach_known_instance_to_manual_review_submission(client_fact
     assert repeated.status_code == 200
     with client.app.state.database_session_factory() as database:
         assert database.query(ReimbursementSubmissionRecoveryAudit).count() == 1
+
+
+def test_migration_releases_only_audited_invalid_bindings_and_allows_recovery(
+    client_factory, tmp_path, monkeypatch,
+):
+    url = f"sqlite:///{tmp_path / 'oa-binding-migration.db'}"
+    monkeypatch.setenv("DATABASE_URL", url)
+    get_settings.cache_clear()
+    config = Config()
+    config.set_main_option("script_location", str(Path(__file__).parents[1] / "migrations"))
+    try:
+        command.upgrade(config, "20261125_0030")
+        client = client_factory(
+            database_url=url, auth_mock_enabled=True, auth_mock_user_id="admin-1",
+            admin_user_ids="admin-1", dingtalk_oa_worker_enabled=False,
+        )
+        headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
+        ids = [_persist_submission_for_mock_user(client)[1] for _ in range(3)]
+        for submission_id in ids:
+            _manual_review_checkpoint(client, submission_id)
+        historical_ids = ("invalid\tinstance", "normal-instance", "bad\x7fid")
+        with client.app.state.database_session_factory() as database:
+            for index, instance_id in enumerate(historical_ids):
+                row = database.get(ReimbursementSubmission, ids[index])
+                if index != 2:
+                    database.add(ReimbursementSubmissionRecoveryAudit(
+                        submission_id=row.id, corp_id=row.corp_id, admin_user_id="admin-1",
+                        action="ATTACH_INSTANCE", verification_note="合成历史核对记录",
+                        process_instance_id=instance_id, status_before="MANUAL_REVIEW",
+                        status_after="VERIFYING", status_version_before=row.status_version,
+                    ))
+                row.process_instance_id = instance_id
+                row.status = "VERIFYING"
+                row.status_version += 1
+            database.commit()
+        command.stamp(config, "20261125_0030")
+        command.upgrade(config, "head")
+        with client.app.state.database_session_factory() as database:
+            restored = database.get(ReimbursementSubmission, ids[0])
+            assert restored.status == "MANUAL_REVIEW" and restored.process_instance_id is None
+            assert restored.last_error_code == "OA_INSTANCE_ID_INVALID"
+            assert restored.oa_request_hash
+            unaffected = [database.get(ReimbursementSubmission, value) for value in ids[1:]]
+            assert tuple(item.process_instance_id for item in unaffected) == historical_ids[1:]
+            assert all(item.status == "VERIFYING" for item in unaffected)
+            with pytest.raises(IntegrityError, match="immutable once set"):
+                database.execute(text(
+                    "UPDATE reimbursement_submissions SET process_instance_id = 'changed' "
+                    "WHERE id = :submission_id",
+                ), {"submission_id": ids[1]})
+            database.rollback()
+        client.app.state.settings.dingtalk_oa_worker_enabled = True
+        response = client.post(
+            f"/api/admin/oa/reimbursements/submissions/{ids[0]}/recover",
+            json={
+                "action": "ATTACH_INSTANCE", "processInstanceId": "corrected-instance",
+                "verificationNote": "已重新核对合成审批编号",
+            },
+            headers=headers,
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["data"]["status"] == "VERIFYING"
+        command.downgrade(config, "20261125_0030")
+        with client.app.state.database_session_factory() as database:
+            audits = (
+                database.query(ReimbursementSubmissionRecoveryAudit)
+                .filter_by(submission_id=ids[0])
+                .order_by(ReimbursementSubmissionRecoveryAudit.status_version_before).all()
+            )
+            assert [row.process_instance_id for row in audits] == [
+                "invalid\tinstance", "corrected-instance",
+            ]
+            assert database.get(ReimbursementSubmission, ids[0]).process_instance_id == (
+                "corrected-instance"
+            )
+        command.upgrade(config, "head")
+    finally:
+        get_settings.cache_clear()
 
 
 def test_admin_confirmation_moves_no_instance_manual_review_to_cleanup(client_factory) -> None:
