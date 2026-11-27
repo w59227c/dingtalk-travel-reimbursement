@@ -2458,7 +2458,7 @@ describe('ReimburseView single-form OA flow', () => {
           expect(wrapper.findComponent(ExpenseSummaryCardStub).props('previewDisabledReason')).toContain('待关联材料')
           // Select the newly uploaded proof; retry never silently appends a relationship.
           await wrapper.findAll('button').find(button => button.text() === '关联付款凭证')!.trigger('click')
-          picker.findComponent({ name: 'ElSelect' }).vm.$emit('update:modelValue', [proof.id, 'retried-payment']); await flushPromises()
+          picker.findComponent({ name: 'ElCheckboxGroup' }).vm.$emit('update:modelValue', [proof.id, 'retried-payment']); await flushPromises()
           await picker.findAll('button').find(button => button.text() === '确认关联')!.trigger('click'); await flushPromises()
         }
         await openReviewStep(wrapper, mobile)
@@ -2859,7 +2859,7 @@ describe('ReimburseView single-form OA flow', () => {
         expect(expense.items[0]!.paymentProofFileIds ?? []).toEqual([])
         const picker = wrapper.findAllComponents({ name: 'ElDialog' }).find(dialog => dialog.props('title') === '关联付款凭证')!
         expect(picker.props('modelValue')).toBe(true)
-        picker.findComponent({ name: 'ElSelect' }).vm.$emit('update:modelValue', ['native-selected'])
+        picker.findComponent({ name: 'ElCheckboxGroup' }).vm.$emit('update:modelValue', ['native-selected'])
         await flushPromises()
         await picker.findAll('button').find(button => button.text() === '确认关联')!.trigger('click')
         expect(expense.items[0]!.paymentProofFileIds).toEqual(['native-selected'])

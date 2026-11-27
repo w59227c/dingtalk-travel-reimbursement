@@ -482,7 +482,9 @@ async function associatePaymentProof(page, context, mobile, kind, draft) {
   }
   const choose = async dialog => {
     await dialog.getByRole('textbox', { name: '搜索付款凭证' }).fill('合成付款')
-    await dialog.getByRole('checkbox', { name: '合成付款凭证.png' }).check()
+    const proofRow = dialog.getByTestId('proof-material-list').locator('label').filter({ hasText: '合成付款凭证.png' })
+    await proofRow.click()
+    assert(await proofRow.getByRole('checkbox').isChecked())
     await dialog.locator('.association-selected-files').getByRole('button', { name: '合成付款凭证.png · 预览', exact: true }).waitFor()
   }
   const cancel = async dialog => {

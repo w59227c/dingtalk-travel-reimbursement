@@ -43,9 +43,15 @@ const rows = computed(() => {
     >
       <span class="proof-list-name">{{ row.name }}</span>
       <span class="proof-list-meta">{{ [row.date, row.size].filter(Boolean).join(' · ') }}</span>
-      <span v-if="row.amount" class="proof-list-amount">{{ row.amount }}</span>
+      <span
+        v-if="row.amount"
+        class="proof-list-amount"
+      >{{ row.amount }}</span>
     </el-checkbox>
-    <p v-if="!rows.length" class="proof-list-empty">
+    <p
+      v-if="!rows.length"
+      class="proof-list-empty"
+    >
       未找到匹配的{{ label }}
     </p>
   </el-checkbox-group>
