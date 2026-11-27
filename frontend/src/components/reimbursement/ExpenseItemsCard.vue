@@ -8,6 +8,7 @@ import { useExpenseMaterialPicker, type ProofKind, type ProofUploadTarget } from
 import ExpenseMaterialLinks from './ExpenseMaterialLinks.vue'
 import ExpenseMaterialGroup from './ExpenseMaterialGroup.vue'
 import ExpenseMaterialFile from './ExpenseMaterialFile.vue'
+import ProofMaterialList from './ProofMaterialList.vue'
 import ExpenseReviewHints from './ExpenseReviewHints.vue'
 import { expenseRequiresCnyConfirmation, expenseReviewHints, type ExpenseReviewField } from '@/utils/expenseReview'
 import ExpenseItinerarySuggestion from './ExpenseItinerarySuggestion.vue'
@@ -2791,24 +2792,13 @@ async function retryItemRecognition(id: string): Promise<void> {
       :disabled="Boolean(durableActionDisabledReason)"
     >
       <el-form-item :label="`对应${attachmentKindLabels[proofPickerKind]}`">
-        <el-select
-          v-if="currentProofOptions.length || proofPickerSelection.length"
+        <ProofMaterialList
+          v-if="proofPickerVisible && (currentProofOptions.length || proofPickerSelection.length)"
           v-model="proofPickerSelection"
-          multiple
-          filterable
-          clearable
-          class="full-width"
-          :placeholder="`选择已上传的${attachmentKindLabels[proofPickerKind]}`"
-        >
-          <el-option
-            v-for="file in currentProofOptions"
-            :key="file.id"
-            :label="file.name"
-            :value="file.id"
-          >
-            <span>{{ file.name }} · {{ formatFileSize(file.sizeBytes) }}</span>
-          </el-option>
-        </el-select>
+          :files="currentProofOptions"
+          :label="attachmentKindLabels[proofPickerKind]"
+          :mobile="props.mobile"
+        />
         <p
           v-else
           class="field-help"

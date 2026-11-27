@@ -481,9 +481,8 @@ async function associatePaymentProof(page, context, mobile, kind, draft) {
     return dialog
   }
   const choose = async dialog => {
-    await dialog.locator('.el-select').click()
-    await page.getByRole('option', { name: /合成付款凭证\.png/ }).click()
-    await dialog.getByTestId('proof-picker-summary').click()
+    await dialog.getByRole('textbox', { name: '搜索付款凭证' }).fill('合成付款')
+    await dialog.getByRole('checkbox', { name: '合成付款凭证.png' }).check()
     await dialog.locator('.association-selected-files').getByRole('button', { name: '合成付款凭证.png · 预览', exact: true }).waitFor()
   }
   const cancel = async dialog => {
