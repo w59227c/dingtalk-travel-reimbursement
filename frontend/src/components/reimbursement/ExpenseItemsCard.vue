@@ -377,6 +377,35 @@ const receiptUploadConstraintReason = computed(() => {
   return ''
 })
 const receiptUploadDisabledReason = computed(() => receiptUploadConstraintReason.value || receiptOperationStatus.value)
+const fileDragDepth = ref(0)
+const supportsFileDrop = computed(() => !props.mobile && !props.submitted)
+const showFileDrop = computed(() => supportsFileDrop.value && !receiptUploadDisabledReason.value)
+const fileDragActive = computed(() => showFileDrop.value && fileDragDepth.value > 0)
+watch(showFileDrop, visible => { if (!visible) fileDragDepth.value = 0 })
+
+function isReceiptFileDrag(event: DragEvent): boolean {
+  return supportsFileDrop.value && Boolean(event.dataTransfer?.types.includes('Files'))
+}
+function onReceiptDragEnter(event: DragEvent): void {
+  if (!isReceiptFileDrag(event)) return
+  event.preventDefault()
+  if (showFileDrop.value) fileDragDepth.value += 1
+}
+function onReceiptDragOver(event: DragEvent): void {
+  if (!isReceiptFileDrag(event) || !event.dataTransfer) return
+  event.preventDefault()
+  event.dataTransfer.dropEffect = showFileDrop.value ? 'copy' : 'none'
+}
+function onReceiptDragLeave(): void {
+  fileDragDepth.value = Math.max(0, fileDragDepth.value - 1)
+}
+async function onReceiptDrop(event: DragEvent): Promise<void> {
+  fileDragDepth.value = 0
+  if (!isReceiptFileDrag(event) || !event.dataTransfer) return
+  event.preventDefault()
+  if (!showFileDrop.value) return
+  await processDurableFiles([...event.dataTransfer.files], 'ATTACHMENT_ONLY', 'other', true)
+}
 const newItemDisabledReason = computed(() => {
   if (durableMutationDisabledReason.value) return durableMutationDisabledReason.value
   if (props.readonly) return '当前操作进行中，费用明细暂不可修改'
@@ -1063,17 +1092,33 @@ async function recognizeDurableFile(
   return result.file
 }
 
+interface DurableSelectionOptions {
+  manualReceiptTarget?: ManualReceiptTarget
+  manualItineraryAssociation?: boolean
+  proofTarget?: ProofUploadTarget
+}
+
 async function onDurableSelection(
   event: Event,
   role: ReimbursementDraftFileRole,
   attachmentKind: ReimbursementAttachmentKind = 'other',
   autoClassify = false,
-  options: { manualReceiptTarget?: ManualReceiptTarget; manualItineraryAssociation?: boolean; proofTarget?: ProofUploadTarget } = {},
+  options: DurableSelectionOptions = {},
 ): Promise<void> {
-  const { manualReceiptTarget: manualTarget, manualItineraryAssociation } = options
   const input = event.target as HTMLInputElement
   const files = [...(input.files ?? [])]
   input.value = ''
+  await processDurableFiles(files, role, attachmentKind, autoClassify, options)
+}
+
+async function processDurableFiles(
+  files: File[],
+  role: ReimbursementDraftFileRole,
+  attachmentKind: ReimbursementAttachmentKind,
+  autoClassify: boolean,
+  options: DurableSelectionOptions = {},
+): Promise<void> {
+  const { manualReceiptTarget: manualTarget, manualItineraryAssociation } = options
   const target = options.proofTarget
   if (props.readonly || !files.length || durableBusy.value) return
   if (target && !materialPicker.proof.acceptsUploadTarget(target)) {
@@ -1603,7 +1648,11 @@ async function retryItemRecognition(id: string): Promise<void> {
   <el-card
     shadow="never"
     class="content-card reimbursement-card"
-    :class="{ 'reimbursement-card--mobile': props.mobile, 'reimbursement-card--submitted': props.submitted }"
+    :class="{ 'reimbursement-card--mobile': props.mobile, 'reimbursement-card--submitted': props.submitted, 'receipt-drop-active': fileDragActive }"
+    @dragenter="onReceiptDragEnter"
+    @dragover="onReceiptDragOver"
+    @dragleave="onReceiptDragLeave"
+    @drop="onReceiptDrop"
   >
     <template #header>
       <div
@@ -1771,7 +1820,6 @@ async function retryItemRecognition(id: string): Promise<void> {
     </section>
     <el-alert
       v-if="!props.submitted"
-      :title="props.mobile ? '可一次上传全部报销材料' : '一次上传，自动整理报销材料'"
       :description="props.mobile
         ? '系统识别材料用途。住宿需附明细，单张超过 500 元需附付款凭证。'
         : '发票、打车行程单、住宿明细、付款凭证和运单明细可一起上传。每笔住宿都须关联住宿明细，单张票据超过 500 元还须付款凭证；不确定的用途请确认。'"
@@ -1780,7 +1828,17 @@ async function retryItemRecognition(id: string): Promise<void> {
       show-icon
       class="upload-guidance"
       :class="{ 'upload-guidance--mobile': props.mobile }"
-    />
+    >
+      <template #title>
+        <span class="upload-guidance-heading">
+          <span>{{ props.mobile ? '可一次上传全部报销材料' : '一次上传，自动整理报销材料' }}</span>
+          <span v-if="showFileDrop" class="receipt-drop-tip">
+            <span aria-hidden="true">↓</span>
+            {{ fileDragActive ? '松开即可添加报销材料' : '可将文件拖到此卡片' }}
+          </span>
+        </span>
+      </template>
+    </el-alert>
     <el-alert
       v-if="expense.ocrUnavailable && !props.submitted"
       title="自动识别当前不可用"
@@ -3846,6 +3904,12 @@ async function retryItemRecognition(id: string): Promise<void> {
   font-size: 12px;
   line-height: 1.45;
 }
+.upload-guidance:not(.upload-guidance--mobile) :deep(.el-alert__content) { flex: 1; min-width: 0; }
+.upload-guidance-heading { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 16px; }
+.receipt-drop-tip { color: #365571; font-size: 13px; font-weight: 600; }
+.receipt-drop-tip span { border-bottom: 1px solid currentColor; }
+.receipt-drop-active { border-color: var(--el-color-primary-light-3); box-shadow: 0 0 0 2px var(--el-color-primary-light-7); }
+.receipt-drop-active .upload-guidance { --el-alert-bg-color: var(--el-color-primary-light-9); color: var(--el-color-primary-dark-2); }
 .upload-guidance--mobile :deep(.el-alert__content) { min-width: 0; }
 .upload-guidance--mobile :deep(.el-alert__title) { font-size: 14px; }
 .upload-guidance--mobile :deep(.el-alert__description) { margin-top: 2px; line-height: 1.5; }

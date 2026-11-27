@@ -1033,7 +1033,7 @@ describe('ExpenseItemsCard durable files', () => {
     wrapper.unmount()
   })
 
-  it('offers one mixed-material upload entry and keeps unknown material out of expense totals', async () => {
+  it.each([false, true])('offers one mixed-material upload entry and keeps unknown material out of totals, drop=%s', async (drop) => {
     const expense = useExpenseStore()
     expense.categories = [{ id: 'rail_fare', name: '火车票', order: 1, manualSelectable: true }]
     const drafts = useReimbursementDraftStore()
@@ -1050,7 +1050,17 @@ describe('ExpenseItemsCard durable files', () => {
     expect(header.text()).toContain('上传报销材料')
     expect(header.text()).not.toContain('添加行程单')
     expect(header.text()).not.toContain('关联付款凭证')
-    await selectFiles(wrapper, 'durable-expense-input', [new File(['pdf'], '材料.pdf', { type: 'application/pdf' })])
+    const file = new File(['pdf'], '材料.pdf', { type: 'application/pdf' })
+    if (drop) {
+      const card = wrapper.get('.reimbursement-card')
+      const transfer = { types: ['Files'], files: [file] }
+      await card.trigger('dragenter', { dataTransfer: transfer })
+      expect(card.classes()).toContain('receipt-drop-active')
+      await card.trigger('drop', { dataTransfer: transfer })
+      expect(card.classes()).not.toContain('receipt-drop-active')
+    } else {
+      await selectFiles(wrapper, 'durable-expense-input', [file])
+    }
     await flushPromises()
     expect(expense.items).toHaveLength(0)
     expect(wrapper.text()).toContain('确认用途')
@@ -1066,6 +1076,12 @@ describe('ExpenseItemsCard durable files', () => {
       props: { mobile: true },
       global: { plugins: [pinia, ElementPlus] },
     })
+    await wrapper.get('.reimbursement-card').trigger('drop', {
+      dataTransfer: { types: ['Files'], files: [new File(['image'], '合成图片.png', { type: 'image/png' })] },
+    })
+    expect(uploadReimbursementDraftFile).not.toHaveBeenCalled()
+    expect(wrapper.text()).not.toContain('可将文件拖到此卡片')
+
     const fileInput = wrapper.get('[data-testid="durable-expense-input"]')
     const fileClick = vi.spyOn(fileInput.element as HTMLInputElement, 'click')
 
