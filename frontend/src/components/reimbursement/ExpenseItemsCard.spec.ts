@@ -445,6 +445,7 @@ describe('ExpenseItemsCard durable files', () => {
     try {
       await flushPromises()
       const rows = () => wrapper.findAll(mobile ? '.expense-mobile-card' : '.el-table__row')
+      expect(rows()[0]!.findComponent({ name: 'ElSelect' }).props('filterable')).toBe(kind === 'general')
       rows()[0]!.findComponent({ name: 'ElSelect' }).vm.$emit('update:modelValue', kind === 'general' ? 'synthetic-office' : 'office')
       await flushPromises()
       expect(expense.items[0]).toMatchObject({ category: 'office', itineraryFileIds: [], itineraryAutoMatchDisabled: true,
@@ -4549,6 +4550,10 @@ describe('ExpenseItemsCard durable files', () => {
         expect(row.get('.expense-category-select .el-select__placeholder').text()).toBe('福利费')
         expect(row.text()).not.toContain('福利费 · 快递')
         expect(expense.items[0]?.welfareType).toBe(welfareType)
+        await row.findAll('button').find(button => button.text() === '编辑')!.trigger('click')
+        const radio = wrapper.get('[aria-label="福利费细分"]')
+        expect(radio.findAll('input[type="radio"]')).toHaveLength(2)
+        expect(radio.get<HTMLInputElement>(`input[value="${welfareType}"]`).element.checked).toBe(true)
         expect(row.find('[aria-label="运单明细"]').exists()).toBe(welfareType === 'express')
         if (welfareType === 'express') expect(row.get('[aria-label="运单明细"]').text()).toContain('关联运单明细')
       } finally { wrapper.unmount() }

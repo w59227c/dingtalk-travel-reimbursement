@@ -2220,6 +2220,7 @@ async function retryItemRecognition(id: string): Promise<void> {
               :placeholder="`选择${expenseCategoryLabel}`"
               :disabled="inlineCategoryDisabled"
               :loading="categoryOptionsLoading"
+              :filterable="expense.generalMode"
               class="expense-category-select"
               @update:model-value="changeItemCategory(scope.row.id, $event)"
             >
@@ -2493,6 +2494,7 @@ async function retryItemRecognition(id: string): Promise<void> {
               :placeholder="`选择${expenseCategoryLabel}`"
               :disabled="inlineCategoryDisabled"
               :loading="categoryOptionsLoading"
+              :filterable="expense.generalMode"
               class="expense-category-select"
               @update:model-value="changeItemCategory(item.id, $event)"
             >
@@ -3055,6 +3057,7 @@ async function retryItemRecognition(id: string): Promise<void> {
           <el-select
             v-model="editorCategoryValue"
             :aria-label="expenseCategoryLabel"
+            :filterable="expense.generalMode"
             class="full-width"
             :placeholder="`请选择${expenseCategoryLabel}`"
           >
@@ -3070,20 +3073,17 @@ async function retryItemRecognition(id: string): Promise<void> {
           v-if="!expense.generalMode && editorCategory === 'employee_welfare'"
           label="福利费细分"
         >
-          <el-select
+          <el-radio-group
             v-model="editor.welfareType"
-            placeholder="请选择"
-            class="full-width"
+            aria-label="福利费细分"
           >
-            <el-option
-              value="express"
-              label="快递"
-            />
-            <el-option
-              value="other"
-              label="其他"
-            />
-          </el-select>
+            <el-radio-button value="express">
+              快递
+            </el-radio-button>
+            <el-radio-button value="other">
+              其他
+            </el-radio-button>
+          </el-radio-group>
         </el-form-item>
         <el-form-item
           v-if="editorCanSelectRailType"
