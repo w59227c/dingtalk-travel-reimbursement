@@ -15,6 +15,7 @@ import ReimbursementEmployeePicker from '@/components/reimbursement/Reimbursemen
 import ReimbursementReviewOverview from '@/components/reimbursement/ReimbursementReviewOverview.vue'
 import ExpenseSummaryCard from '@/components/reimbursement/ExpenseSummaryCard.vue'
 import ReimbursementAttentionNotice from '@/components/reimbursement/ReimbursementAttentionNotice.vue'
+import OaSubmissionSteps from '@/components/reimbursement/OaSubmissionSteps.vue'
 import TravelApprovalSelector from '@/components/reimbursement/TravelApprovalSelector.vue'
 import TripSubsidyCard from '@/components/reimbursement/TripSubsidyCard.vue'
 import GeneralApprovalPicker from '@/components/reimbursement/GeneralApprovalPicker.vue'
@@ -43,7 +44,6 @@ import type {
   ReimbursementRelatedApprovalSelection,
   ReimbursementSubmission,
   ReimbursementSubmissionHistoryEntry,
-  ReimbursementSubmissionStatus,
   OaTravelApproval,
 } from '@/types/reimbursements'
 import {
@@ -800,14 +800,6 @@ const mobileNextLabel = computed(() => mobileStep.value === mobileSteps.value.le
 const missingMaterialItems = computed(() => expense.sortedItems.map((item) => ({ item, missing: missingExpenseMaterials(item, drafts.files) }))
   .filter((entry) => entry.missing.length))
 const previewDisabledReason = computed(() => outputAvailability.value.previewReason)
-const submissionProgress: ReimbursementSubmissionStatus[] = [
-  'QUEUED', 'VALIDATING', 'GENERATING_EXCEL', 'UPLOADING', 'OA_CREATING', 'VERIFYING', 'SUBMITTED',
-]
-const submissionProgressPercentage = computed(() => {
-  if (submission.terminal) return 100
-  const index = submissionProgress.indexOf(submission.status!)
-  return index < 0 ? 0 : Math.round(index / (submissionProgress.length - 1) * 100)
-})
 const submissionAlertType = computed(() => submission.status === 'FAILED_FINAL' ? 'error'
     : submission.status === 'FAILED_RETRYABLE' ? 'warning' : 'info')
 const hasRestartableReimbursement = computed(() => Boolean(drafts.currentDraft
@@ -3151,6 +3143,11 @@ onBeforeUnmount(() => {
               data-testid="submission-status"
               data-attention-target="submission"
             >
+              <OaSubmissionSteps
+                v-if="!historyOrigin"
+                status="SUBMITTED"
+                :mobile="props.mobile"
+              />
               <header class="receipt-heading">
                 <div class="receipt-heading-copy">
                   <svg
@@ -3370,6 +3367,11 @@ onBeforeUnmount(() => {
               data-testid="submission-status"
               data-attention-target="submission"
             >
+              <OaSubmissionSteps
+                v-if="submission.status"
+                :status="submission.status"
+                :mobile="props.mobile"
+              />
               <header class="submission-feedback-heading">
                 <el-icon
                   class="submission-feedback-icon"
@@ -3388,10 +3390,7 @@ onBeforeUnmount(() => {
                   </p>
                 </div>
               </header>
-              <el-progress
-                v-if="submission.status && submissionProgress.includes(submission.status)"
-                :percentage="submissionProgressPercentage"
-              />
+
               <p v-if="submission.submission?.businessId">
                 审批编号：{{ submission.submission.businessId }}
               </p>
@@ -4493,7 +4492,6 @@ p.reimbursement-switch-note { margin: 8px 0 0; }
   border-top: 1px solid var(--el-border-color-lighter);
 }
 .submission-feedback-actions .el-button { min-height: 36px; margin: 0; }
-.submission-status .el-progress { margin: 16px 0; }
 .material-checklist { margin-top: 16px; padding: 14px 16px; border-radius: 10px; background: #fff8ed; color: #8b5a16; font-size: 13px; }
 .material-checklist > strong { display: block; }
 .material-checklist > strong:not(:first-child) { margin-top: 12px; }
