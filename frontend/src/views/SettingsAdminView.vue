@@ -120,8 +120,11 @@ watch(activeSection, async () => {
     </nav>
 
     <ReceiptKeywordSettingsCard />
-    <SubsidyRateSettingsCard id="subsidy-rates" />
-    <ReimbursementDelegationSettingsCard />
+    <SubsidyRateSettingsCard
+      id="subsidy-rates"
+      :mobile="props.mobile"
+    />
+    <ReimbursementDelegationSettingsCard :mobile="props.mobile" />
     <ApprovalTemplateExclusionsCard :mobile="props.mobile" />
     <AttendanceCalendarSettingsCard :mobile="props.mobile" />
     <SubmissionRecoveryCard :mobile="props.mobile" />

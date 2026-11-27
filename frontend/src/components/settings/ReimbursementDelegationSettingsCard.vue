@@ -8,6 +8,8 @@ import type { ReimbursementDelegationSettings } from '@/api/settings'
 import DirectoryGrantField from '@/components/settings/DirectoryGrantField.vue'
 import { useAuthStore } from '@/stores/auth'
 
+defineProps<{ mobile?: boolean }>()
+
 const auth = useAuthStore()
 const snapshot = ref<ReimbursementDelegationSettings | null>(null)
 const employeeUserIds = ref<string[]>([])
@@ -132,6 +134,7 @@ onBeforeUnmount(() => activeRequest?.abort())
         <DirectoryGrantField
           v-model="departmentIds"
           kind="department"
+          :mobile="mobile"
           label="允许代报的部门"
           :disabled="loading || saving || !snapshot"
         />

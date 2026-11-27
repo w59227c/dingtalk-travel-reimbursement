@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import type { CascaderProps } from 'element-plus'
 
 import { apiErrorMessage } from '@/api/errors'
 import {
@@ -15,6 +16,7 @@ const props = withDefaults(defineProps<{
   limit?: number
   disabled?: boolean
   readOnly?: boolean
+  mobile?: boolean
 }>(), { limit: 100, disabled: false, readOnly: false })
 
 const auth = useAuthStore()
@@ -31,20 +33,57 @@ let active: AbortController | undefined
 
 const noun = computed(() => props.kind === 'department' ? '部门' : '员工')
 const currentParent = computed(() => ancestors.value.at(-1)?.id ?? '1')
+const cascadeDepartments = computed(() => props.kind === 'department' && !props.mobile)
+const rootDepartments = computed(() => entries.value.map(entry => ({ value: entry.id, label: entry.name })))
+let activeChild: AbortController | undefined
+const childError = ref('')
+const cascadeOptions: CascaderProps = {
+  lazy: true,
+  checkStrictly: true,
+  showPrefix: false,
+  checkOnClickNode: false,
+  checkOnClickLeaf: false,
+  async lazyLoad(node, resolve, reject) {
+    if (!open.value || !node.value) return reject()
+    activeChild?.abort()
+    const request = new AbortController()
+    activeChild = request
+    childError.value = ''
+    try {
+      const path = new Set(['1', ...node.pathValues.map(String)])
+      const children = await listAdminDepartments(String(node.value), request.signal)
+      if (request.signal.aborted || !open.value) return reject()
+      remember(children)
+      resolve(children.filter(entry => !path.has(entry.id)).map(entry => ({ value: entry.id, label: entry.name })))
+    } catch (cause) {
+      if (!request.signal.aborted && open.value) childError.value = apiErrorMessage(cause, '无法读取下级部门，请重新打开该部门')
+      reject()
+    } finally { if (activeChild === request) activeChild = undefined }
+  },
+}
+
+function stopRequests(): void {
+  active?.abort()
+  activeChild?.abort()
+  activeChild = undefined
+  childError.value = ''
+}
 
 function remember(items: DirectoryEntry[]): void {
   for (const item of items) names.value.set(item.id, item.name)
 }
 
-watch(() => [auth.session?.operator?.userId ?? auth.session?.user.userId, auth.isAdmin] as const,
+watch(() => [auth.session?.operator?.userId ?? auth.session?.user.userId, auth.session?.csrfToken, auth.isAdmin] as const,
   () => {
-    active?.abort()
+    stopRequests()
     open.value = false
     names.value.clear()
-  })
+  }, { flush: 'sync' })
 
-watch(() => ({ ids: [...ids.value], user: auth.session?.operator?.userId ?? auth.session?.user.userId }),
-  ({ ids: values }, _previous, onCleanup) => {
+watch(() => ({ ids: [...ids.value], user: auth.session?.operator?.userId ?? auth.session?.user.userId,
+  token: auth.session?.csrfToken, admin: auth.isAdmin }),
+  ({ ids: values, admin }, _previous, onCleanup) => {
+    if (!admin) return
     const pending = values.filter(id => !names.value.has(id))
     if (!pending.length) return
     const request = new AbortController()
@@ -123,9 +162,9 @@ function confirm(): void {
   open.value = false
 }
 
-watch(open, value => { if (!value) active?.abort() })
+watch(open, value => { if (!value) stopRequests() })
 watch(() => props.disabled, value => { if (value) open.value = false })
-onBeforeUnmount(() => active?.abort())
+onBeforeUnmount(stopRequests)
 </script>
 
 <template>
@@ -162,7 +201,7 @@ onBeforeUnmount(() => active?.abort())
       v-if="!readOnly"
       v-model="open"
       :title="`选择${noun}`"
-      width="min(520px, calc(100vw - 32px))"
+      :width="cascadeDepartments ? 'min(680px, calc(100vw - 32px))' : 'min(520px, calc(100vw - 32px))'"
       append-to-body
     >
       <div
@@ -187,10 +226,18 @@ onBeforeUnmount(() => active?.abort())
         </el-button>
       </div>
       <nav
-        v-else
+        v-else-if="!cascadeDepartments"
         class="directory-breadcrumbs"
         aria-label="部门路径"
       >
+        <el-button
+          v-if="ancestors.length"
+          link
+          aria-label="上一级部门"
+          @click="navigate(ancestors.slice(0, -1))"
+        >
+          ‹ 上一级
+        </el-button>
         <el-button
           link
           :disabled="!ancestors.length"
@@ -229,8 +276,34 @@ onBeforeUnmount(() => active?.abort())
       >
         {{ busy ? '正在读取通讯录…' : `没有可选的${noun}` }}
       </p>
+      <div v-else-if="cascadeDepartments && open && entries.length">
+        <el-cascader-panel
+          :options="rootDepartments"
+          :props="cascadeOptions"
+          class="directory-cascader"
+          aria-label="级联多选部门"
+        >
+          <template #default="{ data }">
+            <el-checkbox
+              :model-value="chosen.includes(String(data.value))"
+              :disabled="chosen.length >= limit && !chosen.includes(String(data.value))"
+              :aria-label="`选择${data.label}`"
+              @click.stop
+              @change="toggle(String(data.value))"
+            />
+            <span class="directory-cascade-label">{{ data.label }}</span>
+          </template>
+        </el-cascader-panel>
+        <p
+          v-if="childError"
+          class="directory-error"
+          role="alert"
+        >
+          {{ childError }}。可再次点开该部门重试。
+        </p>
+      </div>
       <ul
-        v-else-if="entries.length"
+        v-else-if="entries.length && !cascadeDepartments"
         class="directory-choices"
       >
         <li
@@ -259,10 +332,25 @@ onBeforeUnmount(() => active?.abort())
             :aria-label="`查看${entry.name}的下级部门`"
             @click="navigate([...ancestors, entry])"
           >
-            下级部门
+            <span aria-hidden="true">›</span>
           </el-button>
         </li>
       </ul>
+      <div
+        v-if="kind === 'department' && chosen.length"
+        class="directory-picked"
+        aria-label="已选部门"
+      >
+        <el-tag
+          v-for="id in chosen"
+          :key="id"
+          closable
+          effect="plain"
+          @close="toggle(id)"
+        >
+          {{ names.get(id) ?? id }}
+        </el-tag>
+      </div>
       <template #footer>
         <span class="directory-count">已选 {{ chosen.length }} 项</span>
         <el-button @click="open = false">
@@ -294,5 +382,8 @@ onBeforeUnmount(() => active?.abort())
 .directory-choice-text { display: grid; min-width: 0; overflow-wrap: anywhere; }
 .directory-choices small, .directory-count { color: var(--el-text-color-secondary); }
 .directory-count { margin-right: 10px; }
+.directory-cascader { max-width: 100%; overflow-x: auto; }
+.directory-cascade-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; padding-inline: 6px; }
+.directory-picked { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
 .directory-error { color: var(--el-color-danger); }
 </style>

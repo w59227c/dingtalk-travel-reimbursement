@@ -13,6 +13,8 @@ import DirectoryGrantField from '@/components/settings/DirectoryGrantField.vue'
 import { useAuthStore } from '@/stores/auth'
 import type { SubsidyRateType } from '@/types/expenses'
 
+defineProps<{ mobile?: boolean }>()
+
 const auth = useAuthStore()
 const loading = ref(false)
 const saving = ref(false)
@@ -244,6 +246,7 @@ async function save(): Promise<void> {
         <DirectoryGrantField
           v-model="form.adminDepartmentIds"
           kind="department"
+          :mobile="mobile"
           label="额外管理员部门"
           :limit="50"
           :disabled="formDisabled"
