@@ -57,7 +57,15 @@ export function subsidyAbsenceIssue(group: SubsidyTripGroup, absence: ExcludedPe
 
 /** Edit the effective window using the existing server-validated edge adjustments. */
 export function updateSubsidyWindow(group: SubsidyTripGroup, field: WindowField, value: string): string {
-  const next = { ...subsidyWindow(group), [field]: value }
+  return updateWindow(group, { [field]: value })
+}
+
+export function updateSubsidyWindowRange(group: SubsidyTripGroup, [startDate, endDate]: [string, string]): string {
+  return updateWindow(group, { startDate, endDate })
+}
+
+function updateWindow(group: SubsidyTripGroup, fields: Partial<ReturnType<typeof subsidyWindow>>): string {
+  const next = { ...subsidyWindow(group), ...fields }
   if (group.trips[0]?.tripType === 'same_city_project') {
     next.startTime = '09:00'
     next.endTime = '18:00'

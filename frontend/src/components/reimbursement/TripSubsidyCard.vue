@@ -5,7 +5,7 @@ import { useExpenseStore } from '@/stores/expense'
 import { useReimbursementDraftStore } from '@/stores/reimbursementDraft'
 import type { ExcludedPeriodInput, SubsidyResult, TripInput, TripType } from '@/types/expenses'
 import { adjustmentType, subsidyHalfDayIndex } from '@/utils/subsidyAdjustments'
-import { resetSubsidyWindow, subsidyAbsenceIssue, subsidyWindow, updateSubsidyWindow } from '@/utils/subsidyWindow'
+import { resetSubsidyWindow, subsidyAbsenceIssue, subsidyWindow, updateSubsidyWindow, updateSubsidyWindowRange } from '@/utils/subsidyWindow'
 import { groupOverlappingSubsidyTrips, type SubsidyTripGroup } from '@/utils/subsidyTripGroups'
 import { TRIP_PERIOD_TIME, tripPeriodFromTime, type TripDayPeriod } from '@/utils/tripPeriod'
 import { groupAttendanceDates, setGroupAttendanceDates } from '@/utils/attendanceDates'
@@ -31,8 +31,8 @@ const props = withDefaults(defineProps<{
 })
 
 const subsidyEndpoints = [
-  { key: 'start', label: '补助开始', dateField: 'startDate', timeField: 'startTime', dateLabel: '开始日期', periodLabel: '出发时段' },
-  { key: 'end', label: '补助结束', dateField: 'endDate', timeField: 'endTime', dateLabel: '结束日期', periodLabel: '返回时段' },
+  { key: 'start', label: '补助开始', timeField: 'startTime', periodLabel: '出发时段' },
+  { key: 'end', label: '补助结束', timeField: 'endTime', periodLabel: '返回时段' },
 ] as const
 
 const excludedEndpoints = [
@@ -46,17 +46,8 @@ async function refreshCalendar(): Promise<void> {
   await drafts.loadReimbursementOptions()
 }
 const subsidyGroups = computed(() => groupOverlappingSubsidyTrips(expense.subsidyTrips))
-// Element Plus resets an open calendar when its default Date reference changes.
-const subsidyCalendarStarts = computed<Map<string, Date | undefined>>((previous) => {
-  const starts = new Map<string, Date | undefined>()
-  for (const group of subsidyGroups.value) {
-    const startDate = subsidyWindow(group).startDate
-    const existing = previous?.get(group.key)
-    starts.set(group.key, existing && calendarDay(existing) === startDate ? existing : parseCalendarDay(startDate))
-  }
-  return starts
-})
-const returnCalendarStarts = computed<Map<ExcludedPeriodInput, Date | undefined>>((previous) => {
+// Keep default Date references stable while the range picker is open.
+const absenceCalendarStarts = computed<Map<ExcludedPeriodInput, Date | undefined>>((previous) => {
   const starts = new Map<ExcludedPeriodInput, Date | undefined>()
   for (const group of subsidyGroups.value) {
     const window = subsidyWindow(group)
@@ -130,14 +121,19 @@ function restoreApprovalDates(group: SubsidyTripGroup): void {
   windowErrors.value[group.key] = ''
 }
 
-function setWindow(group: SubsidyTripGroup, field: 'startDate' | 'endDate' | 'startTime' | 'endTime', value: unknown): void {
-  if (props.readonly) return
-  let normalized = typeof value === 'string' ? value : ''
-  if (field === 'startTime' || field === 'endTime') {
-    if (value !== 'morning' && value !== 'afternoon') return
-    normalized = TRIP_PERIOD_TIME[value]
-  }
-  windowErrors.value[group.key] = updateSubsidyWindow(group, field, normalized)
+function setWindow(group: SubsidyTripGroup, field: 'startTime' | 'endTime', value: unknown): void {
+  if (props.readonly || (value !== 'morning' && value !== 'afternoon')) return
+  windowErrors.value[group.key] = updateSubsidyWindow(group, field, TRIP_PERIOD_TIME[value])
+}
+
+function dateRange(startDate?: string, endDate?: string): [string, string] | null {
+  return startDate && endDate && parseCalendarDay(startDate) && parseCalendarDay(endDate) && startDate <= endDate
+    ? [startDate, endDate] : null
+}
+
+function setWindowRange(group: SubsidyTripGroup, value: [string, string] | null): void {
+  if (props.readonly || !value) return
+  windowErrors.value[group.key] = updateSubsidyWindowRange(group, value)
 }
 
 function calendarDay(date: Date): string {
@@ -183,17 +179,8 @@ function disabledExcludedPeriod(
   return false
 }
 
-function disabledExcludedDate(
-  group: SubsidyTripGroup,
-  absence: ExcludedPeriodInput,
-  field: 'startDate' | 'endDate',
-  date: Date,
-): boolean {
-  if (disabledDate(group, date) || disabledDate(subsidyWindow(group), date)) return true
-  const timeField = field === 'startDate' ? 'startTime' : 'endTime'
-  const day = calendarDay(date)
-  return disabledExcludedPeriod(group, absence, timeField, day, 'morning')
-    && disabledExcludedPeriod(group, absence, timeField, day, 'afternoon')
+function disabledExcludedDate(group: SubsidyTripGroup, date: Date): boolean {
+  return disabledDate(group, date) || disabledDate(subsidyWindow(group), date)
 }
 
 function addExcludedPeriod(group: SubsidyTripGroup): void {
@@ -220,8 +207,10 @@ function setExcludedPeriod(
   }
 }
 
-function setExcludedDate(excluded: ExcludedPeriodInput, field: 'startDate' | 'endDate', value: unknown): void {
-  if (!props.readonly) excluded[field] = typeof value === 'string' ? value : ''
+function setExcludedRange(group: SubsidyTripGroup, excluded: ExcludedPeriodInput, value: [string, string] | null): void {
+  if (props.readonly || attendanceMode(group)) return
+  const [startDate, endDate] = value ?? ['', '']
+  Object.assign(excluded, { startDate, endDate })
 }
 
 function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | null {
@@ -316,41 +305,44 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
           </div>
 
           <div class="subsidy-date-editor">
-            <div
-              v-for="endpoint in subsidyEndpoints"
+            <el-form-item label="补助日期范围">
+              <el-date-picker
+                :model-value="dateRange(subsidyWindow(group).startDate, subsidyWindow(group).endDate)"
+                type="daterange"
+                :single-panel="props.mobile"
+                popper-class="subsidy-range-popper"
+                value-format="YYYY-MM-DD"
+                range-separator="至"
+                start-placeholder="开始日期"
+                end-placeholder="结束日期"
+                :editable="false"
+                :clearable="false"
+                :disabled-date="(date: Date) => disabledDate(group, date)"
+                :aria-label="`补助 ${index + 1} 日期范围`"
+                @update:model-value="setWindowRange(group, $event)"
+              />
+              <small v-if="!dateRange(subsidyWindow(group).startDate, subsidyWindow(group).endDate)">
+                {{ subsidyWindow(group).startDate || '开始待选' }} 至 {{ subsidyWindow(group).endDate || '结束待选' }}
+              </small>
+            </el-form-item>
+            <el-form-item
+              v-for="endpoint in attendanceMode(group) ? [] : subsidyEndpoints"
               :key="endpoint.key"
-              class="subsidy-endpoint"
-              role="group"
-              :aria-label="`补助 ${index + 1} ${endpoint.label}`"
+              :label="endpoint.periodLabel"
             >
-              <el-form-item :label="endpoint.label">
-                <div class="subsidy-endpoint-controls">
-                  <el-date-picker
-                    :model-value="subsidyWindow(group)[endpoint.dateField]"
-                    type="date"
-                    :popper-class="props.mobile ? 'excluded-period-picker--mobile' : undefined"
-                    value-format="YYYY-MM-DD"
-                    :clearable="false"
-                    :disabled-date="(date: Date) => disabledDate(group, date)"
-                    :aria-label="`补助 ${index + 1} ${endpoint.dateLabel}`"
-                    @update:model-value="setWindow(group, endpoint.dateField, $event)"
-                  />
-                  <el-radio-group
-                    v-if="!attendanceMode(group)"
-                    :model-value="period(subsidyWindow(group)[endpoint.timeField])"
-                    :aria-label="`补助 ${index + 1} ${endpoint.periodLabel}`"
-                    @update:model-value="setWindow(group, endpoint.timeField, $event)"
-                  >
-                    <el-radio-button value="morning">
-                      上午
-                    </el-radio-button>
-                    <el-radio-button value="afternoon">
-                      下午
-                    </el-radio-button>
-                  </el-radio-group>
-                </div>
-              </el-form-item>
-            </div>
+              <el-radio-group
+                :model-value="period(subsidyWindow(group)[endpoint.timeField])"
+                :aria-label="`补助 ${index + 1} ${endpoint.periodLabel}`"
+                @update:model-value="setWindow(group, endpoint.timeField, $event)"
+              >
+                <el-radio-button value="morning">
+                  上午
+                </el-radio-button>
+                <el-radio-button value="afternoon">
+                  下午
+                </el-radio-button>
+              </el-radio-group>
+            </el-form-item>
             <div
               v-if="group.excludedPeriods.some((item) => adjustmentType(item) !== 'temporary_absence')"
               class="subsidy-window-actions"
@@ -434,6 +426,27 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
                 </el-button>
               </div>
               <div class="subsidy-date-editor excluded-period-editor">
+                <el-form-item label="非补助日期范围">
+                  <el-date-picker
+                    :disabled="props.readonly || attendanceMode(group)"
+                    :model-value="dateRange(excluded.startDate, excluded.endDate)"
+                    type="daterange"
+                    :single-panel="props.mobile"
+                    popper-class="subsidy-range-popper"
+                    value-format="YYYY-MM-DD"
+                    range-separator="至"
+                    start-placeholder="离开日期"
+                    end-placeholder="返回日期"
+                    :editable="false"
+                    :default-value="absenceCalendarStarts.get(excluded)"
+                    :disabled-date="(date: Date) => disabledExcludedDate(group, date)"
+                    :aria-label="`补助 ${index + 1} 非补助时段 ${excludedIndex + 1} 日期范围`"
+                    @update:model-value="setExcludedRange(group, excluded, $event)"
+                  />
+                  <small v-if="(excluded.startDate || excluded.endDate) && !dateRange(excluded.startDate, excluded.endDate)">
+                    {{ excluded.startDate || '离开待选' }} 至 {{ excluded.endDate || '返回待选' }}
+                  </small>
+                </el-form-item>
                 <div
                   v-for="endpoint in excludedEndpoints"
                   :key="endpoint.key"
@@ -441,20 +454,8 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
                   role="group"
                   :aria-label="`补助 ${index + 1} 非补助时段 ${excludedIndex + 1} ${endpoint.label}`"
                 >
-                  <el-form-item :label="endpoint.label">
+                  <el-form-item :label="`${endpoint.label}时段`">
                     <div class="subsidy-endpoint-controls">
-                      <el-date-picker
-                        :disabled="props.readonly || attendanceMode(group)"
-                        :model-value="excluded[endpoint.dateField]"
-                        type="date"
-                        :popper-class="props.mobile ? 'excluded-period-picker--mobile' : undefined"
-                        value-format="YYYY-MM-DD"
-                        format="YYYY-MM-DD"
-                        :default-value="endpoint.key === 'end' ? returnCalendarStarts.get(excluded) : subsidyCalendarStarts.get(group.key)"
-                        :disabled-date="(date: Date) => disabledExcludedDate(group, excluded, endpoint.dateField, date)"
-                        :aria-label="`补助 ${index + 1} 非补助时段 ${excludedIndex + 1} ${endpoint.label}日期`"
-                        @update:model-value="setExcludedDate(excluded, endpoint.dateField, $event)"
-                      />
                       <el-radio-group
                         :disabled="props.readonly || attendanceMode(group)"
                         :model-value="period(excluded[endpoint.timeField])"
@@ -599,55 +600,20 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
 
 .subsidy-date-editor {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  column-gap: 24px;
+  grid-template-columns: minmax(232px, 2fr) minmax(146px, 1fr) minmax(146px, 1fr);
+  gap: 0 12px;
 }
-
-.subsidy-endpoint,
-.subsidy-endpoint :deep(.el-form-item__content) {
-  min-width: 0;
-}
-
-.subsidy-endpoint-controls {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 12px;
-  width: 100%;
-}
-
-.subsidy-endpoint-controls :deep(.el-date-editor) {
-  width: 168px;
-  max-width: 100%;
-}
-
-.subsidy-item--mobile .subsidy-date-editor {
-  grid-template-columns: minmax(0, 1fr);
-}
-
-.subsidy-item--mobile .subsidy-endpoint-controls {
-  flex-wrap: nowrap;
-  gap: 8px;
-}
-
-.subsidy-item--mobile .subsidy-endpoint-controls :deep(.el-date-editor) {
-  flex: 1 1 0;
-  width: 0;
-  min-width: 0;
-}
-
-.subsidy-item--mobile .subsidy-endpoint-controls :deep(.el-input__wrapper) {
-  padding-inline: 8px;
-}
-
-.subsidy-item--mobile .subsidy-endpoint-controls :deep(.el-radio-group) {
-  display: flex;
-  flex-wrap: nowrap;
-  flex: 0 0 auto;
-}
-
-.subsidy-item--mobile .subsidy-endpoint-controls :deep(.el-radio-button__inner) {
-  padding-inline: 8px;
+.subsidy-date-editor :deep(.el-form-item__content) { min-width: 0; }
+.subsidy-date-editor :deep(.el-date-editor) { width: 100%; min-width: 0; }
+.subsidy-date-editor :deep(.el-radio-group) { display: flex; width: 100%; }
+.subsidy-date-editor :deep(.el-radio-button) { flex: 1 1 0; }
+.subsidy-date-editor :deep(.el-radio-button__inner) { width: 100%; padding-inline: 8px; }
+.subsidy-item { container-type: inline-size; }
+.subsidy-item--mobile .subsidy-date-editor { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.subsidy-item--mobile .subsidy-date-editor > :first-child { grid-column: 1 / -1; }
+@container (max-width: 555px) {
+  .subsidy-date-editor { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .subsidy-date-editor > :first-child { grid-column: 1 / -1; }
 }
 
 .subsidy-window-actions,
@@ -673,14 +639,8 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
 .excluded-period-editor :deep(.el-form-item) { margin-bottom: 0; }
 .excluded-periods--mobile .excluded-periods__heading { flex-wrap: wrap; }
 
-:global(.excluded-period-picker--mobile .el-date-picker) {
-  width: min(322px, calc(100vw - 24px));
-}
-
-:global(.excluded-period-picker--mobile .el-date-picker .el-picker-panel__content) {
-  width: calc(100% - 24px);
-  margin: 12px;
-}
+:global(.subsidy-range-popper .el-date-range-picker) { max-width: calc(100vw - 24px); }
+:global(.subsidy-range-popper .el-date-range-picker.single-panel .el-date-range-picker__content) { width: 100%; }
 
 .subsidy-preview {
   display: flex;
@@ -728,10 +688,6 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
 }
 
 @media (max-width: 720px) {
-  .subsidy-date-editor {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
   .subsidy-item__heading {
     display: block;
   }
