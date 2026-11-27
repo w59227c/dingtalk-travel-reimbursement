@@ -146,6 +146,39 @@ describe('SettingsAdminView receipt keywords', () => {
     } finally { wrapper.unmount(); refresh.mockRestore() }
   })
 
+  it('keeps the latest expanded desktop department when an older response arrives late', async () => {
+    type Entries = Awaited<ReturnType<typeof listAdminDepartments>>
+    let first: ((items: Entries) => void) | undefined
+    let firstSignal: AbortSignal | undefined
+    vi.mocked(listAdminDepartments).mockImplementation(async (id, signal) => {
+      if (id === '1') return [{ id: '201', name: '合成人事部' }, { id: '202', name: '合成财务部' }]
+      if (id === '202') return [{ id: '402', name: '合成财务组' }]
+      firstSignal = signal
+      return await new Promise<Entries>(resolve => { first = resolve })
+    })
+    const wrapper = mount(SettingsAdminView, {
+      global: { plugins: [adminPinia(), ElementPlus], stubs: { RouterLink: true } },
+    })
+    try {
+      await flushPromises()
+      const field = wrapper.get('[aria-label="允许代报的部门"]')
+      await field.findAll('button').find(button => button.text() === '选择部门')!.trigger('click')
+      await flushPromises()
+      const dialog = activeDirectoryDialog()
+      const node = (name: string) => dialog.findAll('.el-cascader-node').find(item => item.text() === name)!
+      await node('合成人事部').get('input[type="checkbox"]').setValue(true)
+      await node('合成人事部').trigger('click')
+      await node('合成财务部').trigger('click')
+      await flushPromises()
+      expect(firstSignal?.aborted).toBe(true)
+      first?.([{ id: '401', name: '迟到的合成人事组' }])
+      await flushPromises()
+      expect(dialog.text()).toContain('合成财务组')
+      expect(dialog.text()).not.toContain('迟到的合成人事组')
+      expect(dialog.get('[aria-label="已选部门"]').text()).toContain('合成人事部')
+    } finally { wrapper.unmount() }
+  })
+
   it.each([false, true])('chooses additional admin employees and departments, mobile=%s', async (mobile) => {
     const settings: AdminExpenseSettings = {
       revision: 'synthetic-settings-v1', appTitle: '报销系统', adminUserIds: ['synthetic-same-name'],
