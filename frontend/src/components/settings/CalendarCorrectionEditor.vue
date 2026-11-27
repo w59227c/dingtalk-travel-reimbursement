@@ -15,22 +15,16 @@ function add(): void {
 }
 function remove(index: number): void { emit('update:modelValue', { ...props.modelValue, ranges: props.modelValue.ranges.filter((_, position) => position !== index) }) }
 function outside(date: Date): boolean { return !year.value || Math.abs(date.getFullYear() - year.value) > 1 }
-function endDisabled(date: Date, start: string): boolean {
-  const value = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
-  return outside(date) || !!start && value < start
-}
 const initialMonth = computed(() => {
   const date = new Date(0)
   date.setHours(0, 0, 0, 0)
   date.setFullYear(year.value || new Date().getFullYear(), 0, 1)
   return date
 })
-// Stable Date references keep Element Plus from resetting a navigated calendar.
-const endMonths = computed<Date[]>((previous) => props.modelValue.ranges.map((item, index) => {
-  const candidate = item.startDate ? new Date(`${item.startDate}T00:00:00`) : initialMonth.value
-  const existing = previous?.[index]
-  return existing?.getTime() === candidate.getTime() ? existing : candidate
-}))
+function updateDates(index: number, dates: unknown): void {
+  const [startDate = '', endDate = ''] = Array.isArray(dates) ? dates : []
+  update(index, { startDate, endDate })
+}
 </script>
 
 <template>
@@ -97,30 +91,28 @@ const endMonths = computed<Date[]>((previous) => props.modelValue.ranges.map((it
                 </el-radio-button>
               </el-radio-group>
             </div>
-            <label class="correction-date">开始日期<el-date-picker
-              :model-value="item.startDate || null"
-              type="date"
-              value-format="YYYY-MM-DD"
-              :disabled="disabled || !year"
-              :disabled-date="outside"
-              :default-value="initialMonth"
-              :editable="false"
-              :aria-label="`安排 ${index + 1} 开始日期`"
-              popper-class="calendar-correction-picker"
-              @update:model-value="update(index, { startDate: $event || '' })"
-            /></label>
-            <label class="correction-date">结束日期<el-date-picker
-              :model-value="item.endDate || null"
-              type="date"
-              value-format="YYYY-MM-DD"
-              :disabled="disabled || !year"
-              :disabled-date="(date: Date) => endDisabled(date, item.startDate)"
-              :default-value="endMonths[index]"
-              :editable="false"
-              :aria-label="`安排 ${index + 1} 结束日期`"
-              popper-class="calendar-correction-picker"
-              @update:model-value="update(index, { endDate: $event || '' })"
-            /></label>
+            <label class="correction-date">
+              日期范围
+              <el-date-picker
+                :model-value="item.startDate && item.endDate ? [item.startDate, item.endDate] : null"
+                type="daterange"
+                :single-panel="mobile"
+                value-format="YYYY-MM-DD"
+                range-separator="至"
+                start-placeholder="开始日期"
+                end-placeholder="结束日期"
+                :disabled="disabled || !year"
+                :disabled-date="outside"
+                :default-value="initialMonth"
+                :editable="false"
+                :aria-label="`安排 ${index + 1} 日期范围`"
+                popper-class="calendar-correction-picker"
+                @update:model-value="updateDates(index, $event)"
+              />
+              <small v-if="Boolean(item.startDate) !== Boolean(item.endDate)">
+                {{ item.startDate || '开始待选' }} 至 {{ item.endDate || '结束待选' }}
+              </small>
+            </label>
           </div>
         </section>
       </div>
@@ -138,13 +130,17 @@ const endMonths = computed<Date[]>((previous) => props.modelValue.ranges.map((it
 .correction-intro { color: var(--el-text-color-secondary); line-height: 1.7; margin: 0 0 16px; }
 .correction-year { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; font-weight: 600; }
 .correction-rows { display: grid; gap: 12px; margin-bottom: 16px; }
-.correction-row { padding: 12px; border: 1px solid var(--el-border-color-lighter); border-radius: 6px; min-width: 0; }
+.correction-row { container-type: inline-size; padding: 12px; border: 1px solid var(--el-border-color-lighter); border-radius: 6px; min-width: 0; }
 .correction-row-heading { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
-.correction-fields { display: grid; grid-template-columns: minmax(0,1.2fr) minmax(0,.6fr) minmax(0,1fr) minmax(0,1fr); gap: 12px; }
+.correction-fields { display: grid; grid-template-columns: minmax(112px,1fr) max-content minmax(235px,1.4fr); gap: 12px; }
 .correction-fields label, .correction-type { display: flex; flex-direction: column; gap: 6px; min-width: 0; font-size: 12px; color: var(--el-text-color-regular); }
-.correction-fields :deep(.el-input), .correction-fields :deep(.el-select) { width: 100%; min-width: 0; }
-.is-mobile .correction-fields { grid-template-columns: repeat(2,minmax(0,1fr)); }
-@media (max-width: 360px) { .is-mobile .correction-date { grid-column: 1 / -1; } }
+.correction-fields :deep(.el-input), .correction-fields :deep(.el-date-editor) { width: 100%; min-width: 0; }
+.is-mobile .correction-fields { grid-template-columns: minmax(0, 1fr) max-content; }
+.is-mobile .correction-date { grid-column: 1 / -1; }
+@container (max-width: 472px) {
+  .correction-fields { grid-template-columns: minmax(0, 1fr) max-content; }
+  .correction-date { grid-column: 1 / -1; }
+}
 </style>
 <style>
 .calendar-correction-picker { max-width: calc(100vw - 24px); }

@@ -28,18 +28,25 @@ describe.each([false, true])('correction fields, mobile=%s', (mobile) => {
     expect(input).toEqual(value)
     expect(wrapper.get('.calendar-correction-editor').classes().includes('is-mobile')).toBe(mobile)
   })
-  it('constrains adjacent years and return dates, supports clearing dates, and disables fields during requests', async () => {
+  it('preserves adjacent years, emits both dates together and respects disabled state', async () => {
     const wrapper = mount(component, { props: { modelValue: structuredClone(value), mobile }, global: { plugins: [ElementPlus] } })
     const pickers = wrapper.findAllComponents({ name: 'ElDatePicker' })
-    const startDisabled = pickers[0]!.props('disabledDate')
-    const endDisabled = pickers[1]!.props('disabledDate')
-    expect(startDisabled(new Date(2040, 11, 31))).toBe(true)
-    expect(startDisabled(new Date(2041, 11, 31))).toBe(false)
-    expect(startDisabled(new Date(2044, 0, 1))).toBe(true)
-    expect(endDisabled(new Date(2041, 11, 31))).toBe(true)
-    expect(endDisabled(new Date(2042, 0, 1))).toBe(false)
-    pickers[0]!.vm.$emit('update:modelValue', null); await flushPromises()
-    expect((wrapper.emitted('update:modelValue')!.at(-1)![0] as AttendanceCalendarCorrection).ranges[0]!.startDate).toBe('')
+    expect(pickers).toHaveLength(1)
+    const picker = pickers[0]!
+    expect(picker.props()).toMatchObject({ type: 'daterange', singlePanel: mobile })
+    const disabled = picker.props('disabledDate')
+    expect(disabled(new Date(2040, 11, 31))).toBe(true)
+    expect(disabled(new Date(2041, 11, 31))).toBe(false)
+    expect(disabled(new Date(2044, 0, 1))).toBe(true)
+    picker.vm.$emit('update:modelValue', ['2042-12-31', '2043-01-02'])
+    await flushPromises()
+    expect(wrapper.emitted('update:modelValue')!.at(-1)![0]).toEqual({
+      year: 2042, ranges: [{ ...value.ranges[0]!, startDate: '2042-12-31', endDate: '2043-01-02' }],
+    })
+    picker.vm.$emit('update:modelValue', null)
+    await flushPromises()
+    expect((wrapper.emitted('update:modelValue')!.at(-1)![0] as AttendanceCalendarCorrection).ranges[0])
+      .toMatchObject({ startDate: '', endDate: '' })
     await wrapper.setProps({ disabled: true })
     expect(pickers.every((picker) => picker.props('disabled'))).toBe(true)
     expect(wrapper.get('[aria-label="删除修正安排 1"]').attributes('disabled')).toBeDefined()
@@ -52,9 +59,9 @@ describe.each([false, true])('correction fields, mobile=%s', (mobile) => {
     for (const picker of pickers) {
       const initial = picker.props('defaultValue')
       await picker.vm.handleOpen(); await flushPromises()
-      const panel = Array.from(document.body.querySelectorAll<HTMLElement>('.el-date-picker'))
+      const panel = Array.from(document.body.querySelectorAll<HTMLElement>('.el-date-range-picker'))
         .find((element) => element.style.display !== 'none' && element.closest<HTMLElement>('.el-popper')?.style.display !== 'none')!
-      const header = panel.querySelector('.el-date-picker__header')!
+      const header = panel.querySelector('.el-date-range-picker__header')!
       const before = header.textContent
       panel.querySelector<HTMLButtonElement>('button[aria-label="下个月"]')!.click(); await flushPromises()
       const navigated = header.textContent
