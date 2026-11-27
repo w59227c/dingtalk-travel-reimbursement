@@ -13,6 +13,7 @@ const loading = ref(false)
 const report = ref<ReceiptDiagnostic | null>(null)
 const error = ref('')
 const preview = ref('')
+const openEvidence = ref<string[]>([])
 let controller: AbortController | null = null
 let generation = 0
 const trace = computed(() => report.value?.recognition.diagnostic)
@@ -47,6 +48,7 @@ function invalidate(): void {
   controller = null
   loading.value = false
   report.value = null
+  openEvidence.value = []
   error.value = ''
 }
 function clear(): void {
@@ -219,42 +221,63 @@ async function run(): Promise<void> {
       >
         “{{ rule.keyword }}” → {{ rule.categoryName }}<span v-if="rule.transportType">（{{ rule.transportType === 'ride_hailing' ? '网约车' : rule.transportType === 'taxi' ? '出租车' : rule.transportType }}）</span>
       </p>
-      <details v-if="trace.parserScores">
-        <summary>解析器匹配得分</summary><p
-          v-for="score in trace.parserScores"
-          :key="score.parser"
+      <el-collapse
+        v-model="openEvidence"
+        class="diagnostic-evidence"
+        aria-label="诊断详情"
+      >
+        <el-collapse-item
+          v-if="trace.parserScores"
+          title="解析器匹配得分"
+          name="scores"
         >
-          {{ parserNames[score.parser] ?? score.parser }}：{{ score.score }}<span v-if="trace.selectionThreshold !== undefined">（选择阈值 {{ trace.selectionThreshold }}）</span>
-        </p>
-      </details>
-      <h4>识别原文</h4>
-      <section aria-label="诊断识别原文">
-        <template v-if="trace.extractions?.length">
-          <div
-            v-for="(extraction, index) in trace.extractions"
-            :key="index"
+          <p
+            v-for="score in trace.parserScores"
+            :key="score.parser"
           >
-            <p>第 {{ extraction.page }} 页 · {{ sourceNames[extraction.source] }}<span v-if="!extraction.usedForParsing">（未用于本次解析）</span></p>
-            <pre>{{ extraction.text || (extraction.truncated ? '文字展示已达上限' : '未取得可用文字') }}</pre>
-          </div>
-        </template>
-        <pre v-else>{{ trace.recognizedText || '未取得可用文字' }}</pre>
-      </section>
-      <details v-if="trace.derivedFields?.length">
-        <summary>版面推导字段</summary>
-        <p class="field-help">
-          以下字段由版面或规则补充，属于解析依据，不是 OCR 原始输出。
-        </p>
-        <pre
-          v-for="(field, index) in trace.derivedFields"
-          :key="index"
-        >第 {{ field.page }} 页：{{ field.text || '字段展示已达上限' }}</pre>
-      </details>
-      <details v-if="trace.classificationText !== undefined">
-        <summary>参与关键词分类的文字</summary><p class="field-help">
-          已排除买方等无关字段；可能包含从版面补充的交通字段。可与识别原文对照。
-        </p><pre aria-label="诊断分类输入文字">{{ trace.classificationText }}</pre>
-      </details>
+            {{ parserNames[score.parser] ?? score.parser }}：{{ score.score }}<span v-if="trace.selectionThreshold !== undefined">（选择阈值 {{ trace.selectionThreshold }}）</span>
+          </p>
+        </el-collapse-item>
+        <el-collapse-item
+          title="识别原文"
+          name="raw"
+        >
+          <section aria-label="诊断识别原文">
+            <template v-if="trace.extractions?.length">
+              <div
+                v-for="(extraction, index) in trace.extractions"
+                :key="index"
+              >
+                <p>第 {{ extraction.page }} 页 · {{ sourceNames[extraction.source] }}<span v-if="!extraction.usedForParsing">（未用于本次解析）</span></p>
+                <pre>{{ extraction.text || (extraction.truncated ? '文字展示已达上限' : '未取得可用文字') }}</pre>
+              </div>
+            </template>
+            <pre v-else>{{ trace.recognizedText || '未取得可用文字' }}</pre>
+          </section>
+        </el-collapse-item>
+        <el-collapse-item
+          v-if="trace.derivedFields?.length"
+          title="版面推导字段"
+          name="derived"
+        >
+          <p class="field-help">
+            以下字段由版面或规则补充，属于解析依据，不是 OCR 原始输出。
+          </p>
+          <pre
+            v-for="(field, index) in trace.derivedFields"
+            :key="index"
+          >第 {{ field.page }} 页：{{ field.text || '字段展示已达上限' }}</pre>
+        </el-collapse-item>
+        <el-collapse-item
+          v-if="trace.classificationText !== undefined"
+          title="参与关键词分类的文字"
+          name="classification"
+        >
+          <p class="field-help">
+            已排除买方等无关字段；可能包含从版面补充的交通字段。可与识别原文对照。
+          </p><pre aria-label="诊断分类输入文字">{{ trace.classificationText }}</pre>
+        </el-collapse-item>
+      </el-collapse>
       <p class="field-help">
         原文缺字、错字时先检查图片或 OCR；文字正确但关键词未命中或冲突时，检查“票据分类关键词”。专用规则决定的类别不由普通关键词覆盖。
       </p>
@@ -271,5 +294,6 @@ async function run(): Promise<void> {
 .receipt-diagnostic-upload-help { margin: 6px 0 0; font-size: 12px; color: var(--el-text-color-secondary); }
 .receipt-diagnostic-preview { display: block; max-width: 100%; max-height: 240px; object-fit: contain; margin: 12px 0; }
 .receipt-diagnostic-actions { display: flex; flex-wrap: wrap; gap: 12px; margin: 16px 0; }
+.diagnostic-evidence { margin: 12px 0; }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 360px; overflow: auto; background: var(--el-fill-color-light); padding: 12px; }
 </style>

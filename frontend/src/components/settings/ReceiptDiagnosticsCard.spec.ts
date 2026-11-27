@@ -69,6 +69,10 @@ describe.each([false, true])('receipt diagnostic card mobile=%s', (mobile) => {
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(diagnoseReceipt).toHaveBeenCalledWith(expect.any(File), expect.any(AbortSignal))
+    const rawButton = wrapper.findAll('[aria-expanded]').find(item => item.text() === '识别原文')!
+    expect(rawButton.attributes('aria-expanded')).toBe('false')
+    await rawButton.trigger('click')
+    expect(rawButton.attributes('aria-expanded')).toBe('true')
     expect(wrapper.get('[aria-label="诊断识别原文"]').text()).toBe('<script>合成文具</script>')
     expect(wrapper.find('script').exists()).toBe(false)
     expect(wrapper.text()).toContain('“合成文具” → 办公费')
