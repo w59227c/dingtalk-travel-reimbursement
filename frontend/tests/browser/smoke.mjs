@@ -62,6 +62,7 @@ async function seed(context, date) {
   const pdf = await readFile(join(root, 'synthetic.pdf'))
   const png = await readFile(join(root, 'synthetic.png'))
   const proof = await readFile(join(root, 'synthetic-proof.png'))
+  const source = await readFile(join(root, 'synthetic-source.png'))
   const drafts = {}
   for (const kind of ['travel', 'general']) {
     const options = await data(await context.request.get(`/api/oa/reimbursements/options?kind=${kind}`))
@@ -97,6 +98,12 @@ async function seed(context, date) {
       if (attachmentKind === 'payment_proof') proofId = uploaded.file.id
       else files.push(uploaded.file.id)
     }
+    const sourceUpload = await data(await context.request.post(`${path}/files`, {
+      headers,
+      params: { expectedRevision: draft.revision, role: 'EXPENSE_SOURCE', attachmentKind: 'other' },
+      multipart: { 'files[]': { name: '合成原票.png', mimeType: 'image/png', buffer: source } },
+    }))
+    draft.revision = sourceUpload.revision
     draft = await data(await context.request.put(path, {
       headers,
       data: { expectedRevision: draft.revision, input: {
@@ -107,6 +114,10 @@ async function seed(context, date) {
         } : {}),
         items: [{ category: 'office', date, displayDate: date, amount: '586.50', receiptCount: 1,
           description: '合成打印耗材', receiptAttachmentFileIds: files,
+          ...(kind === 'general' ? { subjectValue: options.subjectOptions[0].value } : {}),
+        }, {
+          category: 'office', date, displayDate: date, amount: '36.00', receiptCount: 1,
+          description: '合成原票费用', sourceFileId: sourceUpload.file.id,
           ...(kind === 'general' ? { subjectValue: options.subjectOptions[0].value } : {}),
         }],
       } },
@@ -121,6 +132,38 @@ async function openKind(page, kind, mobile) {
   await page.getByRole('button', { name: kind === 'general' ? '普通费用报销' : '差旅报销', exact: true }).click()
   await page.getByTestId('autosave-status').getByText('已保存', { exact: true }).waitFor()
   if (mobile) await page.locator('.mobile-step-nav').getByRole('button', { name: /费用材料/ }).click()
+}
+
+async function reviewSourceReceipt(page, mobile) {
+  currentCase = `${mobile ? 'mobile' : 'desktop'}-review-source-receipt`
+  await openKind(page, 'travel', mobile)
+  await page.getByRole('button', { name: '核对票据', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: '编辑费用明细', exact: true })
+  const image = dialog.getByTestId('receipt-preview-page')
+  await image.waitFor()
+  assert(await image.evaluate(async element => {
+    await element.decode()
+    return element.naturalWidth > 0
+  }))
+  if (mobile) await dialog.getByRole('tab', { name: '费用明细' }).click()
+  else await dialog.locator('.expense-review-splitter').waitFor()
+  const amount = dialog.getByLabel('金额（元）', { exact: true })
+  assert.equal(await amount.inputValue(), '36.00')
+  await amount.fill('42.50')
+  if (mobile) {
+    await dialog.getByRole('tab', { name: '原票', exact: true }).click()
+    await image.waitFor()
+    await dialog.getByRole('tab', { name: '费用明细' }).click()
+    assert.equal(await amount.inputValue(), '42.50')
+  }
+  await dialog.getByRole('button', { name: '取消', exact: true }).click()
+  await dialog.waitFor({ state: 'hidden' })
+  await page.getByRole('button', { name: '编辑', exact: true }).click()
+  assert.equal(await dialog.getByTestId('receipt-preview-page').count(), 0)
+  assert.equal(await dialog.getByLabel('金额（元）', { exact: true }).inputValue(), '586.50')
+  await dialog.getByRole('button', { name: '取消', exact: true }).click()
+  await dialog.waitFor({ state: 'hidden' })
+  console.log(`PASS ${currentCase}`)
 }
 
 async function previewMaterials(page, mobile, kind, png) {
@@ -642,6 +685,7 @@ async function run() {
       const session = await data(await context.request.post('/api/auth/mock'))
       await page.goto(mobile ? '/m' : '/')
       for (const kind of ['travel', 'general']) await previewMaterials(page, mobile, kind, fixture.png)
+      await reviewSourceReceipt(page, mobile)
       await approvalSelection(page, mobile)
       await travelApprovalFiltering(page, mobile)
       await templateExclusions(page, context, mobile, fixture, session.csrfToken)
@@ -667,7 +711,7 @@ try {
   })
   await Promise.race([run(), interrupted])
   succeeded = true
-  console.log('PASS all 18 desktop/mobile browser smoke scenarios')
+  console.log('PASS all 20 desktop/mobile browser smoke scenarios')
 } catch (error) {
   log.write(`${error.stack}\n`)
   console.error(`FAIL ${currentCase}: ${error.message}\nPrivate artifacts: ${root}`)

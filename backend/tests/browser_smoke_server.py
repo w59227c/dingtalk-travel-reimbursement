@@ -186,6 +186,7 @@ def create_smoke_app(root: Path, dist: Path):
     (root / "synthetic.pdf").write_bytes(pdf_bytes("Synthetic page 1", "Synthetic page 2"))
     (root / "synthetic.png").write_bytes(image_bytes(size=(360, 480)))
     (root / "synthetic-proof.png").write_bytes(image_bytes(size=(361, 480)))
+    (root / "synthetic-source.png").write_bytes(image_bytes(size=(362, 480)))
     application.add_api_route("/__browser_smoke__", lambda: {
         "fixture": "isolated-browser-smoke", "date": today, "approvalReads": approval_reads,
     })

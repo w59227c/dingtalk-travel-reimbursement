@@ -4540,7 +4540,7 @@ describe('ReimburseView single-form OA flow', () => {
     vi.mocked(listReimbursementDraftFiles).mockReturnValueOnce(refreshed.promise)
     await visibleButton(wrapper, '刷新材料状态').trigger('click')
     const row = wrapper.get(mobile ? '.expense-mobile-card' : '.el-table__row')
-    await row.findAll('button').find((button) => button.text() === '编辑')!.trigger('click')
+    await row.get('[data-testid="edit-expense-item"]').trigger('click')
     const editor = wrapper.get('.el-dialog textarea')
     await editor.setValue('刷新期间填写的费用说明')
 

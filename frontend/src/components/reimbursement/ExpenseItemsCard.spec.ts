@@ -257,7 +257,7 @@ describe('ExpenseItemsCard durable files', () => {
           await openProofPicker(wrapper)
           await confirmProofSelection(wrapper, [payment.id])
         } else {
-          await main().findAll('button').find(button => button.text() === '编辑')!.trigger('click')
+          await main().get('[data-testid="edit-expense-item"]').trigger('click')
           const editor = wrapper.findAllComponents({ name: 'ElDialog' }).find(dialog => dialog.props('title') === '编辑费用明细')!
           expect(main().findComponent({ name: 'ElSelect' }).props('disabled')).toBe(true)
           const amount = editor.findAllComponents({ name: 'ElFormItem' }).find(item => item.props('label') === '金额（元）')!
@@ -327,7 +327,7 @@ describe('ExpenseItemsCard durable files', () => {
     expect(descriptions()).toEqual(displayOrder)
 
     const editedRow = wrapper.findAll(selector).find(row => row.text().includes('当天住宿'))!
-    await editedRow.findAll('button').find(button => button.text() === '编辑')!.trigger('click')
+    await editedRow.get('[data-testid="edit-expense-item"]').trigger('click')
     const editor = wrapper.findAllComponents({ name: 'ElDialog' })
       .find(dialog => dialog.props('title') === '编辑费用明细')!
     const category = editor.findAllComponents({ name: 'ElFormItem' })
@@ -544,7 +544,7 @@ describe('ExpenseItemsCard durable files', () => {
       if (state === 'busy') drafts.processingFiles = true
       if (state === 'loading') expense.categoriesLoading = true
       if (state === 'unavailable') expense.categoryLoadError = '类别加载失败'
-      if (state === 'editor') await wrapper.findAll('button').find(button => button.text() === '编辑')!.trigger('click')
+      if (state === 'editor') await wrapper.get('[data-testid="edit-expense-item"]').trigger('click')
       await flushPromises()
       if (state === 'readonly') expect(wrapper.find('.expense-category-select').exists()).toBe(false)
       else {
@@ -607,7 +607,7 @@ describe('ExpenseItemsCard durable files', () => {
     expect(wrapper.text()).toContain('行程单')
     expect(wrapper.text()).not.toContain('关联行程单')
     expect(wrapper.text()).not.toContain('关联行程单')
-    await wrapper.findAll('button').find((button) => button.text() === '编辑')!.trigger('click')
+    await wrapper.get('[data-testid="edit-expense-item"]').trigger('click')
     expect(wrapper.findAllComponents({ name: 'ElFormItem' }).some((entry) => entry.props('label') === '对应行程单')).toBe(false)
     await wrapper.findAll('button').find((button) => button.text() === '保存')!.trigger('click')
     expect(expense.buildDraftExpenseItems()[0]?.itineraryFileIds).toEqual(['proof-1'])
@@ -1138,7 +1138,7 @@ describe('ExpenseItemsCard durable files', () => {
     await flushPromises()
 
     const itemList = wrapper.get(selector)
-    expect(itemList.text()).toContain('编辑')
+    expect(itemList.get('[data-testid="edit-expense-item"]').text()).toBe('核对票据')
     expect(itemList.findAll('button').some((button) =>
       button.text().trim() === '重新识别',
     )).toBe(false)
@@ -1773,7 +1773,7 @@ describe('ExpenseItemsCard durable files', () => {
     expect(row.get('[data-review-field="amount"]').text()).toContain('金额与关联行程不一致')
     expect(row.get('[data-review-field="description"]').text()).toContain('识别置信度较低')
     expect(row.find('[data-review-field="date"]').exists()).toBe(false)
-    await row.findAll('button').find(button => button.text() === '编辑')!.trigger('click')
+    await row.get('[data-testid="edit-expense-item"]').trigger('click')
     await flushPromises()
     const editor = wrapper.findAllComponents({ name: 'ElDialog' }).find(dialog => dialog.props('title') === '编辑费用明细')!
     await editor.findAll('button').find(button => button.text() === '保存')!.trigger('click')
@@ -1946,7 +1946,7 @@ describe('ExpenseItemsCard durable files', () => {
       await flushPromises()
       assertUnresolved()
       expect(expense.buildDraftExpenseItems()).toEqual(saved)
-      await row.findAll('button').find(button => button.text() === '编辑')!.trigger('click')
+      await row.get('[data-testid="edit-expense-item"]').trigger('click')
       await flushPromises()
       const editor = wrapper.findAllComponents({ name: 'ElDialog' }).find(dialog => dialog.props('title') === '编辑费用明细')!
       const form = (label: string) => editor.findAllComponents({ name: 'ElFormItem' }).find(field => field.props('label') === label)!
@@ -2010,7 +2010,7 @@ describe('ExpenseItemsCard durable files', () => {
     expense.items[0]!.itineraryAutoMatchDisabled = true
     const wrapper = mount(ExpenseItemsCard, { global: { plugins: [pinia, ElementPlus] } })
     await flushPromises()
-    await wrapper.findAll('button').find((button) => button.text() === '编辑')!.trigger('click')
+    await wrapper.get('[data-testid="edit-expense-item"]').trigger('click')
     await flushPromises()
     const field = wrapper.findAllComponents({ name: 'ElFormItem' }).find((entry) => entry.props('label') === '对应行程单')!
     expect(field.findComponent({ name: 'ElSelect' }).props('multiple')).toBe(false)
@@ -2021,7 +2021,7 @@ describe('ExpenseItemsCard durable files', () => {
     await flushPromises()
     await wrapper.findAll('button').find((button) => button.text() === '保存')!.trigger('click')
     expect(expense.items[0]?.itineraryFileIds).toEqual(['proof-1', 'proof-2'])
-    await wrapper.findAll('button').find((button) => button.text() === '编辑')!.trigger('click')
+    await wrapper.get('[data-testid="edit-expense-item"]').trigger('click')
     expect(field.findComponent({ name: 'ElSelect' }).props('multiple')).toBe(true)
     wrapper.unmount()
   })
@@ -2039,7 +2039,7 @@ describe('ExpenseItemsCard durable files', () => {
       global: { plugins: [pinia, ElementPlus] },
     })
     await flushPromises()
-    await wrapper.findAll('button').find((button) => button.text() === '编辑')!.trigger('click')
+    await wrapper.get('[data-testid="edit-expense-item"]').trigger('click')
     await flushPromises()
     const input = wrapper.get('[data-testid="durable-itinerary-input"]')
     const click = vi.spyOn(input.element as HTMLInputElement, 'click')
@@ -2130,7 +2130,7 @@ describe('ExpenseItemsCard durable files', () => {
     expect(dialog().props('title')).toBe('关联行程单')
     await button('取消').trigger('click')
 
-    await clickRow('编辑')
+    await row().get('[data-testid="edit-expense-item"]').trigger('click')
     expect(dialog().props('title')).toBe('编辑费用明细')
     expect(dialog().findAllComponents({ name: 'ElFormItem' }).map((entry) => entry.props('label')))
       .toEqual(expect.arrayContaining(['费用类别', '对应行程单']))
@@ -2317,7 +2317,7 @@ describe('ExpenseItemsCard durable files', () => {
     try {
       await flushPromises()
       const selector = mobile ? '.expense-mobile-card' : '.el-table__row'
-      await wrapper.get(selector).findAll('button').find(button => button.text() === '编辑')!.trigger('click')
+      await wrapper.get(selector).get('[data-testid="edit-expense-item"]').trigger('click')
       const editor = wrapper.findAllComponents({ name: 'ElDialog' })
         .find(dialog => dialog.props('title') === '编辑费用明细')!
       const field = (label: string) => editor.findAllComponents({ name: 'ElFormItem' })
@@ -2359,7 +2359,7 @@ describe('ExpenseItemsCard durable files', () => {
     try {
       await flushPromises()
       const row = wrapper.get(mobile ? '.expense-mobile-card' : '.el-table__row')
-      await row.findAll('button').find(button => button.text() === '编辑')!.trigger('click')
+      await row.get('[data-testid="edit-expense-item"]').trigger('click')
       const editor = wrapper.findAllComponents({ name: 'ElDialog' })
         .find(dialog => dialog.props('title') === '编辑费用明细')!
       const amount = editor.findAllComponents({ name: 'ElFormItem' })
@@ -2383,7 +2383,7 @@ describe('ExpenseItemsCard durable files', () => {
     const wrapper = mount(ExpenseItemsCard, { props: { mobile }, global: { plugins: [pinia, ElementPlus] } })
     await flushPromises()
     expect(expense.items[0]?.itineraryFileIds).toEqual([])
-    await wrapper.findAll('button').find((button) => button.text() === '编辑')!.trigger('click')
+    await wrapper.get('[data-testid="edit-expense-item"]').trigger('click')
     const transportField = wrapper.findAllComponents({ name: 'ElFormItem' }).find((field) => field.props('label') === '市内交通类型')
     expect(transportField).toBeDefined()
     transportField!.findComponent({ name: 'ElSelect' }).vm.$emit('update:modelValue', 'taxi')
@@ -2406,7 +2406,7 @@ describe('ExpenseItemsCard durable files', () => {
     drafts.files = [invoice, recognizedItinerary()]
     expense.upsertDraftOcrItem(invoice)
     const wrapper = mount(ExpenseItemsCard, { global: { plugins: [pinia, ElementPlus] } })
-    await wrapper.findAll('button').find((button) => button.text() === '编辑')!.trigger('click')
+    await wrapper.get('[data-testid="edit-expense-item"]').trigger('click')
     const formItem = (label: string) => wrapper.findAllComponents({ name: 'ElFormItem' }).find((field) => field.props('label') === label)!
     formItem('市内交通类型').findComponent({ name: 'ElSelect' }).vm.$emit('update:modelValue', 'ride_hailing')
     await flushPromises()
@@ -2414,7 +2414,7 @@ describe('ExpenseItemsCard durable files', () => {
     await wrapper.findAll('button').find((button) => button.text() === '保存')!.trigger('click')
     await flushPromises()
     expect(expense.items[0]?.itineraryFileIds).toEqual([])
-    await wrapper.findAll('button').find((button) => button.text() === '编辑')!.trigger('click')
+    await wrapper.get('[data-testid="edit-expense-item"]').trigger('click')
     formItem('发生日期').findComponent({ name: 'ElDatePicker' }).vm.$emit('update:modelValue', '2026-09-01')
     formItem('金额（元）').findComponent({ name: 'ElInput' }).vm.$emit('update:modelValue', '60.00')
     formItem('说明').findComponent({ name: 'ElInput' }).vm.$emit('update:modelValue', '合肥机场至滨湖酒店')
@@ -2434,7 +2434,7 @@ describe('ExpenseItemsCard durable files', () => {
     drafts.files = [invoice]
     expense.upsertDraftOcrItem(invoice)
     const wrapper = mount(ExpenseItemsCard, { props: { mobile }, global: { plugins: [pinia, ElementPlus] } })
-    await wrapper.findAll('button').find((button) => button.text() === '编辑')!.trigger('click')
+    await wrapper.get('[data-testid="edit-expense-item"]').trigger('click')
     const transportField = wrapper.findAllComponents({ name: 'ElFormItem' })
       .find((field) => field.props('label') === '市内交通类型')
     expect(transportField).toBeDefined()
@@ -2464,7 +2464,7 @@ describe('ExpenseItemsCard durable files', () => {
     expense.items[0]!.itineraryFileIds = [itinerary.id]
 
     const wrapper = mount(ExpenseItemsCard, { props: { mobile }, global: { plugins: [pinia, ElementPlus] } })
-    await wrapper.findAll('button').find((button) => button.text() === '编辑')!.trigger('click')
+    await wrapper.get('[data-testid="edit-expense-item"]').trigger('click')
     const categoryField = wrapper.findAllComponents({ name: 'ElFormItem' })
       .find((field) => field.props('label') === '费用类别')!
     categoryField.findComponent({ name: 'ElSelect' }).vm.$emit('update:modelValue', 'rail_fare')
@@ -2496,7 +2496,7 @@ describe('ExpenseItemsCard durable files', () => {
     const wrapper = mount(ExpenseItemsCard, { global: { plugins: [pinia, ElementPlus] } })
     await flushPromises()
     expect(expense.items[0]?.itineraryFileIds).toEqual(['proof-1'])
-    await wrapper.findAll('button').find((button) => button.text() === '编辑')!.trigger('click')
+    await wrapper.get('[data-testid="edit-expense-item"]').trigger('click')
     const itinerary = wrapper.findAllComponents({ name: 'ElFormItem' }).find((field) => field.props('label') === '对应行程单')!
     itinerary.findComponent({ name: 'ElSelect' }).vm.$emit('update:modelValue', [])
     await flushPromises()
@@ -2517,7 +2517,7 @@ describe('ExpenseItemsCard durable files', () => {
     const restored = mount(ExpenseItemsCard, { global: { plugins: [pinia, ElementPlus] } })
     await flushPromises()
     expect(expense.buildDraftExpenseItems()[0]).toMatchObject({ itineraryFileIds: [], itineraryAutoMatchDisabled: true })
-    await restored.findAll('button').find((button) => button.text() === '编辑')!.trigger('click')
+    await restored.get('[data-testid="edit-expense-item"]').trigger('click')
     await restored.findAll('button').find((button) => button.text() === '重新自动匹配')!.trigger('click')
     await flushPromises()
     expect(expense.buildDraftExpenseItems()[0]).toMatchObject({ itineraryFileIds: ['proof-1'], itineraryAutoMatchDisabled: false })
@@ -2535,7 +2535,7 @@ describe('ExpenseItemsCard durable files', () => {
     expense.upsertDraftOcrItem(source)
     expense.items[0]!.category = 'rail_fare'
     const wrapper = mount(ExpenseItemsCard, { global: { plugins: [pinia, ElementPlus] } })
-    await wrapper.findAll('button').find((button) => button.text() === '编辑')!.trigger('click')
+    await wrapper.get('[data-testid="edit-expense-item"]').trigger('click')
     const railField = wrapper.findAllComponents({ name: 'ElFormItem' }).find((field) => field.props('label') === '铁路票种')
     expect(Boolean(railField)).toBe(categoryId === 'other')
     if (railField) {
@@ -2789,7 +2789,7 @@ describe('ExpenseItemsCard durable files', () => {
     drafts.files = [source, recognizedItinerary(), serverFile('payment-1', '付款.pdf', 'ATTACHMENT_ONLY', { attachmentKind: 'payment_proof' }), serverFile('other-1', '其他.pdf', 'ATTACHMENT_ONLY')]
     expense.upsertDraftOcrItem(source)
     const wrapper = mount(ExpenseItemsCard, { global: { plugins: [pinia, ElementPlus] } })
-    await wrapper.findAll('button').find((button) => button.text() === '编辑')!.trigger('click')
+    await wrapper.get('[data-testid="edit-expense-item"]').trigger('click')
     const paymentField = wrapper.findAllComponents({ name: 'ElFormItem' }).find((field) => field.props('label') === '付款凭证')
     expect(Boolean(paymentField)).toBe(expected)
     if (paymentField) expect(paymentField.findAllComponents({ name: 'ElOption' }).map((option) => option.props('value'))).toEqual(['payment-1'])
@@ -2810,7 +2810,7 @@ describe('ExpenseItemsCard durable files', () => {
     expense.upsertDraftOcrItem(source)
 
     const wrapper = mount(ExpenseItemsCard, { props: { mobile }, global: { plugins: [pinia, ElementPlus] } })
-    await wrapper.findAll('button').find((button) => button.text() === '编辑')!.trigger('click')
+    await wrapper.get('[data-testid="edit-expense-item"]').trigger('click')
     const railField = wrapper.findAllComponents({ name: 'ElFormItem' })
       .find((field) => field.props('label') === '铁路票种')!
     const railSelect = railField.findComponent({ name: 'ElSelect' })
@@ -2849,7 +2849,7 @@ describe('ExpenseItemsCard durable files', () => {
     const itemId = expense.items[0]!.id
     const wrapper = mount(ExpenseItemsCard, { props: { mobile }, global: { plugins: [pinia, ElementPlus] } })
     try {
-      await wrapper.findAll('button').find(button => button.text() === '编辑')!.trigger('click')
+      await wrapper.get('[data-testid="edit-expense-item"]').trigger('click')
       const field = (label: string) => wrapper.findAllComponents({ name: 'ElFormItem' })
         .find(entry => entry.props('label') === label)
       expect(Boolean(field('付款凭证'))).toBe(observedRailType !== 'high_speed')
@@ -2947,7 +2947,7 @@ describe('ExpenseItemsCard durable files', () => {
     }]
     useReimbursementDraftStore().currentDraft = draft()
     const wrapper = mount(ExpenseItemsCard, { global: { plugins: [pinia, ElementPlus] } })
-    await wrapper.findAll('button').find((button) => button.text() === '编辑')!.trigger('click')
+    await wrapper.get('[data-testid="edit-expense-item"]').trigger('click')
     await flushPromises()
     expect(wrapper.findAllComponents({ name: 'ElFormItem' }).some((item) =>
       String(item.props('label')).includes('对应行程单'),
@@ -2964,7 +2964,7 @@ describe('ExpenseItemsCard durable files', () => {
     drafts.files = [source]
     expense.upsertDraftOcrItem(source)
     const wrapper = mount(ExpenseItemsCard, { global: { plugins: [pinia, ElementPlus] } })
-    await wrapper.findAll('button').find((button) => button.text() === '编辑')!.trigger('click')
+    await wrapper.get('[data-testid="edit-expense-item"]').trigger('click')
     await flushPromises()
     expect(wrapper.findAllComponents({ name: 'ElInputNumber' })).toHaveLength(0)
     await wrapper.findAllComponents({ name: 'ElButton' }).find((button) => button.text() === '取消')!.trigger('click')
@@ -3288,7 +3288,7 @@ describe('ExpenseItemsCard durable files', () => {
     useReimbursementDraftStore().currentDraft = draft()
     const wrapper = mount(ExpenseItemsCard, { props: { mobile }, global: { plugins: [pinia, ElementPlus] } })
     for (const transportType of ['taxi', 'ride_hailing'] as const) {
-      await wrapper.findAll('button').find((button) => button.text() === '编辑')!.trigger('click')
+      await wrapper.get('[data-testid="edit-expense-item"]').trigger('click')
       await flushPromises()
       const selector = wrapper.findAllComponents({ name: 'ElFormItem' }).find((item) => item.props('label') === '市内交通类型')!
         .findComponent({ name: 'ElSelect' })
@@ -4531,9 +4531,45 @@ describe('ExpenseItemsCard durable files', () => {
       expect(action.classes()).not.toContain('is-link')
       expect(action.classes()).toContain('is-plain')
     }
-    const rowAction = item.findAll('button').find((button) => button.text().trim() === '编辑')!
+    const rowAction = item.get('[data-testid="edit-expense-item"]')
     expect(rowAction.classes()).not.toContain('is-link')
     wrapper.unmount()
+  })
+
+  it.each([false, true])('opens original and expense together only when the row has an active source, mobile=%s', async (mobile) => {
+    const expense = useExpenseStore()
+    const drafts = useReimbursementDraftStore()
+    drafts.currentDraft = draft()
+    expense.categories = [{ id: 'office', name: '办公费', order: 1, manualSelectable: true }]
+    const source = { ...recognizedFile('combined-source', '合成来源票据.png'), mediaType: 'image/png' }
+    drafts.files = [source]
+    expense.upsertDraftOcrItem(source)
+    expense.upsertManualItem({ category: 'office', description: '无来源的合成费用', date: '2026-09-01', displayDate: '9月1日', amount: '28.00', receiptCount: 1 })
+    vi.mocked(getReimbursementFileContent).mockResolvedValue(new Blob(['image'], { type: 'image/png' }))
+    const revokeObjectURL = vi.fn()
+    vi.stubGlobal('URL', class extends URL {
+      static createObjectURL = vi.fn().mockReturnValue('blob:combined-review')
+      static revokeObjectURL = revokeObjectURL
+    })
+    const wrapper = mount(ExpenseItemsCard, { props: { mobile }, global: { plugins: [pinia, ElementPlus] } })
+    try {
+      await wrapper.findAll('button').find(button => button.text() === '核对票据')!.trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[data-testid="receipt-preview-page"]').attributes('src')).toBe('blob:combined-review')
+      expect(wrapper.findComponent({ name: 'ElSplitter' }).exists()).toBe(!mobile)
+      if (mobile) {
+        const tab = wrapper.findAll('[role="tab"]').find(item => item.text() === '费用明细')!
+        await tab.trigger('click')
+        expect(tab.attributes('aria-selected')).toBe('true')
+      }
+      await wrapper.findAll('button').find(button => button.text() === '取消')!.trigger('click')
+      expect(revokeObjectURL).toHaveBeenCalledWith('blob:combined-review')
+      const noSourceEditor = wrapper.findAll('[data-testid="edit-expense-item"]').find(button => button.text() === '编辑')!
+      await noSourceEditor.trigger('click')
+      expect(wrapper.find('[aria-label="原票及费用明细"]').exists()).toBe(false)
+      expect(wrapper.findComponent({ name: 'ElSplitter' }).exists()).toBe(false)
+      expect(getReimbursementFileContent).toHaveBeenCalledOnce()
+    } finally { wrapper.unmount(); vi.unstubAllGlobals() }
   })
 
   it.each([false, true].flatMap(mobile => ['express', 'other'].map(welfareType => ({ mobile, welfareType }))))(
@@ -4550,7 +4586,7 @@ describe('ExpenseItemsCard durable files', () => {
         expect(row.get('.expense-category-select .el-select__placeholder').text()).toBe('福利费')
         expect(row.text()).not.toContain('福利费 · 快递')
         expect(expense.items[0]?.welfareType).toBe(welfareType)
-        await row.findAll('button').find(button => button.text() === '编辑')!.trigger('click')
+        await row.get('[data-testid="edit-expense-item"]').trigger('click')
         const radio = wrapper.get('[aria-label="福利费细分"]')
         expect(radio.findAll('input[type="radio"]')).toHaveLength(2)
         expect(radio.get<HTMLInputElement>(`input[value="${welfareType}"]`).element.checked).toBe(true)
@@ -4685,7 +4721,7 @@ describe('ExpenseItemsCard durable files', () => {
     expect(item.get('.expense-item-card__description').text()).toBe('市内交通费')
     expect(item.find('.expense-item-card__description--empty').exists()).toBe(false)
     expect(item.text()).not.toContain('缺少说明')
-    await item.findAll('button').find((button) => button.text().trim() === '编辑')!.trigger('click')
+    await item.get('[data-testid="edit-expense-item"]').trigger('click')
     const description = wrapper.findAllComponents({ name: 'ElFormItem' })
       .find((field) => field.props('label') === '说明')!
       .findComponent({ name: 'ElInput' })
@@ -4824,7 +4860,7 @@ describe('ExpenseItemsCard durable files', () => {
     const wrapper = mount(ExpenseItemsCard, { global: { plugins: [pinia, ElementPlus] } })
     await flushPromises()
     const secondRow = wrapper.findAll('.el-table__row').find((row) => row.text().includes('发票二.pdf'))!
-    await secondRow.findAll('button').find((button) => button.text().trim() === '编辑')!.trigger('click')
+    await secondRow.get('[data-testid="edit-expense-item"]').trigger('click')
     await flushPromises()
     const option = wrapper.findAllComponents({ name: 'ElOption' }).find((entry) => entry.props('value') === 'file-3')!
     expect(option.props('disabled')).toBe(false)
@@ -4854,7 +4890,7 @@ describe('ExpenseItemsCard durable files', () => {
     expense.upsertDraftOcrItem(source)
     const wrapper = mount(ExpenseItemsCard, { global: { plugins: [pinia, ElementPlus] } })
     await flushPromises()
-    await wrapper.findAll('button').find((button) => button.text().trim() === '编辑')!.trigger('click')
+    await wrapper.get('[data-testid="edit-expense-item"]').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('人民币报销金额（元）')
     const amountInput = wrapper.findAllComponents({ name: 'ElInput' }).find((input) => input.props('placeholder') === '0.00')!
@@ -4893,7 +4929,7 @@ describe('ExpenseItemsCard durable files', () => {
     await flushPromises()
 
     const itemList = wrapper.get(mobile ? '.expense-mobile-list' : '.expense-table')
-    await itemList.findAll('button').find((button) => button.text().trim() === '编辑')!.trigger('click')
+    await itemList.get('[data-testid="edit-expense-item"]').trigger('click')
     await flushPromises()
     const currency = wrapper.findAllComponents({ name: 'ElInput' })
       .find((input) => input.props('placeholder') === '例如 VND、USD、EUR')!

@@ -2,7 +2,8 @@
 import { Clock, Refresh } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
-import ClientPdfPreview from './ClientPdfPreview.vue'
+import MaterialPreviewContent from './MaterialPreviewContent.vue'
+import ExpenseReceiptReviewLayout from './ExpenseReceiptReviewLayout.vue'
 import { useMaterialPreview } from './useMaterialPreview'
 import { useExpenseMaterialPicker, type ProofKind, type ProofUploadTarget } from './useExpenseMaterialPicker'
 import ExpenseMaterialLinks from './ExpenseMaterialLinks.vue'
@@ -220,13 +221,21 @@ function expenseCategoryName(item: ExpenseItem): string {
 const showLockedFileMetadata = computed(() => props.readonly && drafts.currentDraft?.status === 'LOCKED')
 const durableFiles = computed(() => drafts.files.filter((file) =>
   file.status !== 'PURGED' || showLockedFileMetadata.value))
-const materialPreview = useMaterialPreview({
+const previewOptions = {
   draftId: () => drafts.currentDraft?.id,
   files: () => durableFiles.value,
   mobile: () => props.mobile,
   submitted: () => props.submitted,
-  onError: (message) => ElMessage.error(message),
-})
+  onError: (message: string) => ElMessage.error(message),
+}
+const materialPreview = useMaterialPreview(previewOptions)
+const sourcePreview = useMaterialPreview(previewOptions)
+const reviewingSource = ref(false)
+watch(editorVisible, visible => {
+  if (visible) return
+  reviewingSource.value = false
+  sourcePreview.close()
+}, { flush: 'sync' })
 const preview = materialPreview.state
 const previewLoading = computed(() => preview.loading)
 const reviewHintsById = computed(() => new Map(expense.items.map(item => [item.id, expenseReviewHints(item, durableFiles.value)])))
@@ -630,6 +639,19 @@ function openEditItem(item: ExpenseItem, itineraryOnly = false): void {
   editorRevision.value += 1
   materialPicker.itinerary.reset()
   editorVisible.value = true
+}
+
+function availableSource(item: ExpenseItem): ReimbursementDraftFile | undefined {
+  const file = durableFileByItemId(item.id)
+  return file?.status === 'ACTIVE' ? file : undefined
+}
+
+function openExpenseReview(item: ExpenseItem): void {
+  if (props.readonly || batchActive.value) return
+  const file = availableSource(item)
+  reviewingSource.value = Boolean(file)
+  openEditItem(item)
+  if (file) void sourcePreview.open(file)
 }
 
 function openItineraryPicker(item: ExpenseItem): void {
@@ -1832,7 +1854,10 @@ async function retryItemRecognition(id: string): Promise<void> {
       <template #title>
         <span class="upload-guidance-heading">
           <span>{{ props.mobile ? '可一次上传全部报销材料' : '一次上传，自动整理报销材料' }}</span>
-          <span v-if="showFileDrop" class="receipt-drop-tip">
+          <span
+            v-if="showFileDrop"
+            class="receipt-drop-tip"
+          >
             <span aria-hidden="true">↓</span>
             {{ fileDragActive ? '松开即可添加报销材料' : '可将文件拖到此卡片' }}
           </span>
@@ -2439,9 +2464,10 @@ async function retryItemRecognition(id: string): Promise<void> {
               plain
               size="small"
               :disabled="props.readonly || batchActive"
-              @click="openEditItem(scope.row)"
+              data-testid="edit-expense-item"
+              @click="openExpenseReview(scope.row)"
             >
-              编辑
+              {{ availableSource(scope.row) ? '核对票据' : '编辑' }}
             </el-button>
             <el-button
               v-if="Boolean(durableFileByItemId(scope.row.id)
@@ -2696,9 +2722,10 @@ async function retryItemRecognition(id: string): Promise<void> {
           <el-button
             size="small"
             :disabled="props.readonly || batchActive"
-            @click="openEditItem(item)"
+            data-testid="edit-expense-item"
+            @click="openExpenseReview(item)"
           >
-            编辑
+            {{ availableSource(item) ? '核对票据' : '编辑' }}
           </el-button>
           <el-button
             v-if="canRetryDurableRecognition(durableFileByItemId(item.id))"
@@ -2737,93 +2764,10 @@ async function retryItemRecognition(id: string): Promise<void> {
     destroy-on-close
     @close="materialPreview.close"
   >
-    <div
-      v-loading="previewLoading"
-      class="receipt-preview-surface"
-    >
-      <el-alert
-        v-if="preview.error"
-        :title="preview.error"
-        type="error"
-        :closable="false"
-      >
-        <el-button
-          :loading="previewLoading"
-          @click="materialPreview.retry"
-        >
-          重试预览
-        </el-button>
-      </el-alert>
-      <img
-        v-if="(preview.kind === 'image' && preview.url)
-          || (preview.mode === 'compatible' && preview.url)"
-        data-testid="receipt-preview-page"
-        :src="preview.url"
-        :alt="`${preview.name} 预览`"
-      >
-      <iframe
-        v-else-if="preview.kind === 'pdf'
-          && preview.mode === 'direct'
-          && !props.mobile
-          && preview.url"
-        :src="preview.url"
-        :title="`${preview.name} 快速预览`"
-        @error="materialPreview.setMode('compatible')"
-      />
-      <ClientPdfPreview
-        v-else-if="preview.kind === 'pdf'
-          && preview.mode === 'direct'
-          && props.mobile
-          && preview.blob"
-        :source="preview.blob"
-        @failed="materialPreview.setMode('compatible')"
-      />
-    </div>
-    <nav
-      v-if="preview.kind === 'pdf' && preview.mode === 'compatible'"
-      class="receipt-preview-pagination"
-      aria-label="PDF 预览翻页"
-    >
-      <el-button
-        aria-label="上一页"
-        :disabled="previewLoading || preview.page <= 1"
-        @click="materialPreview.goToPage(preview.page - 1)"
-      >
-        上一页
-      </el-button>
-      <span data-testid="pdf-preview-page-status">
-        第 {{ preview.page }} / {{ preview.pageCount }} 页
-      </span>
-      <el-button
-        aria-label="下一页"
-        :disabled="previewLoading || preview.page >= preview.pageCount"
-        @click="materialPreview.goToPage(preview.page + 1)"
-      >
-        下一页
-      </el-button>
-    </nav>
-    <p class="field-help receipt-preview-help">
-      <span>预览本次报销的原始材料，请核对金额、日期和票面内容。</span>
-      <el-button
-        v-if="preview.kind === 'pdf' && preview.mode === 'direct'"
-        data-testid="use-compatible-pdf-preview"
-        type="primary"
-        plain
-        size="small"
-        @click="materialPreview.setMode('compatible')"
-      >
-        无法显示？使用兼容预览
-      </el-button>
-      <el-button
-        v-else-if="preview.kind === 'pdf'"
-        type="primary"
-        plain
-        size="small"
-        @click="materialPreview.setMode('direct')"
-      >
-        返回快速预览
-      </el-button>
-    </p>
+    <MaterialPreviewContent
+      :controller="materialPreview"
+      :mobile="props.mobile"
+    />
     <template #footer>
       <el-button @click="materialPreview.close">
         关闭
@@ -3023,7 +2967,7 @@ async function retryItemRecognition(id: string): Promise<void> {
   <el-dialog
     v-model="editorVisible"
     :title="itineraryPickerOnly ? '关联行程单' : paymentExpenseContext ? '根据付款凭证录入费用' : editor.id ? '编辑费用明细' : '新增费用明细'"
-    width="min(520px, calc(100% - 24px))"
+    :width="reviewingSource ? 'min(960px, calc(100% - 24px))' : 'min(520px, calc(100% - 24px))'"
     :align-center="itineraryPickerOnly"
     :fullscreen="props.mobile && !itineraryPickerOnly"
     :class="{ 'expense-editor-dialog--mobile': props.mobile && !itineraryPickerOnly }"
@@ -3031,480 +2975,498 @@ async function retryItemRecognition(id: string): Promise<void> {
     :body-class="props.mobile && !itineraryPickerOnly ? 'expense-editor-dialog__body--mobile' : ''"
     :footer-class="props.mobile && !itineraryPickerOnly ? 'expense-editor-dialog__footer--mobile' : ''"
   >
-    <el-form
-      class="expense-editor-form"
-      :class="{ 'expense-editor-form--mobile': props.mobile }"
-      label-position="top"
-      :disabled="props.readonly || batchActive"
+    <ExpenseReceiptReviewLayout
+      :enabled="reviewingSource"
+      :mobile="props.mobile"
     >
-      <div
-        v-if="itineraryPickerOnly && itineraryPickerItem"
-        class="itinerary-picker-summary"
-        data-testid="itinerary-picker-summary"
-      >
-        <span>{{ itineraryPickerItem.displayDate || '日期待补充' }}</span>
-        <strong>{{ itineraryPickerItem.description || '网约车费用' }}</strong>
-        <b>{{ itineraryPickerItem.amount ? `¥${itineraryPickerItem.amount}` : '金额待补充' }}</b>
-      </div>
-      <template v-if="!itineraryPickerOnly">
+      <template #receipt>
+        <MaterialPreviewContent
+          v-if="sourcePreview.state.visible"
+          :controller="sourcePreview"
+          :mobile="props.mobile"
+        />
         <p
-          v-if="paymentExpenseContext"
+          v-else
           class="field-help"
         >
-          根据付款凭证录入，请确认实际用途和{{ expenseCategoryLabel }}，并核对日期、说明和人民币金额。凭证仅作为附件；取消不会计入费用。
+          当前来源票据不可预览。
         </p>
-        <el-form-item :label="expenseCategoryLabel">
-          <el-select
-            v-model="editorCategoryValue"
-            :aria-label="expenseCategoryLabel"
-            :filterable="expense.generalMode"
-            class="full-width"
-            :placeholder="`请选择${expenseCategoryLabel}`"
-          >
-            <el-option
-              v-for="option in expenseCategoryOptions"
-              :key="option.value"
-              :label="option.label"
-              :value="option.value"
-            />
-          </el-select>
-        </el-form-item>
-        <el-form-item
-          v-if="!expense.generalMode && editorCategory === 'employee_welfare'"
-          label="福利费细分"
+      </template>
+      <el-form
+        class="expense-editor-form"
+        :class="{ 'expense-editor-form--mobile': props.mobile }"
+        label-position="top"
+        :disabled="props.readonly || batchActive"
+      >
+        <div
+          v-if="itineraryPickerOnly && itineraryPickerItem"
+          class="itinerary-picker-summary"
+          data-testid="itinerary-picker-summary"
         >
-          <el-radio-group
-            v-model="editor.welfareType"
-            aria-label="福利费细分"
-          >
-            <el-radio-button value="express">
-              快递
-            </el-radio-button>
-            <el-radio-button value="other">
-              其他
-            </el-radio-button>
-          </el-radio-group>
-        </el-form-item>
-        <el-form-item
-          v-if="editorCanSelectRailType"
-          label="铁路票种"
-        >
-          <el-select
-            v-model="editor.railType"
-            aria-label="铁路票种"
-            class="full-width"
-          >
-            <el-option
-              value="unknown"
-              label="待确认"
-              :disabled="Boolean(sourceRailType && sourceRailType !== 'unknown')"
-            />
-            <el-option
-              value="high_speed"
-              label="高铁"
-              :disabled="Boolean(sourceRailType && !['unknown', 'high_speed'].includes(sourceRailType))"
-            />
-            <el-option
-              value="emu"
-              label="动车"
-            />
-            <el-option
-              value="regular"
-              label="普通列车"
-            />
-          </el-select>
+          <span>{{ itineraryPickerItem.displayDate || '日期待补充' }}</span>
+          <strong>{{ itineraryPickerItem.description || '网约车费用' }}</strong>
+          <b>{{ itineraryPickerItem.amount ? `¥${itineraryPickerItem.amount}` : '金额待补充' }}</b>
+        </div>
+        <template v-if="!itineraryPickerOnly">
           <p
-            v-if="sourceRailType && sourceRailType !== 'unknown'"
+            v-if="paymentExpenseContext"
             class="field-help"
           >
-            票种来自原始票据识别，可改为更严格的非高铁类型；识别为动车或普通列车时不能直接改成高铁豁免。
+            根据付款凭证录入，请确认实际用途和{{ expenseCategoryLabel }}，并核对日期、说明和人民币金额。凭证仅作为附件；取消不会计入费用。
           </p>
-        </el-form-item>
-        <p
-          v-if="editorRailCategory && !editorCanSelectRailType"
-          class="field-help"
-        >
-          原始票据已识别为非铁路费用，修改类别不会获得高铁付款凭证豁免；请核对原件。
-        </p>
-        <el-form-item label="发生日期">
-          <el-date-picker
-            v-model="editor.date"
-            type="date"
-            value-format="YYYY-MM-DD"
-            class="full-width"
-          />
-        </el-form-item>
-        <el-form-item label="说明">
-          <el-input
-            v-model="editor.description"
-            type="textarea"
-            :rows="3"
-            maxlength="500"
-            show-word-limit
-          />
-        </el-form-item>
-        <div class="trip-grid">
-          <el-form-item :label="foreignEditor ? '人民币报销金额（元）' : '金额（元）'">
-            <el-input
-              v-model="editor.amount"
-              inputmode="decimal"
-              placeholder="0.00"
-              maxlength="15"
-              @input="editor.cnyAmountConfirmed = false"
-            />
+          <el-form-item :label="expenseCategoryLabel">
+            <el-select
+              v-model="editorCategoryValue"
+              :aria-label="expenseCategoryLabel"
+              :filterable="expense.generalMode"
+              class="full-width"
+              :placeholder="`请选择${expenseCategoryLabel}`"
+            >
+              <el-option
+                v-for="option in expenseCategoryOptions"
+                :key="option.value"
+                :label="option.label"
+                :value="option.value"
+              />
+            </el-select>
           </el-form-item>
           <el-form-item
-            v-if="!editorSourceInvoice"
-            label="票据张数"
+            v-if="!expense.generalMode && editorCategory === 'employee_welfare'"
+            label="福利费细分"
           >
-            <el-input-number
-              :key="editorRevision"
-              v-model="editor.receiptCount"
-              :min="1"
-              :max="10000"
-              :step="1"
-              step-strictly
+            <el-radio-group
+              v-model="editor.welfareType"
+              aria-label="福利费细分"
+            >
+              <el-radio-button value="express">
+                快递
+              </el-radio-button>
+              <el-radio-button value="other">
+                其他
+              </el-radio-button>
+            </el-radio-group>
+          </el-form-item>
+          <el-form-item
+            v-if="editorCanSelectRailType"
+            label="铁路票种"
+          >
+            <el-select
+              v-model="editor.railType"
+              aria-label="铁路票种"
               class="full-width"
-            />
-            <p class="field-help">
-              {{ paymentExpenseContext ? '本笔默认按 1 张报销凭据计数，关联的付款文件不再额外计数。' : '手工汇总多张票据时填写；行程单和证明材料不计入。' }}
+            >
+              <el-option
+                value="unknown"
+                label="待确认"
+                :disabled="Boolean(sourceRailType && sourceRailType !== 'unknown')"
+              />
+              <el-option
+                value="high_speed"
+                label="高铁"
+                :disabled="Boolean(sourceRailType && !['unknown', 'high_speed'].includes(sourceRailType))"
+              />
+              <el-option
+                value="emu"
+                label="动车"
+              />
+              <el-option
+                value="regular"
+                label="普通列车"
+              />
+            </el-select>
+            <p
+              v-if="sourceRailType && sourceRailType !== 'unknown'"
+              class="field-help"
+            >
+              票种来自原始票据识别，可改为更严格的非高铁类型；识别为动车或普通列车时不能直接改成高铁豁免。
             </p>
           </el-form-item>
-        </div>
-        <el-form-item
-          v-if="!editorSourceInvoice"
-          label="票据照片/文件"
-        >
-          <input
-            ref="manualReceiptInput"
-            data-testid="manual-receipt-input"
-            class="visually-hidden"
-            type="file"
-            :accept="props.mobile ? undefined : '.jpg,.jpeg,.png,.pdf,image/jpeg,image/png,application/pdf'"
-            multiple
-            :disabled="Boolean(durableActionDisabledReason)"
-            @change="onManualReceiptSelection"
+          <p
+            v-if="editorRailCategory && !editorCanSelectRailType"
+            class="field-help"
           >
+            原始票据已识别为非铁路费用，修改类别不会获得高铁付款凭证豁免；请核对原件。
+          </p>
+          <el-form-item label="发生日期">
+            <el-date-picker
+              v-model="editor.date"
+              type="date"
+              value-format="YYYY-MM-DD"
+              class="full-width"
+            />
+          </el-form-item>
+          <el-form-item label="说明">
+            <el-input
+              v-model="editor.description"
+              type="textarea"
+              :rows="3"
+              maxlength="500"
+              show-word-limit
+            />
+          </el-form-item>
+          <div class="trip-grid">
+            <el-form-item :label="foreignEditor ? '人民币报销金额（元）' : '金额（元）'">
+              <el-input
+                v-model="editor.amount"
+                inputmode="decimal"
+                placeholder="0.00"
+                maxlength="15"
+                @input="editor.cnyAmountConfirmed = false"
+              />
+            </el-form-item>
+            <el-form-item
+              v-if="!editorSourceInvoice"
+              label="票据张数"
+            >
+              <el-input-number
+                :key="editorRevision"
+                v-model="editor.receiptCount"
+                :min="1"
+                :max="10000"
+                :step="1"
+                step-strictly
+                class="full-width"
+              />
+              <p class="field-help">
+                {{ paymentExpenseContext ? '本笔默认按 1 张报销凭据计数，关联的付款文件不再额外计数。' : '手工汇总多张票据时填写；行程单和证明材料不计入。' }}
+              </p>
+            </el-form-item>
+          </div>
+          <el-form-item
+            v-if="!editorSourceInvoice"
+            label="票据照片/文件"
+          >
+            <input
+              ref="manualReceiptInput"
+              data-testid="manual-receipt-input"
+              class="visually-hidden"
+              type="file"
+              :accept="props.mobile ? undefined : '.jpg,.jpeg,.png,.pdf,image/jpeg,image/png,application/pdf'"
+              multiple
+              :disabled="Boolean(durableActionDisabledReason)"
+              @change="onManualReceiptSelection"
+            >
+            <el-select
+              v-model="editor.receiptAttachmentFileIds"
+              multiple
+              :multiple-limit="100"
+              clearable
+              class="full-width"
+              placeholder="选择已上传的票据材料"
+              aria-label="手工费用票据材料"
+            >
+              <el-option
+                v-for="file in manualReceiptOptions"
+                :key="file.id"
+                :label="file.name"
+                :value="file.id"
+              />
+            </el-select>
+            <div class="itinerary-editor-actions">
+              <el-button
+                type="primary"
+                plain
+                :disabled="Boolean(durableActionDisabledReason) || Boolean(receiptUploadDisabledReason)"
+                data-testid="manual-receipt-upload"
+                @click="chooseManualReceiptFiles"
+              >
+                ＋ 上传票据照片/文件
+              </el-button>
+            </div>
+            <p class="field-help">
+              可将多张小票合拍上传，金额和票据张数由你填写；此处不自动识别。取消或移除关联后，已上传文件仍保留在材料区。
+            </p>
+            <div
+              v-for="file in editorReceiptFiles"
+              :key="file.id"
+              class="itinerary-editor-actions"
+            >
+              <el-button
+                link
+                type="primary"
+                :disabled="previewLoading"
+                @click="materialPreview.open(file)"
+              >
+                {{ file.name }} · 预览
+              </el-button>
+            </div>
+            <p
+              v-if="batchActive && manualReceiptBatchEntries.length"
+              class="field-help"
+              role="status"
+            >
+              正在上传 {{ batchUploadedCount }} / {{ batchFiles.length }} 个文件
+            </p>
+            <template
+              v-for="entry in manualReceiptBatchEntries"
+              :key="entry.key"
+            >
+              <div
+                v-if="entry.status === 'failed' && !entry.uploaded"
+                class="field-error"
+                role="alert"
+              >
+                {{ entry.name }}：{{ entry.error }}
+                <el-button
+                  link
+                  type="primary"
+                  :disabled="durableBusy"
+                  @click="retryFailedBatchUpload(entry)"
+                >
+                  重试上传
+                </el-button>
+                <el-button
+                  link
+                  :disabled="durableBusy"
+                  @click="removeFailedBatchFile(entry)"
+                >
+                  移除
+                </el-button>
+              </div>
+            </template>
+          </el-form-item>
+          <div class="trip-grid">
+            <el-form-item label="原票币种（选填）">
+              <el-input
+                v-model="editor.originalCurrency"
+                placeholder="例如 VND、USD、EUR"
+                maxlength="3"
+                @input="editor.originalDetailsEdited = true; editor.cnyAmountConfirmed = false"
+              />
+            </el-form-item>
+            <el-form-item
+              v-if="foreignEditor"
+              label="原币金额（选填）"
+            >
+              <el-input
+                v-model="editor.originalAmount"
+                placeholder="例如 97600000"
+                inputmode="decimal"
+                @input="editor.originalDetailsEdited = true; editor.cnyAmountConfirmed = false"
+              />
+            </el-form-item>
+          </div>
+          <el-form-item
+            v-if="foreignEditor"
+            class="cny-confirmation"
+          >
+            <el-checkbox v-model="editor.cnyAmountConfirmed">
+              已核对人民币报销金额
+            </el-checkbox>
+          </el-form-item>
+          <el-form-item
+            v-if="editorCategory === 'local_transport'"
+            :label="expense.generalMode ? '交通类型' : '市内交通类型'"
+          >
+            <el-select
+              v-model="editor.transportType"
+              aria-label="打车类型"
+              class="full-width"
+            >
+              <el-option
+                value="other"
+                label="其他市内交通"
+              />
+              <el-option
+                value="taxi"
+                label="出租车"
+              />
+              <el-option
+                value="ride_hailing"
+                label="网约车（必须有行程单）"
+              />
+              <el-option
+                v-if="expense.generalMode"
+                value="rail"
+                label="铁路"
+              />
+            </el-select>
+          </el-form-item>
+        </template>
+        <template v-if="editorCategory === 'local_transport' && editorTransportType === 'ride_hailing'">
+          <p
+            v-if="!itineraryPickerOnly"
+            class="field-help"
+          >
+            网约车费用必须有对应行程单。
+          </p>
+          <el-form-item label="对应行程单">
+            <el-select
+              v-if="!itineraryPickerOnly || itineraryOptions.length || editor.itineraryFileIds.length"
+              :key="itinerarySelectionMode"
+              :model-value="itinerarySelectionMode === 'multiple' ? editor.itineraryFileIds
+                : itinerarySelectionMode === 'single' ? editor.itineraryFileIds[0] : undefined"
+              :multiple="itinerarySelectionMode === 'multiple'"
+              filterable
+              :clearable="itinerarySelectionMode !== 'keep-one'"
+              :filter-method="(query: string) => itineraryQuery = query"
+              class="full-width"
+              :placeholder="itinerarySelectionMode === 'keep-one' ? '选择要保留的一份' : '按金额、日期、路线或文件名查找'"
+              @update:model-value="chooseEditorItineraries"
+            >
+              <el-option
+                v-for="option in editorItineraryOptions"
+                :key="option.file.id"
+                :label="option.label"
+                :value="option.file.id"
+                class="itinerary-option"
+              >
+                <strong>{{ option.summary }} <span v-if="option.recommended">· 推荐</span></strong>
+                <span>{{ option.route }}</span>
+                <span v-if="option.matchedTripSummary">{{ option.matchedTripSummary }}</span>
+                <small>{{ option.file.name }}<template v-if="option.association"> · {{ option.association }}</template></small>
+              </el-option>
+            </el-select>
+            <p
+              v-else
+              class="field-help"
+            >
+              还没有可关联的行程单，请先上传。
+            </p>
+            <p
+              v-if="!itineraryPickerOnly || itineraryOptions.length"
+              class="field-help"
+            >
+              <template v-if="itinerarySelectionMode === 'keep-one'">
+                选择要保留的一份行程单，其余文件会从本笔费用的选择中移除。
+              </template>
+              <template v-else-if="itinerarySelectionMode === 'multiple'">
+                已选 {{ editor.itineraryFileIds.length }} 份。可以继续添加或移除选择。
+              </template>
+              <template v-else>
+                一个文件可包含多次行程。
+                <template v-if="itineraryOptions.length > 1">
+                  材料分在不同文件时，可开启多选。
+                </template>
+              </template>
+            </p>
+            <div class="itinerary-editor-actions">
+              <el-button
+                v-if="itinerarySelectionMode !== 'keep-one'"
+                link
+                type="primary"
+                :disabled="Boolean(durableActionDisabledReason || receiptUploadDisabledReason)"
+                :title="receiptUploadDisabledReason"
+                data-testid="editor-itinerary-upload"
+                @click="chooseItineraryFiles"
+              >
+                ＋ 上传新的行程单
+              </el-button>
+              <el-button
+                v-if="itinerarySelectionMode !== 'single' || itineraryOptions.length > 1"
+                link
+                type="primary"
+                @click="toggleItinerarySelectionMode"
+              >
+                {{ itinerarySelectionMode === 'multiple' ? '切回单选'
+                  : itinerarySelectionMode === 'keep-one' ? '取消切换' : '关联多个已上传文件' }}
+              </el-button>
+            </div>
+            <p
+              v-if="itineraryPickerOnly && itineraryOptions.length"
+              class="field-help"
+            >
+              在这里上传的新行程单会保留在材料列表。选中并保存后才会关联本笔费用。
+            </p>
+            <p
+              v-if="itineraryPickerOnly && batchActive"
+              class="field-help"
+              role="status"
+            >
+              正在处理行程单，完成后可选择。
+            </p>
+            <p
+              v-else-if="itineraryPickerOnly && itineraryPickerUploadError"
+              class="field-error"
+              role="alert"
+            >
+              {{ itineraryPickerUploadError }}。可在费用材料中处理。
+            </p>
+            <template v-if="editor.itineraryAutoMatchDisabled && editorSourceInvoice">
+              <p class="field-help">
+                {{ itineraryPickerOnly
+                  ? '手动选择后系统不会自动替换。清空选择后，可重新自动匹配。'
+                  : '已保留你的手动选择，刷新后也不会自动改变。需要重新匹配时，请先清空选择；重新匹配将保存当前编辑。' }}
+              </p>
+              <el-button
+                v-if="!editor.itineraryFileIds.length"
+                link
+                type="primary"
+                :disabled="props.readonly"
+                @click="retryEditorItineraryMatching"
+              >
+                重新自动匹配
+              </el-button>
+            </template>
+          </el-form-item>
+        </template>
+        <el-form-item
+          v-if="!itineraryPickerOnly && editorExpress"
+          label="运单明细（可选）"
+        >
           <el-select
-            v-model="editor.receiptAttachmentFileIds"
+            v-model="editor.waybillFileIds"
             multiple
-            :multiple-limit="100"
             clearable
             class="full-width"
-            placeholder="选择已上传的票据材料"
-            aria-label="手工费用票据材料"
+            placeholder="选择已上传的运单明细"
           >
             <el-option
-              v-for="file in manualReceiptOptions"
+              v-for="file in waybillOptions"
               :key="file.id"
               :label="file.name"
               :value="file.id"
             />
           </el-select>
-          <div class="itinerary-editor-actions">
-            <el-button
-              type="primary"
-              plain
-              :disabled="Boolean(durableActionDisabledReason) || Boolean(receiptUploadDisabledReason)"
-              data-testid="manual-receipt-upload"
-              @click="chooseManualReceiptFiles"
-            >
-              ＋ 上传票据照片/文件
-            </el-button>
-          </div>
           <p class="field-help">
-            可将多张小票合拍上传，金额和票据张数由你填写；此处不自动识别。取消或移除关联后，已上传文件仍保留在材料区。
+            可以在材料列表中将附件用途设为「运单明细」后再选择。
           </p>
-          <div
-            v-for="file in editorReceiptFiles"
-            :key="file.id"
-            class="itinerary-editor-actions"
-          >
-            <el-button
-              link
-              type="primary"
-              :disabled="previewLoading"
-              @click="materialPreview.open(file)"
-            >
-              {{ file.name }} · 预览
-            </el-button>
-          </div>
-          <p
-            v-if="batchActive && manualReceiptBatchEntries.length"
-            class="field-help"
-            role="status"
-          >
-            正在上传 {{ batchUploadedCount }} / {{ batchFiles.length }} 个文件
-          </p>
-          <template
-            v-for="entry in manualReceiptBatchEntries"
-            :key="entry.key"
-          >
-            <div
-              v-if="entry.status === 'failed' && !entry.uploaded"
-              class="field-error"
-              role="alert"
-            >
-              {{ entry.name }}：{{ entry.error }}
-              <el-button
-                link
-                type="primary"
-                :disabled="durableBusy"
-                @click="retryFailedBatchUpload(entry)"
-              >
-                重试上传
-              </el-button>
-              <el-button
-                link
-                :disabled="durableBusy"
-                @click="removeFailedBatchFile(entry)"
-              >
-                移除
-              </el-button>
-            </div>
-          </template>
-        </el-form-item>
-        <div class="trip-grid">
-          <el-form-item label="原票币种（选填）">
-            <el-input
-              v-model="editor.originalCurrency"
-              placeholder="例如 VND、USD、EUR"
-              maxlength="3"
-              @input="editor.originalDetailsEdited = true; editor.cnyAmountConfirmed = false"
-            />
-          </el-form-item>
-          <el-form-item
-            v-if="foreignEditor"
-            label="原币金额（选填）"
-          >
-            <el-input
-              v-model="editor.originalAmount"
-              placeholder="例如 97600000"
-              inputmode="decimal"
-              @input="editor.originalDetailsEdited = true; editor.cnyAmountConfirmed = false"
-            />
-          </el-form-item>
-        </div>
-        <el-form-item
-          v-if="foreignEditor"
-          class="cny-confirmation"
-        >
-          <el-checkbox v-model="editor.cnyAmountConfirmed">
-            已核对人民币报销金额
-          </el-checkbox>
         </el-form-item>
         <el-form-item
-          v-if="editorCategory === 'local_transport'"
-          :label="expense.generalMode ? '交通类型' : '市内交通类型'"
+          v-if="!itineraryPickerOnly && (editorCategory === 'lodging' || editor.hotelBillFileIds.length)"
+          label="住宿明细"
         >
           <el-select
-            v-model="editor.transportType"
-            aria-label="打车类型"
+            v-model="editor.hotelBillFileIds"
+            multiple
+            clearable
             class="full-width"
+            placeholder="选择已上传的住宿明细"
           >
             <el-option
-              value="other"
-              label="其他市内交通"
-            />
-            <el-option
-              value="taxi"
-              label="出租车"
-            />
-            <el-option
-              value="ride_hailing"
-              label="网约车（必须有行程单）"
-            />
-            <el-option
-              v-if="expense.generalMode"
-              value="rail"
-              label="铁路"
+              v-for="file in hotelBillOptions"
+              :key="file.id"
+              :label="file.name"
+              :value="file.id"
             />
           </el-select>
+          <p class="field-help">
+            每笔住宿都须关联住宿明细，可选多份或与其他住宿费用共用；单张票据超过 500 元另须付款凭证。
+          </p>
         </el-form-item>
-      </template>
-      <template v-if="editorCategory === 'local_transport' && editorTransportType === 'ride_hailing'">
-        <p
-          v-if="!itineraryPickerOnly"
-          class="field-help"
+        <el-form-item
+          v-if="!itineraryPickerOnly && (editorNeedsPaymentProof || editor.paymentProofFileIds.length)"
+          label="付款凭证"
         >
-          网约车费用必须有对应行程单。
-        </p>
-        <el-form-item label="对应行程单">
           <el-select
-            v-if="!itineraryPickerOnly || itineraryOptions.length || editor.itineraryFileIds.length"
-            :key="itinerarySelectionMode"
-            :model-value="itinerarySelectionMode === 'multiple' ? editor.itineraryFileIds
-              : itinerarySelectionMode === 'single' ? editor.itineraryFileIds[0] : undefined"
-            :multiple="itinerarySelectionMode === 'multiple'"
-            filterable
-            :clearable="itinerarySelectionMode !== 'keep-one'"
-            :filter-method="(query: string) => itineraryQuery = query"
+            v-model="editor.paymentProofFileIds"
+            multiple
             class="full-width"
-            :placeholder="itinerarySelectionMode === 'keep-one' ? '选择要保留的一份' : '按金额、日期、路线或文件名查找'"
-            @update:model-value="chooseEditorItineraries"
+            placeholder="选择已上传的付款凭证"
           >
             <el-option
-              v-for="option in editorItineraryOptions"
-              :key="option.file.id"
-              :label="option.label"
-              :value="option.file.id"
-              class="itinerary-option"
-            >
-              <strong>{{ option.summary }} <span v-if="option.recommended">· 推荐</span></strong>
-              <span>{{ option.route }}</span>
-              <span v-if="option.matchedTripSummary">{{ option.matchedTripSummary }}</span>
-              <small>{{ option.file.name }}<template v-if="option.association"> · {{ option.association }}</template></small>
-            </el-option>
+              v-for="file in paymentProofOptions"
+              :key="file.id"
+              :label="file.name"
+              :value="file.id"
+            />
           </el-select>
-          <p
-            v-else
-            class="field-help"
-          >
-            还没有可关联的行程单，请先上传。
+          <p class="field-help">
+            除高铁外，单张票据确认人民币金额超过 500 元须有付款凭证；500 元无需补充。
           </p>
-          <p
-            v-if="!itineraryPickerOnly || itineraryOptions.length"
-            class="field-help"
-          >
-            <template v-if="itinerarySelectionMode === 'keep-one'">
-              选择要保留的一份行程单，其余文件会从本笔费用的选择中移除。
-            </template>
-            <template v-else-if="itinerarySelectionMode === 'multiple'">
-              已选 {{ editor.itineraryFileIds.length }} 份。可以继续添加或移除选择。
-            </template>
-            <template v-else>
-              一个文件可包含多次行程。
-              <template v-if="itineraryOptions.length > 1">
-                材料分在不同文件时，可开启多选。
-              </template>
-            </template>
-          </p>
-          <div class="itinerary-editor-actions">
-            <el-button
-              v-if="itinerarySelectionMode !== 'keep-one'"
-              link
-              type="primary"
-              :disabled="Boolean(durableActionDisabledReason || receiptUploadDisabledReason)"
-              :title="receiptUploadDisabledReason"
-              data-testid="editor-itinerary-upload"
-              @click="chooseItineraryFiles"
-            >
-              ＋ 上传新的行程单
-            </el-button>
-            <el-button
-              v-if="itinerarySelectionMode !== 'single' || itineraryOptions.length > 1"
-              link
-              type="primary"
-              @click="toggleItinerarySelectionMode"
-            >
-              {{ itinerarySelectionMode === 'multiple' ? '切回单选'
-                : itinerarySelectionMode === 'keep-one' ? '取消切换' : '关联多个已上传文件' }}
-            </el-button>
-          </div>
-          <p
-            v-if="itineraryPickerOnly && itineraryOptions.length"
-            class="field-help"
-          >
-            在这里上传的新行程单会保留在材料列表。选中并保存后才会关联本笔费用。
-          </p>
-          <p
-            v-if="itineraryPickerOnly && batchActive"
-            class="field-help"
-            role="status"
-          >
-            正在处理行程单，完成后可选择。
-          </p>
-          <p
-            v-else-if="itineraryPickerOnly && itineraryPickerUploadError"
-            class="field-error"
-            role="alert"
-          >
-            {{ itineraryPickerUploadError }}。可在费用材料中处理。
-          </p>
-          <template v-if="editor.itineraryAutoMatchDisabled && editorSourceInvoice">
-            <p class="field-help">
-              {{ itineraryPickerOnly
-                ? '手动选择后系统不会自动替换。清空选择后，可重新自动匹配。'
-                : '已保留你的手动选择，刷新后也不会自动改变。需要重新匹配时，请先清空选择；重新匹配将保存当前编辑。' }}
-            </p>
-            <el-button
-              v-if="!editor.itineraryFileIds.length"
-              link
-              type="primary"
-              :disabled="props.readonly"
-              @click="retryEditorItineraryMatching"
-            >
-              重新自动匹配
-            </el-button>
-          </template>
         </el-form-item>
-      </template>
-      <el-form-item
-        v-if="!itineraryPickerOnly && editorExpress"
-        label="运单明细（可选）"
-      >
-        <el-select
-          v-model="editor.waybillFileIds"
-          multiple
-          clearable
-          class="full-width"
-          placeholder="选择已上传的运单明细"
-        >
-          <el-option
-            v-for="file in waybillOptions"
-            :key="file.id"
-            :label="file.name"
-            :value="file.id"
-          />
-        </el-select>
-        <p class="field-help">
-          可以在材料列表中将附件用途设为「运单明细」后再选择。
-        </p>
-      </el-form-item>
-      <el-form-item
-        v-if="!itineraryPickerOnly && (editorCategory === 'lodging' || editor.hotelBillFileIds.length)"
-        label="住宿明细"
-      >
-        <el-select
-          v-model="editor.hotelBillFileIds"
-          multiple
-          clearable
-          class="full-width"
-          placeholder="选择已上传的住宿明细"
-        >
-          <el-option
-            v-for="file in hotelBillOptions"
-            :key="file.id"
-            :label="file.name"
-            :value="file.id"
-          />
-        </el-select>
-        <p class="field-help">
-          每笔住宿都须关联住宿明细，可选多份或与其他住宿费用共用；单张票据超过 500 元另须付款凭证。
-        </p>
-      </el-form-item>
-      <el-form-item
-        v-if="!itineraryPickerOnly && (editorNeedsPaymentProof || editor.paymentProofFileIds.length)"
-        label="付款凭证"
-      >
-        <el-select
-          v-model="editor.paymentProofFileIds"
-          multiple
-          class="full-width"
-          placeholder="选择已上传的付款凭证"
-        >
-          <el-option
-            v-for="file in paymentProofOptions"
-            :key="file.id"
-            :label="file.name"
-            :value="file.id"
-          />
-        </el-select>
-        <p class="field-help">
-          除高铁外，单张票据确认人民币金额超过 500 元须有付款凭证；500 元无需补充。
-        </p>
-      </el-form-item>
-    </el-form>
+      </el-form>
+    </ExpenseReceiptReviewLayout>
     <template #footer>
       <el-button @click="editorVisible = false">
         取消
