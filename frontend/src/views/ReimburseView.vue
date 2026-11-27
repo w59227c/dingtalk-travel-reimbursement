@@ -2586,9 +2586,8 @@ onBeforeUnmount(() => {
           class="reimbursement-kind-selector"
           aria-label="报销类型"
         >
-          <el-button-group class="reimbursement-kind-buttons">
+          <div class="reimbursement-kind-buttons">
             <el-button
-              :type="!isGeneral ? 'primary' : 'default'"
               :aria-pressed="!isGeneral"
               :disabled="switchingKind || Boolean(reimbursementSwitchBlock || reimbursementSwitchRecheck)"
               data-testid="switch-travel"
@@ -2597,7 +2596,6 @@ onBeforeUnmount(() => {
               差旅报销
             </el-button>
             <el-button
-              :type="isGeneral ? 'primary' : 'default'"
               :aria-pressed="isGeneral"
               :disabled="switchingKind || Boolean(auth.session?.operator || reimbursementSwitchBlock || reimbursementSwitchRecheck)"
               data-testid="switch-general"
@@ -2605,7 +2603,7 @@ onBeforeUnmount(() => {
             >
               普通费用报销
             </el-button>
-          </el-button-group>
+          </div>
         </nav>
         <div class="hero-title">
           <h1 id="page-title">
@@ -4142,6 +4140,25 @@ onBeforeUnmount(() => {
 <style scoped>
 .workspace-content { display: contents; }
 .reimbursement-kind-selector { margin: 10px 0 12px; }
+.reimbursement-kind-buttons {
+  display: inline-flex;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 8px;
+  background: var(--el-fill-color);
+}
+.reimbursement-kind-buttons .el-button {
+  margin: 0;
+  border: 0;
+  background: transparent;
+  color: var(--el-text-color-regular);
+}
+.reimbursement-kind-buttons .el-button[aria-pressed="true"] {
+  background: var(--el-bg-color);
+  color: var(--el-color-primary);
+  box-shadow: 0 1px 3px #17203320;
+}
+.reimbursement-kind-buttons .el-button:disabled { color: var(--el-text-color-placeholder); }
 .general-accounting-form { margin-top: 20px; }
 .hero-actions { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
 .hero-intro { flex: 1; min-width: 0; }

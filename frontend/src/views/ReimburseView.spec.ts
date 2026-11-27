@@ -1390,6 +1390,9 @@ describe('ReimburseView single-form OA flow', () => {
     try {
       expect(drafts.currentDraft?.id).toBe(travel.id)
       expect(drafts.files.map(file => file.id)).toEqual(['travel-file'])
+      const kindButtons = wrapper.get('.reimbursement-kind-buttons')
+      expect(kindButtons.get('[data-testid="switch-travel"]').attributes('aria-pressed')).toBe('true')
+      expect(kindButtons.get('[data-testid="switch-general"]').attributes('aria-pressed')).toBe('false')
       const switcher = wrapper.get('nav[aria-label="报销类型"]').element
       const title = wrapper.get('#page-title').element
       expect(switcher.compareDocumentPosition(title) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
