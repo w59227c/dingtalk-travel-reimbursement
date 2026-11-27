@@ -5131,7 +5131,10 @@ describe('ReimburseView single-form OA flow', () => {
       await visibleButton(wrapper, '查看明细').trigger('click')
       await flushPromises()
       expect(confirm).toHaveBeenCalledOnce()
-      const history = wrapper.findAllComponents({ name: 'ElDialog' }).find(dialog => dialog.props('title') === '报销记录')!
+      const history = wrapper.findAllComponents({ name: mobile ? 'ElDrawer' : 'ElDialog' })
+        .find(overlay => overlay.props('title') === '报销记录')!
+      expect(history.exists()).toBe(true)
+      if (mobile) expect(history.props('direction')).toBe('btt')
       history.vm.$emit('update:modelValue', false)
       await flushPromises()
       pending.resolve(undefined as never)

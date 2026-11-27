@@ -2,7 +2,7 @@
 import { inputSignature } from '@/utils/reimbursementInput'
 import axios from 'axios'
 import { ArrowLeft, CircleCloseFilled, InfoFilled, WarningFilled } from '@element-plus/icons-vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElDialog, ElDrawer, ElMessage, ElMessageBox } from 'element-plus'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRouter } from 'vue-router'
 
@@ -4004,10 +4004,13 @@ onBeforeUnmount(() => {
       :suspended="attentionSuspended"
       @reveal="revealAttention(undefined, true)"
     />
-    <el-dialog
+    <component
+      :is="props.mobile ? ElDrawer : ElDialog"
       v-model="historyVisible"
       title="报销记录"
-      width="min(520px, calc(100% - 24px))"
+      v-bind="props.mobile
+        ? { direction: 'btt', size: 'min(480px, 78dvh)', class: 'reimbursement-history-drawer' }
+        : { width: 'min(520px, calc(100% - 24px))' }"
       destroy-on-close
     >
       <p class="history-caption">
@@ -4085,7 +4088,7 @@ onBeforeUnmount(() => {
       >
         {{ historyDetailError }}
       </p>
-    </el-dialog>
+    </component>
     <el-dialog
       :model-value="Boolean(pendingDepartmentApproval)"
       title="确认本次报销部门"
@@ -4225,6 +4228,15 @@ p.reimbursement-switch-note { margin: 8px 0 0; }
 .record-mainline { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px; }
 .record-budget { overflow-wrap: anywhere; }
 .record-mainline .record-amount { color: var(--expense-amount-color); white-space: nowrap; }
+:global(.reimbursement-history-drawer.el-drawer.btt) {
+  left: 0;
+  right: 0;
+  width: min(100%, 560px);
+  margin-inline: auto;
+  border-radius: 14px 14px 0 0;
+}
+:global(.reimbursement-history-drawer .el-drawer__header) { margin-bottom: 8px; }
+:global(.reimbursement-history-drawer .el-drawer__body) { padding-bottom: max(16px, env(safe-area-inset-bottom)); overscroll-behavior: contain; }
 .history-caption { margin: 0 0 12px; color: var(--el-text-color-secondary); font-size: 13px; }
 .history-state { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin: 0; color: var(--el-text-color-secondary); }
 .record-list {
