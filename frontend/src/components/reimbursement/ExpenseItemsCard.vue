@@ -2811,17 +2811,20 @@ async function retryItemRecognition(id: string): Promise<void> {
         >
           已选 {{ proofPickerSelection.length }} 份。可以继续添加或移除选择。
         </p>
-        <div class="itinerary-editor-actions">
+        <div class="itinerary-editor-actions proof-upload-actions">
           <el-button
-            link
+            :link="Boolean(currentProofOptions.length)"
+            :plain="!currentProofOptions.length"
             type="primary"
+            class="proof-upload-button"
+            :class="{ 'proof-upload-button--mobile': props.mobile }"
             :disabled="Boolean(durableActionDisabledReason || receiptUploadDisabledReason)"
             :loading="batchActive && proofPickerBatchEntries.length > 0"
             :title="receiptUploadDisabledReason"
             data-testid="proof-picker-upload"
             @click="chooseProofFiles"
           >
-            ＋ 上传新的{{ attachmentKindLabels[proofPickerKind] }}
+            <span aria-hidden="true">＋</span> 上传{{ attachmentKindLabels[proofPickerKind] }}
           </el-button>
         </div>
       </el-form-item>
@@ -3773,6 +3776,10 @@ async function retryItemRecognition(id: string): Promise<void> {
 .expense-editor-form--mobile :deep(.el-date-editor) { width: 100%; }
 .itinerary-editor-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; width: 100%; }
 .itinerary-editor-actions :deep(.el-button) { margin-left: 0; }
+.proof-upload-actions { margin-top: 4px; }
+.proof-upload-button { min-height: 36px; padding-inline: 8px; }
+.proof-upload-button--mobile { min-height: 44px; }
+.proof-upload-button.is-link:hover:not(.is-disabled) { border-radius: 4px; background: var(--el-color-primary-light-9); }
 .association-selected-files { display: grid; gap: 10px; margin: 12px 0; }
 .association-upload-status { margin-top: 12px; }
 .itinerary-picker-summary {
