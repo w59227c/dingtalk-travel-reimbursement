@@ -14,7 +14,7 @@ import RequestErrorMessage from '@/components/RequestErrorMessage.vue'
 import ExpenseItemsCard from '@/components/reimbursement/ExpenseItemsCard.vue'
 import { useReimbursementSaveCoordinator } from '@/components/reimbursement/useReimbursementSaveCoordinator'
 import { reimbursementEditingAvailability, reimbursementWorkspaceAvailability, reimbursementOutputAvailability, type ReimbursementOperationState } from '@/components/reimbursement/reimbursementOperationPolicy'
-import { emptyReimbursementInput, useReimbursementWorkspaceReader, type WorkspaceReadContext } from '@/components/reimbursement/useReimbursementWorkspaceReader'
+import { emptyReimbursementInput, useReimbursementWorkspaceReader, type LegacyWorkspace, type WorkspaceReadContext } from '@/components/reimbursement/useReimbursementWorkspaceReader'
 import ApprovalAccountingLine from '@/components/reimbursement/ApprovalAccountingLine.vue'
 import ReimbursementEmployeePicker from '@/components/reimbursement/ReimbursementEmployeePicker.vue'
 import ReimbursementReviewOverview from '@/components/reimbursement/ReimbursementReviewOverview.vue'
@@ -98,7 +98,8 @@ const budgetCodeValue = ref('')
 const generalDepartment = ref('')
 const generalDepartmentConfirmed = ref(false)
 const changingDepartment = ref(false)
-const legacyDrafts = ref<ReimbursementDraftSummary[]>([])
+const legacyWorkspace = ref<LegacyWorkspace>()
+const legacyDrafts = computed(() => legacyWorkspace.value?.items ?? [])
 const choosingLegacyDraft = ref(false)
 const generalDepartmentUnconfirmed = ref(false)
 const newEntryOpen = ref(false)
@@ -150,8 +151,7 @@ type ReplacementReadResult = { kind: 'unchanged' } | { kind: 'conflict' } | { ki
   | { kind: 'loaded'; draft: ReimbursementDraft }
 const workspaceReader = useReimbursementWorkspaceReader({
   scope: sessionScope,
-  request: () => ({ expectedDepartment: auth.session?.selectedDepartment ?? undefined,
-    reimbursementContext: auth.session?.reimbursementContext ?? null, ...generalScopeOptions.value }),
+  request: () => ({ reimbursementContext: auth.session?.reimbursementContext ?? null, ...generalScopeOptions.value }),
   drafts,
 })
 const confirmingDraftReload = ref(false)
@@ -713,33 +713,35 @@ async function correctCurrentDepartment(
 }
 
 async function openSavedWorkspace(
-  chosen: ReimbursementDraftSummary, candidates: ReimbursementDraftSummary[], confirm = false,
-  restoreExisting = false,
+  chosen: ReimbursementDraftSummary, options: { workspace?: LegacyWorkspace; restoreExisting?: boolean } = {},
 ): Promise<void> {
   const origin = auth.session
   const scope = sessionScope()
   if (!origin || choosingLegacyDraft.value) return
   choosingLegacyDraft.value = true
   try {
-    if (confirm) await ElMessageBox.confirm(
-      `保留「${chosen.department?.name ?? '原部门'}」这笔报销。其余 ${candidates.length - 1} 笔旧报销将退出工作区，普通未提交材料会清理；已提交记录及在途任务继续保留。`,
+    const workspace = options.workspace
+    if (workspace) await ElMessageBox.confirm(
+      `保留「${chosen.department?.name ?? '原部门'}」这笔报销。其余 ${workspace.items.length - 1} 笔旧报销将退出工作区，普通未提交材料会清理；已提交记录及在途任务继续保留。`,
       '选择保留的当前报销', { confirmButtonText: '保留这笔', cancelButtonText: '返回核对', type: 'warning' },
     )
     if (disposed || scope !== sessionScope()) return
-    const result = await openReimbursementWorkspace(chosen.id,
-      candidates.map(d => ({ id: d.id, revision: d.revision })), generalScopeOptions.value)
+    const selection = workspace?.workspaceVersion
+      ? { workspaceVersion: workspace.workspaceVersion, expectedRevision: chosen.revision }
+      : (workspace?.items ?? [chosen]).map(d => ({ id: d.id, revision: d.revision }))
+    const result = await openReimbursementWorkspace(chosen.id, selection, generalScopeOptions.value)
     if (disposed || scope !== sessionScope()) return
     bindingApprovalDepartment.value = true
     auth.applyReimbursementContext({ ...origin, ...result })
     generalDepartmentConfirmed.value = true
-    legacyDrafts.value = []
+    legacyWorkspace.value = undefined
     await nextTick()
     bindingApprovalDepartment.value = false
     initializedScope = ''
     // The previous read belongs to the old department scope; start a fresh one.
     initializationScope = ''
     initializationPromise = null
-    await initializeWorkspace(true, restoreExisting)
+    await initializeWorkspace(true, options.restoreExisting)
   } catch (error) {
     if (!disposed && auth.session?.user.userId === origin.user.userId && error !== 'cancel' && error !== 'close') {
       initializationError.value = apiErrorMessage(error, '无法打开保留的报销，请重新加载后核对')
@@ -1411,14 +1413,14 @@ async function runWorkspaceInitialization(scope: string, restoreExisting: boolea
     if (workspace.kind === 'stale' || !workspaceReader.accepts(context)) return
     // Only the current reimbursement is restored; replaced work is never
     // rediscovered merely because a background submission changed status.
-    legacyDrafts.value = workspace.kind === 'legacy' ? workspace.items : []
+    legacyWorkspace.value = workspace.kind === 'legacy' ? workspace : undefined
     const recent = workspace.kind === 'current' ? workspace.draft : undefined
     if (workspace.kind === 'legacy') return
     const currentDepartment = selectableDepartments.value.find(d => d.id === recent?.department.id)
     if (recent && (!auth.session?.selectedDepartment || (currentDepartment
       && (currentDepartment.id !== auth.session.selectedDepartment.id
         || currentDepartment.name !== auth.session.selectedDepartment.name)))) {
-      await openSavedWorkspace(recent, [recent], false, restoreExisting)
+      await openSavedWorkspace(recent, { restoreExisting })
       return
     }
     if (recent) generalDepartmentConfirmed.value = true
@@ -1673,6 +1675,7 @@ async function confirmAndSubmit(): Promise<void> {
     }
   }
   const confirmedTotalAmount = expense.displayTotal
+  if (confirmedTotalAmount === null) return
   const confirmedTotals = JSON.stringify([expense.displayExpenseTotal, expense.displaySubsidyTotal,
     expense.displayTotal, expense.displayReceiptCount])
   let failureTarget: AttentionKind | undefined
@@ -2042,7 +2045,7 @@ async function returnFromHistory(): Promise<void> {
     const workspace = await workspaceReader.list(context)
     if (workspace.kind === 'stale' || !workspaceReader.accepts(context) || historyOrigin.value !== origin || drafts.currentDraft?.id !== historicalId) return
     if (workspace.kind === 'legacy') {
-      legacyDrafts.value = workspace.items
+      legacyWorkspace.value = workspace
       historyOrigin.value = null
       historicalSubmission.value = null
       drafts.reset()
@@ -2392,7 +2395,7 @@ watch(reimbursementSubject, () => {
   newEntryOpen.value = false
   generalDepartmentConfirmed.value = false
   changingDepartment.value = false
-  legacyDrafts.value = []
+  legacyWorkspace.value = undefined
   generalDepartmentUnconfirmed.value = false
 })
 watch(() => drafts.currentDraft?.id, () => { generalApprovalOpen.value = false })
@@ -2795,7 +2798,7 @@ onBeforeUnmount(() => {
         </p>
         <el-button
           :disabled="choosingLegacyDraft"
-          @click="openSavedWorkspace(draft, legacyDrafts, true)"
+          @click="openSavedWorkspace(draft, { workspace: legacyWorkspace })"
         >
           保留这笔
         </el-button>
@@ -4109,7 +4112,7 @@ onBeforeUnmount(() => {
               <footer class="mobile-step-footer">
                 <div class="mobile-footer-total">
                   <span>当前合计</span>
-                  <strong>{{ expense.pendingTotalLabel || `¥${expense.displayTotal}` }}</strong>
+                  <strong>{{ expense.displayTotalLabel }}</strong>
                 </div>
                 <div class="mobile-footer-actions">
                   <el-button

@@ -26,7 +26,9 @@ from app.models.reimbursement import (
     ReimbursementUpload,
     utc_now,
 )
+from app.schemas.common import ApiSuccess
 from app.schemas.reimbursement_submissions import SubmitReimbursementRequest
+from app.schemas.responses import SubmissionData
 from app.services.reimbursement_drafts import DraftActor
 from app.services.reimbursement_submissions import create_submission
 
@@ -535,6 +537,8 @@ def test_submission_can_be_recovered_with_worker_disabled_without_mutation(
 
     assert recovered.status_code == 200, recovered.text
     assert replay.status_code == 202, replay.text
+    submission = ApiSuccess[SubmissionData].model_validate(replay.json()).data
+    assert submission["submissionId"] == submission_id
     assert replay.json()["data"] == recovered.json()["data"]
     assert recovered.json()["data"] == by_id.json()["data"]
     assert recovered.json()["data"]["submissionId"] == submission_id

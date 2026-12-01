@@ -20,7 +20,6 @@ import type {
   ReimbursementDraftFileRole,
   ReimbursementDraftFileUpdate,
   ReimbursementDraftInput,
-  ReimbursementDraftList,
   ReimbursementDraftOcrInput,
   ReimbursementExcelPreview,
   ReimbursementExcelPreviewTicket,
@@ -47,12 +46,6 @@ export interface ReimbursementRequestOptions {
 
 function personalHistoryRequest(history?: boolean) {
   return history ? { params: { history: true }, headers: reimbursementContextHeaders(null) } : {}
-}
-
-export interface ListReimbursementDraftsOptions extends ReimbursementRequestOptions {
-  offset?: number
-  limit?: number
-  expectedDepartment?: ReimbursementDraftDepartment
 }
 
 function expectedDepartmentParams(department?: ReimbursementDraftDepartment) {
@@ -158,24 +151,6 @@ export async function createReimbursementDraft(
   return response.data.data
 }
 
-export async function listReimbursementDrafts(
-  options: ListReimbursementDraftsOptions = {},
-): Promise<ReimbursementDraftList> {
-  const response = await http.get<ApiEnvelope<ReimbursementDraftList>>(
-    '/reimbursements/drafts',
-    {
-      params: {
-        offset: options.offset ?? 0,
-        limit: options.limit ?? 50,
-        ...expectedDepartmentParams(options.expectedDepartment),
-        ...(options.kind === 'general' ? { kind: options.kind } : {}),
-      },
-      signal: options.signal,
-    },
-  )
-  return response.data.data
-}
-
 export async function listReimbursementSubmissionHistory(
   options: { signal?: AbortSignal } = {},
 ): Promise<ReimbursementSubmissionHistoryEntry[]> {
@@ -186,16 +161,21 @@ export async function listReimbursementSubmissionHistory(
   return response.data.data
 }
 
+interface WorkspaceListing {
+  items: ReimbursementDraftSummary[]
+  total: number
+  workspaceVersion?: string
+}
+
 export async function listWorkspaceReimbursements(
-  options: ReimbursementRequestOptions & { expectedDepartment?: ReimbursementDraftDepartment; offset?: number } = {},
-): Promise<{ items: ReimbursementDraftSummary[]; total: number }> {
-  const response = await http.get<ApiEnvelope<{ items: ReimbursementDraftSummary[]; total: number }>>(
+  options: ReimbursementRequestOptions = {},
+): Promise<WorkspaceListing> {
+  const response = await http.get<ApiEnvelope<WorkspaceListing>>(
     '/reimbursements/workspace',
     {
       signal: options.signal,
       headers: reimbursementContextHeaders(options.reimbursementContext),
-      params: { ...expectedDepartmentParams(options.expectedDepartment), offset: options.offset ?? 0,
-        ...(options.kind === 'general' ? { kind: options.kind } : {}) },
+      params: options.kind === 'general' ? { kind: options.kind } : {},
     },
   )
   return response.data.data
@@ -564,11 +544,12 @@ export interface WorkspaceContextResult {
 }
 
 export async function openReimbursementWorkspace(
-  draftId: string, candidates: { id: string; revision: number }[],
+  draftId: string,
+  selection: { id: string; revision: number }[] | { workspaceVersion: string; expectedRevision: number },
   options: ReimbursementRequestOptions = {},
 ): Promise<WorkspaceContextResult> {
   const response = await http.post<ApiEnvelope<WorkspaceContextResult>>('/reimbursements/workspace/open',
-    { draftId, candidates, kind: options.kind ?? 'travel' },
+    { draftId, ...(Array.isArray(selection) ? { candidates: selection } : selection), kind: options.kind ?? 'travel' },
     { signal: options.signal, headers: reimbursementContextHeaders(options.reimbursementContext) })
   return response.data.data
 }

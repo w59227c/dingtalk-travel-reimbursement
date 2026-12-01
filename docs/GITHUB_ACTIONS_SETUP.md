@@ -50,7 +50,7 @@ ghcr.io/<owner>/<repository>-web
 - 推送后的 registry digest 对应刚刚通过测试的本地镜像。
 
 容器冒烟检查全部通过后才登录 GHCR 并推送镜像，远端 digest 校验在推送后执行。
-桌面、手机和 320 px 的 Chromium 交互回归通过本地 `make browser-smoke` 执行，操作见[本地开发与联调](DEVELOPMENT.md#组合浏览器回归)。
+前端作业使用锁定的依赖执行 `make browser-smoke`，构建并验证桌面、手机和 320 px 的 Chromium 交互。该作业自行准备合成数据和本地服务，浏览器请求仅可访问该服务。通过后才能验证 PR 镜像或发布镜像。本地复现见[本地开发与联调](DEVELOPMENT.md#组合浏览器回归)。
 
 ## 本地复现
 

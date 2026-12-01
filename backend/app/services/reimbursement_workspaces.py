@@ -18,6 +18,7 @@ from app.services.reimbursement_drafts import (
     draft_data,
     require_owned_draft,
     require_resolved_workspace,
+    workspace_candidate_version,
 )
 from app.services.sessions import CurrentSession
 
@@ -32,7 +33,9 @@ def open_workspace(
     actor: DraftActor,
     draft_id: str,
     kind: str,
-    candidates: dict[str, int],
+    candidates: dict[str, int] | None,
+    workspace_version: str | None,
+    expected_revision: int | None,
 ) -> tuple[ReimbursementDraft, list[str]]:
     # The full observed set is a CAS token: a concurrent edit/new record requires
     # another explicit choice. A lost response may safely reopen the survivor.
@@ -41,11 +44,17 @@ def open_workspace(
     actor.require_current_delegation(database)
     drafts = database.scalars(_workspace_drafts(actor, kind=kind)).all()
     chosen = next((d for d in drafts if d.id == draft_id), None)
-    observed = {d.id: d.revision for d in drafts}
-    if chosen is None or (len(drafts) > 1 and observed != candidates):
+    chosen_revision = candidates.get(draft_id) if candidates is not None else expected_revision
+    if chosen is None or chosen_revision != chosen.revision:
         raise _revision_conflict_error()
-    if len(drafts) == 1 and candidates.get(draft_id) != chosen.revision:
-        raise _revision_conflict_error()
+    if len(drafts) > 1:
+        observed = {d.id: d.revision for d in drafts}
+        matches = (
+            observed == candidates if candidates is not None
+            else workspace_candidate_version(observed) == workspace_version
+        )
+        if not matches:
+            raise _revision_conflict_error()
     retired_ids = []
     for draft in drafts:
         if draft.id != draft_id:

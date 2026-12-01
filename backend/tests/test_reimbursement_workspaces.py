@@ -251,6 +251,59 @@ def test_legacy_drafts_require_explicit_versioned_selection(client_factory):
         assert database.get(ReimbursementDraft, other_id).input_json
 
 
+@pytest.mark.parametrize("count", [100, 101])
+def test_workspace_version_confirms_large_legacy_set_without_losing_cas(client_factory, count):
+    client, headers, draft = setup(client_factory)
+    session_factory = client.app.state.database_session_factory
+    with session_factory() as database:
+        source = database.get(ReimbursementDraft, draft["id"])
+        fields = {
+            column.name: getattr(source, column.name)
+            for column in ReimbursementDraft.__table__.columns
+            if column.name not in {"id", "department_id", "department_name"}
+        }
+        others = [
+            ReimbursementDraft(**fields, department_id=f"legacy-{i}", department_name=f"旧部门 {i}")
+            for i in range(count - 1)
+        ]
+        database.add_all(others)
+        database.flush()
+        edited_id = others[0].id
+        database.commit()
+
+    url = "/api/reimbursements/workspace"
+    selection = client.get(url).json()["data"]
+    assert selection["total"] == count
+    assert len(selection["items"]) == count
+    body = {
+        "draftId": draft["id"], "expectedRevision": draft["revision"],
+        "workspaceVersion": selection["workspaceVersion"],
+    }
+    assert client.post(f"{url}/open", headers=headers, json={
+        **body, "candidates": [{"id": draft["id"], "revision": draft["revision"]}],
+    }).status_code == 422
+    with session_factory() as database:
+        # Another writer updates an unselected member of the same workspace.
+        database.get(ReimbursementDraft, edited_id).revision += 1
+        database.commit()
+    assert client.post(f"{url}/open", json=body, headers=headers).status_code == 409
+    updated = client.get(url).json()["data"]
+    assert updated["total"] == count
+    assert updated["workspaceVersion"] != selection["workspaceVersion"]
+    body["workspaceVersion"] = updated["workspaceVersion"]
+    assert client.post(f"{url}/open", json=body, headers=headers).status_code == 200
+    assert client.post(f"{url}/open", json=body, headers=headers).status_code == 200
+    assert client.post(f"{url}/open", json={**body, "expectedRevision": draft["revision"] + 1},
+                       headers=headers).status_code == 409
+    final = client.get(url).json()["data"]
+    assert [item["id"] for item in final["items"]] == [draft["id"]]
+    assert "workspaceVersion" not in final
+    with session_factory() as database:
+        records = database.scalars(select(ReimbursementDraft)).all()
+        assert len(records) == count
+        assert all(record.workspace_retired == (record.id != draft["id"]) for record in records)
+
+
 @pytest.mark.parametrize(
     "route", ["/api/reimbursements/workspace/open", "/api/reimbursements/drafts/fake/department"]
 )

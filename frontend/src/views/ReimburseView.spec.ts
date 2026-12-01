@@ -31,7 +31,6 @@ import {
   getSavedGeneralApprovals,
   listOaTravelApprovals,
   listReimbursementDraftFiles,
-  listReimbursementDrafts,
   listReimbursementSubmissionHistory,
   listWorkspaceReimbursements,
   recoverReimbursementDraft,
@@ -91,7 +90,6 @@ vi.mock('@/api/reimbursements', () => ({
   getSavedGeneralApprovals: vi.fn(),
   listOaTravelApprovals: vi.fn(),
   listReimbursementDraftFiles: vi.fn(),
-  listReimbursementDrafts: vi.fn(),
   listReimbursementSubmissionHistory: vi.fn(),
   listWorkspaceReimbursements: vi.fn(),
   recoverReimbursementDraft: vi.fn(),
@@ -230,12 +228,6 @@ function installServerMocks(): void {
   })
   vi.mocked(listGeneralApprovals).mockReset().mockResolvedValue({ items: [], complete: true })
   vi.mocked(getSavedGeneralApprovals).mockResolvedValue({ items: [], failures: [], requestId: undefined })
-  vi.mocked(listReimbursementDrafts).mockImplementation(async () => ({
-    items: [serverDraft],
-    offset: 0,
-    limit: 50,
-    total: 1,
-  }))
   vi.mocked(listReimbursementSubmissionHistory).mockResolvedValue([])
   vi.mocked(listWorkspaceReimbursements).mockImplementation(async (request) => {
     const items = useAuthStore().session?.selectedDepartment
@@ -415,7 +407,10 @@ describe('ReimburseView single-form OA flow', () => {
 
   it.each([false, true])('requires choosing which legacy cross-department draft to retain, mobile=%s', async mobile => {
     const second = makeDraft({ id: 'legacy-second', department: { id: '200', name: '第二部门' } })
-    vi.mocked(listWorkspaceReimbursements).mockResolvedValue({ items: [serverDraft, second], total: 2 })
+    const items = [serverDraft, second, ...Array.from({ length: 99 }, (_, index) =>
+      makeDraft({ id: `synthetic-legacy-${index}` }))]
+    const workspaceVersion = 'b'.repeat(64)
+    vi.mocked(listWorkspaceReimbursements).mockResolvedValue({ items, total: items.length, workspaceVersion })
     const { wrapper, drafts } = await mountView(auth => { auth.session!.departments.push(second.department) }, false, mobile)
     const confirm = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValueOnce('cancel').mockResolvedValueOnce('confirm' as never)
     try {
@@ -431,9 +426,9 @@ describe('ReimburseView single-form OA flow', () => {
       })
       await choose.trigger('click'); await flushPromises()
       expect(confirm).toHaveBeenCalledTimes(2)
-      expect(openReimbursementWorkspace).toHaveBeenCalledWith('draft-1', [
-        { id: 'draft-1', revision: 1 }, { id: second.id, revision: 1 },
-      ], {})
+      expect(openReimbursementWorkspace).toHaveBeenCalledWith('draft-1', {
+        workspaceVersion, expectedRevision: 1,
+      }, {})
       expect(drafts.currentDraft?.id).toBe('draft-1')
       expect(wrapper.find('[data-testid="legacy-drafts"]').exists()).toBe(false)
     } finally { wrapper.unmount() }
@@ -753,7 +748,7 @@ describe('ReimburseView single-form OA flow', () => {
       await nextTick()
       await visibleButton(wrapper, '确认部门').trigger('click')
       await flushPromises()
-      expect(listWorkspaceReimbursements).toHaveBeenLastCalledWith({ kind: 'general', expectedDepartment: ordinary, reimbursementContext: null })
+      expect(listWorkspaceReimbursements).toHaveBeenLastCalledWith({ kind: 'general', reimbursementContext: null })
       expect(drafts.currentDraft?.id).toBe(serverDraft.id)
       expect(createReimbursementDraft).not.toHaveBeenCalled()
     } finally { wrapper.unmount() }
@@ -2225,7 +2220,6 @@ describe('ReimburseView single-form OA flow', () => {
       auth.session!.departments = [{ id: '100', name: '测试部门' }, department]
     }, false, mobile)
     try {
-      expect(listReimbursementDrafts).not.toHaveBeenCalled()
       expect(createReimbursementDraft).not.toHaveBeenCalled()
       vi.mocked(selectDepartmentFromTravelApproval).mockImplementationOnce(async () => {
         serverDraft = makeDraft({

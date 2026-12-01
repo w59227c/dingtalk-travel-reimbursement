@@ -49,10 +49,24 @@ const router = createRouter({
       props: (route) => ({ mobile: true, initialTemplateTab: route.hash === '#general-oa-template' ? 'general' : 'travel' }),
       meta: { requiresAdmin: true },
     },
+    {
+      path: '/m/:pathMatch(.*)*',
+      name: 'mobile-not-found',
+      component: () => import('@/views/NotFoundView.vue'),
+      props: { mobile: true },
+      meta: { notFound: true },
+    },
+    {
+      path: '/:pathMatch(.*)*',
+      name: 'not-found',
+      component: () => import('@/views/NotFoundView.vue'),
+      meta: { notFound: true },
+    },
   ],
 })
 
 router.beforeEach(async (to, from) => {
+  if (to.meta.notFound) return true
   const auth = useAuthStore(pinia)
   const existingSession = !!auth.session
   await auth.bootstrap()

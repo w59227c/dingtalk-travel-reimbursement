@@ -208,7 +208,9 @@ def create_smoke_app(root: Path, dist: Path):
     application.add_api_route("/__browser_smoke__", lambda: {
         "fixture": "isolated-browser-smoke", "date": today, "approvalReads": approval_reads,
     })
-    for route in ("/", "/m", "/admin/settings", "/m/settings"):
+    for route in (
+        "/", "/m", "/admin/settings", "/m/settings", "/synthetic/missing", "/m/synthetic/missing",
+    ):
         application.add_api_route(route, lambda: FileResponse(dist / "index.html"), methods=["GET"])
     application.mount("/assets", StaticFiles(directory=dist / "assets"), name="smoke-assets")
     return application

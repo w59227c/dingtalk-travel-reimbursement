@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
+from hashlib import sha256
 
 from sqlalchemy import Select, and_, case, delete, func, or_, select, update
 from sqlalchemy.orm import Session, undefer
@@ -642,6 +643,11 @@ def _workspace_drafts(
         ReimbursementDraft.kind == kind,
         ReimbursementDraft.workspace_retired.is_(False),
     )
+
+
+def workspace_candidate_version(candidates: dict[str, int]) -> str:
+    serialized = json.dumps(sorted(candidates.items()), separators=(",", ":"))
+    return sha256(serialized.encode()).hexdigest()
 
 
 def require_resolved_workspace(database: Session, actor: DraftActor, *, kind: str) -> None:

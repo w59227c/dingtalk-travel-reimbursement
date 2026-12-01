@@ -20,7 +20,7 @@ from app.models.reimbursement import (
     ReimbursementKind,
     utc_now,
 )
-from app.schemas.common import success
+from app.schemas.common import json_responses, success
 from app.schemas.reimbursements import (
     MAX_RELATED_APPROVALS,
     CorrectDraftDepartmentRequest,
@@ -31,6 +31,7 @@ from app.schemas.reimbursements import (
     ReplaceRelatedApprovalsRequest,
     UpdateReimbursementDraftRequest,
 )
+from app.schemas.responses import DraftData, OpenWorkspaceData, WorkspaceData
 from app.services.dingtalk import DepartmentIdentity
 from app.services.oa_template_profiles import require_submission_ready_catalog
 from app.services.reimbursement_context import (
@@ -80,7 +81,10 @@ from app.services.travel_approvals import (
 router = APIRouter(tags=["reimbursement-drafts"])
 
 
-@router.post("/reimbursements/drafts", status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/reimbursements/drafts", status_code=status.HTTP_201_CREATED, response_model=None,
+    responses=json_responses(201, DraftData, 401, 403, 409),
+)
 def create_draft(
     body: CreateReimbursementDraftRequest,
     request: Request,
@@ -117,9 +121,11 @@ def list_drafts(
     offset: Annotated[int, Query(ge=0, le=10_000)] = 0,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     kind: ReimbursementKind = ReimbursementKind.TRAVEL,
-    expected_id: Annotated[str | None, Query(alias="expectedDepartmentId", max_length=128)] = None,
+    expected_id: Annotated[
+        str | None, Query(alias="expectedDepartmentId", max_length=128, deprecated=True)
+    ] = None,
     expected_name: Annotated[
-        str | None, Query(alias="expectedDepartmentName", max_length=255)
+        str | None, Query(alias="expectedDepartmentName", max_length=255, deprecated=True)
     ] = None,
 ) -> dict[str, object]:
     return success(
@@ -149,14 +155,19 @@ def list_submission_history(
     )
 
 
-@router.get("/reimbursements/workspace")
+@router.get(
+    "/reimbursements/workspace", response_model=None,
+    responses=json_responses(200, WorkspaceData, 401, 403),
+)
 def get_workspace(
     database: Annotated[Session, Depends(get_db)],
     current: Annotated[CurrentSession, Depends(get_reimbursement_session)],
     kind: ReimbursementKind = ReimbursementKind.TRAVEL,
-    expected_id: Annotated[str | None, Query(alias="expectedDepartmentId", max_length=128)] = None,
+    expected_id: Annotated[
+        str | None, Query(alias="expectedDepartmentId", max_length=128, deprecated=True)
+    ] = None,
     expected_name: Annotated[
-        str | None, Query(alias="expectedDepartmentName", max_length=255)
+        str | None, Query(alias="expectedDepartmentName", max_length=255, deprecated=True)
     ] = None,
 ) -> dict[str, object]:
     return success(
@@ -168,7 +179,10 @@ def get_workspace(
     )
 
 
-@router.post("/reimbursements/workspace/open")
+@router.post(
+    "/reimbursements/workspace/open", response_model=None,
+    responses=json_responses(200, OpenWorkspaceData, 401, 403, 409),
+)
 def open_current_workspace(
     body: OpenWorkspaceRequest,
     request: Request,
@@ -181,7 +195,12 @@ def open_current_workspace(
         actor=workspace_actor(current),
         kind=body.kind,
         draft_id=body.draft_id,
-        candidates={candidate.id: candidate.revision for candidate in body.candidates},
+        candidates=(
+            {candidate.id: candidate.revision for candidate in body.candidates}
+            if body.candidates is not None else None
+        ),
+        workspace_version=body.workspace_version,
+        expected_revision=body.expected_revision,
     )
     department = next(
         (
@@ -369,7 +388,10 @@ async def correct_draft_department(
     )
 
 
-@router.post("/reimbursements/drafts/{draft_id}/recover")
+@router.post(
+    "/reimbursements/drafts/{draft_id}/recover", response_model=None,
+    responses=json_responses(200, DraftData, 401, 403, 404, 409),
+)
 def recover_draft(
     draft_id: str,
     body: DraftRevisionRequest,
@@ -391,7 +413,10 @@ def recover_draft(
         raise map_reimbursement_storage_error(error) from None
 
 
-@router.get("/reimbursements/drafts/{draft_id}")
+@router.get(
+    "/reimbursements/drafts/{draft_id}", response_model=None,
+    responses=json_responses(200, DraftData, 401, 403, 404),
+)
 def get_draft(
     draft_id: str,
     database: Annotated[Session, Depends(get_db)],
@@ -425,7 +450,10 @@ def delete_draft(
     return success({"deletedDraftId": deleted_draft_id})
 
 
-@router.put("/reimbursements/drafts/{draft_id}")
+@router.put(
+    "/reimbursements/drafts/{draft_id}", response_model=None,
+    responses=json_responses(200, DraftData, 401, 403, 404, 409),
+)
 def update_draft(
     draft_id: str,
     body: UpdateReimbursementDraftRequest,
@@ -517,7 +545,10 @@ async def update_general_approvals(
     )
 
 
-@router.post("/reimbursements/drafts/{draft_id}/review")
+@router.post(
+    "/reimbursements/drafts/{draft_id}/review", response_model=None,
+    responses=json_responses(200, DraftData, 401, 403, 404, 409, 422),
+)
 def review_draft(
     draft_id: str,
     body: DraftRevisionRequest,

@@ -22,7 +22,7 @@ import type {
 import { receiptOcrResult } from '@/types/reimbursements'
 import { evidenceRailType, expenseProofFields, isCourierExpense, isRailExpense, linkedExpenseProofs } from '@/utils/expenseProofs'
 import { itineraryConfirmationWarnings, matchItineraries } from '@/utils/itineraryMatching'
-import { centsToMoney, moneyToCents } from '@/utils/money'
+import { MAX_REIMBURSEMENT_CENTS, centsToMoney, moneyToCents } from '@/utils/money'
 import { DEFAULT_RECEIPT_LIMITS } from '@/utils/receiptFiles'
 import { inputSignature } from '@/utils/reimbursementInput'
 import { TRIP_PERIOD_TIME, tripPeriodFromTime } from '@/utils/tripPeriod'
@@ -190,14 +190,20 @@ export const useExpenseStore = defineStore('expense', () => {
       })
       .map(({ item }) => item),
   )
-  const localExpenseCents = computed(() =>
-    items.value.reduce((sum, item) => sum + (moneyToCents(item.amount) ?? 0), 0),
-  )
+  const localExpenseCents = computed(() => {
+    let sum = 0
+    for (const item of items.value) {
+      sum += moneyToCents(item.amount) ?? 0
+      if (sum > MAX_REIMBURSEMENT_CENTS) return null
+    }
+    return sum
+  })
   const localReceiptCount = computed(() =>
     items.value.reduce((sum, item) => sum + (item.sourceFileId ? 1 : item.receiptCount), 0),
   )
   const displayExpenseTotal = computed(
-    () => calculationsCurrent.value ? totals.value!.expenseTotal : centsToMoney(localExpenseCents.value),
+    () => calculationsCurrent.value ? totals.value!.expenseTotal
+      : localExpenseCents.value === null ? null : centsToMoney(localExpenseCents.value),
   )
   const displaySubsidyTotal = computed(() => {
     if (!includeSubsidy.value) return '0.00'
@@ -206,9 +212,13 @@ export const useExpenseStore = defineStore('expense', () => {
   const displayReceiptCount = computed(() => calculationsCurrent.value ? totals.value!.receiptCount : localReceiptCount.value)
   const displayTotal = computed(() => {
     if (calculationsCurrent.value) return totals.value!.totalAmount
+    if (localExpenseCents.value === null) return null
     const subsidyCents = moneyToCents(displaySubsidyTotal.value) ?? 0
-    return centsToMoney(localExpenseCents.value + subsidyCents)
+    const sum = localExpenseCents.value + subsidyCents
+    return sum > MAX_REIMBURSEMENT_CENTS ? null : centsToMoney(sum)
   })
+  const expenseLimitError = computed(() => !snapshotLocked.value && localExpenseCents.value === null
+    ? '报销金额合计不能超过 999999999999.99 元' : '')
   const itemReadinessError = computed(() => {
     const unavailable = items.value.find(generalSubjectUnavailable)
     if (unavailable) return `“${unavailable.description || '本笔费用'}”的费用科目已停用，请重新选择`
@@ -224,7 +234,7 @@ export const useExpenseStore = defineStore('expense', () => {
     if (items.value.some((item) => !item.displayDate.trim() || !item.description.trim())) {
       return '请补全每条费用明细的日期说明和用途说明'
     }
-    return ''
+    return expenseLimitError.value
   })
   function generalSubjectUnavailable(item: Pick<ExpenseItem, 'subjectValue'>): boolean {
     return generalMode.value && !snapshotLocked.value && Boolean(drafts.reimbursementOptions)
@@ -811,6 +821,10 @@ export const useExpenseStore = defineStore('expense', () => {
   })
   const pendingTotalLabel = computed(() => missingCalendarYears.value.length ? '待核对'
     : includeSubsidy.value && !calculationsCurrent.value ? calculating.value ? '计算中…' : '待计算' : '')
+  const displayTotalLabel = computed(() => {
+    if (expenseLimitError.value) return '超出上限'
+    return pendingTotalLabel.value || (displayTotal.value === null ? '超出上限' : `¥${displayTotal.value}`)
+  })
   const subsidyCalculationReason = computed(() => !includeSubsidy.value || calculationsCurrent.value ? ''
     : policyInputError.value || (calculating.value ? '正在计算补助和合计，请稍候'
       : calculationError.value || '请先计算最新补助和合计'))
@@ -938,9 +952,11 @@ export const useExpenseStore = defineStore('expense', () => {
     manualCategories,
     localReceiptCount,
     displayExpenseTotal,
+    expenseLimitError,
     displaySubsidyTotal,
     displayReceiptCount,
     displayTotal,
+    displayTotalLabel,
     calculationsCurrent,
     pendingTotalLabel,
     subsidyCalculationReason,

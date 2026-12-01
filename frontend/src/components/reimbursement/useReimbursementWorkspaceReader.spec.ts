@@ -46,7 +46,7 @@ function employee(): AuthSession {
 describe('reimbursement workspace reader', () => {
   let scope: EffectScope
   let currentScope: string
-  let request: { kind?: ReimbursementKind; expectedDepartment: { id: string; name: string }; reimbursementContext: string | null }
+  let request: { kind?: ReimbursementKind; reimbursementContext: string | null }
   let drafts: ReturnType<typeof useReimbursementDraftStore>
   let reader: ReturnType<typeof useReimbursementWorkspaceReader>
   let server: ReimbursementDraft
@@ -56,7 +56,7 @@ describe('reimbursement workspace reader', () => {
     setActivePinia(createPinia())
     scope = effectScope()
     currentScope = 'synthetic-scope-1'
-    request = { expectedDepartment: { id: '100', name: '合成部门' }, reimbursementContext: null }
+    request = { reimbursementContext: null }
     server = draft()
     drafts = useReimbursementDraftStore()
     drafts.currentDraft = draft({ id: 'synthetic-original' })
@@ -102,14 +102,15 @@ describe('reimbursement workspace reader', () => {
     await expect(reader.list(current)).resolves.toEqual({ kind: 'current', draft: server })
   })
 
-  it('captures request attributes without using the department as a workspace identity', async () => {
+  it('captures the reimbursement kind and context for the in-flight workspace read', async () => {
     request.kind = 'general'
+    request.reimbursementContext = 'synthetic-original-context'
     const context = reader.begin()
-    request.expectedDepartment.name = '更正后的部门'
     request.kind = 'travel'
+    request.reimbursementContext = 'synthetic-new-context'
     await reader.list(context)
     expect(listWorkspaceReimbursements).toHaveBeenCalledWith({
-      kind: 'general', expectedDepartment: { id: '100', name: '合成部门' }, reimbursementContext: null,
+      kind: 'general', reimbursementContext: 'synthetic-original-context',
     })
     expect(reader.accepts(context)).toBe(true)
   })

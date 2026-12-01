@@ -18,8 +18,9 @@ import {
   getSavedGeneralApprovals,
   listGeneralApprovals,
   listReimbursementDraftFiles,
-  listReimbursementDrafts,
+  listWorkspaceReimbursements,
   markReimbursementDraftReviewReady,
+  openReimbursementWorkspace,
   recognizeReimbursementDraftFile,
   requestReimbursementDraftExcelPreviewTicket,
   replaceReimbursementRelatedApprovals,
@@ -204,13 +205,17 @@ describe('persistent reimbursement API', () => {
     const created = { id: 'draft/一', revision: 1 }
     vi.mocked(http.post).mockResolvedValue({ data: { data: created } })
     vi.mocked(http.get)
-      .mockResolvedValueOnce({ data: { data: { items: [], offset: 10, limit: 20, total: 0 } } })
+      .mockResolvedValueOnce({ data: { data: { items: [], total: 0 } } })
       .mockResolvedValueOnce({ data: { data: created } })
     vi.mocked(http.put).mockResolvedValue({ data: { data: { ...created, revision: 2 } } })
 
     await expect(createReimbursementDraft(input, { signal: controller.signal }))
       .resolves.toBe(created)
-    await listReimbursementDrafts({ offset: 10, limit: 20, signal: controller.signal })
+    await listWorkspaceReimbursements({ kind: 'general', signal: controller.signal })
+    const selection = { workspaceVersion: 'a'.repeat(64), expectedRevision: created.revision }
+    await openReimbursementWorkspace(created.id, selection, {
+      kind: 'general', signal: controller.signal, reimbursementContext: 'synthetic-context',
+    })
     await getReimbursementDraft('draft/一', { signal: controller.signal })
     await updateReimbursementDraft('draft/一', 1, input, { signal: controller.signal })
 
@@ -219,10 +224,15 @@ describe('persistent reimbursement API', () => {
       { expectedRevision: 0, input },
       { signal: controller.signal },
     )
-    expect(http.get).toHaveBeenNthCalledWith(1, '/reimbursements/drafts', {
-      params: { offset: 10, limit: 20 },
+    expect(http.get).toHaveBeenNthCalledWith(1, '/reimbursements/workspace', {
+      params: { kind: 'general' },
       signal: controller.signal,
     })
+    expect(http.post).toHaveBeenCalledWith(
+      '/reimbursements/workspace/open',
+      { draftId: created.id, kind: 'general', ...selection },
+      { signal: controller.signal, headers: { 'X-Reimbursement-Context': 'synthetic-context' } },
+    )
     expect(http.get).toHaveBeenNthCalledWith(
       2,
       '/reimbursements/drafts/draft%2F%E4%B8%80',

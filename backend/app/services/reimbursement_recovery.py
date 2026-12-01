@@ -36,6 +36,7 @@ from app.services.reimbursement_drafts import (
     draft_data,
     require_owned_draft,
     require_resolved_workspace,
+    workspace_candidate_version,
 )
 from app.services.reimbursement_quota import ReimbursementQuotaCoordinator
 from app.services.reimbursement_staging import (
@@ -154,8 +155,9 @@ def workspace_reimbursements(
 ) -> dict[str, object]:
     """Return the one current reimbursement, independently of task progress."""
     actor.require_current_delegation(database)
+    workspace = _workspace_drafts(actor, kind=kind)
     drafts = database.scalars(
-        _workspace_drafts(actor, kind=kind).order_by(
+        workspace.order_by(
             ReimbursementDraft.created_at.desc(), ReimbursementDraft.id.desc()
         )
     ).all()
@@ -163,7 +165,11 @@ def workspace_reimbursements(
         dict(
             database.execute(
                 select(ReimbursementDraftFile.draft_id, func.count())
-                .where(ReimbursementDraftFile.draft_id.in_([draft.id for draft in drafts]))
+                .where(
+                    ReimbursementDraftFile.draft_id.in_(
+                        workspace.with_only_columns(ReimbursementDraft.id)
+                    )
+                )
                 .group_by(ReimbursementDraftFile.draft_id)
             ).all()
         )
@@ -181,7 +187,14 @@ def workspace_reimbursements(
                 itemDescriptions=[item.get("description", "") for item in items[:3]],
             )
         summaries.append(summary)
-    return {"items": summaries, "total": len(drafts)}
+    return {
+        "items": summaries,
+        "total": len(drafts),
+        **(
+            {"workspaceVersion": workspace_candidate_version({d.id: d.revision for d in drafts})}
+            if len(drafts) > 1 else {}
+        ),
+    }
 
 
 def recover_failed_reimbursement(

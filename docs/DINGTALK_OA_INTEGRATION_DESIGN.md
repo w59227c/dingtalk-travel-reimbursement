@@ -515,7 +515,7 @@ OA 表单未配置、需要确认、Schema 变化或系统配置无效导致报�
 
 明确新开时，原单只作为工作区替换来源，按企业、报销人、经办人、报销类型、当前单及 revision 核验；不要求原单部门仍匹配当前会话，也不修改原过期输入或冻结快照。部门撤销、同 ID 改名与过期叠加时仍可确认新开。事务内核验当前代报授权，拒绝其他主体、已退出工作区及陈旧版本的替换请求，旧任务与审计证据继续保留。
 
-历史接口除记录 ID、提交时间和关联张数外，返回 `totalAmount` 与 `budgetLabel`；列表同时返回原部门与报销类型，代办记录额外返回冻结的报销人名称。历史明细、材料元数据、提交结果和 Excel 预览使用显式 `history=true`，仅允许读取同企业、由登录人发起且成功创建 OA 的提交。本人和代办单合计最多 10 笔。发起人取冻结快照的 `oaInitiator`，未单独冻结发起人的旧快照沿用原 `identity`。详情按原草稿的报销人与经办人重建只读范围。Excel 原生下载凭证签名记录此范围，并在下载时重新校验。历史合计、预算和费用科目使用已校验的冻结快照，跨部门读取不改变现行部门、草稿权限或原件读取权限。
+历史列表返回记录 ID、锁定时间 `lockedAt`、关联张数、`totalAmount` 和 `budgetLabel`，排序以锁定时间为准。回执的 `submittedAt` 在 OA 严格回读核验成功时保存。列表同时返回原部门与报销类型，代办记录额外返回冻结的报销人名称。历史明细、材料元数据、提交结果和 Excel 预览使用显式 `history=true`，仅允许读取同企业、由登录人发起且成功创建 OA 的提交。本人和代办单合计最多 10 笔。发起人取冻结快照的 `oaInitiator`，未单独冻结发起人的旧快照沿用原 `identity`。详情按原草稿的报销人与经办人重建只读范围。Excel 原生下载凭证签名记录此范围，并在下载时重新校验。历史合计、预算和费用科目使用已校验的冻结快照，跨部门读取不改变现行部门、草稿权限或原件读取权限。
 
 核对页在金额和附件之前展示公司、报销部门、预算及逐段审批日期，查看关联审批只切换展示并定位，不新建或保存业务内容。手机筛选收起后保留查询条件；材料展示按服务端完整性规则区分阻断与普通附加材料，各文件适用的操作直接展示，仍保留用途、关联校验或只读保护。
 
@@ -886,7 +886,7 @@ OA 创建回包中符合持久化约束的审批 ID 用于严格回读，即使�
 
 ## 11. 本系统 API
 
-所有路径都带 `/api` 前缀。读取接口要求有效 Session；写接口还要求当前 CSRF token。管理员写接口要求管理员 Session 和 CSRF。
+所有路径都带 `/api` 前缀。读取接口要求有效 Session。写接口还要求当前 CSRF token。管理员写接口要求管理员 Session 和 CSRF。开发 OpenAPI 记录核心登录、草稿、材料及提交的成功信封，参数校验失败返回 `success/error/requestId` 信封。文件内容、PDF 单页 PNG 与 Excel 预览使用对应的二进制响应类型。
 
 ### 11.1 身份
 
@@ -933,7 +933,7 @@ OA 创建回包中符合持久化约束的审批 ID 用于严格回读，即使�
 |---|---|
 | `POST /api/reimbursements/drafts` | 首次准备或 `reuseExisting` 恢复当前报销；确认新开须传 `replacesDraftId` 与 `replacesDraftRevision`，原 `expectedRevision=0` 保留 |
 | `GET /api/reimbursements/workspace` | 按报销类型跨部门读取当前记录；多笔旧稿返回待选择候选 |
-| `POST /api/reimbursements/workspace/open` | 校验候选集合并恢复所选当前单的办理上下文；明确选择后退出其他旧工作区 |
+| `POST /api/reimbursements/workspace/open` | 使用 `draftId`、`workspaceVersion` 和所选单的 `expectedRevision` 确认完整候选集合，恢复所选当前单的办理上下文并退出其他旧工作区 |
 | `PUT /api/reimbursements/drafts/{id}/department` | 按原单 revision 更正部门，差旅重新核验审批，保留明细、材料及原单 ID |
 | `POST /api/reimbursements/drafts/{draftId}/recover` | 按来源 revision 幂等恢复明确未创建 OA 的失败内容与原件 |
 | `GET /api/reimbursements/drafts` | 读取当前办理范围的记录元数据。工作区通过 `/workspace` 选择恢复对象 |
@@ -956,6 +956,8 @@ OA 创建回包中符合持久化约束的审批 ID 用于严格回读，即使�
 PNG/JPG 校验入口为 `app.ocr.image_validation.validate_image_worker`，与 PDF/OCR 入口分开，避免每次 `spawn` 都导入 FastAPI、pypdf 及模型相关模块。资源限额由无 Web 依赖的 `app.ocr.worker_limits` 统一设置；`ApiError` 的轻量定义由原 `app.core.errors` 路径继续兼容导出，错误代码与响应保持原契约。图片检查仍逐任务创建全新进程并在结束、异常或超时后回收，保留 512 MiB 配置和原等待/执行期限；不增加常驻检查进程，不更改 OCR 的复用策略。
 
 OCR 请求体可传严格布尔值 `allowUploadOverlap: true`，仅供本批新上传、未被费用引用且仍为 `pending/NOT_REQUESTED` 的统一分类文件使用，默认 `false`。服务器在识别前后核对企业、报销人、实际经办人、代报授权和可编辑状态、上传时保存的输入指纹及文件状态标记，原子写回对应文件；这一路径不增加整份报销 revision，返回当时最新 revision。旧文件、失败后重试或不符合条件的请求返回 `409 / REIMBURSEMENT_FILE_PIPELINE_NOT_ALLOWED`，由普通严格 revision 路径处理重试。上传接口保持不变；输入指纹仅在服务器保存，不返回文件 API。上传安全检查使用独立的单槽验证进程，重 OCR 保持原单执行槽并共享进程内有界 FIFO 等待队列；两通道都随本次页面请求执行，沿用现有数据结构和接口。
+
+多笔旧稿由 `GET /api/reimbursements/workspace` 返回完整候选及 `workspaceVersion`。集合版本由全部候选的 ID 与 revision 生成，确认时在当前办理范围的 SQLite 写事务内重算。重复确认仍可打开已保留且版本相同的原单。旧客户端可继续提交候选数组。旧列表及工作区 GET 兼容旧客户端的部门提示，工作区 GET 读取完整集合且无需分页。
 
 文件返回对象的 `materialClassification` 独立于 `ocrResult`，缺省可为 `null`：
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
@@ -9,6 +10,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.core.exceptions import ApiError as ApiError
 from app.core.request_id import request_id_for
+from app.schemas.common import ApiErrorEnvelope
 
 logger = logging.getLogger(__name__)
 
@@ -25,17 +27,48 @@ def error_body(code: str, message: str, request_id: str) -> dict[str, object]:
     }
 
 
-def error_response(request: Request, code: str, message: str, status_code: int) -> JSONResponse:
+def error_response(
+    request: Request, code: str, message: str, status_code: int, *,
+    headers: Mapping[str, str] | None = None,
+) -> JSONResponse:
     request_id = request_id_for(request)
     request.state.diagnostic_error_code = code
     return JSONResponse(
         status_code=status_code,
         content=error_body(code, message, request_id),
-        headers={"X-Request-ID": request_id},
+        headers={**(headers or {}), "X-Request-ID": request_id},
     )
 
 
 def install_error_handlers(app: FastAPI) -> None:
+    generate_openapi = app.openapi
+
+    def openapi() -> dict:
+        schema = generate_openapi()
+        models = schema.get("components", {}).get("schemas", {})
+        if "HTTPValidationError" not in models:
+            return schema
+        error_schema = ApiErrorEnvelope.model_json_schema(
+            ref_template="#/components/schemas/{model}"
+        )
+        models.update(error_schema.pop("$defs", {}))
+        models["ApiErrorEnvelope"] = error_schema
+        validation_ref = "#/components/schemas/HTTPValidationError"
+        for path in schema["paths"].values():
+            for operation in path.values():
+                if not isinstance(operation, dict):
+                    continue
+                response = operation.get("responses", {}).get("422", {})
+                content = response.get("content", {}).get("application/json", {})
+                if content.get("schema", {}).get("$ref") == validation_ref:
+                    content["schema"]["$ref"] = "#/components/schemas/ApiErrorEnvelope"
+                    response["description"] = "请求参数不正确"
+        models.pop("HTTPValidationError")
+        models.pop("ValidationError", None)
+        return schema
+
+    app.openapi = openapi
+
     @app.exception_handler(ApiError)
     async def handle_api_error(request: Request, exc: ApiError) -> JSONResponse:
         upstream_code = getattr(exc, "upstream_code", None)
@@ -66,7 +99,11 @@ def install_error_handlers(app: FastAPI) -> None:
     async def handle_http_error(request: Request, exc: StarletteHTTPException) -> JSONResponse:
         code = "NOT_FOUND" if exc.status_code == status.HTTP_404_NOT_FOUND else "HTTP_ERROR"
         message = "请求的资源不存在" if exc.status_code == status.HTTP_404_NOT_FOUND else "请求失败"
-        return error_response(request, code, message, exc.status_code)
+        protocol_headers = {
+            key: value for key, value in (exc.headers or {}).items()
+            if key.lower() in {"allow", "www-authenticate", "retry-after"}
+        }
+        return error_response(request, code, message, exc.status_code, headers=protocol_headers)
 
     @app.exception_handler(RequestValidationError)
     async def handle_validation_error(

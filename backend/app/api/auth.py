@@ -13,8 +13,9 @@ from app.core.errors import ApiError
 from app.core.request_diagnostics import set_diagnostic_identity
 from app.database.session import get_db
 from app.integrations.dingtalk.workflow import DingTalkWorkflowClient
-from app.schemas.common import success
+from app.schemas.common import json_responses, success
 from app.schemas.reimbursements import ReimbursementDraftInput, RelatedApprovalSelectionInput
+from app.schemas.responses import AuthSessionData
 from app.services.application_settings import get_admin_department_ids, get_app_title
 from app.services.dingtalk import DepartmentIdentity, DingTalkIdentity, DingTalkService
 from app.services.file_coordination import (
@@ -173,7 +174,7 @@ def public_config(
     )
 
 
-@router.post("/auth/dingtalk")
+@router.post("/auth/dingtalk", response_model=None, responses=json_responses(200, AuthSessionData))
 async def dingtalk_login(
     body: DingTalkLoginRequest,
     request: Request,
@@ -188,7 +189,7 @@ async def dingtalk_login(
     return _login_response(response, request, database, identity)
 
 
-@router.post("/auth/mock")
+@router.post("/auth/mock", response_model=None, responses=json_responses(200, AuthSessionData, 404))
 def mock_login(
     request: Request,
     response: Response,
@@ -212,7 +213,7 @@ def mock_login(
     return _login_response(response, request, database, identity)
 
 
-@router.get("/me")
+@router.get("/me", response_model=None, responses=json_responses(200, AuthSessionData, 401, 403))
 async def me(
     request: Request,
     database: Annotated[Session, Depends(get_db)],
@@ -262,7 +263,10 @@ async def _me_response(
     )
 
 
-@router.post("/me/reimbursement-context")
+@router.post(
+    "/me/reimbursement-context", response_model=None,
+    responses=json_responses(200, AuthSessionData, 401, 403),
+)
 async def select_reimbursement_context(
     body: ReimbursementContextRequest,
     request: Request,

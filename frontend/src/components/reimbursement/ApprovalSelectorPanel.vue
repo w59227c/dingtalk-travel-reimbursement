@@ -224,6 +224,7 @@ function search() {
             >审批编号：{{ row.businessId }}</small>
             <small
               v-if="unavailableReason?.(row)"
+              class="approval-unavailable-reason"
               role="status"
             >不可选择：{{ unavailableReason?.(row) }}</small>
           </span>

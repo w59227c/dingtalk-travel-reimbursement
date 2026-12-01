@@ -436,7 +436,20 @@ class OpenWorkspaceRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
     kind: ReimbursementKind = ReimbursementKind.TRAVEL
     draft_id: str = Field(alias="draftId", min_length=1, max_length=36)
-    candidates: list[WorkspaceCandidate] = Field(min_length=1, max_length=100)
+    candidates: list[WorkspaceCandidate] | None = Field(default=None, min_length=1, max_length=100)
+    workspace_version: str | None = Field(
+        default=None, alias="workspaceVersion", pattern=r"^[0-9a-f]{64}$"
+    )
+    expected_revision: int | None = Field(default=None, alias="expectedRevision", ge=1, strict=True)
+
+    @model_validator(mode="after")
+    def require_one_confirmation_format(self) -> OpenWorkspaceRequest:
+        if self.candidates is not None:
+            if self.workspace_version is None and self.expected_revision is None:
+                return self
+        elif self.workspace_version is not None and self.expected_revision is not None:
+            return self
+        raise ValueError("provide either candidates or workspaceVersion with expectedRevision")
 
 
 class CorrectDraftDepartmentRequest(DraftRevisionRequest):

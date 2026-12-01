@@ -156,13 +156,6 @@ export interface ReimbursementDraft extends ReimbursementDraftSummary {
   relatedApprovalSummary: ReimbursementRelatedApprovalSummary | null
 }
 
-export interface ReimbursementDraftList {
-  items: ReimbursementDraftSummary[]
-  offset: number
-  limit: number
-  total: number
-}
-
 export interface ReimbursementSubmissionHistoryEntry {
   beneficiaryName?: string
   totalAmount?: string

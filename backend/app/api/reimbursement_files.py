@@ -17,8 +17,9 @@ from app.core.request_id import request_id_for
 from app.database.session import get_db
 from app.models.reimbursement import ReimbursementAttachmentKind, ReimbursementDraftFileRole
 from app.models.session import UserSession, utc_now
-from app.schemas.common import success
+from app.schemas.common import binary_responses, json_responses, success
 from app.schemas.reimbursements import DraftRevisionRequest, ReimbursementDraftInput
+from app.schemas.responses import DraftFileListData, DraftFileMutationData
 from app.services.excel_generator import XLSX_MEDIA_TYPE, content_disposition
 from app.services.excel_preview_tickets import (
     ExpiredExcelPreviewTicket,
@@ -121,7 +122,10 @@ def _require_multipart(request: Request) -> None:
         raise ApiError("MALFORMED_MULTIPART", "上传请求必须使用 multipart/form-data", 400)
 
 
-@router.get("/reimbursements/drafts/{draft_id}/files")
+@router.get(
+    "/reimbursements/drafts/{draft_id}/files", response_model=None,
+    responses=json_responses(200, DraftFileListData, 401, 403, 404, 409),
+)
 def get_files(
     draft_id: str,
     request: Request,
@@ -154,6 +158,8 @@ def get_files(
 @router.post(
     "/reimbursements/drafts/{draft_id}/files",
     status_code=status.HTTP_201_CREATED,
+    response_model=None,
+    responses=json_responses(201, DraftFileMutationData, 401, 403, 404, 409, 413, 422),
 )
 async def upload_file(
     draft_id: str,
@@ -242,7 +248,10 @@ async def upload_file(
     )
 
 
-@router.get("/reimbursements/drafts/{draft_id}/files/{file_id}/content")
+@router.get(
+    "/reimbursements/drafts/{draft_id}/files/{file_id}/content", response_class=Response,
+    responses=binary_responses("application/pdf", "image/png", "image/jpeg"),
+)
 def preview_file(
     draft_id: str,
     file_id: str,
@@ -276,7 +285,10 @@ def preview_file(
     )
 
 
-@router.get("/reimbursements/drafts/{draft_id}/files/{file_id}/preview/pages/{page_number}")
+@router.get(
+    "/reimbursements/drafts/{draft_id}/files/{file_id}/preview/pages/{page_number}",
+    response_class=Response, responses=binary_responses("image/png"),
+)
 async def preview_pdf_page(
     draft_id: str,
     file_id: str,
@@ -354,7 +366,10 @@ async def preview_pdf_page(
     )
 
 
-@router.patch("/reimbursements/drafts/{draft_id}/files/{file_id}")
+@router.patch(
+    "/reimbursements/drafts/{draft_id}/files/{file_id}", response_model=None,
+    responses=json_responses(200, DraftFileMutationData, 401, 403, 404, 409, 422),
+)
 async def patch_file(
     draft_id: str,
     file_id: str,
@@ -464,7 +479,10 @@ async def clear_files(
     )
 
 
-@router.post("/reimbursements/drafts/{draft_id}/files/{file_id}/ocr")
+@router.post(
+    "/reimbursements/drafts/{draft_id}/files/{file_id}/ocr", response_model=None,
+    responses=json_responses(200, DraftFileMutationData, 401, 403, 404, 409, 422),
+)
 async def recognize_file(
     draft_id: str,
     file_id: str,
@@ -512,7 +530,10 @@ async def recognize_file(
     )
 
 
-@router.post("/reimbursements/drafts/{draft_id}/excel-preview")
+@router.post(
+    "/reimbursements/drafts/{draft_id}/excel-preview", response_class=StreamingResponse,
+    responses=binary_responses(XLSX_MEDIA_TYPE),
+)
 async def preview_excel(
     draft_id: str,
     body: DraftRevisionRequest,
@@ -531,7 +552,10 @@ async def preview_excel(
     )
 
 
-@router.get("/reimbursements/drafts/{draft_id}/excel-preview")
+@router.get(
+    "/reimbursements/drafts/{draft_id}/excel-preview", response_class=StreamingResponse,
+    responses=binary_responses(XLSX_MEDIA_TYPE),
+)
 async def open_excel_preview(
     draft_id: str,
     request: Request,
@@ -599,7 +623,10 @@ def _native_preview_session(
     return record
 
 
-@router.get("/reimbursements/drafts/{draft_id}/excel-preview/native")
+@router.get(
+    "/reimbursements/drafts/{draft_id}/excel-preview/native", response_class=StreamingResponse,
+    responses=binary_responses(XLSX_MEDIA_TYPE),
+)
 async def download_native_excel_preview(
     draft_id: str,
     request: Request,

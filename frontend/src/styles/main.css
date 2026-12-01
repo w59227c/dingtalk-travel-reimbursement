@@ -1,6 +1,7 @@
 :root {
   --expense-amount-color: #166adb;
   --expense-supporting-text-color: #667085;
+  --expense-error-text-color: #b42318;
   --expense-reference-on-white: #92959b;
   --expense-reference-on-tint: #8c8d94;
   --expense-reference-on-error: #8b8c93;
@@ -126,7 +127,8 @@ a {
   gap: 0 16px;
 }
 .policy-confirmation { display: grid; gap: 14px; }
-.field-error { margin: 0; color: var(--el-color-danger); font-size: 13px; }
+.field-error { margin: 0; color: var(--expense-error-text-color); font-size: 13px; }
+.el-form-item__error { color: var(--expense-error-text-color); }
 .policy-fields { margin-bottom: -14px; }
 .el-alert:has(> .el-alert__icon) { --el-alert-icon-size: 24px; }
 .calculation-alert { margin-top: 16px; }

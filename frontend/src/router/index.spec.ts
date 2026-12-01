@@ -62,6 +62,17 @@ describe.each([
 })
 
 describe('application routes', () => {
+  it.each([
+    ['/missing', 'not-found', undefined],
+    ['/m/missing/deep', 'mobile-not-found', { mobile: true }],
+  ])('resolves an unknown path %s using its reimbursement mode', async (path, name, props) => {
+    const auth = useAuthStore(pinia)
+    const bootstrap = vi.spyOn(auth, 'bootstrap').mockResolvedValue(undefined)
+    await router.push(path)
+    expect(router.currentRoute.value.name).toBe(name)
+    expect(router.currentRoute.value.matched.at(-1)?.props.default).toEqual(props ?? false)
+    expect(bootstrap).not.toHaveBeenCalled()
+  })
   it('serves the shared reimbursement flow at /m with the mobile presentation enabled', () => {
     const resolved = router.resolve('/m')
     const record = resolved.matched.at(-1)

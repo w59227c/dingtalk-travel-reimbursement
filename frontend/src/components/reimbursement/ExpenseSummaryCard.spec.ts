@@ -334,6 +334,38 @@ describe('ExpenseSummaryCard', () => {
     wrapper.unmount()
   })
 
+  it.each([
+    { kind: 'general', mobile: false }, { kind: 'general', mobile: true },
+    { kind: 'travel', mobile: false }, { kind: 'travel', mobile: true },
+  ] as const)('displays the exact limit and refuses larger totals for $kind, mobile=$mobile', async ({ kind, mobile }) => {
+    const drafts = useReimbursementDraftStore()
+    drafts.currentDraft = draft()
+    drafts.reimbursementKind = kind
+    const expense = useExpenseStore()
+    const item = {
+      id: 'synthetic-large', source: 'manual', category: 'other',
+      date: '2026-11-30', displayDate: '2026-11-30', description: '合成大额费用',
+      amount: '999999999999.99', receiptCount: 1, warnings: [], subjectValue: 'synthetic-subject',
+    } as const
+    expense.items = [{ ...item, warnings: [] }]
+    const wrapper = mount(ExpenseSummaryCard, { props: { mobile }, global: { plugins: [ElementPlus] } })
+    try {
+      expect(wrapper.get('.grand-total').text()).toContain('¥999999999999.99')
+      expense.items.push({ ...item, id: 'synthetic-extra', amount: '0.01', warnings: [] })
+      await nextTick()
+      expect(wrapper.get('.grand-total').text()).toContain('超出上限')
+      expect(wrapper.get('.el-alert').text()).toContain('报销金额合计不能超过')
+      expect(wrapper.get('.excel-download-action button').attributes()).toHaveProperty('disabled')
+      expense.items = Array.from({ length: 91 }, (_, index) => ({ ...item, id: String(index), warnings: [] }))
+      await nextTick()
+      expect(wrapper.get('.grand-total').text()).toContain('超出上限')
+      expense.items = []
+      await nextTick()
+      expect(wrapper.get('.grand-total').text()).toContain('¥0.00')
+      expect(wrapper.find('.el-alert').exists()).toBe(false)
+    } finally { wrapper.unmount() }
+  })
+
   it.each([false, true])('keeps recalculation available for a deduplicated calculation failure, mobile=%s', async (mobile) => {
     useReimbursementDraftStore().currentDraft = draft()
     const expense = useExpenseStore()

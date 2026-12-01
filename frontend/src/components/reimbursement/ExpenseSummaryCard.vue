@@ -38,12 +38,13 @@ watch([() => drafts.currentDraft?.id, () => auth.status, () => auth.session?.use
 onBeforeUnmount(() => { disposed = true; previewGeneration++ })
 const summaryCalculationError = computed(() => {
   if (props.readonly) return ''
-  const error = expense.itemReadinessError || expense.calculationError
+  const error = expense.expenseLimitError || expense.itemReadinessError || expense.calculationError
   return error === expense.policyInputError ? '' : error
 })
 
 const disabledReason = computed(() => {
   if (!drafts.currentDraft) return '正在准备报销表单'
+  if (!props.readonly && expense.expenseLimitError) return expense.expenseLimitError
   if (props.previewDisabledReason) return props.previewDisabledReason
   if (!props.readonly && expense.subsidyCalculationReason) return expense.subsidyCalculationReason
   if (drafts.pendingMutations > 0 && !props.beforePreview) return '请等待内容保存完成'
@@ -104,13 +105,13 @@ async function downloadExcel(): Promise<void> {
       class="totals-grid"
       :class="{ 'totals-grid--general': expense.generalMode, 'totals-grid--mobile': props.mobile }"
     >
-      <div><span>票据金额</span><strong>¥{{ expense.displayExpenseTotal }}</strong></div>
+      <div><span>票据金额</span><strong>{{ expense.displayExpenseTotal === null ? '超出上限' : `¥${expense.displayExpenseTotal}` }}</strong></div>
       <div v-if="!expense.generalMode">
         <span>出差补助</span><strong>{{ expense.pendingTotalLabel || `¥${expense.displaySubsidyTotal}` }}</strong>
       </div>
       <div><span>票据张数</span><strong>{{ expense.displayReceiptCount }} 张</strong></div>
       <div class="grand-total">
-        <span>合计</span><strong>{{ expense.pendingTotalLabel || `¥${expense.displayTotal}` }}</strong>
+        <span>合计</span><strong>{{ expense.displayTotalLabel }}</strong>
       </div>
     </div>
     <ActionableAlert

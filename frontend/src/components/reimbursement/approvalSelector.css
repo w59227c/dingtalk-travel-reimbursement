@@ -95,6 +95,7 @@
 
 .travel-approval-main small { overflow-wrap: anywhere; }
 .travel-approval-main small:not(.reference-number) { color: var(--el-text-color-secondary); }
+.travel-approval-main small.approval-unavailable-reason { color: var(--expense-supporting-text-color); }
 
 
 .travel-approval-title {

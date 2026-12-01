@@ -1,4 +1,5 @@
 const MONEY_PATTERN = /^(0|[1-9]\d{0,11})(?:\.(\d{1,2}))?$/
+export const MAX_REIMBURSEMENT_CENTS = 99_999_999_999_999
 
 export function moneyToCents(value: string): number | null {
   const normalized = value.trim()

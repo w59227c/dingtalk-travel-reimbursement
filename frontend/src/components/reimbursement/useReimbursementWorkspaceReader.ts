@@ -18,8 +18,12 @@ export interface WorkspaceReadContext {
   readonly generation: number
   readonly request: Readonly<WorkspaceRequest>
 }
-type WorkspaceResult = { kind: 'stale' } | { kind: 'empty' }
-  | { kind: 'legacy'; items: ReimbursementDraftSummary[] }
+export interface LegacyWorkspace {
+  kind: 'legacy'
+  items: ReimbursementDraftSummary[]
+  workspaceVersion?: string
+}
+type WorkspaceResult = { kind: 'stale' } | { kind: 'empty' } | LegacyWorkspace
   | { kind: 'current'; draft: ReimbursementDraftSummary }
 type DraftResult = { kind: 'stale' } | { kind: 'rejected'; message: string }
   | { kind: 'loaded'; draft: ReimbursementDraft }
@@ -51,11 +55,7 @@ export function useReimbursementWorkspaceReader(options: {
   let disposed = false
 
   function capture(): WorkspaceReadContext {
-    const request = options.request()
-    return { scope: options.scope(), generation, request: {
-      ...request,
-      ...(request?.expectedDepartment ? { expectedDepartment: { ...request.expectedDepartment } } : {}),
-    } }
+    return { scope: options.scope(), generation, request: { ...options.request() } }
   }
   function invalidate(): void { generation += 1 }
   function begin(): WorkspaceReadContext { invalidate(); return capture() }
@@ -68,7 +68,9 @@ export function useReimbursementWorkspaceReader(options: {
     try {
       const workspace = await listWorkspaceReimbursements(context.request)
       if (!accepts(context)) return { kind: 'stale' }
-      if (workspace.items.length > 1) return { kind: 'legacy', items: workspace.items }
+      if (workspace.items.length > 1) {
+        return { kind: 'legacy', items: workspace.items, workspaceVersion: workspace.workspaceVersion }
+      }
       return workspace.items[0] ? { kind: 'current', draft: workspace.items[0] } : { kind: 'empty' }
     } catch (error) {
       if (!accepts(context)) return { kind: 'stale' }

@@ -13,8 +13,9 @@ from app.core.errors import ApiError
 from app.core.request_id import submission_request_id
 from app.database.session import get_db
 from app.models.reimbursement import ReimbursementSubmission, ReimbursementSubmissionStatus
-from app.schemas.common import success
+from app.schemas.common import json_responses, success
 from app.schemas.reimbursement_submissions import SubmitReimbursementRequest
+from app.schemas.responses import SubmissionData
 from app.services.general_approvals import verify_general_approvals
 from app.services.general_reimbursement import refresh_general_catalog
 from app.services.oa_reimbursement_payload import (
@@ -100,6 +101,8 @@ class AdminSubmissionRecoveryRequest(BaseModel):
 @router.post(
     "/oa/reimbursements/{draft_id}/submit",
     status_code=status.HTTP_202_ACCEPTED,
+    response_model=None,
+    responses=json_responses(202, SubmissionData, 401, 403, 404, 409, 422),
 )
 async def submit_reimbursement(
     draft_id: str,
@@ -244,7 +247,10 @@ async def submit_reimbursement(
     return success(_submission_data(database, submission))
 
 
-@router.get("/oa/reimbursements/submissions/{submission_id}")
+@router.get(
+    "/oa/reimbursements/submissions/{submission_id}", response_model=None,
+    responses=json_responses(200, SubmissionData, 401, 403, 404),
+)
 def get_reimbursement_submission(
     submission_id: str,
     database: Annotated[Session, Depends(get_db)],
@@ -320,7 +326,10 @@ def recheck_reimbursement_submission(
     )
 
 
-@router.get("/oa/reimbursements/drafts/{draft_id}/submission")
+@router.get(
+    "/oa/reimbursements/drafts/{draft_id}/submission", response_model=None,
+    responses=json_responses(200, SubmissionData, 401, 403, 404),
+)
 def get_reimbursement_submission_for_draft(
     draft_id: str,
     database: Annotated[Session, Depends(get_db)],

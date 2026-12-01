@@ -780,7 +780,22 @@ async function travelApprovalFiltering(page, mobile) {
   const calls = []
   const isTravelQuery = request => new URL(request.url()).pathname === '/api/oa/travel-approvals'
   const onRequest = request => { if (isTravelQuery(request)) calls.push(new URL(request.url())) }
+  const browse = /\/api\/oa\/travel-approvals(?:\?.*)?$/u
+  let supplyUnavailable = true
+  const routeUnavailable = localRoute(new URL(page.url()).origin, async route => {
+    if (!supplyUnavailable) return route.fallback()
+    supplyUnavailable = false
+    const response = await route.fetch()
+    const envelope = await response.json()
+    envelope.data.items.push({
+      ...envelope.data.items[0], processInstanceId: 'synthetic-unavailable-travel',
+      businessId: 'synthetic-unavailable-travel', title: '合成不可选审批',
+      unavailableReason: '所属公司与已选审批不同',
+    })
+    await route.fulfill({ response, json: envelope })
+  })
   page.on('request', onRequest)
+  await page.route(browse, routeUnavailable)
   try {
     const keyword = section.getByRole('textbox', { name: '搜索出差审批' })
     await keyword.fill('没有匹配的合成关键词')
@@ -798,6 +813,9 @@ async function travelApprovalFiltering(page, mobile) {
     assert.equal(calls.length, 1)
     assert.equal(calls[0].searchParams.has('q'), false)
     assert.equal(await keyword.inputValue(), '没有匹配的合成关键词')
+    await keyword.fill('')
+    await assertTextContrast(section.locator('.approval-unavailable-reason')
+      .filter({ hasText: '所属公司与已选审批不同' }).first(), 'rgb(102, 112, 133)', 4.5)
 
     const picker = section.locator('.approval-query-range')
     const dates = picker.locator('input')
@@ -844,7 +862,25 @@ async function travelApprovalFiltering(page, mobile) {
     await picker.locator('.el-range__close-icon').click()
     assert.deepEqual(await dates.evaluateAll(inputs => inputs.map(input => input.value)), [queryWindow.from, queryWindow.to])
     assert.equal(calls.length, 2)
-  } finally { page.off('request', onRequest) }
+  } finally {
+    page.off('request', onRequest)
+    await page.unroute(browse, routeUnavailable)
+  }
+  console.log(`PASS ${currentCase}`)
+}
+
+async function unknownRoute(page, mobile) {
+  currentCase = `${mobile ? 'mobile' : 'desktop'}-unknown-route-${page.viewportSize().width}`
+  const home = mobile ? '/m' : '/'
+  const missing = mobile ? '/m/synthetic/missing' : '/synthetic/missing'
+  await page.goto(missing)
+  const heading = page.getByRole('heading', { name: '页面不存在', exact: true })
+  await heading.waitFor()
+  await page.reload()
+  await heading.waitFor()
+  await page.getByRole('link', { name: '返回报销', exact: true }).click()
+  await page.waitForURL(url => url.pathname === home)
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
   console.log(`PASS ${currentCase}`)
 }
 
@@ -2270,7 +2306,7 @@ async function run() {
     page.on('pageerror', error => errors.push(error.message))
     try {
       const session = await data(await context.request.post('/api/auth/mock'))
-      await page.goto(mobile ? '/m' : '/')
+      await unknownRoute(page, mobile)
       for (const kind of ['travel', 'general']) await previewMaterials(page, mobile, kind, fixture.png)
       await reviewSourceReceipt(page, mobile)
       await approvalSelection(page, mobile)
@@ -2296,7 +2332,7 @@ async function run() {
         const narrow = await context.newPage()
         try {
           await narrow.setViewportSize({ width: 320, height: 844 })
-          await narrow.goto('/m')
+          await unknownRoute(narrow, true)
           await settingsReloadPosition(narrow, true)
           await loadVisibleRequestRecords(narrow, true)
           await settingsErrors(narrow, true)
