@@ -14,7 +14,8 @@ const root = await mkdtemp(join(tmpdir(), 'expense-browser-smoke-'))
 await chmod(root, 0o700)
 const log = createWriteStream(join(root, 'server.private.log'), { mode: 0o600 })
 const ownedServer = ownedProcess('uv', [
-  'run', '--frozen', '--extra', 'dev', 'python', 'tests/browser_smoke_server.py', '--root', root,
+  'run', '--frozen', '--extra', 'dev', '--extra', 'ocr',
+  'python', 'tests/browser_smoke_server.py', '--root', root,
 ], {
   cwd: backend,
   env: { ...process.env, PYTHONPATH: [backend, join(backend, 'tests')].join(delimiter) },
