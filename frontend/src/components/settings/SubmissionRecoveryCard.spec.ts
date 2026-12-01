@@ -1,6 +1,6 @@
 import { createPinia } from 'pinia'
 import ElementPlus, { ElMessage, ElMessageBox } from 'element-plus'
-import { flushPromises, mount } from '@vue/test-utils'
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { recoverReimbursementSubmission } from '@/api/submissionRecovery'
@@ -28,9 +28,16 @@ const verifying: ReimbursementSubmission = {
   submittedAt: null,
 }
 
+async function selectPath(wrapper: VueWrapper, path: 'attach' | 'cleanup'): Promise<void> {
+  wrapper.get<HTMLDetailsElement>('details').element.open = true
+  await wrapper.get<HTMLInputElement>(`input[type="radio"][value="${path}"]`).setValue(true)
+}
+
+const submissionInput = 'input[maxlength="36"]'
+const instanceInput = 'input[placeholder="填写已找到的钉钉审批实例 ID"]'
+
 describe('SubmissionRecoveryCard', () => {
   it.each([false, true])('keeps cleanup recovery usable after an unsupported attachment attempt, mobile=%s', async (mobile) => {
-    const error = vi.spyOn(ElMessage, 'error').mockImplementation(() => undefined as never)
     vi.spyOn(ElMessage, 'success').mockImplementation(() => undefined as never)
     vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue({} as never)
     vi.mocked(recoverReimbursementSubmission).mockRejectedValueOnce({
@@ -42,13 +49,18 @@ describe('SubmissionRecoveryCard', () => {
       props: { mobile }, global: { plugins: [createPinia(), ElementPlus] },
     })
     try {
-      await wrapper.findAll('input')[0]!.setValue('submission-1')
-      await wrapper.findAll('input')[1]!.setValue('synthetic-instance')
-      await wrapper.get('[data-testid="verification-note"]').setValue('合成核对：确认无审批')
+      await wrapper.get(submissionInput).setValue('submission-1')
+      await selectPath(wrapper, 'attach')
+      await wrapper.get(instanceInput).setValue('synthetic-instance')
+      await wrapper.get('[data-testid="verification-note"]').setValue('合成核对：已找到审批')
       await wrapper.findAll('button').find(button => button.text().includes('绑定审批'))!.trigger('click')
       await flushPromises()
-      expect(error).toHaveBeenCalledWith(expect.stringContaining('附件已进入清理'))
+      expect(wrapper.get('.submission-recovery-result').text()).toContain('附件已进入清理')
       expect(wrapper.findComponent({ name: 'ElForm' }).props('disabled')).toBe(false)
+      await selectPath(wrapper, 'cleanup')
+      expect(wrapper.find(instanceInput).exists()).toBe(false)
+      expect(wrapper.get<HTMLTextAreaElement>('[data-testid="verification-note"]').element.value).toBe('')
+      await wrapper.get('[data-testid="verification-note"]').setValue('合成核对：确认无审批')
       await wrapper.findAll('button').find(button => button.text().includes('确认未创建'))!.trigger('click')
       await flushPromises()
       expect(recoverReimbursementSubmission).toHaveBeenCalledTimes(2)
@@ -68,24 +80,29 @@ describe('SubmissionRecoveryCard', () => {
     const wrapper = mount(SubmissionRecoveryCard, { props: { mobile }, global: { plugins: [createPinia(), ElementPlus] } })
     expect(wrapper.get('details').attributes('open')).toBeUndefined()
     expect(wrapper.text()).not.toContain('管理员工具')
+    expect(wrapper.find('[data-testid="verification-note"]').exists()).toBe(false)
+    expect(wrapper.find(instanceInput).exists()).toBe(false)
+    expect(wrapper.find('.settings-card-actions').exists()).toBe(false)
+    await wrapper.get(submissionInput).setValue('submission-1')
+    await selectPath(wrapper, 'attach')
     expect(wrapper.text()).toContain('核对说明')
     expect(wrapper.text()).toContain('随本次恢复操作保存')
-    const inputs = wrapper.findAll('input')
-    await inputs[0]!.setValue('submission-1')
-    await inputs[1]!.setValue('oa-1')
+    expect(wrapper.findAll('.settings-card-actions button').map(button => button.text())).toEqual(['绑定审批并继续核对'])
+    const instance = wrapper.get(instanceInput)
+    await instance.setValue('oa-1')
 
     await wrapper.findAll('button').find((button) => button.text().includes('绑定审批'))!.trigger('click')
-    expect(error).toHaveBeenCalledWith('请填写提交记录 ID、钉钉审批实例 ID 和核对说明')
+    expect(error).toHaveBeenCalledWith('请填写提交编号、钉钉审批实例 ID 和核对说明')
     expect(recoverReimbursementSubmission).not.toHaveBeenCalled()
 
     await wrapper.get('[data-testid="verification-note"]').setValue('已按发起人、时间和全部表单字段核对')
-    expect(inputs[1]!.attributes('maxlength')).toBeUndefined()
-    await inputs[1]!.setValue('x'.repeat(129))
+    expect(instance.attributes('maxlength')).toBeUndefined()
+    await instance.setValue('x'.repeat(129))
     await wrapper.findAll('button').find((button) => button.text().includes('绑定审批'))!.trigger('click')
     expect(error).toHaveBeenCalledWith('钉钉审批实例 ID 最多 128 字符，请核对后重新填写')
     expect(recoverReimbursementSubmission).not.toHaveBeenCalled()
 
-    await inputs[1]!.setValue('oa-1')
+    await instance.setValue('oa-1')
     await wrapper.findAll('button').find((button) => button.text().includes('绑定审批'))!.trigger('click')
     await flushPromises()
 
@@ -95,6 +112,15 @@ describe('SubmissionRecoveryCard', () => {
       verificationNote: '已按发起人、时间和全部表单字段核对',
     })
     expect(wrapper.find('.submission-recovery-result .el-alert--success').exists()).toBe(false)
+    await selectPath(wrapper, 'cleanup')
+    expect(wrapper.find('.submission-recovery-result').exists()).toBe(false)
+    expect(wrapper.get<HTMLTextAreaElement>('[data-testid="verification-note"]').element.value).toBe('')
+    await selectPath(wrapper, 'attach')
+    expect(wrapper.get<HTMLInputElement>(instanceInput).element.value).toBe('oa-1')
+    await wrapper.get(submissionInput).setValue('submission-2')
+    await selectPath(wrapper, 'attach')
+    expect(wrapper.get<HTMLInputElement>(instanceInput).element.value).toBe('')
+    expect(wrapper.get<HTMLTextAreaElement>('[data-testid="verification-note"]').element.value).toBe('')
     wrapper.unmount()
   })
 
@@ -117,7 +143,10 @@ describe('SubmissionRecoveryCard', () => {
       submittedAt: null,
     })
     const wrapper = mount(SubmissionRecoveryCard, { props: { mobile }, global: { plugins: [createPinia(), ElementPlus] } })
-    await wrapper.findAll('input')[0]!.setValue('submission-1')
+    await wrapper.get(submissionInput).setValue('submission-1')
+    await selectPath(wrapper, 'cleanup')
+    expect(wrapper.find(instanceInput).exists()).toBe(false)
+    expect(wrapper.findAll('.settings-card-actions button').map(button => button.text())).toEqual(['确认未创建并清理'])
     await wrapper.get('[data-testid="verification-note"]').setValue('已检查钉钉审批列表，确认未创建')
 
     await wrapper.findAll('button').find((button) => button.text().includes('确认未创建'))!.trigger('click')
@@ -138,8 +167,9 @@ describe('SubmissionRecoveryCard', () => {
     let finish!: (value: ReimbursementSubmission) => void
     vi.mocked(recoverReimbursementSubmission).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
     const wrapper = mount(SubmissionRecoveryCard, { props: { mobile }, global: { plugins: [pinia, ElementPlus] } })
-    await wrapper.findAll('input')[0]!.setValue('submission-1')
-    await wrapper.findAll('input')[1]!.setValue('oa-1')
+    await wrapper.get(submissionInput).setValue('submission-1')
+    await selectPath(wrapper, 'attach')
+    await wrapper.get(instanceInput).setValue('oa-1')
     await wrapper.get('[data-testid="verification-note"]').setValue('合成核对依据')
     const button = wrapper.findAllComponents({ name: 'ElButton' })[0]!
     button.vm.$emit('click')
@@ -152,7 +182,8 @@ describe('SubmissionRecoveryCard', () => {
     await flushPromises()
     expect(success).not.toHaveBeenCalled()
     expect(wrapper.find('.submission-recovery-result').exists()).toBe(false)
-    expect(wrapper.findAll('input')[0]!.element.value).toBe('')
+    expect(wrapper.get<HTMLInputElement>(submissionInput).element.value).toBe('')
+    expect(wrapper.find('.settings-card-actions').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -163,7 +194,10 @@ describe('SubmissionRecoveryCard', () => {
       isAxiosError: true, response: { data: { error: { code: 'OA_REMOTE_FILE_CONFIRMATION_REQUIRED' } } },
     }).mockResolvedValueOnce({ ...verifying, status: 'ORPHAN_CLEANUP' })
     const wrapper = mount(SubmissionRecoveryCard, { props: { mobile }, global: { plugins: [createPinia(), ElementPlus] } })
-    await wrapper.findAll('input')[0]!.setValue('submission-1')
+    await wrapper.get(submissionInput).setValue('submission-1')
+    await selectPath(wrapper, 'cleanup')
+    expect(wrapper.find(instanceInput).exists()).toBe(false)
+    expect(wrapper.findAll('.settings-card-actions button').map(button => button.text())).toEqual(['确认未创建并清理'])
     await wrapper.get('[data-testid="verification-note"]').setValue('合成核对依据')
     await wrapper.findAll('button').find((button) => button.text().includes('确认未创建'))!.trigger('click')
     await flushPromises()
@@ -179,13 +213,79 @@ describe('SubmissionRecoveryCard', () => {
   it.each([false, true])('does not submit a cancelled confirmation, mobile=%s', async (mobile) => {
     vi.spyOn(ElMessageBox, 'confirm').mockRejectedValueOnce('cancel')
     const wrapper = mount(SubmissionRecoveryCard, { props: { mobile }, global: { plugins: [createPinia(), ElementPlus] } })
-    await wrapper.findAll('input')[0]!.setValue('submission-1')
+    await wrapper.get(submissionInput).setValue('submission-1')
+    await selectPath(wrapper, 'cleanup')
+    expect(wrapper.find(instanceInput).exists()).toBe(false)
+    expect(wrapper.findAll('.settings-card-actions button').map(button => button.text())).toEqual(['确认未创建并清理'])
     await wrapper.get('[data-testid="verification-note"]').setValue('合成核对依据')
     await wrapper.findAll('button').find((button) => button.text().includes('确认未创建'))!.trigger('click')
     await flushPromises()
     expect(recoverReimbursementSubmission).not.toHaveBeenCalled()
     expect(wrapper.findComponent({ name: 'ElForm' }).props('disabled')).toBe(false)
     wrapper.unmount()
+  })
+
+  it.each([false, true])('unlocks after an in-flight recovery input changes, mobile=%s', async (mobile) => {
+    let finish!: (result: ReimbursementSubmission) => void
+    vi.mocked(recoverReimbursementSubmission).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const wrapper = mount(SubmissionRecoveryCard, { props: { mobile }, global: { plugins: [createPinia(), ElementPlus] } })
+    try {
+      await wrapper.get(submissionInput).setValue('submission-1')
+      await selectPath(wrapper, 'attach')
+      await wrapper.get(instanceInput).setValue('oa-1')
+      await wrapper.get('[data-testid="verification-note"]').setValue('合成核对说明')
+      const action = wrapper.get('.settings-card-actions button')
+      await action.trigger('click')
+      const noteInput = wrapper.findAllComponents({ name: 'ElInput' }).at(-1)!
+      noteInput.vm.$emit('update:modelValue', '禁用前排队的合成输入')
+      expect(wrapper.findComponent({ name: 'ElForm' }).props('disabled')).toBe(true)
+      finish(verifying)
+      await flushPromises()
+      expect(wrapper.findComponent({ name: 'ElForm' }).props('disabled')).toBe(false)
+      expect(wrapper.get<HTMLTextAreaElement>('[data-testid="verification-note"]').element.value).toBe('禁用前排队的合成输入')
+      expect(wrapper.find('.submission-recovery-result').exists()).toBe(false)
+      expect(recoverReimbursementSubmission).toHaveBeenCalledOnce()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it.each([false, true])('shows the returned failure and its original request number, mobile=%s', async (mobile) => {
+    const success = vi.spyOn(ElMessage, 'success').mockImplementation(() => undefined as never)
+    vi.mocked(recoverReimbursementSubmission).mockResolvedValueOnce({
+      ...verifying, status: 'MANUAL_REVIEW', error: {
+        code: 'DINGTALK_API_QUOTA_EXHAUSTED', message: '钉钉 API 调用额度不足', requestId: 'synthetic-quota-request',
+      },
+    })
+    const wrapper = mount(SubmissionRecoveryCard, { props: { mobile }, global: { plugins: [createPinia(), ElementPlus] } })
+    try {
+      await wrapper.get(submissionInput).setValue('submission-1')
+      await selectPath(wrapper, 'attach')
+      await wrapper.get(instanceInput).setValue('oa-1')
+      await wrapper.get('[data-testid="verification-note"]').setValue('合成核对说明')
+      await wrapper.get('.settings-card-actions button').trigger('click')
+      await flushPromises()
+      const result = wrapper.get('.submission-recovery-result')
+      expect(result.text()).toContain('仍需人工核对')
+      expect(result.text()).toContain('钉钉 API 调用额度不足')
+      expect(result.get('.request-reference').text()).toContain('synthetic-quota-request')
+      expect(result.get('.request-reference button').attributes('aria-label')).toBe('复制请求编号')
+      expect(success).not.toHaveBeenCalled()
+      vi.mocked(recoverReimbursementSubmission).mockRejectedValueOnce({
+        isAxiosError: true, response: { status: 503, data: {
+          error: { code: 'REVIEW_SYNTHETIC', message: '本次恢复暂时无法完成' }, requestId: 'synthetic-current-recovery',
+        } },
+      })
+      await wrapper.get('.settings-card-actions button').trigger('click')
+      await flushPromises()
+      const latest = wrapper.get('.submission-recovery-result')
+      expect(latest.text()).toContain('本次恢复暂时无法完成')
+      expect(latest.text()).not.toContain('synthetic-quota-request')
+      expect(latest.get('.request-reference').text()).toContain('synthetic-current-recovery')
+    } finally {
+      wrapper.unmount()
+      success.mockRestore()
+    }
   })
 
 })

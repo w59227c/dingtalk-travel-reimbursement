@@ -93,15 +93,15 @@ describe.each([false, true])('approval query bounds, mobile=%s', (mobile) => {
   it.each([
     ['2025-01-01', '2025-05-31', '365'],
     ['2026-10-29', '2026-10-30', '晚于今天'],
-    ['2026-01-01', '2026-07-01', '180'],
+    ['2026-10-01', '2026-10-31', '晚于今天'],
+    ['2026-09-29', '2026-10-29', '单次查询最多 30 天'],
   ])('rejects invalid dates %s through %s before sending a request', async (from, to, reason) => {
     const drafts = useReimbursementDraftStore()
     drafts.travelApprovals = [candidate]
     const load = vi.spyOn(drafts, 'loadTravelApprovals').mockResolvedValue(undefined)
     const wrapper = mount(TravelApprovalSelector, { props: { modelValue: [], mobile }, global: { plugins: [ElementPlus] } })
-    const pickers = wrapper.findAllComponents({ name: 'ElDatePicker' })
-    pickers[0]!.vm.$emit('update:modelValue', from)
-    pickers[1]!.vm.$emit('update:modelValue', to)
+    const picker = wrapper.getComponent({ name: 'ElDatePicker' })
+    picker.vm.$emit('update:modelValue', [from, to])
     await nextTick()
     await wrapper.get('.travel-query-button').trigger('click')
     expect(wrapper.text()).toContain(reason)
@@ -109,18 +109,49 @@ describe.each([false, true])('approval query bounds, mobile=%s', (mobile) => {
     expect(wrapper.text()).toContain('审批发起日期')
     wrapper.unmount()
   })
-  it('uses the same allowed dates in both pickers and accepts exactly 180 days', async () => {
+  it('uses the range calendar and accepts exactly 30 days', async () => {
     const drafts = useReimbursementDraftStore(); drafts.travelApprovals = [candidate]
     const load = vi.spyOn(drafts, 'loadTravelApprovals').mockResolvedValue(undefined)
     const wrapper = mount(TravelApprovalSelector, { props: { modelValue: [], mobile }, global: { plugins: [ElementPlus] } })
-    const pickers = wrapper.findAllComponents({ name: 'ElDatePicker' })
-    expect(pickers[0]!.props('disabledDate')(new Date(2025, 9, 29))).toBe(true)
-    expect(pickers[1]!.props('disabledDate')(new Date(2026, 9, 30))).toBe(true)
-    pickers[0]!.vm.$emit('update:modelValue', '2025-10-30')
-    pickers[1]!.vm.$emit('update:modelValue', '2026-04-27')
+    const picker = wrapper.getComponent({ name: 'ElDatePicker' })
+    expect(picker.props('type')).toBe('daterange')
+    expect(picker.props('singlePanel')).toBe(mobile)
+    expect(picker.props('modelValue')).toEqual(['2026-09-30', '2026-10-29'])
+    expect(picker.props('disabledDate')(new Date(2025, 9, 29))).toBe(true)
+    expect(picker.props('disabledDate')(new Date(2026, 9, 30))).toBe(true)
+    picker.vm.$emit('update:modelValue', ['2025-10-30', '2025-11-28'])
     await nextTick(); await wrapper.get('.travel-query-button').trigger('click')
-    expect(load).toHaveBeenCalledWith({ from: '2025-10-30', to: '2026-04-27' })
+    expect(wrapper.text()).toContain('默认最近 30 天，单次最多 30 天')
+    expect(load).toHaveBeenCalledWith({ from: '2025-10-30', to: '2025-11-28' })
     wrapper.unmount()
+  })
+  it('marks cached approvals stale when the default range rolls over at Shanghai midnight', async () => {
+    vi.useRealTimers()
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    vi.setSystemTime(new Date('2026-10-29T23:59:00+08:00'))
+    const drafts = useReimbursementDraftStore()
+    drafts.travelApprovalQueryWindow = { from: '2026-09-30', to: '2026-10-29' }
+    drafts.travelApprovals = [candidate]
+    const load = vi.spyOn(drafts, 'loadTravelApprovals').mockResolvedValue(undefined)
+    const wrapper = mount(TravelApprovalSelector, { props: { modelValue: [], mobile }, global: { plugins: [ElementPlus] } })
+    try {
+      const picker = wrapper.getComponent({ name: 'ElDatePicker' })
+      const action = wrapper.get('.travel-query-button')
+      expect(action.text()).toBe('刷新审批')
+      expect(picker.props('modelValue')).toEqual(['2026-09-30', '2026-10-29'])
+
+      await vi.advanceTimersByTimeAsync(60_000)
+
+      expect(picker.props('modelValue')).toEqual(['2026-10-01', '2026-10-30'])
+      expect(wrapper.text()).toContain('当前仍显示上次查询结果')
+      expect(wrapper.text()).toContain(candidate.title)
+      expect(action.text()).toBe('查询审批')
+      expect(load).not.toHaveBeenCalled()
+      await action.trigger('click')
+      expect(load).toHaveBeenCalledExactlyOnceWith({})
+    } finally {
+      wrapper.unmount()
+    }
   })
   it('refreshes template options before retrying a stale approval search with the same filters', async () => {
     const drafts = useReimbursementDraftStore()
@@ -142,7 +173,7 @@ describe.each([false, true])('approval query bounds, mobile=%s', (mobile) => {
   it('filters cached titles and approval numbers and keeps selections visible until explicit refresh', async () => {
     const drafts = useReimbursementDraftStore()
     const load = vi.spyOn(drafts, 'loadTravelApprovals').mockResolvedValue(undefined)
-    drafts.travelApprovalQueryWindow = { from: '2026-07-02', to: '2026-10-29' }
+    drafts.travelApprovalQueryWindow = { from: '2026-09-30', to: '2026-10-29' }
     drafts.travelApprovals = [
       candidate,
       { ...candidate, processInstanceId: 'travel-2', title: '无锡出差申请', businessId: 'DEMO-02' },
@@ -182,7 +213,7 @@ describe.each([false, true])('approval query bounds, mobile=%s', (mobile) => {
 
   it('reuses an empty successful search and still queries when the dates change', async () => {
     const drafts = useReimbursementDraftStore()
-    drafts.travelApprovalQueryWindow = { from: '2026-07-02', to: '2026-10-29' }
+    drafts.travelApprovalQueryWindow = { from: '2026-09-30', to: '2026-10-29' }
     const load = vi.spyOn(drafts, 'loadTravelApprovals').mockResolvedValue(undefined)
     const wrapper = mount(TravelApprovalSelector, {
       props: { modelValue: [], mobile }, global: { plugins: [ElementPlus] },
@@ -192,21 +223,20 @@ describe.each([false, true])('approval query bounds, mobile=%s', (mobile) => {
     await keyword.setValue('合肥')
     expect(load).not.toHaveBeenCalled()
 
-    const pickers = wrapper.findAllComponents({ name: 'ElDatePicker' })
-    pickers[0]!.vm.$emit('update:modelValue', '2026-08-01')
-    pickers[1]!.vm.$emit('update:modelValue', '2026-09-04')
+    const picker = wrapper.getComponent({ name: 'ElDatePicker' })
+    picker.vm.$emit('update:modelValue', ['2026-08-01', '2026-08-30'])
     await nextTick()
     const action = wrapper.get('.travel-query-button')
     expect(action.text()).toBe('查询审批')
     await action.trigger('click')
-    expect(load).toHaveBeenCalledExactlyOnceWith({ from: '2026-08-01', to: '2026-09-04' })
+    expect(load).toHaveBeenCalledExactlyOnceWith({ from: '2026-08-01', to: '2026-08-30' })
     expect(wrapper.get<HTMLInputElement>('input[aria-label="搜索出差审批"]').element.value).toBe('合肥')
     wrapper.unmount()
   })
 
   it('queries the new default window if an empty result is from before Shanghai midnight', () => {
     const drafts = useReimbursementDraftStore()
-    drafts.travelApprovalQueryWindow = { from: '2026-07-01', to: '2026-10-28' }
+    drafts.travelApprovalQueryWindow = { from: '2026-09-29', to: '2026-10-28' }
     const load = vi.spyOn(drafts, 'loadTravelApprovals').mockResolvedValue(undefined)
     const wrapper = mount(TravelApprovalSelector, {
       props: { modelValue: [], mobile }, global: { plugins: [ElementPlus] },
@@ -295,6 +325,7 @@ describe('TravelApprovalSelector', () => {
       global: { plugins: [ElementPlus] },
     })
     const rows = wrapper.findAll('.travel-approval-row')
+    expect(rows[0]!.get('.travel-approval-details').text().replace(/\s+/g, ' ')).toBe('2026-09-01 至 2026-09-03 · 境内出差')
     expect(rows[0]!.get('.approval-accounting-line').text()).toBe('北京公司 · 预算1')
     expect(rows[1]!.get('.approval-accounting-line').text()).toBe('另一演示公司 · DEMO-02 · 另一演示项目')
     expect(rows[2]!.find('.approval-accounting-line').exists()).toBe(false)
@@ -410,7 +441,7 @@ describe('TravelApprovalSelector', () => {
     })
 
     expect(wrapper.text()).toContain('合肥出差申请')
-    expect(wrapper.text()).toContain('出差类别：出差类别待重新核验')
+    expect(wrapper.get('.travel-approval-details').text()).toContain(' · 出差类别待重新核验')
     expect(wrapper.text()).toContain('已关联')
     expect(wrapper.text()).not.toContain('当前报销已进入提交阶段')
     expect(wrapper.findComponent({ name: 'ElCheckbox' }).props('disabled')).toBe(true)
@@ -500,13 +531,12 @@ describe('TravelApprovalSelector', () => {
       props: { modelValue: [] },
       global: { plugins: [ElementPlus] },
     })
-    const datePickers = wrapper.findAllComponents({ name: 'ElDatePicker' })
+    const picker = wrapper.getComponent({ name: 'ElDatePicker' })
     const keyword = wrapper.findAllComponents({ name: 'ElInput' }).find(
       (item) => item.props('ariaLabel') === '搜索出差审批',
     )
-    if (!datePickers[0] || !datePickers[1] || !keyword) throw new Error('Missing query inputs')
-    datePickers[0].vm.$emit('update:modelValue', '2026-07-01')
-    datePickers[1].vm.$emit('update:modelValue', '2026-09-04')
+    if (!keyword) throw new Error('Missing query inputs')
+    picker.vm.$emit('update:modelValue', ['2026-08-06', '2026-09-04'])
     keyword.vm.$emit('update:modelValue', '合肥')
     await nextTick()
 
@@ -515,7 +545,7 @@ describe('TravelApprovalSelector', () => {
     await query.trigger('click')
 
     expect(load).toHaveBeenCalledWith({
-      from: '2026-07-01',
+      from: '2026-08-06',
       to: '2026-09-04',
     })
     wrapper.unmount()
@@ -551,7 +581,7 @@ describe('TravelApprovalSelector', () => {
     expect(options[0]?.props('disabled')).toBe(!hasSource)
     if (!hasSource) expect(wrapper.text()).toContain('出差类别来源失效')
     else expect(wrapper.text()).not.toContain('出差类别与已选审批不同')
-    if (hasSource) expect(wrapper.text()).toContain('出差类别：境内出差')
+    if (hasSource) expect(wrapper.get('.travel-approval-details').text()).toContain(' · 境内出差')
     wrapper.unmount()
   })
 

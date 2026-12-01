@@ -256,6 +256,38 @@ def test_sync_api_auth_csrf_and_readonly_status(client_factory, monkeypatch):
         )
 
 
+def test_manual_sync_retains_the_failed_attempt_request_id(client_factory, monkeypatch):
+    client, headers = admin(client_factory)
+    fetch = AsyncMock(side_effect=TimeoutError)
+    monkeypatch.setattr(sync_module, "fetch_holiday_cn", fetch)
+    response = client.post(
+        "/api/admin/attendance-calendars/sync",
+        json={"year": 2027},
+        headers={**headers, "X-Request-ID": "synthetic-calendar-fetch"},
+    )
+    assert response.status_code == 200
+    status = client.get("/api/admin/attendance-calendars/sync").json()["data"]
+    row = next(item for item in status["items"] if item["year"] == 2027)
+    assert row["errorCode"] == "timeout"
+    assert row["requestId"] == "synthetic-calendar-fetch"
+    lookup = client.post(
+        "/api/admin/diagnostics/request-logs/search",
+        headers=headers, json={"requestId": "synthetic-calendar-fetch"},
+    )
+    assert lookup.json()["data"]["latest"]["errorCode"] == "CALENDAR_SYNC_TIMEOUT"
+
+    fetch.side_effect = None
+    fetch.return_value = annual()
+    assert (
+        client.post(
+            "/api/admin/attendance-calendars/sync", json={"year": 2027}, headers=headers
+        ).status_code
+        == 200
+    )
+    status = client.get("/api/admin/attendance-calendars/sync").json()["data"]
+    assert "requestId" not in next(item for item in status["items"] if item["year"] == 2027)
+
+
 def test_http_fetch_bounds_and_fixed_url(monkeypatch):
     real_client = httpx.AsyncClient
     seen = []
@@ -323,6 +355,34 @@ def test_network_failure_uses_raw_fallback_then_retries_the_official_api(monkeyp
     assert {
         record.failure_kind for record in caplog.records if hasattr(record, "failure_kind")
     } == {"timeout", "transport"}
+
+
+@pytest.mark.parametrize(("error_type", "code"), [
+    (httpx.ReadTimeout, "timeout"),
+    (httpx.ConnectTimeout, "timeout"),
+    (httpx.ConnectError, "network"),
+])
+def test_fetch_preserves_timeout_and_transport_outcomes(
+    client_factory, monkeypatch, error_type, code,
+):
+    def handler(request):
+        raise error_type("private upstream detail", request=request)
+
+    client, headers = admin(client_factory)
+    request_id = "synthetic-calendar-upstream-failure"
+    # Install the transport after creating the ASGI test client.
+    fetch_transport(monkeypatch, handler)
+    response = client.post(
+        "/api/admin/attendance-calendars/sync", json={"year": 2027},
+        headers={**headers, "X-Request-ID": request_id},
+    )
+    assert response.status_code == 200
+    assert response.json()["data"]["attempt"]["errorCode"] == f"CALENDAR_SYNC_{code.upper()}"
+    lookup = client.post(
+        "/api/admin/diagnostics/request-logs/search",
+        headers=headers, json={"requestId": request_id},
+    )
+    assert lookup.json()["data"]["latest"]["errorCode"] == f"CALENDAR_SYNC_{code.upper()}"
 
 
 def test_raw_fallback_uses_the_same_fixed_annual_file(monkeypatch):
@@ -398,7 +458,7 @@ def test_one_total_deadline_covers_all_fetch_attempts(monkeypatch):
     monkeypatch.setattr(sync_module, "FETCH_TOTAL_TIMEOUT_SECONDS", 0.02)
     with pytest.raises(ApiError) as caught:
         asyncio.run(sync_module.fetch_holiday_cn(2027))
-    assert caught.value.code == "network"
+    assert caught.value.code == "timeout"
 
 
 def test_invalid_utf8_cannot_be_saved_or_retried_as_a_network_error(monkeypatch):

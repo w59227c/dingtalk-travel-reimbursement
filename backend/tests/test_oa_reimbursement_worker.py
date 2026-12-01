@@ -5,10 +5,13 @@ import hashlib
 import json
 from dataclasses import replace
 from datetime import datetime, timedelta
+from threading import Event
 
 import pytest
+from sqlalchemy.exc import OperationalError
 
 from app.core.errors import ApiError
+from app.core.request_diagnostics import RequestDiagnostics
 from app.core.request_id import current_request_id, submission_request_id
 from app.integrations.dingtalk.client import DingTalkOpenAPIError
 from app.integrations.dingtalk.storage import (
@@ -274,9 +277,13 @@ class FakeState:
         )
         return replace(lease, status=ReimbursementSubmissionStatus.VERIFYING)
 
-    def complete_submission(self, _lease, *, process_instance_id, **_kwargs):
+    def complete_submission(self, lease, *, process_instance_id, **_kwargs):
         self.events.append(f"submitted:{process_instance_id}")
         self.job = replace(self.job, status=ReimbursementSubmissionStatus.SUBMITTED)
+        return replace(
+            lease, status=ReimbursementSubmissionStatus.SUBMITTED,
+            status_version=lease.status_version + 1,
+        )
 
     def confirm_orphan_cleanup(self, lease, *, confirmation_code, **_kwargs):
         self.events.append(f"orphan:{confirmation_code}")
@@ -1068,6 +1075,7 @@ async def test_worker_claims_from_database_and_keeps_one_lease_across_phases(mon
         await process(lease)
 
     monkeypatch.setattr(processor, "process", check_request_id)
+    diagnostics = RequestDiagnostics(None)
     worker = DurableOAReimbursementWorker(
         worker_id="worker-1",
         state=state,
@@ -1076,11 +1084,18 @@ async def test_worker_claims_from_database_and_keeps_one_lease_across_phases(mon
         lease_seconds=30,
         poll_interval_seconds=0.01,
         clock=lambda: NOW,
+        diagnostics=diagnostics,
     )
 
     assert await worker.run_once() is True
     assert current_request_id() == ""
     assert state.job.status is ReimbursementSubmissionStatus.SUBMITTED
+    timeline = diagnostics.search(
+        lease.corp_id, "fixture-admin", submission_request_id(lease.submission_id), None
+    )
+    assert timeline["events"][0]["phase"] == "VALIDATING"
+    assert timeline["latest"]["phase"] == "SUBMITTED"
+    diagnostics.close()
     assert state.events[:4] == [
         "renew",
         "status:GENERATING_EXCEL",
@@ -1088,6 +1103,86 @@ async def test_worker_claims_from_database_and_keeps_one_lease_across_phases(mon
         "excel",
     ]
     assert await worker.run_once() is False
+
+
+async def test_worker_records_reconciliation_when_oa_creation_is_cancelled() -> None:
+    lease = _lease(ReimbursementSubmissionStatus.VALIDATING)
+    state = FakeState(_job(lease.status))
+    state.claims.append(lease)
+    workflow = FakeWorkflow(create_error=asyncio.CancelledError())
+    diagnostics = RequestDiagnostics(None)
+    worker = DurableOAReimbursementWorker(
+        worker_id="worker-1",
+        state=state,
+        processor=_processor(state, workflow, FakeStorage()),
+        maintenance=FakeMaintenance(),
+        lease_seconds=30,
+        poll_interval_seconds=0.01,
+        clock=lambda: NOW,
+        diagnostics=diagnostics,
+    )
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await worker.run_once()
+
+        assert workflow.created == 1
+        assert state.job.status is ReimbursementSubmissionStatus.RECONCILING
+        timeline = diagnostics.search(
+            lease.corp_id, "fixture-admin", submission_request_id(lease.submission_id), None
+        )
+        assert timeline["events"][-2]["phase"] == "OA_CREATING"
+        assert timeline["latest"]["operation"] == "worker_transition"
+        assert timeline["latest"]["phase"] == "RECONCILING"
+        assert timeline["latest"]["errorCode"] == "OA_CREATE_INTERRUPTED"
+    finally:
+        diagnostics.close()
+
+
+async def test_worker_logs_submitted_when_cancelled_during_verified_completion(monkeypatch) -> None:
+    lease = replace(_lease(ReimbursementSubmissionStatus.VALIDATING), operator_user_id="fixture-op")
+    state = FakeState(_job(lease.status))
+    state.claims.append(lease)
+    loop = asyncio.get_running_loop()
+    committed = asyncio.Event()
+    unblock = Event()
+    complete = state.complete_submission
+
+    def finish(*args, **kwargs):
+        terminal = complete(*args, **kwargs)
+        loop.call_soon_threadsafe(committed.set)
+        assert unblock.wait(5)
+        return terminal
+
+    monkeypatch.setattr(state, "complete_submission", finish)
+    diagnostics = RequestDiagnostics(None, employee_secret="fixture-secret")
+    worker = DurableOAReimbursementWorker(
+        worker_id="worker-1", state=state,
+        processor=_processor(state, FakeWorkflow(), FakeStorage()),
+        maintenance=FakeMaintenance(), lease_seconds=30, poll_interval_seconds=0.01,
+        clock=lambda: NOW, diagnostics=diagnostics,
+    )
+    running = asyncio.create_task(worker.run_once())
+    try:
+        await asyncio.wait_for(committed.wait(), timeout=5)
+        assert state.job.status is ReimbursementSubmissionStatus.SUBMITTED
+        running.cancel()
+        await asyncio.sleep(0)
+        unblock.set()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+        request_id = submission_request_id(lease.submission_id)
+        timeline = diagnostics.search(lease.corp_id, "fixture-admin", request_id, None)
+        assert timeline["latest"]["phase"] == "SUBMITTED"
+        assert [event["phase"] for event in timeline["events"]].count("SUBMITTED") == 1
+        filtered = diagnostics.list_requests(
+            lease.corp_id, "fixture-admin", hours=24, category="oa", outcome="success",
+            cursor=None, employee_id="fixture-op",
+        )
+        assert [item["requestId"] for item in filtered["items"]] == [request_id]
+    finally:
+        unblock.set()
+        await asyncio.gather(running, return_exceptions=True)
+        diagnostics.close()
 
 
 def test_readback_matching_is_exact_for_identity_department_and_form_values() -> None:
@@ -1318,3 +1413,27 @@ async def test_worker_run_stops_without_busy_waiting() -> None:
     await asyncio.sleep(0)
     stop.set()
     await asyncio.wait_for(task, timeout=1)
+
+
+async def test_worker_polls_again_after_a_transient_claim_failure(monkeypatch) -> None:
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    state = FakeState(_job(ReimbursementSubmissionStatus.VALIDATING))
+    attempts = 0
+
+    def claim(**_kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OperationalError("", {}, RuntimeError("database is locked"))
+        loop.call_soon_threadsafe(stop.set)
+        return None
+
+    monkeypatch.setattr(state, "claim_due", claim)
+    worker = DurableOAReimbursementWorker(
+        worker_id="worker-1", state=state,
+        processor=_processor(state, FakeWorkflow(), FakeStorage()),
+        maintenance=FakeMaintenance(), lease_seconds=30, poll_interval_seconds=0.01,
+    )
+    await asyncio.wait_for(worker.run(stop), timeout=1)
+    assert attempts == 2

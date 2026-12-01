@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 from app.core.errors import ApiError
 from app.core.logging import JsonFormatter
+from app.core.request_diagnostics import RequestDiagnostics, diagnostic_scope, record_diagnostic
 from app.core.request_id import bind_request_id, reset_request_id
 from app.database.base import Base
 from app.integrations.dingtalk.client import DingTalkOpenAPIClient, DingTalkOpenAPIError
@@ -488,14 +489,26 @@ async def test_signed_put_retries_transient_failures_without_requerying_upload_i
         return httpx.Response(200)
 
     openapi, storage = storage_clients(settings_factory, openapi_handler, upload_handler)
+    diagnostics = RequestDiagnostics(None)
     try:
-        attachment = await complete_upload(
-            storage,
-            space=ApprovalSpace("space-1"),
-            union_id="union-1",
-            file=ApprovalFile("票据.pdf", "pdf", b"private-file-data"),
-        )
+        with diagnostic_scope(diagnostics, "synthetic-put", corp_id="corp-test"):
+            attachment = await complete_upload(
+                storage,
+                space=ApprovalSpace("space-1"),
+                union_id="union-1",
+                file=ApprovalFile("票据.pdf", "pdf", b"private-file-data"),
+            )
+        page = diagnostics.search("corp-test", "operator", "synthetic-put", None)
+        sends = [entry for entry in page["events"] if entry["operation"] == "storage_file_put"]
+        assert [entry["retry"] for entry in sends] == [False, True, True]
+        assert [entry.get("transportStatus") for entry in sends] == [None, 503, 200]
+        assert sends[0]["failureKind"] == "timeout"
+        assert all(entry["durationMs"] >= 0 for entry in sends)
+        assert page["activity"]["dingtalkRetries"] == 2
+        assert "private" not in str(sends)
+        assert SIGNED_UPLOAD_URL not in str(sends)
     finally:
+        diagnostics.close()
         await storage.close()
         await openapi.close()
 
@@ -595,15 +608,26 @@ async def test_signed_put_does_not_follow_redirect_or_commit(settings_factory) -
         return httpx.Response(307, headers={"Location": "https://evil.example/private"})
 
     openapi, storage = storage_clients(settings_factory, openapi_handler, upload_handler)
+    diagnostics = RequestDiagnostics(None)
     try:
-        with pytest.raises(DingTalkStorageUploadError) as caught:
-            await complete_upload(
-                storage,
-                space=ApprovalSpace("space-1"),
-                union_id="union-1",
-                file=ApprovalFile("票据.pdf", "pdf", b"private-file-data"),
-            )
+        with diagnostic_scope(diagnostics, "synthetic-put-redirect", corp_id="corp-test"):
+            with pytest.raises(DingTalkStorageUploadError) as caught:
+                await complete_upload(
+                    storage,
+                    space=ApprovalSpace("space-1"),
+                    union_id="union-1",
+                    file=ApprovalFile("票据.pdf", "pdf", b"private-file-data"),
+                )
+            record_diagnostic("oa", operation="worker_transition", phase="FAILED_RETRYABLE")
+        page = diagnostics.search("corp-test", "operator", "synthetic-put-redirect", None)
+        failed = page["earlierIssue"]
+        assert failed["operation"] == "storage_file_put"
+        assert failed["transportStatus"] == 307
+        assert failed["errorCode"] == "DINGTALK_STORAGE_UPLOAD_FAILED"
+        assert failed["retry"] is False
+        assert "private" not in str(failed)
     finally:
+        diagnostics.close()
         await storage.close()
         await openapi.close()
 

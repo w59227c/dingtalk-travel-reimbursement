@@ -37,10 +37,15 @@ _LOOKUP_LIMIT = 60
 _REASONS = {
     "INSTANCE_ID_MISMATCH": "详情实例与列表实例不一致",
     "ORIGINATOR_MISMATCH": "发起人与查询员工不一致",
-    "NOT_COMPLETED": "审批尚未完成或已撤销",
+    "NOT_COMPLETED": "审批流程未达到已完成状态",
     "NOT_AGREED": "审批结果不是同意",
     "DATE_FIELDS_INVALID": "当前日期映射无法解析审批日期",
     "KEYWORD_MISMATCH": "标题和审批编号不匹配查询关键词",
+}
+_STATUS_MESSAGES = {
+    "COMPLETED": "审批流程已完成",
+    "RUNNING": "审批仍在进行中",
+    "TERMINATED": "审批已终止",
 }
 _STAGES = {
     "catalog": "当前模板核对",
@@ -256,7 +261,7 @@ def _target_checks(
             "status",
             "流程状态",
             "passed" if instance.status == "COMPLETED" else "failed",
-            "审批流程已完成" if instance.status == "COMPLETED" else "审批仍在进行或已撤销",
+            _STATUS_MESSAGES.get(instance.status, "审批状态未知，无法确认流程是否已完成"),
         ),
         _check(
             "result",
@@ -503,7 +508,7 @@ async def diagnose_travel_approval(
                 "upstreamHttpStatus": None,
                 "upstreamErrorCode": None,
             },
-            hints=["请保留本次诊断编号供管理员排查"],
+            hints=["请记录本次请求编号以便排查"],
         )
         checks.append(_check(stage, _STAGES[stage], "unknown", "当前步骤未完成"))
     if reads:

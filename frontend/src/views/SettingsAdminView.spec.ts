@@ -5,6 +5,7 @@ import { DOMWrapper, flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { listAttendanceCalendars } from '@/api/attendanceCalendars'
+import { ReportedApiError } from '@/api/errors'
 import { getExpenseCategories } from '@/api/expenses'
 import { getGeneralApprovalQueryPolicy } from '@/api/generalApprovalQueryPolicy'
 import { confirmGeneralOaTemplate, getGeneralOaTemplate, getOaTemplateCatalog, inspectGeneralOaTemplate } from '@/api/oaTemplates'
@@ -16,7 +17,7 @@ import {
 } from '@/api/receiptKeywords'
 import {
   getAdminExpenseSettings, getReimbursementDelegationSettings, listAdminDepartments,
-  lookupAdminDirectoryLabels, searchAdminEmployees, updateExpenseSettings, updateReimbursementDelegationSettings,
+  lookupAdminDirectoryLabels, normalizeSubsidyRate, searchAdminEmployees, updateExpenseSettings, updateReimbursementDelegationSettings,
   type AdminExpenseSettings,
 } from '@/api/settings'
 import SettingsAdminView from './SettingsAdminView.vue'
@@ -28,6 +29,19 @@ function adminPinia() {
   const pinia = createPinia()
   useAuthStore(pinia).session = { user: { userId: 'synthetic-admin', name: '合成管理员' }, departments: [], selectedDepartment: null, csrfToken: 'synthetic-csrf', isAdmin: true }
   return pinia
+}
+
+function savedExpenseSettings(value: AdminExpenseSettings, revision: string): AdminExpenseSettings {
+  return {
+    revision,
+    appTitle: value.appTitle.trim(),
+    adminUserIds: [...value.adminUserIds].sort(),
+    adminDepartmentIds: [...(value.adminDepartmentIds ?? [])].sort(),
+    environmentAdminUserIds: [...value.environmentAdminUserIds].sort(),
+    subsidyRates: Object.fromEntries(Object.entries(value.subsidyRates).reverse()
+      .map(([key, rate]) => [key, normalizeSubsidyRate(rate)])) as AdminExpenseSettings['subsidyRates'],
+    calculationMode: value.calculationMode,
+  }
 }
 
 function activeDirectoryDialog(): DOMWrapper<Element> {
@@ -118,6 +132,7 @@ describe('SettingsAdminView receipt keywords', () => {
       await flushPromises()
       expect(wrapper.get('a[href="#reimbursement-delegation"]').text()).toBe('代报权限')
       const card = wrapper.get('#reimbursement-delegation')
+      expect(card.get('h2').text()).toBe('代报权限')
       const departments = card.get('[aria-label="允许代报的部门"]')
       await departments.findAll('button').find(button => button.text() === '选择部门')!.trigger('click')
       await flushPromises()
@@ -139,11 +154,48 @@ describe('SettingsAdminView receipt keywords', () => {
       expect(updateReimbursementDelegationSettings).toHaveBeenCalledWith({
         employeeUserIds: ['synthetic-user'], departmentIds: ['201', '302'], revision: 'synthetic-delegation-v1',
       }, expect.any(AbortSignal))
-      expect(card.text()).toContain('代报权限已保存')
+      expect(card.get('[role="status"]').text()).toBe('代报权限已保存')
       expect(card.text()).toContain('合成行政组')
       expect(card.text()).toContain('合成员工')
       expect(refresh).toHaveBeenCalledOnce()
     } finally { wrapper.unmount(); refresh.mockRestore() }
+  })
+
+  it.each([false, true])('shows copyable references for directory and delegation save errors, mobile=%s', async (mobile) => {
+    function timeout(message: string, requestId: string) {
+      return Object.assign(new Error(message), {
+        isAxiosError: true, response: { status: 504, data: { requestId, error: { message } } },
+      })
+    }
+    vi.mocked(listAdminDepartments).mockRejectedValueOnce(timeout('读取部门超时，请重试', 'synthetic-directory-timeout'))
+    vi.mocked(updateReimbursementDelegationSettings).mockRejectedValueOnce(timeout('保存代报权限超时，请重试', 'synthetic-delegation-timeout'))
+    const wrapper = mount(SettingsAdminView, {
+      props: { mobile }, global: { plugins: [adminPinia(), ElementPlus], stubs: { RouterLink: true } },
+    })
+    try {
+      await flushPromises()
+      const card = wrapper.get('#reimbursement-delegation')
+      const departments = card.get('[aria-label="允许代报的部门"]')
+      await departments.findAll('button').find(button => button.text() === '选择部门')!.trigger('click')
+      await flushPromises()
+      const dialog = activeDirectoryDialog()
+      const directoryError = dialog.get('[role="alert"]')
+      expect(directoryError.get('.request-reference').text()).toContain('synthetic-directory-timeout')
+      expect(directoryError.find('[aria-label="复制请求编号"]').exists()).toBe(true)
+      expect(directoryError.text()).not.toContain('请重试')
+      await directoryError.findAll('button').find(button => button.text() === '重试')!.trigger('click')
+      await flushPromises()
+      expect(dialog.text()).toContain('合成人事部')
+      await dialog.findAll('button').find(button => button.text() === '取消')!.trigger('click')
+
+      await chooseEmployee(card.get('[aria-label="允许代报的员工"]'))
+      await card.findAll('button').find(button => button.text() === '保存代报权限')!.trigger('click')
+      await flushPromises()
+      const saveError = card.get('[role="alert"]')
+      expect(saveError.get('.request-reference').text()).toContain('synthetic-delegation-timeout')
+      expect(saveError.find('[aria-label="复制请求编号"]').exists()).toBe(true)
+      expect(card.get('.directory-employee-tag').text()).toContain('synthetic-user')
+    } finally { wrapper.unmount() }
   })
 
   it('keeps the latest expanded desktop department when an older response arrives late', async () => {
@@ -179,30 +231,52 @@ describe('SettingsAdminView receipt keywords', () => {
     } finally { wrapper.unmount() }
   })
 
-  it.each([false, true])('chooses additional admin employees and departments, mobile=%s', async (mobile) => {
+  it.each([false, true])('saves each settings card independently, mobile=%s', async (mobile) => {
     const settings: AdminExpenseSettings = {
       revision: 'synthetic-settings-v1', appTitle: '报销系统', adminUserIds: ['synthetic-same-name'],
       adminDepartmentIds: [], environmentAdminUserIds: ['bootstrap-admin'], calculationMode: 'half_day_12',
       subsidyRates: {
-        business: '100', short_term_project: '100', long_term_project: '100', same_city_project: '100',
-        short_term_internal: '100', long_term_internal: '100', short_term_overseas: '0', long_term_overseas: '0',
+        business: '100.00', short_term_project: '100.00', long_term_project: '100.00', same_city_project: '100.00',
+        short_term_internal: '100.00', long_term_internal: '100.00', short_term_overseas: '0.00', long_term_overseas: '0.00',
       },
     }
     vi.mocked(lookupAdminDirectoryLabels).mockImplementation(async (_kind, ids) =>
       ids.map(id => ({ id, name: id === 'synthetic-same-name' ? '合成员工' : `已授权 ${id}` })))
     vi.mocked(getAdminExpenseSettings).mockResolvedValue(settings)
-    vi.mocked(updateExpenseSettings).mockImplementation(async value => value)
+    vi.mocked(updateExpenseSettings).mockImplementation(async value => savedExpenseSettings(
+      value, `synthetic-settings-v${vi.mocked(updateExpenseSettings).mock.calls.length + 1}`,
+    ))
     const pinia = adminPinia()
-    const refresh = vi.spyOn(useAuthStore(pinia), 'refreshMe').mockResolvedValue(undefined)
+    const auth = useAuthStore(pinia)
+    const refresh = vi.spyOn(auth, 'refreshMe').mockImplementation(async () => {
+      auth.session = { ...auth.session! }
+    })
     const wrapper = mount(SettingsAdminView, {
       props: { mobile }, global: { plugins: [pinia, ElementPlus], stubs: { RouterLink: true } },
     })
     try {
       await flushPromises()
-      const employees = wrapper.get('[aria-label="额外管理员员工"]')
+      const cards = [
+        ['app-display', '应用显示'],
+        ['admin-permissions', '管理员权限'],
+        ['subsidy-rates', '补助标准'],
+      ] as const
+      for (const [id, label] of cards) {
+        const link = wrapper.get(`a[href="#${id}"]`)
+        expect(link.text()).toBe(label)
+        await link.trigger('click')
+        expect(link.attributes('aria-current')).toBe('location')
+        expect(wrapper.get(`#${id} h2`).text()).toBe(label)
+      }
+      const title = wrapper.get<HTMLInputElement>('#app-display input')
+      const rate = wrapper.get<HTMLInputElement>('#subsidy-rates [aria-label="境内商务出差每日补助标准"]')
+      await title.setValue('')
+      await rate.setValue('10000.01')
+      const adminCard = wrapper.get('#admin-permissions')
+      const employees = adminCard.get('[aria-label="按员工授权"]')
       expect(employees.get('.directory-employee-tag').text()).toMatch(/合成员工\s+synthetic-same-name/)
       expect(wrapper.get('[aria-label="配置文件管理员"]').find('button').exists()).toBe(false)
-      const field = wrapper.get('[aria-label="额外管理员部门"]')
+      const field = adminCard.get('[aria-label="按部门授权"]')
       await field.findAll('button').find(button => button.text() === '选择部门')!.trigger('click')
       await flushPromises()
       const dialog = activeDirectoryDialog()
@@ -213,13 +287,57 @@ describe('SettingsAdminView receipt keywords', () => {
       expect(tags.map(tag => tag.get('.directory-employee-id').text())).toEqual([
         'synthetic-same-name', 'synthetic-user',
       ])
-      await wrapper.get('.settings-subsidy-card').findAll('button')
-        .find(button => button.text() === '保存设置')!.trigger('click')
+      await adminCard.findAll('button').find(button => button.text() === '保存管理员权限')!.trigger('click')
       await flushPromises()
-      expect(updateExpenseSettings).toHaveBeenCalledWith(expect.objectContaining({
+      const expectedAdmins = {
+        adminUserIds: ['synthetic-same-name', 'synthetic-user'], adminDepartmentIds: ['201'],
+      }
+      expect(updateExpenseSettings).toHaveBeenNthCalledWith(1, expect.objectContaining({
         adminUserIds: ['synthetic-same-name', 'synthetic-user'], adminDepartmentIds: ['201'], revision: settings.revision,
+        appTitle: settings.appTitle, subsidyRates: settings.subsidyRates,
       }))
-      expect(refresh).toHaveBeenCalledOnce()
+      expect(title.element.value).toBe('')
+      expect(rate.element.value).toBe('10000.01')
+
+      await title.setValue(' 合成报销系统 ')
+      let finishTitle!: () => void
+      vi.mocked(updateExpenseSettings).mockImplementationOnce(value => new Promise(resolve => {
+        finishTitle = () => resolve(savedExpenseSettings(value, 'synthetic-settings-v3'))
+      }))
+      await wrapper.get('#app-display').get('button').trigger('click')
+      // An auth refresh after the title save must preserve tentative directory selections.
+      await field.findAll('button').find(button => button.text() === '选择部门')!.trigger('click')
+      await flushPromises()
+      const pendingDirectory = activeDirectoryDialog()
+      await pendingDirectory.get('input[type="checkbox"]').setValue(false)
+      finishTitle()
+      await flushPromises()
+      expect(pendingDirectory.isVisible()).toBe(true)
+      expect(pendingDirectory.get<HTMLInputElement>('input[type="checkbox"]').element.checked).toBe(false)
+      await pendingDirectory.findAll('button').find(button => button.text() === '确定')!.trigger('click')
+      expect(updateExpenseSettings).toHaveBeenNthCalledWith(2, expect.objectContaining({
+        ...expectedAdmins, revision: 'synthetic-settings-v2', appTitle: '合成报销系统', subsidyRates: settings.subsidyRates,
+      }))
+      expect(rate.element.value).toBe('10000.01')
+      const saveRates = wrapper.get('#subsidy-rates').get('button')
+      await saveRates.trigger('click')
+      expect(updateExpenseSettings).toHaveBeenCalledTimes(2)
+      await rate.setValue('125.5')
+      await saveRates.trigger('click')
+      await flushPromises()
+      expect(updateExpenseSettings).toHaveBeenNthCalledWith(3, expect.objectContaining({
+        ...expectedAdmins, revision: 'synthetic-settings-v3', appTitle: '合成报销系统',
+        subsidyRates: { ...settings.subsidyRates, business: '125.50' },
+      }))
+      await adminCard.findAll('button').find(button => button.text() === '保存管理员权限')!.trigger('click')
+      await flushPromises()
+      expect(updateExpenseSettings).toHaveBeenNthCalledWith(4, expect.objectContaining({
+        ...expectedAdmins, adminDepartmentIds: [], revision: 'synthetic-settings-v4',
+        subsidyRates: { ...settings.subsidyRates, business: '125.50' },
+      }))
+      expect(field.text()).toContain('未配置')
+      expect(getAdminExpenseSettings).toHaveBeenCalledOnce()
+      expect(refresh).toHaveBeenCalledTimes(4)
     } finally { wrapper.unmount(); refresh.mockRestore() }
   })
 
@@ -261,7 +379,9 @@ describe('SettingsAdminView receipt keywords', () => {
   })
 
   it.each([false, true])('keeps keyword input after save failure and allows retry, mobile=%s', async (mobile) => {
-    vi.mocked(createReceiptKeyword).mockRejectedValueOnce(new Error('合成网络失败'))
+    vi.mocked(createReceiptKeyword).mockRejectedValueOnce({ isAxiosError: true, response: { data: {
+      error: { code: 'SYNTHETIC_TIMEOUT', message: '保存分类关键词超时' }, requestId: 'synthetic-keyword-timeout',
+    } } })
     const wrapper = mount(SettingsAdminView, { props: { mobile }, global: { plugins: [adminPinia(), ElementPlus], stubs: { RouterLink: true } } })
     try {
       await flushPromises()
@@ -271,6 +391,7 @@ describe('SettingsAdminView receipt keywords', () => {
       await card.findAll('button').find(b => b.text().trim() === '保存')!.trigger('click')
       await flushPromises()
       expect(card.get('.el-dialog').isVisible()).toBe(true)
+      expect(card.get('.el-dialog .actionable-alert .request-reference').text()).toContain('synthetic-keyword-timeout')
       expect(card.get<HTMLInputElement>('.el-dialog input').element.value).toBe('合成待重试关键词')
       expect(card.get<HTMLInputElement>('.el-dialog input').element.disabled).toBe(false)
       await card.findAll('button').find(b => b.text().trim() === '保存')!.trigger('click')
@@ -280,16 +401,41 @@ describe('SettingsAdminView receipt keywords', () => {
     } finally { wrapper.unmount() }
   })
 
-  it.each([false, true])('links to the template, calendar and submission recovery controls, mobile=%s', async (mobile) => {
+  it.each([false, true])('confirms a saved keyword with a lost response without creating it again, mobile=%s', async (mobile) => {
+    const saved = { id: 12, keyword: '合成回读关键词', categoryId: 'office', categoryName: '办公费' }
+    vi.mocked(listReceiptKeywords).mockReset().mockResolvedValueOnce([]).mockResolvedValue([saved])
+    vi.mocked(createReceiptKeyword).mockRejectedValueOnce(new Error('合成响应丢失'))
+    const wrapper = mount(SettingsAdminView, { props: { mobile }, global: { plugins: [adminPinia(), ElementPlus], stubs: { RouterLink: true } } })
+    try {
+      await flushPromises()
+      const card = wrapper.getComponent(ReceiptKeywordSettingsCard)
+      await card.get('[aria-label="办公费分类关键词"]').findAll('button').find(b => b.text().trim() === '添加')!.trigger('click')
+      await card.get('.el-dialog input').setValue(saved.keyword)
+      await card.findAll('button').find(b => b.text().trim() === '保存')!.trigger('click')
+      await flushPromises()
+      expect(createReceiptKeyword).toHaveBeenCalledOnce()
+      expect(card.get('.el-dialog').isVisible()).toBe(false)
+      expect(card.text()).toContain(saved.keyword)
+    } finally { wrapper.unmount() }
+  })
+
+  it.each([false, true])('uses the same order in the directory and the settings content, mobile=%s', async (mobile) => {
     const wrapper = mount(SettingsAdminView, {
       props: { mobile }, global: { plugins: [adminPinia(), ElementPlus], stubs: { RouterLink: true } },
     })
     await flushPromises()
     const directory = wrapper.get('nav[aria-label="设置目录"]')
-    expect(directory.findAll('a')).toHaveLength(9)
-    for (const link of directory.findAll('a')) {
-      expect(wrapper.find(link.attributes('href')!).exists()).toBe(true)
-    }
+    const expected = [
+      'app-display', 'admin-permissions', 'reimbursement-delegation', 'oa-template-catalog',
+      'general-approval-query-policy', 'subsidy-rates', 'attendance-calendar', 'receipt-keywords',
+      'approval-diagnostics', 'receipt-diagnostics', 'submission-recovery', 'request-diagnostics',
+    ]
+    expect(directory.findAll('a').map(link => link.attributes('href'))).toEqual(expected.map(id => `#${id}`))
+    expect(wrapper.findAll('.settings-content > [id]').map(card => card.attributes('id'))).toEqual(expected)
+    expect(wrapper.get('#receipt-keywords .el-card__header h2').text()).toBe('票据分类关键词')
+    const catalog = wrapper.get('#oa-template-catalog')
+    expect(catalog.get('.el-card__header h2').text()).toBe('钉钉 OA 模板目录')
+    expect(catalog.find('.el-card__body .el-tabs').exists()).toBe(true)
     const templateLink = directory.get('a[href="#oa-template-catalog"]')
     await templateLink.trigger('click')
     expect(templateLink.attributes('aria-current')).toBe('location')
@@ -301,12 +447,16 @@ describe('SettingsAdminView receipt keywords', () => {
       configured: false, configVersion: null, compatibilityStatus: 'UNCONFIGURED',
       isSubmissionReady: false, requiresConfirmation: true, catalog: null,
     })
-    const configured = { processCode: 'PROC-EXPENSE', templateName: '合成费用报销', configVersion: 1, status: 'COMPATIBLE' as const }
+    const configured = { processCode: 'PROC-EXPENSE', templateName: '合成费用报销', configVersion: 1,
+      status: 'COMPATIBLE' as const, schemaFingerprint: 'a'.repeat(64) }
     vi.mocked(getGeneralOaTemplate).mockReset().mockResolvedValue(configured)
-    vi.mocked(inspectGeneralOaTemplate).mockReset().mockResolvedValue({
-      processCode: configured.processCode, templateName: configured.templateName,
-      schemaFingerprint: 'a'.repeat(64), fields: [{ label: '报销主体', type: 'DDSelectField' }],
-    })
+    vi.mocked(inspectGeneralOaTemplate).mockReset()
+      .mockRejectedValueOnce(new ReportedApiError('OA_TEMPLATE_PROCESS_CODE_INVALID', '未找到审批模板', 'fixture-unknown-template'))
+      .mockRejectedValueOnce(new ReportedApiError('DINGTALK_REQUEST_TIMEOUT', '读取钉钉模板超时', 'fixture-template-timeout'))
+      .mockResolvedValue({
+        processCode: configured.processCode, templateName: configured.templateName,
+        schemaFingerprint: 'a'.repeat(64), fields: [{ label: '报销主体', type: 'DDSelectField' }],
+      })
     vi.mocked(confirmGeneralOaTemplate).mockReset().mockResolvedValue({ ...configured, configVersion: 2 })
     const confirmation = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue(undefined as never)
     const wrapper = mount(SettingsAdminView, {
@@ -321,9 +471,26 @@ describe('SettingsAdminView receipt keywords', () => {
       await flushPromises()
       const general = catalog.get('#general-oa-template')
       expect(general.text()).toContain('配置版本 1')
-      expect(general.get<HTMLInputElement>('input[aria-label="普通费用 processCode"]').element.value).toBe('PROC-EXPENSE')
+      const input = general.get<HTMLInputElement>('input[aria-label="普通费用 processCode"]')
+      expect(input.element.value).toBe('PROC-EXPENSE')
       const button = (label: string) => general.findAll('button').find(entry => entry.text().trim() === label)!
       expect(button('保存模板').attributes('disabled')).toBeDefined()
+      await input.setValue('无效')
+      await button('读取并检查模板').trigger('click')
+      const feedback = general.get('.oa-template-process-code__feedback > span:not([aria-hidden])')
+      expect(feedback.text()).toBe('编号仅限英文字母、数字、- 和 _')
+      expect(inspectGeneralOaTemplate).not.toHaveBeenCalled()
+      await input.setValue('PROC-UNKNOWN')
+      await button('读取并检查模板').trigger('click')
+      await flushPromises()
+      expect(feedback.text()).toBe('模板未找到，请核对编号及发布状态')
+      expect(input.attributes('aria-describedby')).toBe(feedback.element.parentElement?.id)
+      expect(general.find('.actionable-alert').exists()).toBe(false)
+      await input.setValue('PROC-EXPENSE')
+      await button('读取并检查模板').trigger('click')
+      await flushPromises()
+      expect(feedback.text()).toBe('')
+      expect(general.get('.actionable-alert .request-reference').text()).toContain('fixture-template-timeout')
       await button('读取并检查模板').trigger('click')
       await flushPromises()
       expect(general.text()).toContain('已核对字段：报销主体')
@@ -342,12 +509,42 @@ describe('SettingsAdminView receipt keywords', () => {
     const pinia = adminPinia(); useAuthStore(pinia).session!.isAdmin = false
     const wrapper = mount(SettingsAdminView, { props: { mobile }, global: { plugins: [pinia, ElementPlus], stubs: { RouterLink: true } } })
     await flushPromises()
-    expect(wrapper.find('main').exists()).toBe(false)
+    expect(wrapper.find('.settings-content').exists()).toBe(false)
     expect(getAdminExpenseSettings).not.toHaveBeenCalled()
     expect(listReceiptKeywords).not.toHaveBeenCalled()
     expect(listAttendanceCalendars).not.toHaveBeenCalled()
     expect(getReimbursementDelegationSettings).not.toHaveBeenCalled()
     wrapper.unmount()
+  })
+
+  it.each([false, true])('keeps the return link after the current administrator loses access, mobile=%s', async (mobile) => {
+    const pinia = adminPinia()
+    const auth = useAuthStore(pinia)
+    const refresh = vi.spyOn(auth, 'refreshMe').mockImplementation(async () => {
+      auth.session = { ...auth.session!, isAdmin: false }
+    })
+    vi.mocked(updateExpenseSettings).mockImplementationOnce(async (value) => savedExpenseSettings(value, 'b'.repeat(64)))
+    const wrapper = mount(SettingsAdminView, {
+      props: { mobile },
+      global: { plugins: [pinia, ElementPlus], stubs: { RouterLink: {
+        props: ['to'],
+        template: '<a :href="to"><slot /></a>',
+      } } },
+    })
+    try {
+      await flushPromises()
+      await wrapper.get('#app-display input').setValue('合成显示标题')
+      await wrapper.get('#app-display button').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('.settings-content').exists()).toBe(false)
+      expect(wrapper.text()).toContain('当前账号没有系统设置权限')
+      const back = wrapper.get('.settings-back-link')
+      expect(back.text()).toContain('返回报销单')
+      expect(back.attributes('href')).toBe(mobile ? '/m' : '/')
+    } finally {
+      wrapper.unmount()
+      refresh.mockRestore()
+    }
   })
   it.each([false, true])('locks settings during save and preserves any queued newer input, mobile=%s', async (mobile) => {
     let finish!: (value: AdminExpenseSettings) => void
@@ -357,9 +554,13 @@ describe('SettingsAdminView receipt keywords', () => {
       await flushPromises()
       const rate = wrapper.get<HTMLInputElement>('input[aria-label="境内商务出差每日补助标准"]')
       await rate.setValue('110.00')
-      await wrapper.findAll('button').find(x => x.text() === '保存设置')!.trigger('click')
+      await wrapper.findAll('button').find(x => x.text() === '保存补助标准')!.trigger('click')
       const sent = JSON.parse(JSON.stringify(vi.mocked(updateExpenseSettings).mock.calls[0]![0])) as AdminExpenseSettings
       expect(rate.element.disabled).toBe(true)
+      const title = wrapper.get<HTMLInputElement>('#app-display input')
+      expect(title.element.disabled).toBe(false)
+      expect(wrapper.get<HTMLButtonElement>('#app-display button').element.disabled).toBe(true)
+      await title.setValue('保存中继续编辑的标题')
       // A model event already queued before disabling must also be preserved.
       wrapper.findAllComponents({ name: 'ElInput' }).find(input =>
         input.find('input').attributes('aria-label') === '境内商务出差每日补助标准',
@@ -368,6 +569,7 @@ describe('SettingsAdminView receipt keywords', () => {
       finish({ ...sent, revision: 'b'.repeat(64) })
       await flushPromises()
       expect(rate.element.value).toBe('120.00')
+      expect(title.element.value).toBe('保存中继续编辑的标题')
       expect(wrapper.text()).toContain('还有修改未保存')
     } finally { wrapper.unmount() }
   })
@@ -381,24 +583,42 @@ describe('SettingsAdminView receipt keywords', () => {
       await rate.setValue('115.00')
       vi.mocked(updateExpenseSettings).mockRejectedValueOnce({ isAxiosError: true, response: { status: 409,
         data: { error: { code: 'SETTINGS_REVISION_CONFLICT', message: '其他页面已更新设置' } } } })
-      await wrapper.findAll('button').find(x => x.text() === '保存设置')!.trigger('click')
+      const appTitle = wrapper.get<HTMLInputElement>('#app-display input')
+      await appTitle.setValue('尚未提交的标题')
+      await wrapper.findAll('button').find(x => x.text() === '保存补助标准')!.trigger('click')
       await flushPromises()
-      expect(wrapper.get('[data-testid="settings-save-error"]').text()).toContain('其他页面已更新设置')
+      expect(wrapper.get('[data-testid="settings-save-error"]').text()).toContain('应用显示、管理员权限和补助标准暂不能保存')
       const reload = wrapper.findAll('button').find(x => x.text() === '重新加载设置')!
       await reload.trigger('click'); await flushPromises()
       expect(rate.element.value).toBe('115.00')
+      expect(appTitle.element.value).toBe('尚未提交的标题')
       expect(getAdminExpenseSettings).toHaveBeenCalledTimes(1)
       confirm.mockResolvedValueOnce('confirm' as never)
       const current = await vi.mocked(getAdminExpenseSettings).mock.results[0]!.value
+      vi.mocked(getAdminExpenseSettings).mockRejectedValueOnce(new Error('合成加载失败'))
+      await reload.trigger('click'); await flushPromises()
+      expect(wrapper.findAll('[data-testid="settings-save-error"]')).toHaveLength(1)
+      expect(wrapper.get('#settings-version-conflict [role="alert"]').text()).toContain('合成加载失败')
+      expect(wrapper.find('#subsidy-rates [role="alert"]').exists()).toBe(false)
+      expect(wrapper.get<HTMLButtonElement>('#app-display button.el-button--primary:not(.is-link)').element.disabled).toBe(true)
+      const retry = wrapper.get('#settings-version-conflict').findAll('button').find(x => x.text() === '重新加载设置')!
+      await retry.trigger('click'); await flushPromises()
+      expect(confirm).toHaveBeenCalledTimes(3)
+      expect(getAdminExpenseSettings).toHaveBeenCalledTimes(2)
+      expect(rate.element.value).toBe('115.00')
+      expect(appTitle.element.value).toBe('尚未提交的标题')
+      confirm.mockResolvedValueOnce('confirm' as never)
       vi.mocked(getAdminExpenseSettings).mockResolvedValueOnce({ ...current, revision: 'b'.repeat(64),
         subsidyRates: { ...current.subsidyRates, business: '130.00' } })
-      await reload.trigger('click'); await flushPromises()
+      await retry.trigger('click'); await flushPromises()
       expect(rate.element.value).toBe('130.00')
       expect(wrapper.find('[data-testid="settings-save-error"]').exists()).toBe(false)
     } finally { confirm.mockRestore(); wrapper.unmount() }
   })
 
-  it.each([false, true])('confirms its saved settings after losing the save response, mobile=%s', async (mobile) => {
+  it.each([
+    [false, true], [true, true], [false, false], [true, false],
+  ])('checks saved settings after a lost response, mobile=%s matches=%s', async (mobile, matches) => {
     const wrapper = mount(SettingsAdminView, {
       props: { mobile },
       global: { plugins: [adminPinia(), ElementPlus], stubs: { RouterLink: true } },
@@ -408,18 +628,15 @@ describe('SettingsAdminView receipt keywords', () => {
       const rate = wrapper.get<HTMLInputElement>('input[aria-label="境内商务出差每日补助标准"]')
       await rate.setValue('115')
       vi.mocked(updateExpenseSettings).mockImplementationOnce(async (sent) => {
-        const readback = structuredClone(sent)
-        readback.revision = 'b'.repeat(64)
-        readback.subsidyRates.business = '115.00'
-        // Server serialization need not preserve property insertion order.
-        readback.subsidyRates = Object.fromEntries(Object.entries(readback.subsidyRates).reverse()) as AdminExpenseSettings['subsidyRates']
+        const readback = savedExpenseSettings(sent, 'b'.repeat(64))
+        if (!matches) readback.subsidyRates.business = '125.00'
         vi.mocked(getAdminExpenseSettings).mockResolvedValueOnce(readback)
         throw new Error('Synthetic settings response lost')
       })
-      await wrapper.findAll('button').find((button) => button.text() === '保存设置')!.trigger('click')
+      await wrapper.findAll('button').find((button) => button.text() === '保存补助标准')!.trigger('click')
       await flushPromises()
       expect(rate.element.value).toBe('115.00')
-      expect(wrapper.find('[data-testid="settings-save-error"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="settings-save-error"]').exists()).toBe(!matches)
       expect(wrapper.text()).not.toContain('还有修改未保存')
       expect(getAdminExpenseSettings).toHaveBeenCalledTimes(2)
     } finally {
@@ -491,9 +708,9 @@ describe('SettingsAdminView receipt keywords', () => {
     })
   })
 
-  it('returns mobile administrators to the mobile reimbursement entry', () => {
+  it.each([false, true])('returns to the matching reimbursement entry, mobile=%s', (mobile) => {
     const wrapper = mount(SettingsAdminView, {
-      props: { mobile: true },
+      props: { mobile },
       global: {
         plugins: [adminPinia(), ElementPlus],
         stubs: {
@@ -505,8 +722,12 @@ describe('SettingsAdminView receipt keywords', () => {
       },
     })
 
-    const reimbursementLink = wrapper.findAll('a').find((link) => link.text().trim() === '报销单')!
-    expect(reimbursementLink.attributes('data-to')).toBe('/m')
+    const header = wrapper.get('header.settings-page-header')
+    expect(header.get('h1').text()).toBe('系统设置')
+    expect(header.findAll('a')).toHaveLength(0)
+    const reimbursementLink = wrapper.get('.settings-navigation-panel .settings-back-link')
+    expect(reimbursementLink.text()).toContain('返回报销单')
+    expect(reimbursementLink.attributes('data-to')).toBe(mobile ? '/m' : '/')
     wrapper.unmount()
   })
 
@@ -516,7 +737,7 @@ describe('SettingsAdminView receipt keywords', () => {
       global: { plugins: [adminPinia(), ElementPlus], stubs: { RouterLink: true } },
     })
     expect(wrapper.get('#approval-diagnostics').text()).toContain('出差审批诊断')
-    expect(wrapper.get('a[href="#approval-diagnostics"]').text()).toBe('审批诊断')
+    expect(wrapper.get('a[href="#approval-diagnostics"]').text()).toBe('出差审批诊断')
     wrapper.unmount()
   })
 
@@ -538,7 +759,7 @@ describe('SettingsAdminView receipt keywords', () => {
     await wrapper.get('[aria-label="境内商务出差每日补助标准"]').setValue('0')
     await wrapper.get('[aria-label="公司内部出差（长期）每日补助标准"]').setValue('125.5')
     await wrapper.get('[aria-label="境外商务出差（长期）每日补助标准"]').setValue('80')
-    await wrapper.findAll('button').find((button) => button.text() === '保存设置')!.trigger('click')
+    await wrapper.findAll('button').find((button) => button.text() === '保存补助标准')!.trigger('click')
     await flushPromises()
     expect(updateExpenseSettings).toHaveBeenCalledWith(expect.objectContaining({
       subsidyRates: {
@@ -561,10 +782,10 @@ describe('SettingsAdminView receipt keywords', () => {
 
     expect(wrapper.text()).toContain('票据分类关键词')
     expect(wrapper.text()).toContain('按费用类别维护关键词')
-    expect(wrapper.text()).toContain('未命中或冲突时自动归入')
+    expect(wrapper.text()).toContain('关键词未命中或命中多个类别时归入此类')
     expect(wrapper.text()).toContain('钉钉 OA 模板目录')
-    expect(wrapper.text().indexOf('票据分类关键词'))
-      .toBeLessThan(wrapper.text().indexOf('每日补助标准'))
+    expect(wrapper.get('#subsidy-rates').element.compareDocumentPosition(wrapper.get('#receipt-keywords').element)
+      & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     const officeGroup = wrapper.find('[aria-label="办公费分类关键词"]')
     const add = officeGroup.findAll('button').find(
       (button) => button.text().trim() === '添加',
@@ -615,13 +836,13 @@ describe('SettingsAdminView receipt keywords', () => {
     await wrapper.findAll('.el-dialog button').find((button) => button.text().trim() === '保存')!.trigger('click')
     await flushPromises()
     expect(createReceiptKeyword).toHaveBeenCalledWith({ keyword: '示例出行', categoryId: 'local_transport', transportType: 'ride_hailing' })
-    await wrapper.get('[aria-label="市内交通费网约车关键词"] .settings-keyword-tag').trigger('click')
+    await wrapper.get('button[aria-label="修改关键词 滴滴畅行"]').trigger('click')
     const typeSelect = wrapper.findAllComponents({ name: 'ElSelect' }).find((select) => select.props('ariaLabel') === '关键词交通类型')!
     typeSelect.vm.$emit('update:modelValue', 'taxi')
     await wrapper.findAll('.el-dialog button').find((button) => button.text().trim() === '保存')!.trigger('click')
     await flushPromises()
     expect(updateReceiptKeyword).toHaveBeenCalledWith(22, { keyword: '滴滴畅行', categoryId: 'local_transport', transportType: 'taxi' })
-    await wrapper.get('[aria-label="市内交通费网约车关键词"] .el-tag__close').trigger('click')
+    await wrapper.get('button[aria-label="删除关键词 滴滴畅行"]').trigger('click')
     await flushPromises()
     expect(deleteReceiptKeyword).toHaveBeenCalledWith(22)
     confirm.mockRestore()
@@ -665,7 +886,7 @@ describe('SettingsAdminView receipt keywords', () => {
     })
     await flushPromises()
 
-    await wrapper.find('.settings-keyword-tag .el-tag__close').trigger('click')
+    await wrapper.find('button[aria-label^="删除关键词"]').trigger('click')
     await flushPromises()
 
     expect(confirm).toHaveBeenCalledWith(

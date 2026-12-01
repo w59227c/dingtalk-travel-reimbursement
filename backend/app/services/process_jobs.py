@@ -4,9 +4,17 @@ import asyncio
 import multiprocessing
 from collections.abc import Awaitable, Callable
 from multiprocessing.connection import Connection
+from time import perf_counter
 from typing import Any
 
 import anyio
+
+from app.core.ocr_stages import (
+    StageProgress,
+    bind_ocr_progress,
+    current_ocr_stages,
+    measure_ocr_stage,
+)
 
 
 class ProcessJobBusy(RuntimeError):
@@ -28,16 +36,27 @@ class _FreshProcessFailure(RuntimeError):
 ProcessRunSync = Callable[..., Awaitable[Any]]
 
 
+def send_ocr_progress(connection: Connection, progress: StageProgress) -> None:
+    try:
+        connection.send(("ocr_stage", progress))
+    except (BrokenPipeError, EOFError, OSError):
+        pass
+
+
 def _fresh_process_entry(
     connection: Connection,
     function: Callable[..., Any],
     args: tuple[object, ...],
+    trace_ocr: bool,
 ) -> None:
     """Run exactly one trusted entry point and return no exception details."""
 
     try:
         try:
-            result = function(*args)
+            with bind_ocr_progress(
+                (lambda progress: send_ocr_progress(connection, progress)) if trace_ocr else None
+            ):
+                result = function(*args)
             payload: tuple[str, object] = ("ok", result)
         except BaseException as exc:
             payload = ("error", type(exc).__name__)
@@ -65,6 +84,17 @@ async def _wait_for_descriptor(descriptor: int) -> None:
         await ready
     finally:
         loop.remove_reader(descriptor)
+
+
+async def receive_process_result(connection: Connection) -> tuple[str, Any]:
+    stages = current_ocr_stages.get()
+    while True:
+        await _wait_for_descriptor(connection.fileno())
+        kind, result = connection.recv()
+        if kind != "ocr_stage":
+            return kind, result
+        if stages is not None:
+            stages.observe(result)
 
 
 async def _wait_for_process_exit(process: multiprocessing.Process) -> None:
@@ -149,7 +179,7 @@ async def run_in_fresh_process(
     receiving, sending = context.Pipe(duplex=False)
     process = context.Process(
         target=_fresh_process_entry,
-        args=(sending, function, args),
+        args=(sending, function, args, current_ocr_stages.get() is not None),
     )
     started = False
     result: Any = None
@@ -164,9 +194,8 @@ async def run_in_fresh_process(
             finally:
                 sending.close()
 
-            await _wait_for_descriptor(receiving.fileno())
             try:
-                kind, payload = receiving.recv()
+                kind, payload = await receive_process_result(receiving)
             except (EOFError, OSError, TypeError, ValueError) as exc:
                 raise _FreshProcessFailure("isolated process returned no result") from exc
             await _wait_for_process_exit(process)
@@ -259,26 +288,45 @@ class KillableProcessRunner:
         self._run_tasks.add(task)
         admitted = False
         try:
-            if self._closing:
-                raise ProcessJobBusy("process runner is closing")
-            await self._acquire_admission()
-            admitted = True
-            if self._closing:
-                raise ProcessJobBusy("process runner is closing")
+            with measure_ocr_stage("queue"):
+                if self._closing:
+                    raise ProcessJobBusy("process runner is closing")
+                await self._acquire_admission()
+                admitted = True
+                if self._closing:
+                    raise ProcessJobBusy("process runner is closing")
 
             self._active_task = task
+            stages = current_ocr_stages.get()
+            started = perf_counter()
             try:
                 with anyio.fail_after(timeout_seconds):
-                    return await self._run_sync(
+                    result = await self._run_sync(
                         function,
                         *args,
                         cancellable=True,
                         limiter=self._process_capacity,
                     )
+                if (
+                    stages is not None and isinstance(result, dict)
+                    and result.get("ok") is False and stages.last_failure_at < started
+                ):
+                    stages.stop_worker(started, perf_counter(), "failed")
+                return result
             except TimeoutError as exc:
+                if stages is not None:
+                    stages.stop_worker(
+                        started, min(perf_counter(), started + timeout_seconds), "failed",
+                    )
                 raise ProcessJobTimeout("local process job timed out") from exc
             except _FreshProcessFailure as exc:
+                if stages is not None:
+                    stages.stop_worker(started, perf_counter(), "failed")
                 raise ProcessJobResourceLimit("local process worker exited") from exc
+            except asyncio.CancelledError:
+                if stages is not None:
+                    stages.stop_worker(started, perf_counter(), "cancelled")
+                raise
         finally:
             if self._active_task is task:
                 self._active_task = None

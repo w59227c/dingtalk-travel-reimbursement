@@ -58,7 +58,7 @@ export const REIMBURSEMENT_SUBMISSION_PROGRESS_LABELS: Readonly<
   ORPHAN_CLEANUP: '审批未创建，正在清理附件',
   SUBMITTED: '审批已成功发起',
   FAILED_FINAL: '审批未发起',
-  MANUAL_REVIEW: '提交结果需要人工核对',
+  MANUAL_REVIEW: '提交结果待核对',
 }
 
 interface PersistedSubmission {

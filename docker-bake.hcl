@@ -8,27 +8,8 @@ variable "IMAGE_REVISION" {
   type    = string
 }
 
-variable "BACKEND_REPOSITORY" {
-  default = "expense-backend"
-  type    = string
-}
-
-variable "WEB_REPOSITORY" {
-  default = "expense-web"
-  type    = string
-}
-
-variable "PUBLISH_TAGS" {
-  default = ["unpublished"]
-  type    = list(string)
-}
-
 group "ci" {
   targets = ["backend-ci", "web-ci"]
-}
-
-group "publish" {
-  targets = ["backend-publish", "web-publish"]
 }
 
 target "_common" {
@@ -52,11 +33,6 @@ target "backend-ci" {
   cache-to = ["type=gha,mode=max,scope=backend-amd64"]
 }
 
-target "backend-publish" {
-  inherits = ["_backend"]
-  tags     = [for tag in PUBLISH_TAGS : "${BACKEND_REPOSITORY}:${tag}"]
-}
-
 target "_web" {
   inherits   = ["_common"]
   context    = "."
@@ -68,9 +44,4 @@ target "web-ci" {
   inherits = ["_web"]
   tags     = ["expense-web:ci"]
   cache-to = ["type=gha,mode=max,scope=web-amd64"]
-}
-
-target "web-publish" {
-  inherits = ["_web"]
-  tags     = [for tag in PUBLISH_TAGS : "${WEB_REPOSITORY}:${tag}"]
 }

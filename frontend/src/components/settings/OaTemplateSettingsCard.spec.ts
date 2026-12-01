@@ -214,7 +214,8 @@ function mountSettingsPage(mobile: boolean) {
     global: {
       plugins: [pinia, ElementPlus],
       stubs: {
-        RouterLink: true, ReceiptKeywordSettingsCard: true, SubsidyRateSettingsCard: true,
+        RouterLink: true, ReceiptKeywordSettingsCard: true,
+        ExpenseSettingsCards: { template: '<slot name="before-subsidy" />' },
         AttendanceCalendarSettingsCard: true, SubmissionRecoveryCard: true,
         ApprovalDiagnosticsCard: true, ReceiptDiagnosticsCard: true,
       },
@@ -254,6 +255,21 @@ describe('OaTemplateSettingsCard', () => {
     })
     vi.mocked(inspectOaTemplateCatalog).mockResolvedValue(inspection())
     vi.mocked(confirmOaTemplateCatalog).mockResolvedValue(catalog(4))
+  })
+
+  it.each([false, true])('shows the ready reimbursement template in a disclosure (mobile=%s)', async (mobile) => {
+    const page = mountSettingsPage(mobile)
+    await flushPromises()
+
+    const disclosure = page.get<HTMLDetailsElement>('.oa-reimbursement-disclosure')
+    expect(disclosure.element.open).toBe(false)
+    const summary = disclosure.get('summary')
+    expect(summary.text()).toContain('差旅费报销申请')
+    expect(summary.text()).toContain('检查通过')
+    await summary.trigger('click')
+    expect(disclosure.element.open).toBe(true)
+    expect(disclosure.get('.oa-reimbursement-disclosure__content').text()).toContain('processCode')
+    page.unmount()
   })
 
   it('explains compatible full-fingerprint changes without requesting remapping', async () => {
@@ -302,7 +318,7 @@ describe('OaTemplateSettingsCard', () => {
         processCode: 'PROC-TRAVEL',
       }],
     })
-    await findButton(wrapper, '保存整个目录')!.trigger('click')
+    await findButton(wrapper, '保存差旅模板目录')!.trigger('click')
     await flushPromises()
 
     expect(confirm).toHaveBeenCalledOnce()
@@ -343,7 +359,7 @@ describe('OaTemplateSettingsCard', () => {
     expect(wrapper.text()).toContain('商务出差 → 报销类别')
     await findButton(wrapper, '读取并检查模板')!.trigger('click')
     await flushPromises()
-    await findButton(wrapper, '保存整个目录')!.trigger('click')
+    await findButton(wrapper, '保存差旅模板目录')!.trigger('click')
     await flushPromises()
     expect(vi.mocked(confirmOaTemplateCatalog).mock.calls[0]![0].travelProfiles[0]).toMatchObject({ mappings: { travelType: 'source-type' }, travelTypeMappings: profile.travelTypeMappings })
     confirm.mockRestore()
@@ -405,7 +421,7 @@ describe('OaTemplateSettingsCard', () => {
     await findButton(wrapper, '读取并检查模板')!.trigger('click')
     await flushPromises()
 
-    expect((findButton(wrapper, '保存整个目录')!.element as HTMLButtonElement).disabled)
+    expect((findButton(wrapper, '保存差旅模板目录')!.element as HTMLButtonElement).disabled)
       .toBe(false)
     wrapper.unmount()
   })
@@ -471,16 +487,16 @@ describe('OaTemplateSettingsCard', () => {
 
     await changeSelect(wrapper, selectIndex, value)
 
-    expect((findButton(wrapper, '保存整个目录')!.element as HTMLButtonElement).disabled)
+    expect((findButton(wrapper, '保存差旅模板目录')!.element as HTMLButtonElement).disabled)
       .toBe(true)
     expect(confirmOaTemplateCatalog).not.toHaveBeenCalled()
 
     await findButton(wrapper, '读取并检查模板')!.trigger('click')
     await flushPromises()
-    expect((findButton(wrapper, '保存整个目录')!.element as HTMLButtonElement).disabled)
+    expect((findButton(wrapper, '保存差旅模板目录')!.element as HTMLButtonElement).disabled)
       .toBe(false)
 
-    await findButton(wrapper, '保存整个目录')!.trigger('click')
+    await findButton(wrapper, '保存差旅模板目录')!.trigger('click')
     await flushPromises()
     expect(confirmOaTemplateCatalog).toHaveBeenCalledOnce()
     const payload = vi.mocked(confirmOaTemplateCatalog).mock.calls[0]![0]
@@ -524,7 +540,7 @@ describe('OaTemplateSettingsCard', () => {
       .setValue('PROC-TRAVEL')
     await findButton(wrapper, '读取并检查模板')!.trigger('click')
     await flushPromises()
-    await findButton(wrapper, '保存整个目录')!.trigger('click')
+    await findButton(wrapper, '保存差旅模板目录')!.trigger('click')
     await flushPromises()
 
     expect(confirmOaTemplateCatalog).toHaveBeenCalledWith(
@@ -557,11 +573,11 @@ describe('OaTemplateSettingsCard', () => {
       const [employee, department] = selects.slice(reimbursementFields.length)
       expect(employee?.props('modelValue')).toBe('employee-id')
       expect(department?.props('modelValue')).toBe('')
-      expect(findButton(page, '保存整个目录')?.attributes('disabled')).toBeUndefined()
+      expect(findButton(page, '保存差旅模板目录')?.attributes('disabled')).toBeUndefined()
       await changeSelect(page, reimbursementFields.length + 1, 'department-id')
       await findButton(page, '读取并检查模板')!.trigger('click')
       await flushPromises()
-      await findButton(page, '保存整个目录')!.trigger('click')
+      await findButton(page, '保存差旅模板目录')!.trigger('click')
       await flushPromises()
       expect(confirmOaTemplateCatalog).toHaveBeenCalledWith(expect.objectContaining({
         reimbursement: expect.objectContaining({
@@ -615,7 +631,7 @@ describe('OaTemplateSettingsCard', () => {
     await changeSelect(wrapper, reimbursementFields.length, 'travel-startDate-alternative-id')
     await findButton(wrapper, '读取并检查模板')!.trigger('click')
     await flushPromises()
-    await findButton(wrapper, '保存整个目录')!.trigger('click')
+    await findButton(wrapper, '保存差旅模板目录')!.trigger('click')
     await flushPromises()
 
     expect(confirmOaTemplateCatalog).toHaveBeenCalledOnce()
@@ -623,7 +639,7 @@ describe('OaTemplateSettingsCard', () => {
     expect(wrapper.findAllComponents(ElSelect)[reimbursementFields.length]!.props('modelValue'))
       .toBe('travel-startDate-alternative-id')
     expect(wrapper.text()).toContain('本页修改已保留')
-    expect(findButton(wrapper, '保存整个目录')!.element.disabled).toBe(true)
+    expect(findButton(wrapper, '保存差旅模板目录')!.element.disabled).toBe(true)
 
     confirm.mockRejectedValueOnce('cancel')
     await findButton(wrapper, '重新加载目录')!.trigger('click')
@@ -646,7 +662,7 @@ describe('OaTemplateSettingsCard', () => {
     vi.mocked(inspectOaTemplateCatalog).mockResolvedValue(inspection('COMPATIBLE', 4))
     await findButton(wrapper, '读取并检查模板')!.trigger('click')
     await flushPromises()
-    expect(findButton(wrapper, '保存整个目录')!.element.disabled).toBe(false)
+    expect(findButton(wrapper, '保存差旅模板目录')!.element.disabled).toBe(false)
     confirm.mockRestore()
     page.unmount()
   })
@@ -659,22 +675,22 @@ describe('OaTemplateSettingsCard', () => {
       await flushPromises()
       await findButton(card, '读取并检查模板')!.trigger('click')
       await flushPromises()
-      await findButton(card, '保存整个目录')!.trigger('click')
+      await findButton(card, '保存差旅模板目录')!.trigger('click')
       await flushPromises()
       expect(confirmOaTemplateCatalog).not.toHaveBeenCalled()
       expect(card.get<HTMLInputElement>('input[aria-label="报销 processCode"]').element.disabled).toBe(false)
-      expect(findButton(card, '保存整个目录')!.element.disabled).toBe(false)
+      expect(findButton(card, '保存差旅模板目录')!.element.disabled).toBe(false)
 
       vi.mocked(confirmOaTemplateCatalog).mockRejectedValueOnce({
         isAxiosError: true,
         response: { status: 409, data: { error: { code: 'OA_TEMPLATE_SCHEMA_CHANGED' } } },
       })
-      await findButton(card, '保存整个目录')!.trigger('click')
+      await findButton(card, '保存差旅模板目录')!.trigger('click')
       await flushPromises()
       expect(inspectOaTemplateCatalog).toHaveBeenCalledTimes(2)
       expect(card.get<HTMLInputElement>('input[aria-label="报销 processCode"]').element.disabled).toBe(false)
-      expect(findButton(card, '保存整个目录')!.element.disabled).toBe(false)
-      await findButton(card, '保存整个目录')!.trigger('click')
+      expect(findButton(card, '保存差旅模板目录')!.element.disabled).toBe(false)
+      await findButton(card, '保存差旅模板目录')!.trigger('click')
       await flushPromises()
       expect(confirmOaTemplateCatalog).toHaveBeenCalledTimes(2)
       expect(card.text()).toContain('目录版本 4')
@@ -700,7 +716,7 @@ describe('OaTemplateSettingsCard', () => {
       finishInspection(inspection())
       await flushPromises()
       expect(card.get<HTMLInputElement>('input[aria-label="报销 processCode"]').element.disabled).toBe(false)
-      await findButton(card, '保存整个目录')!.trigger('click')
+      await findButton(card, '保存差旅模板目录')!.trigger('click')
       await flushPromises()
       expect(card.findAll('input').every(input => input.element.disabled)).toBe(true)
       // An input event queued before the controls were disabled must survive.
@@ -713,7 +729,7 @@ describe('OaTemplateSettingsCard', () => {
       expect(card.get<HTMLInputElement>('input[aria-label="报销 processCode"]').element.disabled).toBe(false)
       expect(card.text()).toContain('目录版本 4')
       expect(card.text()).toContain('本页还有后续修改')
-      expect(findButton(card, '保存整个目录')!.element.disabled).toBe(true)
+      expect(findButton(card, '保存差旅模板目录')!.element.disabled).toBe(true)
       expect(confirmOaTemplateCatalog).toHaveBeenCalledOnce()
     } finally {
       confirm.mockRestore()

@@ -3,6 +3,7 @@ import { defineStore } from 'pinia'
 import { computed, reactive, ref } from 'vue'
 
 import { calculateTotals, getExpenseCategories } from '@/api/expenses'
+import { withApiErrorRequestId } from '@/api/errors'
 import type {
   ExpenseCategoryMetadata,
   ExpenseItem,
@@ -366,9 +367,9 @@ export const useExpenseStore = defineStore('expense', () => {
       }
       categories.value = loaded
       return true
-    } catch {
+    } catch (error) {
       categories.value = []
-      categoryLoadError.value = '费用类别加载失败，请重试后再添加费用明细'
+      categoryLoadError.value = withApiErrorRequestId('费用类别加载失败，请重试后再添加费用明细', error)
       return false
     } finally {
       categoriesLoading.value = false
@@ -789,10 +790,11 @@ export const useExpenseStore = defineStore('expense', () => {
     } catch (error) {
       if (!acceptsResult()) return
       totals.value = null
-      calculationError.value = axios.isAxiosError(error)
+      const message = axios.isAxiosError(error)
         ? (error.response?.data as { error?: { message?: string } } | undefined)?.error?.message ??
           '金额计算失败，请检查填写内容'
         : '金额计算失败，请检查填写内容'
+      calculationError.value = withApiErrorRequestId(message, error)
     } finally {
       if (version === calculationVersion) calculating.value = false
     }

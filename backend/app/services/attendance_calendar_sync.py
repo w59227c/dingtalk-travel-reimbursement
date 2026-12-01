@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -14,6 +16,7 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.errors import ApiError
+from app.core.request_diagnostics import RequestDiagnostics, SystemIssue, diagnostic_exception_type
 from app.models.setting import Setting
 from app.services.attendance_calendar import (
     NoticeApply,
@@ -35,11 +38,19 @@ MESSAGES = {
         "holiday-cn 获取失败（已自动重试），请检查服务器到 api.github.com:443 的网络；"
         "下次将自动重试，也可粘贴或手动录入。"
     ),
+    "timeout": "holiday-cn 获取超时，下次将自动重试，也可粘贴或手动录入。",
     "rate_limited": "GitHub 请求受限，请稍后重试；下次将自动重试，也可粘贴或手动录入。",
     "access": "GitHub 拒绝访问，请检查服务器出口是否放行 api.github.com:443；也可粘贴或手动录入。",
     "invalid": "holiday-cn 数据未通过完整年度校验，请手动核对或等待下次重试。",
-    "storage": "保存未完成，下次将自动重试；可重新检查或手动录入。",
+    "storage": "保存节假日安排失败，可稍后重试或手动录入。",
 }
+
+
+@dataclass(frozen=True, slots=True)
+class CalendarCheckResult:
+    status: dict
+    outcome: Literal["completed", "already_maintained", "deferred", "failed"]
+    error_code: str = ""
 
 
 def _json(value: dict) -> str:
@@ -88,6 +99,7 @@ def pause_year(database: Session, year: int) -> None:
         leaseToken="",
         leaseUntil=None,
         errorCode="",
+        requestId=None,
         completedAt=None,
     )
     _put(database, state)
@@ -171,21 +183,20 @@ async def fetch_holiday_cn(year: int) -> str:
                                 raise ApiError("invalid", MESSAGES["invalid"], 422)
                         return content.decode("utf-8-sig")
                 except httpx.HTTPError as error:
-                    last_error = "network"
+                    timed_out = isinstance(error, httpx.TimeoutException)
+                    last_error = "timeout" if timed_out else "network"
                     logger.warning(
-                        "Attendance calendar connection failed",
+                        "Attendance calendar upstream request failed",
                         extra={
-                            "error_code": "CALENDAR_SYNC_NETWORK",
+                            "error_code": f"CALENDAR_SYNC_{last_error.upper()}",
                             "upstream": "github",
                             "upstream_operation": f"calendar_fetch_{source}",
                             "exception_type": type(error).__name__,
-                            "failure_kind": "timeout"
-                            if isinstance(error, httpx.TimeoutException)
-                            else "transport",
+                            "failure_kind": "timeout" if timed_out else "transport",
                         },
                     )
     except TimeoutError:
-        raise ApiError("network", MESSAGES["network"], 503) from None
+        raise ApiError("timeout", MESSAGES["timeout"], 503) from None
     except UnicodeError:
         raise ApiError("invalid", MESSAGES["invalid"], 422) from None
     code = "rate_limited" if api_limited else last_error
@@ -193,9 +204,13 @@ async def fetch_holiday_cn(year: int) -> str:
 
 
 class AttendanceCalendarSync:
-    def __init__(self, session_factory: sessionmaker[Session], *, enabled: bool = True):
+    def __init__(
+        self, session_factory: sessionmaker[Session], *, enabled: bool = True,
+        diagnostics: RequestDiagnostics | None = None,
+    ):
         self.session_factory = session_factory
         self.enabled = enabled
+        self.diagnostics = diagnostics
 
     def status(self, now: datetime | None = None) -> dict:
         now = now or datetime.now(UTC)
@@ -244,6 +259,11 @@ class AttendanceCalendarSync:
                     )
                 }
                 | {"message": MESSAGES.get(value["errorCode"], "")}
+                | (
+                    {"requestId": value["requestId"]}
+                    if value["errorCode"] and value.get("requestId")
+                    else {}
+                )
             )
         return {
             "enabled": self.enabled,
@@ -293,6 +313,7 @@ class AttendanceCalendarSync:
                 status="running",
                 lastAttemptAt=now.isoformat(),
                 errorCode="",
+                requestId=None,
                 leaseToken=token,
                 leaseUntil=(now + LEASE).isoformat(),
                 nextAttemptAt=(now + INTERVAL).isoformat(),
@@ -302,8 +323,14 @@ class AttendanceCalendarSync:
             return token
 
     def _finish(
-        self, year: int, token: str, content: str | None, error: str, now: datetime
-    ) -> None:
+        self,
+        year: int,
+        token: str,
+        content: str | None,
+        error: str,
+        now: datetime,
+        request_id: str | None = None,
+    ) -> str | None:
         with self.session_factory() as database:
             database.execute(text("BEGIN IMMEDIATE"))
             state = _read(database).get(year)
@@ -312,7 +339,7 @@ class AttendanceCalendarSync:
                 or state["leaseToken"] != token
                 or datetime.fromisoformat(state["leaseUntil"]) <= now
             ):
-                return
+                return None
             complete = any(
                 item["year"] == year and item["complete"] for item in list_calendars(database)
             )
@@ -340,6 +367,7 @@ class AttendanceCalendarSync:
                 leaseToken="",
                 leaseUntil=None,
                 errorCode="" if complete else error or "storage",
+                requestId=None if complete else request_id,
                 nextAttemptAt=None
                 if complete
                 else (
@@ -349,11 +377,26 @@ class AttendanceCalendarSync:
             if complete:
                 state["completedAt"] = now.isoformat()
             _put(database, state)
+            observed_at = datetime.now(UTC).timestamp()
             database.commit()
+            if self.diagnostics is not None:
+                self.diagnostics.observe_system(
+                    SystemIssue.CALENDAR_FETCH, failed=not complete, subject=year,
+                    reason=state["errorCode"] or None, observed_at=observed_at,
+                )
+            return state["errorCode"]
 
-    async def check(self, year: int, *, force: bool = False, now: datetime | None = None) -> dict:
+    async def check(
+        self,
+        year: int,
+        *,
+        force: bool = False,
+        now: datetime | None = None,
+        request_id: str | None = None,
+    ) -> CalendarCheckResult:
         started = now or datetime.now(UTC)
         token = await asyncio.to_thread(self._claim, year, started, force)
+        attempt_error = None
         if token:
             content, error = None, ""
             try:
@@ -362,17 +405,29 @@ class AttendanceCalendarSync:
             except ApiError as failure:
                 error = failure.code if failure.code in MESSAGES else "network"
             except TimeoutError:
-                error = "network"
+                error = "timeout"
             try:
-                await asyncio.to_thread(
-                    self._finish, year, token, content, error, now or datetime.now(UTC)
+                attempt_error = await asyncio.to_thread(
+                    self._finish, year, token, content, error, now or datetime.now(UTC), request_id
                 )
             except Exception:
                 # Leave the durable lease recoverable; never log response contents.
+                attempt_error = "storage"
                 logger.warning(
                     "Attendance calendar save failed", extra={"error_code": "CALENDAR_SYNC_STORAGE"}
                 )
-        return await asyncio.to_thread(self.status, now)
+                if self.diagnostics is not None:
+                    self.diagnostics.observe_system(
+                        SystemIssue.CALENDAR_FETCH, failed=True, subject=year, reason="storage",
+                    )
+        status = await asyncio.to_thread(self.status, now)
+        if attempt_error:
+            return CalendarCheckResult(status, "failed", attempt_error)
+        if attempt_error == "":
+            return CalendarCheckResult(status, "completed")
+        if any(item["year"] == year and item["status"] == "completed" for item in status["items"]):
+            return CalendarCheckResult(status, "already_maintained")
+        return CalendarCheckResult(status, "deferred")
 
     async def tick(self, now: datetime | None = None) -> None:
         observed = now or datetime.now(UTC)
@@ -383,11 +438,19 @@ class AttendanceCalendarSync:
         while not stop.is_set():
             try:
                 await self.tick()
-            except Exception:
+            except Exception as exc:
                 logger.warning(
                     "Attendance calendar scheduler retry",
                     extra={"error_code": "CALENDAR_SYNC_RETRY"},
                 )
+                if self.diagnostics is not None:
+                    self.diagnostics.observe_system(
+                        SystemIssue.CALENDAR_SCHEDULER, failed=True,
+                        reason=diagnostic_exception_type(exc),
+                    )
+            else:
+                if self.diagnostics is not None:
+                    self.diagnostics.observe_system(SystemIssue.CALENDAR_SCHEDULER, failed=False)
             try:
                 await asyncio.wait_for(stop.wait(), timeout=60)
             except TimeoutError:

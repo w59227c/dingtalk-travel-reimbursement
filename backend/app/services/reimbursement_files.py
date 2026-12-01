@@ -20,6 +20,7 @@ from starlette.datastructures import UploadFile
 
 from app.core.config import Settings
 from app.core.errors import ApiError
+from app.core.ocr_stages import measure_ocr_stage
 from app.domain.expenses import calculate_expense_totals
 from app.domain.material_classification import (
     MATERIAL_CLASSIFICATION_KEY,
@@ -79,9 +80,11 @@ from app.services.reimbursement_drafts import (
     validate_draft_file_references,
 )
 from app.services.reimbursement_ocr_state import (
+    OCR_RUNNING_REQUEST_ID_KEY,
     failed_ocr_payload,
     ocr_is_actively_running,
     recover_stale_running_ocr,
+    running_ocr_request_id,
 )
 from app.services.reimbursement_quota import (
     DraftFileOwner,
@@ -134,6 +137,7 @@ class DraftFileSnapshot:
     ocr_result_json: str | None
     updated_at: datetime
     attachment_kind: str = "other"
+    upload_operation_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -203,8 +207,15 @@ def serialize_draft_file(
                 "Stored reimbursement OCR result is invalid",
                 extra={"draft_file_id": file.id},
             )
+    ocr_stale = bool(
+        ocr_timeout_seconds is not None
+        and file.ocr_status == ReimbursementOcrStatus.RUNNING.value
+        and not ocr_is_actively_running(file, ocr_timeout_seconds=ocr_timeout_seconds)
+    )
+    interrupted_request = running_ocr_request_id(file.ocr_result_json) if ocr_stale else None
     return {
         "id": file.id,
+        **({"uploadOperationId": file.upload_operation_id} if file.upload_operation_id else {}),
         "name": file.original_name,
         "role": file.processing_role,
         "attachmentKind": file.attachment_kind,
@@ -214,14 +225,8 @@ def serialize_draft_file(
         "mediaType": file.media_type,
         "sizeBytes": file.size_bytes,
         "ocrStatus": file.ocr_status,
-        "ocrStale": bool(
-            ocr_timeout_seconds is not None
-            and file.ocr_status == ReimbursementOcrStatus.RUNNING.value
-            and not ocr_is_actively_running(
-                file,
-                ocr_timeout_seconds=ocr_timeout_seconds,
-            )
-        ),
+        "ocrStale": ocr_stale,
+        **({"ocrInterruptedRequestId": interrupted_request} if interrupted_request else {}),
         "ocrResult": ocr_result,
         "paymentDetails": payment_details,
         "materialClassification": material_classification(file.ocr_result_json),
@@ -300,7 +305,9 @@ def list_draft_files(
             pending.append({"id": file.id, "name": file.original_name, "status": file.file_status})
         else:
             snapshot = _snapshot(file)
-            complete.append(replace(snapshot, ocr_result_json=None) if metadata_only else snapshot)
+            if metadata_only:
+                snapshot = replace(snapshot, ocr_result_json=None, upload_operation_id=None)
+            complete.append(snapshot)
     return draft.revision, complete, pending
 
 
@@ -360,6 +367,7 @@ async def persist_draft_upload(
     attachment_kind: ReimbursementAttachmentKind = ReimbursementAttachmentKind.OTHER,
     auto_classify: bool = False,
     manual_itinerary_association: bool = False,
+    upload_operation_id: str | None = None,
 ) -> DraftFileMutationResult:
     if auto_classify and (
         processing_role is not ReimbursementDraftFileRole.ATTACHMENT_ONLY
@@ -373,6 +381,14 @@ async def persist_draft_upload(
         or attachment_kind != ReimbursementAttachmentKind.ITINERARY
     ):
         raise ApiError("VALIDATION_ERROR", "仅行程单可要求手动关联", 422)
+    if upload_operation_id and (
+        auto_classify
+        or processing_role is not ReimbursementDraftFileRole.ATTACHMENT_ONLY
+        or attachment_kind not in {
+            ReimbursementAttachmentKind.OTHER, ReimbursementAttachmentKind.PAYMENT_PROOF,
+        }
+    ):
+        raise ApiError("VALIDATION_ERROR", "此材料用途不支持指定上传编号", 422)
     size_bytes, first_bytes, worker_path = _inspect_upload_spool(upload, settings=settings)
     upload_type = validate_upload_type(upload.filename, first_bytes)
     page_count = await validate_new_file(
@@ -392,6 +408,30 @@ async def persist_draft_upload(
             mutable=True,
         )
         _require_revision(draft, expected_revision)
+        if upload_operation_id:
+            purged = ReimbursementDraftFileStatus.PURGED.value
+            previous = database.scalar(
+                select(ReimbursementDraftFile).where(
+                    ReimbursementDraftFile.draft_id == draft.id,
+                    ReimbursementDraftFile.upload_operation_id == upload_operation_id,
+                    or_(
+                        ReimbursementDraftFile.file_status != purged,
+                        ReimbursementDraftFile.sha256.is_not(None),
+                    ),
+                )
+            )
+            if previous is not None:
+                if previous.file_status in {"RESERVED", "WRITING"}:
+                    raise ApiError("UPLOAD_BUSY", "同一份材料仍在上传，请稍后重试", 429)
+                if (
+                    previous.file_status == ReimbursementDraftFileStatus.ACTIVE.value
+                    and previous.sha256 == content_sha256 and previous.size_bytes == size_bytes
+                    and previous.original_name == upload_type.original_name
+                    and previous.processing_role == processing_role.value
+                    and previous.attachment_kind == attachment_kind.value
+                ):
+                    return DraftFileMutationResult(draft.revision, _snapshot(previous))
+                raise ApiError("UPLOAD_OPERATION_CONFLICT", "原上传任务已变化，请重新选择文件", 409)
         duplicate_name = database.scalar(
             select(ReimbursementDraftFile.original_name).where(
                 ReimbursementDraftFile.draft_id == draft.id,
@@ -476,6 +516,7 @@ async def persist_draft_upload(
             sort_order=sort_order,
             processing_role=processing_role,
             attachment_kind=attachment_kind.value,
+            upload_operation_id=upload_operation_id,
             ocr_result_json=json.dumps(metadata) if metadata else None,
             original_name=upload_type.original_name,
             extension=upload_type.extension,
@@ -918,6 +959,7 @@ async def recognize_draft_file(
     ocr_service: OcrService,
     allow_upload_overlap: bool = False,
     session_id_hash: str | None = None,
+    request_id: str | None = None,
 ) -> DraftFileMutationResult:
     operation_id = str(uuid4())
     pipeline_input_json: str | None = None
@@ -946,6 +988,8 @@ async def recognize_draft_file(
                 session_id_hash=session_id_hash,
             )
         marker_data: dict[str, object] = {_OCR_RUNNING_MARKER_KEY: operation_id}
+        if request_id:
+            marker_data[OCR_RUNNING_REQUEST_ID_KEY] = request_id
         if classification:
             marker_data[MATERIAL_CLASSIFICATION_KEY] = classification
         marker = json.dumps(marker_data, separators=(",", ":"), sort_keys=True)
@@ -1026,7 +1070,8 @@ async def recognize_draft_file(
             }
 
     try:
-        worker_path = await _materialize_cancellation_safe(source, settings, staging)
+        with measure_ocr_stage("read_file"):
+            worker_path = await _materialize_cancellation_safe(source, settings, staging)
         stored = StoredFile(
             temp_id=file_id,
             path=worker_path,
@@ -1080,6 +1125,7 @@ async def recognize_draft_file(
                 payload=payload,
                 pipeline_input_json=pipeline_input_json,
                 session_id_hash=session_id_hash,
+                request_id=request_id,
             )
         )
         raise
@@ -1113,6 +1159,7 @@ async def recognize_draft_file(
             payload=payload,
             pipeline_input_json=pipeline_input_json,
             session_id_hash=session_id_hash,
+            request_id=request_id,
         )
     except ApiError:
         _mark_ocr_interrupted(
@@ -1121,6 +1168,7 @@ async def recognize_draft_file(
             draft_id=draft_id,
             file_id=file_id,
             marker=marker,
+            request_id=request_id,
         )
         raise
 
@@ -1506,7 +1554,11 @@ def _finish_ocr(
     payload: dict[str, object],
     pipeline_input_json: str | None = None,
     session_id_hash: str | None = None,
+    request_id: str | None = None,
 ) -> DraftFileMutationResult:
+    failure = payload.get("error")
+    if request_id and isinstance(failure, dict):
+        failure["requestId"] = request_id
     with session_factory() as database:
         draft = require_owned_draft(
             database,
@@ -1555,6 +1607,7 @@ def _finish_ocr(
                         if isinstance(error_message, str)
                         else "材料识别未完成，请重试或确认用途"
                     ),
+                    request_id=request_id,
                 )
                 # A failed auto-classification is not a failed expense line.
                 payload = {}
@@ -1594,6 +1647,8 @@ def _set_ocr_failed_without_revision(
     marker: str,
     code: str,
     message: str,
+    *,
+    request_id: str | None = None,
 ) -> None:
     with session_factory() as database:
         file = database.scalar(
@@ -1617,6 +1672,7 @@ def _set_ocr_failed_without_revision(
             marker=marker,
             code=code,
             message=message,
+            request_id=request_id,
         )
         # The SELECT above only prepares the safe failure payload. A newer
         # retry can replace the marker before this write, so cleanup must CAS
@@ -1655,6 +1711,7 @@ def _mark_ocr_interrupted(
     draft_id: str,
     file_id: str,
     marker: str,
+    request_id: str | None,
 ) -> None:
     _set_ocr_failed_without_revision(
         session_factory,
@@ -1664,6 +1721,7 @@ def _mark_ocr_interrupted(
         marker,
         "OCR_RESULT_CONFLICT",
         "报销内容在识别期间已变更，请重试",
+        request_id=request_id,
     )
 
 
@@ -1678,6 +1736,7 @@ def _settle_cancelled_ocr(
     payload: dict[str, object],
     pipeline_input_json: str | None = None,
     session_id_hash: str | None = None,
+    request_id: str | None = None,
 ) -> None:
     try:
         _finish_ocr(
@@ -1691,6 +1750,7 @@ def _settle_cancelled_ocr(
             payload=payload,
             pipeline_input_json=pipeline_input_json,
             session_id_hash=session_id_hash,
+            request_id=request_id,
         )
     except ApiError:
         _mark_ocr_interrupted(
@@ -1699,6 +1759,7 @@ def _settle_cancelled_ocr(
             draft_id=draft_id,
             file_id=file_id,
             marker=marker,
+            request_id=request_id,
         )
 
 
@@ -1864,6 +1925,7 @@ def _snapshot(file: ReimbursementDraftFile) -> DraftFileSnapshot:
         ocr_result_json=file.ocr_result_json,
         updated_at=file.updated_at,
         attachment_kind=file.attachment_kind,
+        upload_operation_id=file.upload_operation_id,
     )
 
 

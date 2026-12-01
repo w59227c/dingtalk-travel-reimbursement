@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ActionableAlert from '@/components/ActionableAlert.vue'
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 
 import { useReimbursementDraftStore } from '@/stores/reimbursementDraft'
@@ -8,7 +9,7 @@ import type {
   ReimbursementRelatedApprovalSelection,
 } from '@/types/reimbursements'
 import { mappedTravelTypeOption } from '@/utils/travelTypes'
-import { approvalQueryDateError, defaultApprovalQueryWindow } from '@/utils/approvalQueryDates'
+import { approvalQueryDateError, defaultApprovalQueryWindow, shanghaiToday, type ApprovalQueryRange } from '@/utils/approvalQueryDates'
 import ApprovalAccountingLine from './ApprovalAccountingLine.vue'
 import ApprovalSelectorPanel from './ApprovalSelectorPanel.vue'
 
@@ -51,12 +52,12 @@ interface ApprovalRow {
 }
 
 const drafts = useReimbursementDraftStore()
-const fromDate = ref('')
-const toDate = ref('')
+const dateRange = ref<ApprovalQueryRange>(null)
+const queryDay = ref(shanghaiToday())
 const keyword = ref('')
 const localError = ref('')
 const normalizedKeyword = computed(() => keyword.value.trim().toLowerCase())
-const queryNeedsAdjustment = computed(() => !!approvalQueryDateError(fromDate.value, toDate.value) || [
+const queryNeedsAdjustment = computed(() => !!approvalQueryDateError(...(dateRange.value ?? ['', '']), queryDay.value) || [
   'TRAVEL_APPROVAL_QUERY_HISTORY_UNAVAILABLE', 'TRAVEL_APPROVAL_QUERY_FUTURE',
   'TRAVEL_APPROVAL_QUERY_WINDOW_INVALID', 'DINGTALK_QUERY_TIME_INVALID',
 ].includes(drafts.travelApprovalsErrorCode))
@@ -70,10 +71,18 @@ const selectedIds = computed(() => new Set(
 ))
 const hasLoadedRange = computed(() => {
   const loaded = drafts.travelApprovalQueryWindow
-  const range = fromDate.value || toDate.value
-    ? { from: fromDate.value, to: toDate.value }
-    : defaultApprovalQueryWindow()
+  const [from, to] = dateRange.value ?? []
+  const range = from && to ? { from, to } : defaultApprovalQueryWindow(queryDay.value)
   return loaded?.from === range.from && loaded.to === range.to
+})
+const queryError = computed(() => localError.value || drafts.travelApprovalsError)
+const loadedRangeNotice = computed(() => {
+  const loaded = drafts.travelApprovalQueryWindow
+  if (!loaded || queryError.value) return ''
+  if (hasLoadedRange.value) return `当前结果的查询范围：${loaded.from} 至 ${loaded.to}`
+  return drafts.loadingTravelApprovals
+    ? '正在查询新范围，当前仍显示上次查询结果。'
+    : '日期范围已修改。当前仍显示上次查询结果，请查询新范围。'
 })
 const emptyDescription = computed(() => {
   if (localError.value || drafts.travelApprovalsError) {
@@ -160,11 +169,11 @@ onMounted(() => {
 async function search(reuseRecentOptions = false): Promise<void> {
   if (props.readonly) return
   localError.value = ''
-  const hasFrom = Boolean(fromDate.value)
-  const dateError = approvalQueryDateError(fromDate.value, toDate.value)
+  const [from, to] = dateRange.value ?? ['', '']
+  const dateError = approvalQueryDateError(from, to)
   if (dateError) { localError.value = dateError; return }
   await drafts.loadTravelApprovals({
-    ...(hasFrom ? { from: fromDate.value, to: toDate.value } : {}),
+    ...(from ? { from, to } : {}),
     ...(reuseRecentOptions ? { reuseRecentOptions: true } : {}),
   })
 }
@@ -293,8 +302,7 @@ function departmentLabelFor(row: ApprovalRow): string {
 
 <template>
   <ApprovalSelectorPanel
-    v-model:from-date="fromDate"
-    v-model:to-date="toDate"
+    v-model:date-range="dateRange"
     v-model:keyword="keyword"
     kind="travel"
     :title="props.single ? '选择本次出差申请' : '关联已通过的出差审批'"
@@ -312,6 +320,7 @@ function departmentLabelFor(row: ApprovalRow): string {
     :selection-help="departmentChoices ? '选择审批并确认后更换部门。找不到时可筛选日期或标题。' : undefined"
     @search="retrySearch"
     @toggle="toggle"
+    @day-change="queryDay = $event"
   >
     <template #intro>
       <p
@@ -335,27 +344,36 @@ function departmentLabelFor(row: ApprovalRow): string {
     </template>
     <template #notifications>
       <el-alert
-        v-if="!readonly && (localError || drafts.travelApprovalsError)"
-        :title="localError || drafts.travelApprovalsError"
-        type="error"
+        v-if="loadedRangeNotice"
+        :title="loadedRangeNotice"
+        type="info"
         :closable="false"
-        show-icon
+        class="travel-query-alert"
+      />
+      <ActionableAlert
+        v-if="!readonly && queryError"
+        :message="queryError"
+        :omit-retry-hint="!queryNeedsAdjustment"
         class="travel-query-alert"
       >
-        <el-button
+        <template
           v-if="!queryNeedsAdjustment"
-          link
-          type="primary"
-          :loading="drafts.loadingReimbursementOptions || drafts.loadingTravelApprovals"
-          @click="retrySearch"
+          #actions
         >
-          {{ optionsNeedRefresh ? '刷新表单与审批' : '重新加载' }}
-        </el-button>
-      </el-alert>
+          <el-button
+            link
+            type="primary"
+            :loading="drafts.loadingReimbursementOptions || drafts.loadingTravelApprovals"
+            @click="retrySearch"
+          >
+            {{ optionsNeedRefresh ? '刷新表单与审批' : '重试查询' }}
+          </el-button>
+        </template>
+      </ActionableAlert>
     </template>
     <template #empty-actions>
       <el-button
-        v-if="!readonly && !queryNeedsAdjustment && (!normalizedKeyword || !drafts.travelApprovals.length)"
+        v-if="!readonly && !queryError && !queryNeedsAdjustment && (!normalizedKeyword || !drafts.travelApprovals.length)"
         :loading="drafts.loadingReimbursementOptions || drafts.loadingTravelApprovals"
         @click="retrySearch"
       >
@@ -363,7 +381,10 @@ function departmentLabelFor(row: ApprovalRow): string {
       </el-button>
     </template>
     <template #details="{ row }">
-      <span><span class="travel-approval-dates">{{ row.startDate }} 至 {{ row.endDate }}</span> · 出差类别：{{ row.travelTypeLabel }}</span>
+      <span class="travel-approval-details">
+        <span class="travel-approval-dates">{{ row.startDate }} 至 {{ row.endDate }}</span>
+        {{ ' · ' }}{{ row.travelTypeLabel }}
+      </span>
       <small v-if="departmentChoices">{{ departmentLabelFor(row) }}</small>
     </template>
     <template #accounting="{ row }">
@@ -374,4 +395,5 @@ function departmentLabelFor(row: ApprovalRow): string {
 
 <style scoped>
 .travel-approval-dates { white-space: nowrap; }
+.travel-approval-details, .approval-accounting-line { color: var(--el-text-color-regular); font-size: 14px; }
 </style>

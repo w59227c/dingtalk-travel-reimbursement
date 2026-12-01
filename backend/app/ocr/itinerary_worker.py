@@ -11,6 +11,7 @@ from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 
 from app.core.errors import ApiError
+from app.core.ocr_stages import measure_ocr_stage
 from app.ocr.diagnostics import RecognitionDiagnostics
 from app.ocr.engine import OcrRuntimeError
 from app.ocr.extractors import normalized_lines
@@ -60,12 +61,14 @@ def recognize_itinerary_worker(
         apply_worker_limits(raw_worker_limits)
         limits = PdfLimits(**raw_pdf_limits)
         reader = None
+        page_count = 1
         if extension == "pdf":
-            inspection = inspect_single_page_pdf(
-                Path(path), limits, extract_text=False, max_pages=MAX_ITINERARY_PAGES
-            )
-            reader = PdfReader(path, strict=True)
-        page_count = len(reader.pages) if reader is not None else 1
+            with measure_ocr_stage("read_file"):
+                inspection = inspect_single_page_pdf(
+                    Path(path), limits, extract_text=False, max_pages=MAX_ITINERARY_PAGES
+                )
+                reader = PdfReader(path, strict=True)
+                page_count = len(reader.pages)
         pages: list[ItineraryPage] = []
         problems: list[str] = []
         scanned_count = 0
@@ -77,89 +80,95 @@ def recognize_itinerary_worker(
         def expense_context() -> ParseContext:
             nonlocal receipt_context
             if receipt_context is None:
-                receipt_context = ParseContext(
-                    reference_year=reference_year or date.today().year,
-                    invoice_qr=decode_invoice_qr(
-                        Path(path),
-                        extension,
-                        render_dpi=limits.render_dpi,
+                with measure_ocr_stage("read_file"):
+                    receipt_context = ParseContext(
+                        reference_year=reference_year or date.today().year,
+                        invoice_qr=decode_invoice_qr(
+                            Path(path),
+                            extension,
+                            render_dpi=limits.render_dpi,
+                        )
+                        if page_count == 1
+                        else None,
                     )
-                    if page_count == 1
-                    else None,
-                )
             return receipt_context
 
         def scan_page(index: int) -> tuple[tuple[OcrLine, ...], str]:
             nonlocal engine
             if engine is None:
-                detection = raw_ocr_settings.get("ocr_detection_model_dir")
-                recognition = raw_ocr_settings.get("ocr_recognition_model_dir")
-                if not detection or not recognition:
-                    raise OcrRuntimeError("本地 OCR 模型未配置")
-                engine = cached_ocr_engine(
-                    WorkerOcrSettings(
-                        Path(detection),
-                        Path(recognition),
-                        str(raw_ocr_settings["ocr_engine"]),
-                        int(raw_ocr_settings["ocr_cpu_threads"]),
-                        str(raw_ocr_settings.get("ocr_memory_profile", "standard")),
+                with measure_ocr_stage("model"):
+                    detection = raw_ocr_settings.get("ocr_detection_model_dir")
+                    recognition = raw_ocr_settings.get("ocr_recognition_model_dir")
+                    if not detection or not recognition:
+                        raise OcrRuntimeError("本地 OCR 模型未配置")
+                    engine = cached_ocr_engine(
+                        WorkerOcrSettings(
+                            Path(detection),
+                            Path(recognition),
+                            str(raw_ocr_settings["ocr_engine"]),
+                            int(raw_ocr_settings["ocr_cpu_threads"]),
+                            str(raw_ocr_settings.get("ocr_memory_profile", "standard")),
+                        )
                     )
-                )
             if engine.is_fake:
-                found = tuple(engine.recognize(path))
-                return found, "\n".join(line.text for line in found)
+                with measure_ocr_stage("model"):
+                    found = tuple(engine.recognize(path))
+                    return found, "\n".join(line.text for line in found)
             if reader is None:
-                found, scanned_layout = engine.recognize_itinerary(path)
-                return tuple(found), scanned_layout
+                with measure_ocr_stage("model"):
+                    found, scanned_layout = engine.recognize_itinerary(path)
+                    return tuple(found), scanned_layout
             import numpy as np
             import pypdfium2 as pdfium
 
-            document = pdfium.PdfDocument(path)
-            try:
-                page = document[index]
-                try:
+            with ExitStack() as resources:
+                with measure_ocr_stage("read_file"):
+                    document = pdfium.PdfDocument(path)
+                    resources.callback(document.close)
+                    page = document[index]
+                    resources.callback(page.close)
                     bitmap = page.render(scale=limits.render_dpi / 72)
-                    try:
-                        pixels = np.asarray(bitmap.to_pil().convert("RGB"))
-                        found, scanned_layout = engine.recognize_itinerary(pixels)
-                        return tuple(found), scanned_layout
-                    finally:
-                        bitmap.close()
-                finally:
-                    page.close()
-            finally:
-                document.close()
+                    resources.callback(bitmap.close)
+                    pixels = np.asarray(bitmap.to_pil().convert("RGB"))
+                with measure_ocr_stage("model"):
+                    found, scanned_layout = engine.recognize_itinerary(pixels)
+                    return tuple(found), scanned_layout
 
         for index in range(page_count):
             text, layout = "", ""
             scanned_text: str | None = None
             native_receipt_lines: list[OcrLine] = []
             if reader is not None:
-                pdf_logger = logging.getLogger("pypdf")
-                previous = pdf_logger.level
-                try:
-                    pdf_logger.setLevel(logging.ERROR)
+                with measure_ocr_stage("read_file"):
+                    pdf_logger = logging.getLogger("pypdf")
+                    previous = pdf_logger.level
                     try:
-                        text = reader.pages[index].extract_text() or ""
-                        layout = reader.pages[index].extract_text(extraction_mode="layout") or ""
-                    except (PdfReadError, OSError, ValueError, TypeError, KeyError, OverflowError):
-                        text, layout = "", ""
-                        # Some electronic tickets declare the same font stream
-                        # twice. PDFium can read them without modifying the PDF.
-                        import pypdfium2 as pdfium
+                        pdf_logger.setLevel(logging.ERROR)
+                        try:
+                            text = reader.pages[index].extract_text() or ""
+                            layout = (
+                                reader.pages[index].extract_text(extraction_mode="layout") or ""
+                            )
+                        except (
+                            PdfReadError, OSError, ValueError, TypeError, KeyError, OverflowError
+                        ):
+                            text, layout = "", ""
+                            # Some electronic tickets declare the same font stream
+                            # twice. PDFium can read them without modifying the PDF.
+                            import pypdfium2 as pdfium
 
-                        with ExitStack() as resources:
-                            document = pdfium.PdfDocument(path)
-                            resources.callback(document.close)
-                            page = document[index]
-                            resources.callback(page.close)
-                            textpage = page.get_textpage()
-                            resources.callback(textpage.close)
-                            if textpage.count_chars() <= MAX_TEXT_CHARACTERS:
-                                text = textpage.get_text_range()
-                                layout = text
-                finally:
-                    pdf_logger.setLevel(previous)
+                            with ExitStack() as resources:
+                                document = pdfium.PdfDocument(path)
+                                resources.callback(document.close)
+                                page = document[index]
+                                resources.callback(page.close)
+                                textpage = page.get_textpage()
+                                resources.callback(textpage.close)
+                                if textpage.count_chars() <= MAX_TEXT_CHARACTERS:
+                                    text = textpage.get_text_range()
+                                    layout = text
+                    finally:
+                        pdf_logger.setLevel(previous)
             source = "pdf_text"
             native_enough = _native_page_has_evidence(text)
             # Continuation tables often omit the title, year and total. Keep
@@ -265,11 +274,12 @@ def recognize_itinerary_worker(
                     reference_year=reference_year,
                 )
                 if not native_parsed.trips or "ITINERARY_ROWS_INCOMPLETE" in native_parsed.warnings:
-                    positioned = positioned_itinerary_layout(
-                        path,
-                        index,
-                        max_characters=MAX_TEXT_CHARACTERS - characters,
-                    )
+                    with measure_ocr_stage("read_file"):
+                        positioned = positioned_itinerary_layout(
+                            path,
+                            index,
+                            max_characters=MAX_TEXT_CHARACTERS - characters,
+                        )
                     if positioned:
                         recovered = parse_itinerary_pages(
                             [ItineraryPage(index + 1, candidate_lines, positioned, "pdf_text")],

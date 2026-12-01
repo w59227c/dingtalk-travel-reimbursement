@@ -1,5 +1,9 @@
 :root {
   --expense-amount-color: #166adb;
+  --expense-supporting-text-color: #667085;
+  --expense-reference-on-white: #92959b;
+  --expense-reference-on-tint: #8c8d94;
+  --expense-reference-on-error: #8b8c93;
   color: #172033;
   background: #f4f7fb;
   font-family:
@@ -81,15 +85,23 @@ a {
   text-decoration: none;
 }
 
+.reference-number {
+  color: var(--expense-reference-color, var(--expense-reference-on-white));
+  overflow-wrap: anywhere;
+}
+.el-alert.is-light { --expense-reference-color: var(--expense-reference-on-tint); }
+.el-alert--error.is-light,
+.el-message--error { --expense-reference-color: var(--expense-reference-on-error); }
+
 .content-card { min-width: 0; border-radius: 16px; }
 .content-card .el-card__body { min-width: 0; }
 .narrow-card, .narrow-page { max-width: 640px; }
 .full-width { width: 100%; }
 .block-action { width: 100%; margin-top: 16px; }
-.muted-copy, .field-help { color: #667085; line-height: 1.6; }
+.muted-copy, .field-help { color: var(--expense-supporting-text-color); line-height: 1.6; }
 .field-help { margin: 8px 0 0; font-size: 13px; }
 .action-help { flex-basis: 100%; margin: 0; text-align: right; }
-.card-header, .admin-page-header, .section-heading, .toolbar {
+.card-header, .section-heading, .toolbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -99,16 +111,12 @@ a {
 .card-header > * { min-width: 0; }
 .receipt-header-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; }
 .receipt-header-actions .el-button { margin-left: 0; }
-.admin-links { display: flex; flex-wrap: wrap; gap: 10px 16px; font-size: 14px; }
-.admin-links a[aria-current="page"] { color: #172033; font-weight: 700; }
-.admin-page-nav { margin-bottom: 8px; }
+.el-button.upload-failure-action { min-inline-size: 72px; }
 .identity-grid { margin-bottom: 28px; }
 .form-section { margin-bottom: 28px; }
 .section-heading { align-items: flex-start; margin-bottom: 12px; }
 .section-heading h2 { margin: 0 0 6px; font-size: 18px; }
 .section-heading p { margin: 0; color: #667085; font-size: 14px; }
-.admin-page-header { align-items: flex-end; margin-bottom: 24px; }
-.admin-page-header h1 { margin: 10px 0 0; }
 .toolbar { justify-content: flex-start; margin-bottom: 16px; }
 .toolbar .el-input { max-width: 360px; }
 .reimbursement-card { margin-bottom: 18px; }
@@ -120,6 +128,7 @@ a {
 .policy-confirmation { display: grid; gap: 14px; }
 .field-error { margin: 0; color: var(--el-color-danger); font-size: 13px; }
 .policy-fields { margin-bottom: -14px; }
+.el-alert:has(> .el-alert__icon) { --el-alert-icon-size: 24px; }
 .calculation-alert { margin-top: 16px; }
 .subsidy-preview {
   display: flex;
@@ -270,62 +279,6 @@ a {
 }
 .excel-download-action .el-button { min-width: 220px; }
 .admin-load-error { margin-bottom: 16px; }
-.settings-form-heading {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 12px;
-  margin-bottom: 18px;
-}
-.settings-form-heading strong { font-size: 16px; }
-.settings-form-heading span { color: #98a2b3; font-size: 13px; }
-.settings-rate-list { display: grid; gap: 2px; }
-.settings-rate-list .el-form-item { margin-bottom: 18px; }
-.settings-rule-summary {
-  display: grid;
-  gap: 10px;
-  margin: 4px 0 20px;
-  padding: 14px 16px;
-  border: 1px solid #e4e7ed;
-  border-radius: 10px;
-  background: #f7f9fc;
-}
-.settings-rule-summary h2 {
-  margin: 0 0 2px;
-  color: #344054;
-  font-size: 14px;
-}
-.settings-rule-row {
-  display: grid;
-  grid-template-columns: 72px minmax(0, 1fr);
-  gap: 12px;
-  align-items: baseline;
-}
-.settings-rule-row span { color: #667085; font-size: 13px; }
-.settings-rule-row strong { color: #344054; font-size: 13px; font-weight: 500; }
-.settings-rule-exception {
-  margin: 2px 0 0;
-  padding-top: 10px;
-  border-top: 1px solid #e4e7ed;
-  color: #667085;
-  font-size: 13px;
-  line-height: 1.6;
-}
-.settings-subsidy-card { margin-top: 18px; }
-.settings-keyword-heading {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-  margin-bottom: 18px;
-}
-.settings-keyword-heading h2 { margin: 0; font-size: 16px; }
-.settings-keyword-heading p {
-  margin: 6px 0 0;
-  color: #667085;
-  font-size: 13px;
-  line-height: 1.6;
-}
 .settings-keyword-groups {
   overflow: hidden;
   border: 1px solid #e4e7ed;
@@ -342,7 +295,6 @@ a {
 .settings-keyword-group + .settings-keyword-group { border-top: 1px solid #ebeef5; }
 .settings-keyword-group > strong { color: #344054; font-size: 14px; }
 .settings-keyword-tags { display: flex; flex-wrap: wrap; gap: 8px; min-width: 0; }
-.settings-keyword-tag { cursor: pointer; }
 .settings-keyword-empty { color: #98a2b3; font-size: 13px; line-height: 1.5; }
 .admin-table-scroll {
   width: 100%;
@@ -365,7 +317,6 @@ a {
   }
 
   .card-header,
-  .admin-page-header,
   .section-heading {
     align-items: stretch;
     flex-direction: column;
@@ -386,7 +337,6 @@ a {
   .excel-download-action { justify-items: stretch; }
   .excel-download-action .el-button { width: 100%; }
   .settings-rule-row { grid-template-columns: 64px minmax(0, 1fr); gap: 8px; }
-  .settings-keyword-heading { align-items: stretch; flex-direction: column; }
   .settings-keyword-group {
     grid-template-columns: minmax(0, 1fr) auto;
     align-items: start;
@@ -399,7 +349,6 @@ a {
   .toolbar { align-items: stretch; flex-direction: column; }
   .toolbar .el-input { max-width: none; }
   .toolbar .el-button { width: 100%; margin-left: 0; }
-  .admin-page-header > .el-button { width: 100%; }
   .receipt-actions { gap: 8px; }
   .receipt-actions .el-button { margin-left: 0; }
   .receipt-header-actions { align-items: stretch; flex-direction: column; width: 100%; }
@@ -408,5 +357,28 @@ a {
   .identity-grid .el-descriptions__content { padding: 8px !important; }
 }
 :root .approval-query-picker { max-width: calc(100vw - 24px); }
-:root .approval-query-picker .el-date-picker { width: min(322px, calc(100vw - 24px)); }
-:root .approval-query-picker .el-picker-panel__content { width: auto; margin: 10px; }
+:root .approval-query-picker .el-date-range-picker {
+  width: min(646px, calc(100vw - 26px));
+}
+:root .approval-query-picker .el-date-range-picker.single-panel {
+  width: min(322px, calc(100vw - 26px));
+}
+:root .approval-query-picker .el-date-range-picker .el-picker-panel__body {
+  min-width: 0;
+}
+:root .approval-query-picker .el-date-range-picker.single-panel .el-picker-panel__content {
+  width: auto;
+  margin: 10px;
+}
+@media (max-width: 480px) {
+  :root .approval-query-picker .el-date-range-picker:not(.single-panel) .el-picker-panel__body {
+    display: grid;
+    max-height: min(65dvh, 480px);
+    overflow-y: auto;
+  }
+  :root .approval-query-picker .el-date-range-picker:not(.single-panel) .el-picker-panel__content {
+    display: block;
+    width: 100%;
+  }
+  :root .approval-query-picker .el-date-range-picker__content.is-left { border-right: 0; }
+}

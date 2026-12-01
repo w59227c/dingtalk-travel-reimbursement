@@ -24,6 +24,7 @@ import {
   getOaReimbursementOptions,
   getOaReimbursementSubmission,
   getOaReimbursementSubmissionForDraft,
+  recheckOaReimbursementSubmission,
   getReimbursementDraft,
   getGeneralApprovalTemplates,
   listGeneralApprovals,
@@ -82,6 +83,7 @@ vi.mock('@/api/reimbursements', () => ({
   getOaReimbursementOptions: vi.fn(),
   getOaReimbursementSubmission: vi.fn(),
   getOaReimbursementSubmissionForDraft: vi.fn(),
+  recheckOaReimbursementSubmission: vi.fn(),
   getReimbursementDraft: vi.fn(),
   getReimbursementDraftExcelPreview: vi.fn(),
   getGeneralApprovalTemplates: vi.fn(),
@@ -534,7 +536,7 @@ describe('ReimburseView single-form OA flow', () => {
       expect(listGeneralApprovals).not.toHaveBeenCalled()
       section.getComponent({ name: 'ElSelect' }).vm.$emit('change', 'synthetic-type')
       await flushPromises()
-        expect(section.text()).toContain('审批查询未完成，已保留当前结果')
+        expect(section.text()).toContain('审批查询未完成')
         expect(section.text()).toContain({ directory: '部分审批模板目录未能读取', list: '部分审批列表未能读取', detail: '部分审批详情未能读取' }[reason]!)
         expect(section.text()).toContain(approval.title)
         expect(section.text()).not.toContain('暂未查到')
@@ -689,15 +691,14 @@ describe('ReimburseView single-form OA flow', () => {
       expect(section.text()).not.toContain('继续查找')
       expect(listGeneralApprovals).toHaveBeenCalledTimes(2)
       expect(vi.mocked(listGeneralApprovals).mock.calls[1]![1].aborted).toBe(false)
-      const dates = section.findAllComponents({ name: 'ElDatePicker' })
-      dates[0]!.vm.$emit('update:modelValue', '2026-08-01')
-      dates[1]!.vm.$emit('update:modelValue', '2026-09-04')
+      const picker = section.getComponent({ name: 'ElDatePicker' })
+      picker.vm.$emit('update:modelValue', ['2026-08-01', '2026-08-30'])
       await flushPromises()
       expect(section.text()).toContain('日期范围已修改')
       expect(vi.mocked(listGeneralApprovals).mock.calls[1]![1].aborted).toBe(true)
       await visibleButton(wrapper, '查询审批').trigger('click')
       await flushPromises()
-      expect(listGeneralApprovals).toHaveBeenLastCalledWith({ processCode: 'synthetic-type', from: '2026-08-01', to: '2026-09-04' }, expect.any(AbortSignal))
+      expect(listGeneralApprovals).toHaveBeenLastCalledWith({ processCode: 'synthetic-type', from: '2026-08-01', to: '2026-08-30' }, expect.any(AbortSignal))
       oldPage.resolve({ items: [], complete: false, nextCursor: 'stale-page' })
       await flushPromises()
       expect(listGeneralApprovals).toHaveBeenCalledTimes(3)
@@ -920,7 +921,7 @@ describe('ReimburseView single-form OA flow', () => {
         await flushPromises()
         expect(card().hasUnpersistedFailedUploads).toBe(false)
         expect(drafts.files.map(f => f.id)).toContain(retryFile.id)
-        expect(expense.items[0]?.paymentProofFileIds).toEqual([proof.id])
+        expect(expense.items[0]?.paymentProofFileIds).toEqual([proof.id, retryFile.id])
         expect(createReimbursementDraft).not.toHaveBeenCalled()
       } finally { wrapper.unmount() }
     })
@@ -1009,7 +1010,7 @@ describe('ReimburseView single-form OA flow', () => {
         expect(state().hasUnpersistedFailedUploads).toBe(false)
         expect(expense.items[0]).toMatchObject({ description: '合成手工费用', amount: '600.00' })
         expect(drafts.files.some(file => file.id === 'retry-proof')).toBe(true)
-        expect(expense.items[0]?.paymentProofFileIds ?? []).toEqual([])
+        expect(expense.items[0]?.paymentProofFileIds).toEqual(['retry-proof'])
         expect(createReimbursementDraft).not.toHaveBeenCalled()
       } finally { wrapper.unmount() }
     },
@@ -1342,14 +1343,13 @@ describe('ReimburseView single-form OA flow', () => {
       expect(checkbox().element.checked).toBe(true)
       if (mobile) await section.get('button[aria-label="筛选审批"]').trigger('click')
       expect(filters.isVisible()).toBe(true)
-      const [fromDate, toDate] = section.findAllComponents({ name: 'ElDatePicker' })
-      fromDate!.vm.$emit('update:modelValue', '2026-08-01')
-      toDate!.vm.$emit('update:modelValue', '2026-09-04')
+      const picker = section.getComponent({ name: 'ElDatePicker' })
+      picker.vm.$emit('update:modelValue', ['2026-08-01', '2026-08-30'])
       await filters.get('input[aria-label="搜索本人审批"]').setValue('示例差旅')
       await filters.get('.travel-query-button').trigger('click')
       await flushPromises()
       expect(listGeneralApprovals).toHaveBeenLastCalledWith({ processCode: 'synthetic-type',
-        from: '2026-08-01', to: '2026-09-04',
+        from: '2026-08-01', to: '2026-08-30',
       }, expect.any(AbortSignal))
       expect(section.text()).toContain(approval.title)
       expect(checkbox().element.checked).toBe(true)
@@ -2455,11 +2455,7 @@ describe('ReimburseView single-form OA flow', () => {
             return { draftId: id, revision: revision + 1, file }
           })
           await row.findAll('button').find(button => button.text() === '重试上传')!.trigger('click'); await flushPromises()
-          expect(wrapper.findComponent(ExpenseSummaryCardStub).props('previewDisabledReason')).toContain('待关联材料')
-          // Select the newly uploaded proof; retry never silently appends a relationship.
-          await wrapper.findAll('button').find(button => button.text() === '关联付款凭证')!.trigger('click')
-          picker.findComponent({ name: 'ElCheckboxGroup' }).vm.$emit('update:modelValue', [proof.id, 'retried-payment']); await flushPromises()
-          await picker.findAll('button').find(button => button.text() === '确认关联')!.trigger('click'); await flushPromises()
+          await vi.waitFor(() => expect(serverDraft.input.items[0]?.paymentProofFileIds).toEqual([proof.id, 'retried-payment']))
         }
         await openReviewStep(wrapper, mobile)
         await vi.waitFor(() => expect(wrapper.findComponent(ExpenseSummaryCardStub).props('previewDisabledReason')).toBe(''))
@@ -2497,25 +2493,33 @@ describe('ReimburseView single-form OA flow', () => {
       } finally { wrapper.unmount() }
     })
 
-  it('disables OA submission while keeping editing, saving and preview available when the worker is disabled', async () => {
+  it.each([false, true])('keeps editing and preview available while the OA worker is disabled, mobile=%s', async (mobile) => {
+    vi.useFakeTimers()
+    serverDraft.input = canonicalNoSubsidyInput()
     const { wrapper, expense } = await mountView(() => {
       useReimbursementSubmissionStore().oaSubmissionEnabled = false
-    })
-    expect(wrapper.text()).toContain('OA提交服务未开启，可继续填写')
-    expect(wrapper.text()).not.toContain('基础服务已就绪')
-    expect(visibleButton(wrapper, '提交 OA').attributes('disabled')).toBeDefined()
-    expect(wrapper.findComponent(ExpenseItemsCardStub).props('readonly')).toBe(false)
-    expect(wrapper.findComponent(ExpenseSummaryCardStub).props('previewDisabledReason')).toBe('')
-    expense.items[0]!.amount = '46.00'
-    await nextTick()
-    await saveCurrent(wrapper)
-    expect(updateReimbursementDraft).toHaveBeenCalled()
-    expect(submitOaReimbursement).not.toHaveBeenCalled()
-    await visibleButton(wrapper, '刷新服务状态').trigger('click')
-    await flushPromises()
-    expect(getPublicConfig).toHaveBeenCalledOnce()
-    expect(visibleButton(wrapper, '提交 OA').attributes('disabled')).toBeUndefined()
-    wrapper.unmount()
+    }, false, mobile)
+    try {
+      const status = wrapper.get('.submission-status.actionable-alert')
+      expect(status.text()).toContain('OA 提交服务未开启，可继续填写')
+      expect(status.find('.el-alert__icon').exists()).toBe(true)
+      await openReviewStep(wrapper, mobile)
+      await flushPromises()
+      expect(wrapper.text()).not.toContain('基础服务已就绪')
+      expect(visibleButton(wrapper, '提交 OA').attributes('disabled')).toBeDefined()
+      expect(wrapper.findComponent(ExpenseItemsCardStub).props('readonly')).toBe(false)
+      expect(wrapper.findComponent(ExpenseSummaryCardStub).props('previewDisabledReason')).toBe('')
+      expense.items[0]!.amount = '46.00'
+      await vi.advanceTimersByTimeAsync(650)
+      await flushPromises()
+      expect(updateReimbursementDraft).toHaveBeenCalled()
+      expect(submitOaReimbursement).not.toHaveBeenCalled()
+      await visibleButton(wrapper, '刷新服务状态').trigger('click')
+      await flushPromises()
+      expect(getPublicConfig).toHaveBeenCalledOnce()
+      expect(wrapper.find('.submission-status.actionable-alert').exists()).toBe(false)
+      expect(visibleButton(wrapper, '提交 OA').attributes('disabled')).toBeUndefined()
+    } finally { wrapper.unmount() }
   })
 
   it('shows a per-expense material checklist and keeps preview/editing available until proofs are attached', async () => {
@@ -2547,9 +2551,9 @@ describe('ReimburseView single-form OA flow', () => {
     drafts.files.push({ ...activeFile, id: 'unknown-1', role: 'ATTACHMENT_ONLY', attachmentKind: 'other',
       materialClassification: { status: 'needs_confirmation', kind: 'unknown', reason: '请确认用途', pageCount: 1 } })
     await nextTick()
-    expect(wrapper.get('[data-testid="material-checklist"]').text()).toContain('1 份材料需处理后才能提交 OA')
+    expect(wrapper.get('[data-testid="material-checklist"]').text()).toContain('1 份材料待处理，处理后才能预览 Excel 或提交 OA。')
     expect(wrapper.get('[data-testid="material-checklist"]').text()).toContain('材料用途待确认')
-    expect(wrapper.get('[data-testid="material-checklist"]').text()).toContain('请先处理上面列出的材料，再提交 OA。')
+    expect(wrapper.get('[data-testid="material-checklist"]').text()).not.toContain('请先处理上面列出的材料，再提交 OA。')
     expect(visibleButton(wrapper, '提交 OA').attributes('disabled')).toBeDefined()
     expect(wrapper.findComponent(ExpenseItemsCardStub).props('readonly')).toBe(false)
     expect(wrapper.findComponent(ExpenseSummaryCardStub).props('previewDisabledReason')).toContain('请先处理全部待确认或未完成的材料')
@@ -2575,7 +2579,7 @@ describe('ReimburseView single-form OA flow', () => {
     await nextTick()
 
     const checklist = wrapper.get('[data-testid="material-checklist"]')
-    expect(checklist.text()).toContain('1 份材料需处理后才能提交 OA')
+    expect(checklist.text()).toContain('1 份材料待处理，处理后才能预览 Excel 或提交 OA。')
     expect(checklist.text()).toContain('待处理票据.pdf')
     expect(checklist.text()).toContain('票据尚未加入费用明细')
     expect(visibleButton(wrapper, '提交 OA').attributes('disabled')).toBeDefined()
@@ -2856,13 +2860,10 @@ describe('ReimburseView single-form OA flow', () => {
       expect(uploadReimbursementDraftFile).toHaveBeenCalledOnce()
       expect(drafts.files.some((file) => file.name === selectedFile.name)).toBe(true)
       if (kind === 'payment_proof') {
-        expect(expense.items[0]!.paymentProofFileIds ?? []).toEqual([])
+        expect(expense.items[0]!.paymentProofFileIds).toEqual(['native-selected'])
         const picker = wrapper.findAllComponents({ name: 'ElDialog' }).find(dialog => dialog.props('title') === '关联付款凭证')!
         expect(picker.props('modelValue')).toBe(true)
-        picker.findComponent({ name: 'ElCheckboxGroup' }).vm.$emit('update:modelValue', ['native-selected'])
-        await flushPromises()
-        await picker.findAll('button').find(button => button.text() === '确认关联')!.trigger('click')
-        expect(expense.items[0]!.paymentProofFileIds).toEqual(['native-selected'])
+        expect(picker.findComponent({ name: 'ElCheckboxGroup' }).props('modelValue')).toEqual(['native-selected'])
       }
     } finally {
       pendingOptions.resolve(options)
@@ -3118,7 +3119,8 @@ describe('ReimburseView single-form OA flow', () => {
       expect(wrapper.findComponent(TravelApprovalSelectorStub).props('modelValue')).toEqual([])
       expect(summary.text()).not.toContain('北京分公司')
       expect(summary.text()).not.toContain('DEMO-001 · 示例项目')
-      expect(summary.text()).toContain('网络中断')
+      expect(summary.text()).not.toContain('网络中断')
+      expect(wrapper.get('[data-testid="autosave-error"]').text()).toContain('网络中断')
       expect(wrapper.findComponent(TravelApprovalSelectorStub).props('busy')).toBe(false)
       wrapper.unmount()
     },
@@ -3398,7 +3400,7 @@ describe('ReimburseView single-form OA flow', () => {
       const recovery = wrapper.get('[data-testid="template-recovery-panel"]')
       expect(recovery.isVisible()).toBe(true)
       expect(recovery.text()).toContain('OA 表单已更新')
-      expect(recovery.text()).toContain('当前记录不能继续保存或提交')
+      expect(recovery.text()).toContain('此单已无法保存或提交')
       expect(recovery.find('button').text()).toBe('按新表单重新填写')
 
       if (mobile) {
@@ -3927,11 +3929,20 @@ describe('ReimburseView single-form OA flow', () => {
     serverDraft.input = canonicalNoSubsidyInput()
     const { wrapper, expense } = await mountView(undefined, false, mobile)
     const scroll = observeScrollIntoView()
-    vi.mocked(updateReimbursementDraft).mockRejectedValueOnce(new Error('自动保存暂时中断'))
+    vi.mocked(updateReimbursementDraft).mockRejectedValueOnce(Object.assign(new Error('自动保存暂时中断'), {
+      isAxiosError: true,
+      response: { status: 503, data: { error: { message: '自动保存暂时中断' }, requestId: 'synthetic-save-id' } },
+    }))
     expense.items[0]!.description = '失败后仍在编辑的内容'
     await vi.advanceTimersByTimeAsync(650)
     await flushPromises()
     expect(wrapper.get('[data-testid="reimbursement-attention"]').text()).toContain('保存失败')
+    const alert = wrapper.get('[data-testid="autosave-error"]')
+    expect(alert.find('.el-alert__icon').exists()).toBe(true)
+    expect(alert.get('.save-error-detail').text()).toContain('自动保存暂时中断')
+    expect(alert.get('.request-reference').text()).toContain('synthetic-save-id')
+    expect(alert.find('button[aria-label="复制请求编号"]').exists()).toBe(true)
+    expect(alert.text()).not.toContain('（请求编号')
     expect(scroll).not.toHaveBeenCalled()
     expect(expense.items[0]?.description).toBe('失败后仍在编辑的内容')
     await visibleButton(wrapper, '查看并处理').trigger('click')
@@ -4200,16 +4211,18 @@ describe('ReimburseView single-form OA flow', () => {
       ]
       await nextTick()
 
-      const periods = wrapper.get('[data-testid="travel-periods"]')
-      expect(periods.text()).toContain('共 2 个时间段')
-      expect(periods.findAll('.travel-periods__item')).toHaveLength(2)
-      expect(periods.findAll('.travel-periods__item')[0]?.text())
-        .toBe(mobile ? '2026-06-30至2026-07-03' : '2026-06-30—2026-07-03')
-      expect(periods.findAll('.travel-periods__item')[1]?.text())
-        .toBe(mobile ? '2026-07-04至2026-07-07' : '2026-07-04—2026-07-07')
-      expect(periods.findAll('.travel-periods__item')[1]?.attributes('aria-label'))
-        .toBe('2026-07-04 至 2026-07-07')
-      expect(wrapper.find('[data-testid="derived-accounting-mobile-list"]').exists()).toBe(mobile)
+      const layouts = wrapper.findAll('[data-testid="travel-periods"]')
+      expect(layouts).toHaveLength(mobile ? 1 : 2)
+      for (const periods of layouts) {
+        const separator = periods.classes().includes('travel-periods--mobile') ? '至' : '—'
+        expect(periods.text()).toContain('共 2 个时间段')
+        const rows = periods.findAll('.travel-periods__item')
+        expect(rows.map(row => row.text())).toEqual([
+          `2026-06-30${separator}2026-07-03`,
+          `2026-07-04${separator}2026-07-07`,
+        ])
+        expect(rows[1]?.attributes('aria-label')).toBe('2026-07-04 至 2026-07-07')
+      }
       wrapper.unmount()
     },
   )
@@ -4847,30 +4860,75 @@ describe('ReimburseView single-form OA flow', () => {
     wrapper.unmount()
   })
 
-  it.each([false, true])('refreshes manual review after administrator recovery without resubmitting, mobile=%s', async (mobile) => {
+  it.each([false, true])('directs the employee to DingTalk when the approval instance is unknown, mobile=%s', async (mobile) => {
     serverDraft = makeDraft({ status: 'LOCKED', revision: 5 })
     vi.mocked(getOaReimbursementSubmissionForDraft).mockResolvedValue(submissionResult({
       status: 'MANUAL_REVIEW', statusVersion: 6, pollAfterMs: 0,
       error: { code: 'OA_CREATE_OUTCOME_UNKNOWN', message: '审批创建结果需要核验', requestId: 'oa-synthetic-ref' },
     }))
+    const { wrapper } = await mountView(undefined, false, mobile)
+    try {
+      const panel = wrapper.get('[data-testid="submission-status"]')
+      expect(panel.text()).toContain('提交结果待核对')
+      expect(panel.text()).toContain('钉钉 OA 的「我发起的」')
+      expect(panel.text()).toContain('同一笔费用请等原提交核对完成后再处理')
+      expect(panel.text()).toContain('报销其他费用可点右上角「新开一笔」')
+      expect(panel.text()).toContain('审批创建结果需要核验')
+      expect(panel.find('button[aria-label="复制提交编号"]').exists()).toBe(true)
+      expect(panel.find('button[aria-label="复制请求编号"]').exists()).toBe(true)
+      expect(panel.text()).not.toContain('刷新提交进度')
+      expect(panel.text()).not.toContain('重新核对')
+      expect(submitOaReimbursement).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
+  })
+
+  it.each([
+    { mobile: false, processInstanceId: undefined },
+    { mobile: true, processInstanceId: undefined },
+    { mobile: false, processInstanceId: 'oa-process-1' },
+    { mobile: true, processInstanceId: 'oa-process-1' },
+  ])('reads a pending OA result on return without resubmitting, %j', async ({ mobile, processInstanceId }) => {
+    serverDraft = makeDraft({ status: 'LOCKED', revision: 5 })
+    vi.mocked(getOaReimbursementSubmissionForDraft).mockResolvedValue(submissionResult({
+      status: 'MANUAL_REVIEW', statusVersion: 6, pollAfterMs: 0, processInstanceId,
+    }))
     vi.mocked(getOaReimbursementSubmission).mockResolvedValue(submissionResult({
-      status: 'SUBMITTED', statusVersion: 7, processInstanceId: 'oa-process-1', pollAfterMs: 0,
+      status: 'FAILED_FINAL', statusVersion: 7, pollAfterMs: 0, recoveryAvailability: 'expired',
+      error: { code: 'NOT_CREATED', message: '审批未创建', requestId: 'oa-expired-source' },
     }))
     const { wrapper } = await mountView(undefined, false, mobile)
-    const refresh = visibleButton(wrapper, '刷新提交进度')
-    const panel = wrapper.get('.manual-review-panel')
-    expect(panel.get('h2').text()).toBe('提交结果待人工核对')
-    expect(panel.get('dd').text()).toBe('submission-1')
-    expect(panel.text()).toContain('审批创建结果需要核验（请求编号 oa-synthetic-ref）')
-    expect(panel.get('.manual-review-actions').element.contains(refresh.element)).toBe(true)
-    expect(refresh.isVisible()).toBe(true)
-    expect(wrapper.text()).not.toContain('返回报销')
-    await refresh.trigger('click')
-    await flushPromises()
-    expect(visibleButton(wrapper, '新开一笔').isVisible()).toBe(true)
-    expect(getOaReimbursementSubmission).toHaveBeenCalledOnce()
-    expect(submitOaReimbursement).not.toHaveBeenCalled()
-    wrapper.unmount()
+    try {
+      expect(wrapper.get('[data-testid="submission-status"]').text()).toContain('提交结果待核对')
+      window.dispatchEvent(new Event('focus'))
+      document.dispatchEvent(new Event('visibilitychange'))
+      await flushPromises()
+      const panel = wrapper.get('[data-testid="submission-status"]')
+      expect(panel.text()).toContain('保留的材料已过期')
+      expect(panel.text()).toContain('oa-expired-source')
+      expect(panel.text()).not.toContain('保留内容重新处理')
+      expect(getOaReimbursementSubmission).toHaveBeenCalledOnce()
+      expect(recheckOaReimbursementSubmission).not.toHaveBeenCalled()
+      expect(submitOaReimbursement).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
+  })
+
+  it.each([false, true])('can recheck a known OA instance without resubmitting, mobile=%s', async (mobile) => {
+    serverDraft = makeDraft({ status: 'LOCKED', revision: 5 })
+    vi.mocked(getOaReimbursementSubmissionForDraft).mockResolvedValue(submissionResult({
+      status: 'MANUAL_REVIEW', statusVersion: 6, pollAfterMs: 0, processInstanceId: 'oa-process-1',
+      error: { code: 'OA_READBACK_MISMATCH', message: '审批回读内容与提交快照不一致', requestId: 'oa-synthetic-ref' },
+    }))
+    vi.mocked(recheckOaReimbursementSubmission).mockResolvedValue(submissionResult({
+      status: 'VERIFYING', statusVersion: 7, processInstanceId: 'oa-process-1', pollAfterMs: 60000,
+    }))
+    const { wrapper } = await mountView(undefined, false, mobile)
+    try {
+      expect(wrapper.get('[data-testid="submission-status"]').text()).not.toContain('确认审批未创建后')
+      await visibleButton(wrapper, '重新核对（不会重复提交）').trigger('click')
+      await flushPromises()
+      expect(recheckOaReimbursementSubmission).toHaveBeenCalledWith('submission-1', expect.objectContaining({ signal: expect.any(AbortSignal) }))
+      expect(submitOaReimbursement).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
   })
 
   it.each([false, true])('shows OA reconciliation quota and reference before and after deadline, mobile=%s', async (mobile) => {
@@ -4889,12 +4947,16 @@ describe('ReimburseView single-form OA flow', () => {
     }))
     const { wrapper } = await mountView(undefined, false, mobile)
     try {
-      expect(wrapper.get('[data-testid="submission-status"]').text())
-        .toContain(`${waitingMessage}（请求编号 ${requestId}）`)
+      const waitingPanel = wrapper.get('[data-testid="submission-status"]')
+      expect(waitingPanel.text()).toContain(waitingMessage)
+      expect(waitingPanel.text()).toContain(`请求编号 ${requestId}`)
+      expect(waitingPanel.find('button[aria-label="复制请求编号"]').exists()).toBe(true)
       await visibleButton(wrapper, '刷新提交进度').trigger('click')
       await flushPromises()
-      expect(wrapper.get('.manual-review-panel').text())
-        .toContain(`${manualMessage}（请求编号 ${requestId}）`)
+      const panel = wrapper.get('[data-testid="submission-status"]')
+      expect(panel.text()).toContain(manualMessage)
+      expect(panel.text()).toContain(requestId)
+      expect(panel.find('button[aria-label="复制请求编号"]').exists()).toBe(true)
       expect(getOaReimbursementSubmission).toHaveBeenCalledOnce()
       expect(submitOaReimbursement).not.toHaveBeenCalled()
     } finally { wrapper.unmount() }
@@ -5280,7 +5342,7 @@ describe('ReimburseView single-form OA flow', () => {
     await visibleButton(wrapper, '保留内容重新处理').trigger('click')
     expect(visibleButton(wrapper, '保留内容重新处理').classes()).toContain('is-loading')
     expect(visibleButton(wrapper, '新开一笔').attributes()).toHaveProperty('disabled')
-    expect(wrapper.get('.submission-feedback-actions').findAll('button')).toHaveLength(1)
+    expect(wrapper.get('[data-testid="submission-status"]').findAll('.el-alert__description button')).toHaveLength(1)
     expect(wrapper.get('.hero-links').element.contains(visibleButton(wrapper, '新开一笔').element)).toBe(true)
     expect(wrapper.get('.hero-links').findAll('button, a').at(-1)!.text()).toBe('新开一笔')
     serverDraft = makeDraft({ id: 'restored-form', recoverySourceDraftId: 'draft-1' })
@@ -5679,7 +5741,7 @@ describe('ReimburseView single-form OA flow', () => {
     await router.push(mobile ? '/m' : '/')
     await flushPromises()
     expect(drafts.currentDraft?.id).toBe(editing.id)
-    expect(wrapper.text()).not.toContain('提交结果待人工核对')
+    expect(wrapper.text()).not.toContain('提交结果待核对')
     expect(wrapper.text()).toContain('报销记录')
     expect(createReimbursementDraft).not.toHaveBeenCalled()
     wrapper.unmount()
@@ -5747,6 +5809,30 @@ describe('ReimburseView single-form OA flow', () => {
       await vi.advanceTimersByTimeAsync(9000)
       expect(getReimbursementDraft).not.toHaveBeenCalled()
       expect(recoverReimbursementDraft).toHaveBeenCalledOnce()
+      expect(submitOaReimbursement).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
+  })
+
+  it.each([false, true])('removes definitive recovery after the source materials expire, mobile=%s', async (mobile) => {
+    serverDraft = makeDraft({ status: 'LOCKED', revision: 5 })
+    vi.mocked(getOaReimbursementSubmissionForDraft).mockResolvedValue(submissionResult({
+      status: 'FAILED_FINAL', statusVersion: 6, pollAfterMs: 0,
+    }))
+    vi.mocked(recoverReimbursementDraft).mockRejectedValueOnce({
+      isAxiosError: true, response: { status: 409, data: {
+        error: { code: 'REIMBURSEMENT_DRAFT_EXPIRED', message: '保留的材料已过期，请新开报销并重新上传材料' },
+        requestId: 'synthetic-recovery-expired',
+      } },
+    })
+    const { wrapper } = await mountView(undefined, false, mobile)
+    try {
+      await visibleButton(wrapper, '保留内容重新处理').trigger('click')
+      await flushPromises()
+      const notice = wrapper.get('[data-attention-target="workspace"].actionable-alert')
+      expect(notice.text()).toContain('保留的材料已过期')
+      expect(notice.get('.request-reference').text()).toContain('synthetic-recovery-expired')
+      expect(wrapper.findAll('button').some(button => button.text() === '保留内容重新处理')).toBe(false)
+      expect(visibleButton(wrapper, '新开一笔').attributes('disabled')).toBeUndefined()
       expect(submitOaReimbursement).not.toHaveBeenCalled()
     } finally { wrapper.unmount() }
   })
@@ -5959,7 +6045,7 @@ describe('ReimburseView single-form OA flow', () => {
     serverDraft = makeDraft({ status: 'LOCKED', revision: 5, lockedAt: '2026-09-04T00:02:00Z' })
     vi.mocked(getOaReimbursementSubmissionForDraft).mockResolvedValue(submissionResult({
       status: 'FAILED_FINAL', statusVersion: 8,
-      error: { code: 'OA_CREATE_REJECTED', message: '钉钉拒绝发起审批' }, pollAfterMs: 0,
+      error: { code: 'OA_CREATE_REJECTED', message: '钉钉拒绝发起审批', requestId: 'synthetic-final-failure' }, pollAfterMs: 0,
     }))
     const failedDraft = serverDraft
     const failedFiles = [...serverFiles]
@@ -5969,10 +6055,11 @@ describe('ReimburseView single-form OA flow', () => {
     })
     const { wrapper, drafts } = await mountView(undefined, false, mobile)
     const panel = wrapper.get('[data-testid="submission-status"]')
-    expect(panel.get('h2').text()).toBe('审批未发起')
+    expect(panel.get('.el-alert__title').text()).toContain('审批未发起')
     expect(panel.text()).toContain('钉钉拒绝发起审批')
-    expect(panel.find('.el-alert').exists()).toBe(false)
-    expect(panel.get('.submission-feedback-actions').findAll('button').map((button) => button.text()))
+    expect(panel.find('.el-alert--error').exists()).toBe(true)
+    expect(panel.get('.request-reference').text()).toContain('synthetic-final-failure')
+    expect(panel.get('.el-alert__description').findAll('button').map((button) => button.text()))
       .toEqual(['保留内容重新处理'])
     expect(visibleButton(wrapper, '保留内容重新处理').classes()).toContain('el-button--primary')
     expect(visibleButton(wrapper, '新开一笔').classes()).not.toContain('el-button--primary')
@@ -6379,7 +6466,7 @@ describe('ReimburseView single-form OA flow', () => {
       const { wrapper, drafts } = await mountView(undefined, false, mobile)
       expect(drafts.currentDraft?.id).toBe(serverDraft.id)
       const panel = wrapper.get('[data-testid="submission-status"]')
-      expect(panel.get('.submission-feedback-actions').element.contains(visibleButton(wrapper, '新开一笔').element)).toBe(false)
+      expect(panel.element.contains(visibleButton(wrapper, '新开一笔').element)).toBe(false)
       expect(wrapper.get('.hero-links').element.contains(visibleButton(wrapper, '新开一笔').element)).toBe(true)
       expect(wrapper.get('.hero-links').findAll('button, a').at(-1)!.text()).toBe('新开一笔')
       expect(getOaReimbursementSubmissionForDraft).toHaveBeenCalledWith(serverDraft.id, expect.anything())

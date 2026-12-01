@@ -10,10 +10,12 @@ from typing import Annotated
 
 from fastapi import Depends, Header, Request, status
 from sqlalchemy import delete, inspect, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings
 from app.core.errors import ApiError
+from app.core.request_diagnostics import set_diagnostic_identity
 from app.core.security import random_token, token_hash, tokens_match
 from app.database.session import get_db
 from app.models.session import UserSession, utc_now
@@ -344,6 +346,7 @@ def get_current_session(
         database.delete(record)
         database.commit()
         raise ApiError("UNAUTHORIZED", "登录身份数据已更新，请重新进入", 401)
+    set_diagnostic_identity(record.corp_id, record.dingtalk_user_id)
     changed = False
     current_admin = record.dingtalk_user_id in (
         settings.admin_ids | get_additional_admin_ids(database)
@@ -369,6 +372,28 @@ def get_current_session(
     if changed:
         database.commit()
     return CurrentSession(record=record, departments=departments)
+
+
+def read_diagnostic_identity(request: Request) -> tuple[str, str | None]:
+    """Attribute a pre-routing rejection only if its session is still valid."""
+    settings = _configured_settings(request)
+    cookie = request.cookies.get(settings.session_cookie_name)
+    if not cookie:
+        return "", None
+    try:
+        with request.app.state.database_session_factory() as database:
+            identity = database.execute(
+                select(UserSession.corp_id, UserSession.dingtalk_user_id).where(
+                    UserSession.session_id_hash == token_hash(cookie, settings.session_secret),
+                    UserSession.expires_at > utc_now(),
+                    UserSession.corp_id == settings.dingtalk_corp_id,
+                    UserSession.dingtalk_union_id.is_not(None),
+                    UserSession.dingtalk_union_id != "",
+                )
+            ).one_or_none()
+            return (identity.corp_id, identity.dingtalk_user_id) if identity else ("", None)
+    except SQLAlchemyError:
+        return "", None
 
 
 def require_csrf(
@@ -438,3 +463,12 @@ async def require_admin_csrf(
     if not await has_admin_access(request, database, current, fresh_directory=True):
         raise ApiError("FORBIDDEN", "仅管理员可以执行此操作", status.HTTP_403_FORBIDDEN)
     return current
+
+
+async def require_admin_read_csrf(
+    request: Request,
+    database: Annotated[Session, Depends(get_db)],
+    current: Annotated[CurrentSession, Depends(require_csrf)],
+) -> CurrentSession:
+    # Read-only POSTs keep their CSRF check without forcing a directory refresh.
+    return await require_admin(request, database, current)

@@ -3,9 +3,11 @@ from __future__ import annotations
 import json
 from datetime import datetime, timedelta
 
-from sqlalchemy import select, update
-from sqlalchemy.orm import Session
+from sqlalchemy import event, select, update
+from sqlalchemy.orm import Session, SessionTransaction, sessionmaker
 
+from app.core.request_diagnostics import RequestDiagnostics
+from app.core.request_id import is_request_id
 from app.domain.material_classification import (
     MATERIAL_CLASSIFICATION_KEY,
     PENDING_CLASSIFICATION_STATUSES,
@@ -14,6 +16,7 @@ from app.domain.material_classification import (
 )
 from app.models.reimbursement import (
     ReimbursementAttachmentKind,
+    ReimbursementDraft,
     ReimbursementDraftFile,
     ReimbursementDraftFileStatus,
     ReimbursementOcrStatus,
@@ -22,6 +25,37 @@ from app.models.reimbursement import (
 from app.services.ocr_service import failed_expense_payload, failed_itinerary_payload
 
 OCR_STALE_GRACE_SECONDS = 30
+OCR_RUNNING_REQUEST_ID_KEY = "requestId"
+_RECOVERED_OCR_REQUESTS = "recovered_ocr_requests"
+
+
+def install_ocr_recovery_diagnostics(
+    factory: sessionmaker[Session], diagnostics: RequestDiagnostics,
+) -> None:
+    @event.listens_for(factory, "after_commit")
+    def record_recovered_requests(database: Session) -> None:
+        if database.in_nested_transaction():
+            return
+        for corp_id, employee_id, request_id in database.info.pop(_RECOVERED_OCR_REQUESTS, ()):
+            diagnostics.enqueue(
+                corp_id, request_id,
+                {"kind": "ocr", "operation": "ocr_recovery", "errorCode": "OCR_INTERRUPTED"},
+                employee_id=employee_id,
+            )
+
+    @event.listens_for(factory, "after_transaction_end")
+    def discard_uncommitted_requests(database: Session, transaction: SessionTransaction) -> None:
+        if transaction.parent is None:
+            database.info.pop(_RECOVERED_OCR_REQUESTS, None)
+
+
+def running_ocr_request_id(marker: str | None) -> str | None:
+    try:
+        payload = json.loads(marker) if marker else None
+    except (TypeError, ValueError):
+        return None
+    value = payload.get(OCR_RUNNING_REQUEST_ID_KEY) if isinstance(payload, dict) else None
+    return value if isinstance(value, str) and is_request_id(value) else None
 
 
 def ocr_is_actively_running(
@@ -55,8 +89,15 @@ def recover_stale_running_ocr(
     running_cutoff = (now or utc_now()) - timedelta(
         seconds=ocr_timeout_seconds + OCR_STALE_GRACE_SECONDS
     )
-    stale_files = database.scalars(
-        select(ReimbursementDraftFile).where(
+    stale_files = database.execute(
+        select(
+            ReimbursementDraftFile,
+            ReimbursementDraft.corp_id,
+            ReimbursementDraft.owner_user_id,
+            ReimbursementDraft.operator_user_id,
+        )
+        .join(ReimbursementDraft, ReimbursementDraft.id == ReimbursementDraftFile.draft_id)
+        .where(
             ReimbursementDraftFile.draft_id == draft_id,
             ReimbursementDraftFile.file_status == ReimbursementDraftFileStatus.ACTIVE.value,
             ReimbursementDraftFile.ocr_status == ReimbursementOcrStatus.RUNNING.value,
@@ -64,13 +105,15 @@ def recover_stale_running_ocr(
         )
     ).all()
     recovered = 0
-    for file in stale_files:
+    for file, corp_id, owner_id, operator_id in stale_files:
         marker = file.ocr_result_json
+        request_id = running_ocr_request_id(marker)
         payload = failed_ocr_payload(
             file,
             marker=marker,
             code="OCR_INTERRUPTED",
             message="材料识别因服务中断未完成，请重新识别或手动处理",
+            request_id=request_id,
         )
         result = database.execute(
             update(ReimbursementDraftFile)
@@ -93,7 +136,12 @@ def recover_stale_running_ocr(
             )
             .execution_options(synchronize_session=False)
         )
-        recovered += int(result.rowcount or 0)
+        if result.rowcount == 1:
+            recovered += 1
+            if request_id:
+                database.info.setdefault(_RECOVERED_OCR_REQUESTS, []).append(
+                    (corp_id, operator_id or owner_id, request_id)
+                )
     if recovered:
         database.expire_all()
     return recovered
@@ -105,6 +153,7 @@ def failed_ocr_payload(
     marker: str | None,
     code: str,
     message: str,
+    request_id: str | None = None,
 ) -> dict[str, object]:
     """Build one consistent terminal payload for interrupted durable OCR."""
 
@@ -115,6 +164,7 @@ def failed_ocr_payload(
                 classification,
                 code=code,
                 message=message,
+                request_id=request_id,
             )
         }
     kind = file.attachment_kind
@@ -138,6 +188,9 @@ def failed_ocr_payload(
         }
     else:
         payload = failed_expense_payload(file.id, code, message)
+    error = payload.get("error")
+    if request_id and isinstance(error, dict):
+        error["requestId"] = request_id
     if classification:
         payload[MATERIAL_CLASSIFICATION_KEY] = classification
     return payload

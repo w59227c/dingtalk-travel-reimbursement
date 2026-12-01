@@ -1,9 +1,11 @@
 <script setup lang="ts">
+import ActionableAlert from '@/components/ActionableAlert.vue'
+import RequestErrorMessage from '@/components/RequestErrorMessage.vue'
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { apiErrorCode, apiErrorMessage, withRequestId } from '@/api/errors'
 import { getGeneralApprovalTemplates, getSavedGeneralApprovals, listGeneralApprovals } from '@/api/reimbursements'
 import type { GeneralApproval, GeneralApprovalIncompleteReason, GeneralApprovalTemplate, GeneralApprovalSearchResult } from '@/types/reimbursements'
-import { approvalQueryDateError, shanghaiToday } from '@/utils/approvalQueryDates'
+import { APPROVAL_QUERY_UPSTREAM_DATE_ERROR, approvalQueryDateError, shanghaiToday, type ApprovalQueryRange } from '@/utils/approvalQueryDates'
 import ApprovalSelectorPanel from './ApprovalSelectorPanel.vue'
 
 const props = defineProps<{
@@ -18,26 +20,30 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ 'update:modelValue': [instanceIds: string[]] }>()
 const expanded = defineModel<boolean>('expanded', { required: true })
-const fromDate = ref('')
-const toDate = ref('')
+const dateRange = ref<ApprovalQueryRange>(null)
 const keyword = ref('')
 const processCode = ref('')
 const templates = ref<GeneralApprovalTemplate[]>([])
-const visibleRange = computed(() => ({
-  from: fromDate.value, to: toDate.value,
-}))
+const queryDay = ref(shanghaiToday())
+const visibleRange = computed(() => {
+  const [from, to] = dateRange.value ?? ['', '']
+  return { from, to }
+})
 const activeRange = ref<{ from: string; to: string; defaultRangeEnd: string } | null>(null)
-const rangeChanged = computed(() => {
+const selectionRangeChanged = computed(() => {
   const applied = activeRange.value
   const visible = visibleRange.value
   return Boolean(applied && (applied.from !== visible.from || applied.to !== visible.to))
 })
+const defaultRangeChanged = computed(() => Boolean(activeRange.value?.defaultRangeEnd
+  && activeRange.value.defaultRangeEnd !== queryDay.value))
+const rangeChanged = computed(() => selectionRangeChanged.value || defaultRangeChanged.value)
 const querySequence = ref(0)
 const normalizedKeyword = computed(() => keyword.value.trim().toLowerCase())
 const resultScope = computed(() => JSON.stringify([
   props.draftId, querySequence.value, processCode.value, normalizedKeyword.value,
 ]))
-const dateError = computed(() => approvalQueryDateError(fromDate.value, toDate.value, undefined, 365))
+const dateError = computed(() => approvalQueryDateError(visibleRange.value.from, visibleRange.value.to, queryDay.value))
 const loading = ref(false)
 const loadingTemplates = ref(false)
 const templatesLoaded = ref(false)
@@ -72,7 +78,7 @@ const failureDescriptions: Record<GeneralApprovalIncompleteReason, string> = {
   quota: '钉钉企业 API 调用额度已达上限，请管理员核对调用量与额度，额度恢复后再重试。',
   rate: '钉钉接口触发短时限流，请稍后重试。',
   permission: '钉钉应用缺少审批读取权限，请联系管理员开通后再试。',
-  date: '钉钉拒绝当前查询日期。请检查起止日期，普通费用可查最近 365 个自然日；日期无误仍失败时请联系管理员。',
+  date: APPROVAL_QUERY_UPSTREAM_DATE_ERROR,
   ip: '服务器出口 IP 不在钉钉应用白名单，请联系管理员检查后再试。',
   credentials: '钉钉应用凭证暂不可用，请联系管理员检查应用配置。',
   timeout: '等待钉钉响应超时，请稍后重试。',
@@ -228,13 +234,17 @@ function retryQuery(): void {
 
 async function search(cursor?: string, refresh = false, recoverExpiredCursor = true): Promise<void> {
   const category = processCode.value
-  if (!queryAvailable.value || props.busy || !category || (cursor && rangeChanged.value)) return
+  if (!queryAvailable.value || props.busy || !category || (cursor && selectionRangeChanged.value)) return
+  queryDay.value = shanghaiToday()
   const visible = visibleRange.value
-  const defaultRangeEnd = !visible.from && !visible.to ? shanghaiToday() : ''
+  const defaultRangeEnd = !visible.from && !visible.to ? queryDay.value : ''
   const previousDefaultEnd = activeRange.value?.defaultRangeEnd
   const defaultRangeRolled = !!previousDefaultEnd && !!defaultRangeEnd && previousDefaultEnd !== defaultRangeEnd
   const resumeCursor = defaultRangeRolled ? undefined : cursor
-  if (!resumeCursor && dateError.value) { errorCode.value = ''; error.value = dateError.value; return }
+  if (!resumeCursor) {
+    const rangeError = approvalQueryDateError(visible.from, visible.to)
+    if (rangeError) { errorCode.value = ''; error.value = rangeError; return }
+  }
   cancelSearch()
   if (!resumeCursor) {
     if (!activeRange.value || rangeChanged.value || defaultRangeRolled) {
@@ -255,7 +265,7 @@ async function search(cursor?: string, refresh = false, recoverExpiredCursor = t
   const draftId = props.draftId
   request = controller
   const acceptsResponse = () => request === controller && !controller.signal.aborted
-    && queryAvailable.value && props.draftId === draftId && processCode.value === category && !rangeChanged.value
+    && queryAvailable.value && props.draftId === draftId && processCode.value === category && !selectionRangeChanged.value
   const defaultRangeExpired = () => Boolean(range.defaultRangeEnd && shanghaiToday() !== range.defaultRangeEnd)
   loading.value = true
   complete.value = false
@@ -370,9 +380,10 @@ function cancelSavedDetails(): void {
 function statusLabel(entry: GeneralApproval): string {
   if (entry.status === 'RUNNING') return '审批中'
   if (entry.status === 'TERMINATED') return '已终止'
+  if (entry.status !== 'COMPLETED') return '状态未知'
   if (entry.result === 'agree') return '已通过'
   if (entry.result === 'refuse') return '已拒绝'
-  return entry.status === 'COMPLETED' ? '已完成' : entry.status
+  return '已完成'
 }
 
 watch(() => props.busy, (busy) => { if (!busy) pendingIds.value = null })
@@ -388,7 +399,7 @@ watch([queryAvailable, () => props.busy, rangeChanged], ([available, busy, chang
 watch(() => props.draftId, () => {
   resetResults()
   cancelTemplateLoad()
-  fromDate.value = ''; toDate.value = ''; keyword.value = ''; processCode.value = ''; templates.value = []
+  dateRange.value = null; keyword.value = ''; processCode.value = ''; templates.value = []
   templatesLoaded.value = false
   queryPolicy.value = undefined
   known.clear(); pendingIds.value = null
@@ -405,8 +416,7 @@ onBeforeUnmount(() => { cancelSearch(); cancelTemplateLoad() })
 
 <template>
   <ApprovalSelectorPanel
-    v-model:from-date="fromDate"
-    v-model:to-date="toDate"
+    v-model:date-range="dateRange"
     v-model:keyword="keyword"
     v-model:expanded="expanded"
     kind="general"
@@ -423,6 +433,7 @@ onBeforeUnmount(() => { cancelSearch(); cancelTemplateLoad() })
     :search-label="!processCode || templateInvalid ? '刷新类别' : !activeRange || rangeChanged ? '查询审批' : '刷新审批'"
     :max-selections="limit"
     selection-help="可关联本人发起的各状态审批，选中或取消后自动保存。"
+    @day-change="queryDay = $event"
     @search="searchOrRefresh"
     @toggle="(row, checked) => toggle(row.processInstanceId, checked)"
   >
@@ -487,64 +498,96 @@ onBeforeUnmount(() => { cancelSearch(); cancelTemplateLoad() })
       >
         已查到 {{ items.length }} 张审批，当前筛选 {{ filteredItems.length }} 张。
       </p>
+      <ActionableAlert
+        v-if="defaultRangeChanged && !selectionRangeChanged"
+        message="默认日期范围已更新，当前仍展示上次查询结果。"
+        type="info"
+        class="travel-query-alert"
+      >
+        <template #actions>
+          <el-button
+            link
+            type="primary"
+            :disabled="busy || readonly || loading"
+            @click="searchOrRefresh"
+          >
+            查询最新范围
+          </el-button>
+        </template>
+      </ActionableAlert>
       <el-alert
-        v-if="rangeChanged"
+        v-else-if="rangeChanged"
         title="日期范围已修改，请点击「查询审批」。当前仍展示上次查询结果。"
         type="info"
         :closable="false"
         class="travel-query-alert"
       />
-      <el-alert
+      <ActionableAlert
         v-if="dateError || ((error || incomplete) && !rangeChanged)"
-        :title="dateError || error || (processCode ? '审批查询未完成，已保留当前结果。' : '审批类别加载未完成。')"
+        :message="dateError || error || (processCode ? '审批查询未完成' : '审批类别加载未完成。')"
+        :omit-retry-hint="!dateError && !readonly && !queryNeedsAdjustment && !directoryLimitOnly"
         :type="dateError || error ? 'error' : 'warning'"
-        :closable="false"
         class="travel-query-alert"
-        show-icon
       >
         <div
-          v-if="!dateError && failedBatchDescriptions.length"
-          class="approval-query-failures"
+          v-if="!dateError && (incomplete || failedBatchDescriptions.length)"
+          class="approval-query-feedback-details"
         >
-          <p
-            v-for="(description, index) in failedBatchDescriptions"
-            :key="index"
+          <div
+            v-if="failedBatchDescriptions.length"
+            class="approval-query-failures"
           >
-            {{ description }}
+            <p
+              v-for="(description, index) in failedBatchDescriptions"
+              :key="index"
+            >
+              <RequestErrorMessage :message="description" />
+            </p>
+          </div>
+          <p>
+            当前仅展示已查到的审批。
           </p>
         </div>
-        <p v-if="!dateError && (incomplete || failedBatchDescriptions.length)">
-          当前仅展示已查到的审批。
-        </p>
-        <el-button
+        <template
           v-if="!readonly && !queryNeedsAdjustment && !directoryLimitOnly"
-          link
-          type="primary"
-          :disabled="busy"
-          :loading="loading || loadingTemplates"
-          @click="retryQuery"
+          #actions
         >
-          {{ quotaExceeded ? '额度恢复后重试' : rateLimited ? '稍后重试' : processCode && !templateInvalid ? '重试查询' : '重新加载' }}
-        </el-button>
-      </el-alert>
-      <el-alert
+          <el-button
+            link
+            type="primary"
+            :disabled="busy"
+            :loading="loading || loadingTemplates"
+            @click="retryQuery"
+          >
+            {{ quotaExceeded ? '额度恢复后重试' : rateLimited ? '稍后重试' : processCode && !templateInvalid ? '重试查询' : '重新加载' }}
+          </el-button>
+        </template>
+      </ActionableAlert>
+      <ActionableAlert
         v-if="saveError"
-        :title="saveError"
-        type="error"
-        :closable="false"
+        :message="saveError"
         class="travel-query-alert"
-        show-icon
       />
-      <el-alert
+      <ActionableAlert
         v-if="missingSavedIds.length && savedDetailError"
-        :title="savedDetailError"
-        type="error"
-        :closable="false"
+        :message="savedDetailError"
+        omit-retry-hint
         class="travel-query-alert"
-        show-icon
-      />
+      >
+        <template #actions>
+          <el-button
+            link
+            type="primary"
+            :disabled="busy"
+            :loading="loadingSavedDetails"
+            @click="loadSavedDetails"
+          >
+            重试关联详情
+          </el-button>
+        </template>
+      </ActionableAlert>
       <el-button
-        v-if="missingSavedIds.some(id => savedDetailError || savedDetailErrors.has(id))"
+        v-else-if="missingSavedIds.some(id => savedDetailErrors.has(id))"
         link
         type="primary"
         :disabled="busy"
@@ -558,7 +601,12 @@ onBeforeUnmount(() => { cancelSearch(); cancelTemplateLoad() })
       <span
         v-if="row.entry"
         class="approval-row-status"
-        :class="{ 'is-approved': isApproved(row.entry) }"
+        :class="{
+          'is-approved': isApproved(row.entry),
+          'is-running': row.entry.status === 'RUNNING',
+          'is-terminated': row.entry.status === 'TERMINATED',
+          'is-refused': row.entry.status === 'COMPLETED' && row.entry.result === 'refuse',
+        }"
       >{{ statusLabel(row.entry) }}</span>
     </template>
     <template #details="{ row }">
@@ -570,7 +618,6 @@ onBeforeUnmount(() => { cancelSearch(); cancelTemplateLoad() })
         <small
           v-for="(field, index) in row.entry.summaryFields.slice(0, 3)"
           :key="index"
-          :title="`${field.label}：${field.value}`"
         >{{ field.label }}：{{ field.value }}</small>
       </div>
       <small
@@ -578,18 +625,27 @@ onBeforeUnmount(() => { cancelSearch(); cancelTemplateLoad() })
         class="approval-created-at"
       >发起日期：{{ row.entry.createdAt.slice(0, 10) }}</small>
       <small v-else>
-        {{ savedDetailErrors.get(row.processInstanceId)
-          || (loadingSavedDetails ? '正在读取审批详情' : '审批详情暂不可用') }}
+        <RequestErrorMessage
+          v-if="savedDetailErrors.has(row.processInstanceId)"
+          :message="savedDetailErrors.get(row.processInstanceId)"
+        />
+        <template v-else>{{ loadingSavedDetails ? '正在读取审批详情' : '审批详情暂不可用' }}</template>
       </small>
     </template>
   </ApprovalSelectorPanel>
 </template>
 
 <style scoped>
-.approval-row-status { margin-left: auto; flex: none; color: var(--el-text-color-secondary); font-size: 12px; font-weight: normal; }
-.approval-row-status.is-approved { color: var(--el-color-success); }
+.approval-row-status { margin-left: auto; flex: none; color: #566175; font-size: 12px; font-weight: normal; }
+.approval-row-status.is-approved { color: #257118; }
+.approval-row-status.is-running { color: #1558a4; }
+.approval-row-status.is-terminated { color: #8a5100; }
+.approval-row-status.is-refused { color: #a43637; }
+.approval-query-feedback-details { display: block; font-size: 13px; }
 .approval-summary-fields { display: grid; gap: 4px; min-width: 0; }
-.approval-summary-fields small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--el-text-color-secondary); }
+.approval-summary-fields small { display: block; overflow-wrap: anywhere; }
+.approval-summary-fields small,
+.approval-created-at { color: var(--expense-supporting-text-color); }
 .approval-created-at { margin-top: 3px; }
 .approval-query-failures { max-block-size: 10rem; overflow-y: auto; }
 .approval-category-filter .el-select {

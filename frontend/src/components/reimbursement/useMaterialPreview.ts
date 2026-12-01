@@ -11,7 +11,6 @@ interface MaterialPreviewOptions {
   files: () => readonly ReimbursementDraftFile[]
   mobile: () => boolean
   submitted: () => boolean
-  onError: (message: string) => void
 }
 
 /** Owns one preview session, including requests and temporary browser resources. */
@@ -93,7 +92,6 @@ export function useMaterialPreview(options: MaterialPreviewOptions) {
 
   function showError(error: unknown, fallback: string): void {
     state.error = apiErrorMessage(error, fallback)
-    options.onError(state.error)
   }
 
   async function open(file: ReimbursementDraftFile | undefined): Promise<void> {

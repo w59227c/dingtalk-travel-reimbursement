@@ -11,9 +11,10 @@ from app.services.travel_approvals import TravelApprovalQueryWindow, requested_q
 @pytest.mark.parametrize(
     ("start", "end", "code"),
     [
-        (date(2025, 1, 1), date(2025, 5, 31), "TRAVEL_APPROVAL_QUERY_HISTORY_UNAVAILABLE"),
+        (date(2025, 1, 1), date(2025, 1, 30), "TRAVEL_APPROVAL_QUERY_HISTORY_UNAVAILABLE"),
         (date(2025, 10, 29), date(2025, 10, 30), "TRAVEL_APPROVAL_QUERY_HISTORY_UNAVAILABLE"),
         (date(2026, 10, 29), date(2026, 10, 30), "TRAVEL_APPROVAL_QUERY_FUTURE"),
+        (date.max, date.max, "TRAVEL_APPROVAL_QUERY_FUTURE"),
     ],
 )
 def test_live_queries_reject_unavailable_history_and_future_dates(start, end, code):
@@ -24,10 +25,12 @@ def test_live_queries_reject_unavailable_history_and_future_dates(start, end, co
 
 
 def test_oldest_full_calendar_day_and_maximum_span_are_inclusive():
-    window = requested_query_window(date(2025, 10, 30), date(2026, 4, 27), today=date(2026, 10, 29))
-    assert (window.to_date - window.from_date).days == 179
+    window = requested_query_window(
+        date(2025, 10, 30), date(2025, 11, 28), today=date(2026, 10, 29),
+    )
+    assert (window.to_date - window.from_date).days == 29
     with pytest.raises(ApiError) as caught:
-        requested_query_window(date(2025, 10, 30), date(2026, 4, 28), today=date(2026, 10, 29))
+        requested_query_window(date(2025, 10, 30), date(2025, 11, 29), today=date(2026, 10, 29))
     assert caught.value.code == "TRAVEL_APPROVAL_QUERY_WINDOW_INVALID"
 
 

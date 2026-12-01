@@ -845,6 +845,30 @@ def test_remote_catalog_reads_start_without_the_auth_database_transaction(
     assert observed == ["inspect", "confirm"]
 
 
+def test_catalog_save_rechecks_session_after_remote_schema(client_factory, monkeypatch):
+    from app.models.session import UserSession
+
+    transport, _calls = transport_for_schema(
+        lambda _number, _request: httpx.Response(200, json=schema_payload())
+    )
+    client, headers = admin_client(client_factory, transport)
+    inspected = inspect(client, headers).json()["data"]
+    fingerprint = inspected["reimbursement"]["schema"]["schemaFingerprint"]
+    workflow = client.app.state.dingtalk_workflow
+    schema_read = workflow.get_form_schema
+
+    async def read_after_logout(process_code):
+        result = await schema_read(process_code)
+        with client.app.state.database_session_factory() as database:
+            database.query(UserSession).delete()
+            database.commit()
+        return result
+
+    monkeypatch.setattr(workflow, "get_form_schema", read_after_logout)
+    response = confirm(client, headers, fingerprint)
+    assert response.status_code == 401, response.text
+
+
 def test_inspection_never_returns_a_new_catalog_version_with_stale_mappings(
     client_factory,
     monkeypatch,

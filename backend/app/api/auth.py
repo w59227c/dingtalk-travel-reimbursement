@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import Settings
 from app.core.errors import ApiError
+from app.core.request_diagnostics import set_diagnostic_identity
 from app.database.session import get_db
 from app.integrations.dingtalk.workflow import DingTalkWorkflowClient
 from app.schemas.common import success
@@ -128,6 +129,7 @@ def _login_response(
         identity,
         request.cookies.get(settings.session_cookie_name),
     )
+    set_diagnostic_identity(record.corp_id, record.dingtalk_user_id)
     _set_session_cookie(response, settings, session_token)
     return success(
         session_payload(
@@ -178,6 +180,9 @@ async def dingtalk_login(
     response: Response,
     database: Annotated[Session, Depends(get_db)],
 ) -> dict[str, object]:
+    # The configured app is single-tenant. Attribute diagnostic metadata even
+    # if DingTalk cannot return an identity and no session can be created.
+    set_diagnostic_identity(request.app.state.settings.dingtalk_corp_id)
     service: DingTalkService = request.app.state.dingtalk_service
     identity = await service.get_identity(body.auth_code)
     return _login_response(response, request, database, identity)

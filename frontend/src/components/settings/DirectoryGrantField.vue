@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import type { CascaderProps } from 'element-plus'
 
+import ActionableAlert from '@/components/ActionableAlert.vue'
 import { apiErrorMessage } from '@/api/errors'
 import {
   listAdminDepartments, lookupAdminDirectoryLabels, searchAdminEmployees,
@@ -17,7 +18,10 @@ const props = withDefaults(defineProps<{
   disabled?: boolean
   readOnly?: boolean
   mobile?: boolean
-}>(), { limit: 100, disabled: false, readOnly: false })
+  inline?: boolean
+  emptyLabel?: string
+  employeeLookup?: (query: string, signal: AbortSignal) => Promise<DirectoryEntry[]>
+}>(), { limit: 100, disabled: false, readOnly: false, emptyLabel: '未配置', employeeLookup: undefined })
 
 const auth = useAuthStore()
 const open = ref(false)
@@ -56,7 +60,7 @@ const cascadeOptions: CascaderProps = {
       remember(children)
       resolve(children.filter(entry => !path.has(entry.id)).map(entry => ({ value: entry.id, label: entry.name })))
     } catch (cause) {
-      if (!request.signal.aborted && open.value) childError.value = apiErrorMessage(cause, '无法读取下级部门，请重新打开该部门')
+      if (!request.signal.aborted && open.value) childError.value = apiErrorMessage(cause, '无法读取下级部门')
       reject()
     } finally { if (activeChild === request) activeChild = undefined }
   },
@@ -73,17 +77,26 @@ function remember(items: DirectoryEntry[]): void {
   for (const item of items) names.value.set(item.id, item.name)
 }
 
-watch(() => [auth.session?.operator?.userId ?? auth.session?.user.userId, auth.session?.csrfToken, auth.isAdmin] as const,
+const directoryIdentity = [
+  () => auth.session?.operator?.userId ?? auth.session?.user.userId,
+  () => auth.session?.csrfToken,
+  () => auth.isAdmin,
+] as const
+
+watch(directoryIdentity,
   () => {
     stopRequests()
     open.value = false
     names.value.clear()
   }, { flush: 'sync' })
 
-watch(() => ({ ids: [...ids.value], user: auth.session?.operator?.userId ?? auth.session?.user.userId,
-  token: auth.session?.csrfToken, admin: auth.isAdmin }),
-  ({ ids: values, admin }, _previous, onCleanup) => {
-    if (!admin) return
+watch([ids, ...directoryIdentity],
+  ([values, , , admin], _previous, onCleanup) => {
+    if (!admin || props.employeeLookup) return
+    const self = auth.session?.operator ?? auth.session?.user
+    if (props.kind === 'employee' && self && values.includes(self.userId)) {
+      names.value.set(self.userId, self.name)
+    }
     const pending = values.filter(id => !names.value.has(id))
     if (!pending.length) return
     const request = new AbortController()
@@ -111,7 +124,7 @@ async function requestEntries(): Promise<void> {
   try {
     const results = props.kind === 'department'
       ? await listAdminDepartments(currentParent.value, request.signal)
-      : await searchAdminEmployees(lookup, request.signal)
+      : await (props.employeeLookup ?? searchAdminEmployees)(lookup, request.signal)
     if (!request.signal.aborted && open.value) {
       const parentIds = new Set(['1', ...ancestors.value.map(value => value.id)])
       entries.value = props.kind === 'department'
@@ -153,12 +166,20 @@ function navigate(next: DirectoryEntry[]): void {
 
 function toggle(id: string): void {
   if (chosen.value.includes(id)) chosen.value = chosen.value.filter(item => item !== id)
+  else if (props.limit === 1) chosen.value = [id]
   else if (chosen.value.length < props.limit) chosen.value = [...chosen.value, id]
 }
 
 function confirm(): void {
   if (props.disabled) return
   ids.value = chosen.value
+  open.value = false
+}
+
+function useEnteredEmployeeId(): void {
+  const id = query.value.trim()
+  if (!id || props.disabled) return
+  ids.value = [id]
   open.value = false
 }
 
@@ -170,6 +191,7 @@ onBeforeUnmount(stopRequests)
 <template>
   <div
     class="directory-grant-field"
+    :class="{ 'directory-grant-field--inline': inline, 'directory-grant-field--mobile': mobile }"
     role="group"
     :aria-label="label"
   >
@@ -188,7 +210,7 @@ onBeforeUnmount(stopRequests)
           class="directory-employee-id"
         >{{ id }}</small>
       </el-tag>
-      <span v-if="!ids.length">未配置</span>
+      <span v-if="!ids.length">{{ emptyLabel }}</span>
     </div>
     <el-button
       v-if="!readOnly"
@@ -202,6 +224,7 @@ onBeforeUnmount(stopRequests)
       v-model="open"
       :title="`选择${noun}`"
       :width="cascadeDepartments ? 'min(680px, calc(100vw - 32px))' : 'min(520px, calc(100vw - 32px))'"
+      :class="{ 'settings-dialog--mobile': mobile }"
       append-to-body
     >
       <div
@@ -255,26 +278,30 @@ onBeforeUnmount(stopRequests)
           {{ item.name }}
         </el-button>
       </nav>
-      <p
+      <ActionableAlert
         v-if="error"
+        :message="error"
+        omit-retry-hint
         class="directory-error"
-        role="alert"
       >
-        {{ error }}
-        <el-button
+        <template
           v-if="kind === 'department'"
-          link
-          type="primary"
-          @click="requestEntries"
+          #actions
         >
-          重试
-        </el-button>
-      </p>
+          <el-button
+            link
+            type="primary"
+            @click="requestEntries"
+          >
+            重试
+          </el-button>
+        </template>
+      </ActionableAlert>
       <p
         v-else-if="busy || (searched && !entries.length)"
         role="status"
       >
-        {{ busy ? '正在读取通讯录…' : `没有可选的${noun}` }}
+        {{ busy ? (employeeLookup ? '正在查找员工…' : '正在读取通讯录…') : `没有可选的${noun}` }}
       </p>
       <div v-else-if="cascadeDepartments && open && entries.length">
         <el-cascader-panel
@@ -294,13 +321,14 @@ onBeforeUnmount(stopRequests)
             <span class="directory-cascade-label">{{ data.label }}</span>
           </template>
         </el-cascader-panel>
-        <p
+        <ActionableAlert
           v-if="childError"
+          :message="childError"
+          omit-retry-hint
           class="directory-error"
-          role="alert"
         >
-          {{ childError }}。可再次点开该部门重试。
-        </p>
+          <span class="directory-retry-help">再次点开该部门可重试。</span>
+        </ActionableAlert>
       </div>
       <ul
         v-else-if="entries.length && !cascadeDepartments"
@@ -314,7 +342,7 @@ onBeforeUnmount(stopRequests)
             <input
               type="checkbox"
               :checked="chosen.includes(entry.id)"
-              :disabled="chosen.length >= limit && !chosen.includes(entry.id)"
+              :disabled="limit > 1 && chosen.length >= limit && !chosen.includes(entry.id)"
               @change="toggle(entry.id)"
             >
             <span class="directory-choice-text">
@@ -336,10 +364,19 @@ onBeforeUnmount(stopRequests)
           </el-button>
         </li>
       </ul>
+      <el-button
+        v-if="employeeLookup && query.trim() && !entries.some(entry => entry.id === query.trim())"
+        class="directory-direct-id"
+        type="primary"
+        link
+        @click="useEnteredEmployeeId"
+      >
+        用输入的 userId 筛选
+      </el-button>
       <div
-        v-if="kind === 'department' && chosen.length"
+        v-if="chosen.length"
         class="directory-picked"
-        aria-label="已选部门"
+        :aria-label="`已选${noun}`"
       >
         <el-tag
           v-for="id in chosen"
@@ -372,10 +409,25 @@ onBeforeUnmount(stopRequests)
 .directory-grant-field { width: 100%; }
 .directory-grant-list, .directory-breadcrumbs { display: flex; flex-wrap: wrap; gap: 6px; }
 .directory-grant-list { margin-bottom: 6px; }
+.directory-grant-field--inline {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+}
+.directory-grant-field--inline .directory-grant-list { margin: 0; }
+.directory-grant-field--inline .directory-grant-list > span:not(.el-tag) {
+  color: var(--el-text-color-secondary);
+  font-size: 13px;
+}
+.directory-grant-field--inline .directory-grant-list .el-tag { max-width: 100%; height: auto; min-height: 24px; white-space: normal; }
+.directory-grant-field--inline .directory-grant-list :deep(.el-tag__content) { min-width: 0; overflow-wrap: anywhere; }
+.directory-grant-field--inline.directory-grant-field--mobile > .el-button { min-height: 44px; }
 .directory-employee-tag { max-width: 100%; height: auto; min-height: 24px; white-space: normal; }
 .directory-employee-tag :deep(.el-tag__content) { min-width: 0; overflow-wrap: anywhere; }
 .directory-employee-id { margin-inline-start: 6px; color: var(--el-text-color-secondary); }
 .directory-search { display: flex; gap: 8px; }
+.directory-direct-id { margin-top: 8px; }
 .directory-choices { list-style: none; margin: 12px 0 0; padding: 0; max-height: 45vh; overflow-y: auto; }
 .directory-choices li { display: flex; justify-content: space-between; gap: 8px; align-items: center; padding: 6px 0; }
 .directory-choices label { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; cursor: pointer; }
@@ -385,5 +437,6 @@ onBeforeUnmount(stopRequests)
 .directory-cascader { max-width: 100%; overflow-x: auto; }
 .directory-cascade-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; padding-inline: 6px; }
 .directory-picked { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
-.directory-error { color: var(--el-color-danger); }
+.directory-error { margin-top: 8px; }
+.directory-retry-help { display: block; margin-top: 4px; }
 </style>

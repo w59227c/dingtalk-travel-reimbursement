@@ -20,6 +20,10 @@ def submission_request_id(submission_id: str) -> str:
     return "oa-" + sha256(f"submission:{submission_id}".encode()).hexdigest()[:32]
 
 
+def is_request_id(value: object) -> bool:
+    return isinstance(value, str) and _SAFE_REQUEST_ID.fullmatch(value) is not None
+
+
 def request_id_from_header(value: str | None) -> str:
     """Keep a bounded, printable upstream request ID or create a local one.
 

@@ -7,13 +7,14 @@ from collections import Counter
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from time import monotonic
+from time import monotonic, perf_counter
 from typing import Any
 
 import httpx
 
 from app.core.config import Settings
 from app.core.errors import ApiError
+from app.domain.approval_dates import APPROVAL_HISTORY_DAYS, APPROVAL_QUERY_DAYS
 
 _IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"})
 _SAFE_UPSTREAM_CODE = re.compile(r"[A-Za-z0-9_.:-]{1,256}")
@@ -188,7 +189,8 @@ class DingTalkOpenAPIError(ApiError):
         error = cls(http_status=http_status, upstream_code=upstream_code)
         error.code = "DINGTALK_QUERY_TIME_INVALID"
         error.message = (
-            "钉钉拒绝当前查询日期，请选择最近 365 个自然日内、不超过 180 天的范围后重新查询"
+            f"钉钉拒绝当前查询日期，请选择最近 {APPROVAL_HISTORY_DAYS} 个自然日内、"
+            f"不超过 {APPROVAL_QUERY_DAYS} 天的范围后重新查询"
         )
         error.status_code = 422
         return error
@@ -407,12 +409,10 @@ class DingTalkOpenAPIClient:
                     check_send()
             trigger = api_call_trigger.get()
             self._usage[(operation, trigger)] += 1
-            usage_logger.info("DingTalk API attempt", extra={
-                "upstream_operation": operation, "api_trigger": trigger,
-                "api_retry": token_retry or attempt > 0,
-                "api_attempt_count": self._usage[(operation, trigger)],
-            })
+            usage_count = self._usage[(operation, trigger)]
+            started_at = perf_counter()
             response: httpx.Response | None = None
+            transport_failure = None
             try:
                 response = await self._http.request(
                     method.upper(),
@@ -422,9 +422,21 @@ class DingTalkOpenAPIClient:
                     headers=headers,
                 )
             except httpx.TimeoutException:
-                error = DingTalkOpenAPIError(http_status=None, failure_kind="timeout")
+                transport_failure = "timeout"
+                error = DingTalkOpenAPIError(http_status=None, failure_kind=transport_failure)
             except httpx.TransportError:
-                error = DingTalkOpenAPIError(http_status=None, failure_kind="transport")
+                transport_failure = "transport"
+                error = DingTalkOpenAPIError(http_status=None, failure_kind=transport_failure)
+            finally:
+                usage_logger.info("DingTalk API attempt", extra={
+                    "upstream_operation": operation, "api_trigger": trigger,
+                    "upstream_api": "oapi" if retry_oapi_error else "openapi",
+                    "api_retry": token_retry or attempt > 0,
+                    "api_attempt_count": usage_count,
+                    "duration_ms": round((perf_counter() - started_at) * 1000, 2),
+                    "transport_status": response.status_code if response is not None else None,
+                    "failure_kind": transport_failure,
+                })
 
             if response is not None:
                 if not 200 <= response.status_code < 300:

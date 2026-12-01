@@ -142,6 +142,8 @@ def _upload(
     role: str = "EXPENSE_SOURCE",
     attachment_kind: str = "other",
     reimbursement_context: str | None = None,
+    upload_operation_id: str | None = None,
+    auto_classify: bool = False,
 ):
     if content is None:
         content = _named_image_bytes(name)
@@ -151,6 +153,8 @@ def _upload(
             "expectedRevision": revision,
             "role": role,
             "attachmentKind": attachment_kind,
+            **({"autoClassify": True} if auto_classify else {}),
+            **({"uploadOperationId": upload_operation_id} if upload_operation_id else {}),
         },
         headers={
             "X-CSRF-Token": csrf,
@@ -280,6 +284,43 @@ def test_upload_rejects_duplicate_content_without_changing_the_draft(client_fact
             )
             == 1
         )
+
+
+@pytest.mark.parametrize("kind", ["other", "payment_proof"])
+def test_replays_only_the_same_completed_upload_operation(client_factory, kind) -> None:
+    client = client_factory(auth_mock_enabled=True)
+    csrf = str(mock_login(client)["csrfToken"])
+    draft_id = _insert_draft(client)
+    path = f"/api/reimbursements/drafts/{draft_id}/files"
+    operation = "a" * 32
+    content = _image_bytes()
+
+    def upload(revision, operation_id, data=content):
+        return _upload(
+            client, csrf, draft_id, revision=revision, content=data, role="ATTACHMENT_ONLY",
+            attachment_kind=kind, upload_operation_id=operation_id,
+        )
+
+    first = upload(1, operation)
+    assert first.status_code == 201, first.text
+    saved = first.json()["data"]
+    assert saved["file"]["uploadOperationId"] == operation
+    assert upload(2, operation).json()["data"] == saved
+    assert upload(2, "b" * 32).json()["error"]["code"] == "REIMBURSEMENT_FILE_DUPLICATE"
+    assert (
+        upload(2, operation, _named_image_bytes("other")).json()["error"]["code"]
+        == "UPLOAD_OPERATION_CONFLICT"
+    )
+    listed = client.get(path).json()["data"]
+    assert listed["revision"] == 2
+    assert listed["items"] == [saved["file"] | {"ocrStale": False}]
+    deleted = client.delete(
+        f"{path}/{saved['file']['id']}", params={"expectedRevision": 2},
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert deleted.status_code == 200, deleted.text
+    assert upload(3, operation).json()["error"]["code"] == "UPLOAD_OPERATION_CONFLICT"
+    assert client.get(path).json()["data"]["items"] == []
 
 
 def test_upload_allows_a_reused_name_when_the_content_changed(client_factory) -> None:
@@ -868,7 +909,10 @@ def test_delete_allows_stale_running_ocr_after_restart(client_factory) -> None:
         assert file.ocr_status == "FAILED"
 
 
-def test_listing_exposes_stale_running_ocr_without_mutating_from_get(client_factory) -> None:
+@pytest.mark.parametrize("request_id", [None, "fixture-ocr-before-restart"])
+def test_listing_exposes_stale_running_ocr_without_mutating_from_get(
+    client_factory, request_id,
+) -> None:
     client = client_factory(auth_mock_enabled=True)
     csrf = str(mock_login(client)["csrfToken"])
     draft_id = _insert_draft(client)
@@ -879,7 +923,10 @@ def test_listing_exposes_stale_running_ocr_without_mutating_from_get(client_fact
     with client.app.state.database_session_factory() as database:
         file = database.get(ReimbursementDraftFile, file_id)
         file.ocr_status = "RUNNING"
-        file.ocr_result_json = json.dumps({"operationId": "interrupted-operation"})
+        marker = {"operationId": "interrupted-operation"}
+        if request_id:
+            marker["requestId"] = request_id
+        file.ocr_result_json = json.dumps(marker)
         file.updated_at = utc_now() - timedelta(
             seconds=client.app.state.settings.ocr_operation_timeout_seconds + 31
         )
@@ -891,6 +938,7 @@ def test_listing_exposes_stale_running_ocr_without_mutating_from_get(client_fact
     listed = response.json()["data"]["items"][0]
     assert listed["ocrStatus"] == "RUNNING"
     assert listed["ocrStale"] is True
+    assert listed.get("ocrInterruptedRequestId") == request_id
     with client.app.state.database_session_factory() as database:
         assert database.get(ReimbursementDraftFile, file_id).ocr_status == "RUNNING"
 
@@ -1155,14 +1203,23 @@ def test_ocr_result_is_persisted_and_recovered_after_restart(client_factory) -> 
     assert recovered["ocrResult"] == data["file"]["ocrResult"]
 
 
+@pytest.mark.parametrize("auto_classify", [False, True])
 def test_ocr_failure_and_symlink_are_persisted_without_content_or_path_leak(
     client_factory,
     tmp_path: Path,
+    auto_classify: bool,
 ) -> None:
-    client = client_factory(auth_mock_enabled=True, ocr_enabled=True, ocr_engine=FakeOcrEngine())
+    client = client_factory(
+        auth_mock_enabled=True, admin_user_ids="mock-user",
+        ocr_enabled=True, ocr_engine=FakeOcrEngine(),
+    )
     csrf = str(mock_login(client)["csrfToken"])
     draft_id = _insert_draft(client)
-    uploaded = _upload(client, csrf, draft_id, revision=1)
+    uploaded = _upload(
+        client, csrf, draft_id, revision=1,
+        role="ATTACHMENT_ONLY" if auto_classify else "EXPENSE_SOURCE",
+        auto_classify=auto_classify,
+    )
     file_id = uploaded.json()["data"]["file"]["id"]
     with client.app.state.database_session_factory() as database:
         file = database.get(ReimbursementDraftFile, file_id)
@@ -1182,7 +1239,30 @@ def test_ocr_failure_and_symlink_are_persisted_without_content_or_path_leak(
     assert response.status_code == 200, response.text
     file_data = response.json()["data"]["file"]
     assert file_data["ocrStatus"] == "FAILED"
-    assert file_data["ocrResult"]["error"]["code"] == "OCR_FAILED"
+    result_key = "materialClassification" if auto_classify else "ocrResult"
+    error = file_data[result_key]["error"]
+    assert error["code"] == "OCR_FAILED"
+    assert error["requestId"] == response.headers["X-Request-ID"]
+    if auto_classify:
+        assert file_data["ocrResult"] is None
+    events = client.post(
+        "/api/admin/diagnostics/request-logs/search",
+        headers={"X-CSRF-Token": csrf},
+        json={"requestId": response.headers["X-Request-ID"]},
+    )
+    assert events.status_code == 200
+    latest = events.json()["data"]["latest"]
+    assert latest["status"] == 200
+    assert latest["errorCode"] == "OCR_FAILED"
+    stage, = latest["ocrStages"]
+    assert stage == {
+        "stage": "read_file", "outcome": "failed", "durationMs": stage["durationMs"],
+    }
+    assert stage["durationMs"] >= 0
+    assert "VERY-SECRET" not in events.text
+    assert str(storage_path) not in events.text
+    listed = client.get(f"/api/reimbursements/drafts/{draft_id}/files").json()["data"]["items"]
+    assert listed[0][result_key]["error"] == error
     assert "VERY-SECRET" not in response.text
     assert str(client.app.state.reimbursement_staging.root) not in response.text
     assert not list((client.app.state.settings.temp_dir / ".spool").glob("ocr-*"))
@@ -1247,7 +1327,9 @@ def test_excel_preview_recovers_stale_ocr_and_requires_explicit_disposition(
     with client.app.state.database_session_factory() as database:
         file = database.get(ReimbursementDraftFile, file_id)
         file.ocr_status = "RUNNING"
-        file.ocr_result_json = json.dumps({"operationId": "interrupted-operation"})
+        file.ocr_result_json = json.dumps({
+            "operationId": "interrupted-operation", "requestId": "fixture-ocr-before-restart",
+        })
         file.updated_at = utc_now() - timedelta(
             seconds=client.app.state.settings.ocr_operation_timeout_seconds + 31
         )
@@ -1264,13 +1346,24 @@ def test_excel_preview_recovers_stale_ocr_and_requires_explicit_disposition(
     with client.app.state.database_session_factory() as database:
         file = database.get(ReimbursementDraftFile, file_id)
         assert file.ocr_status == "FAILED"
-        assert json.loads(file.ocr_result_json)["error"]["code"] == "OCR_INTERRUPTED"
+        assert json.loads(file.ocr_result_json)["error"] == {
+            "code": "OCR_INTERRUPTED",
+            "message": "材料识别因服务中断未完成，请重新识别或手动处理",
+            "requestId": "fixture-ocr-before-restart",
+        }
         draft = database.get(ReimbursementDraft, draft_id)
         value = json.loads(draft.input_json)
         value["dismissedOcrFileIds"] = [file_id]
         draft.input_json = json.dumps(value)
         draft.revision += 1
         database.commit()
+    corp_id = client.app.state.settings.dingtalk_corp_id
+    diagnostics = client.app.state.request_diagnostics.search(
+        corp_id, "fixture-admin", "fixture-ocr-before-restart", None,
+    )
+    assert diagnostics["latest"]["operation"] == "ocr_recovery"
+    assert diagnostics["latest"]["errorCode"] == "OCR_INTERRUPTED"
+    assert "status" not in diagnostics["latest"]
     resolved = client.post(
         f"/api/reimbursements/drafts/{draft_id}/excel-preview",
         headers={"X-CSRF-Token": csrf},
@@ -1412,7 +1505,18 @@ def test_delegated_workspace_restores_its_files_and_native_ticket_rechecks_polic
     )
     assert revoked.status_code == 200, revoked.text
     assert client.get(source_url, headers=context_headers).status_code == 403
-    assert client.get(preview["downloadUrl"], headers=download_headers).status_code == 403
+    native = TestClient(client.app)
+    try:
+        failed = native.get(preview["downloadUrl"], headers=download_headers)
+    finally:
+        native.close()
+    assert failed.status_code == 403
+    logged = client.post(
+        "/api/admin/diagnostics/request-logs/search", headers=headers,
+        json={"requestId": failed.headers["X-Request-ID"]},
+    )
+    assert logged.status_code == 200
+    assert logged.json()["data"]["latest"]["errorCode"] == "REIMBURSEMENT_DELEGATION_FORBIDDEN"
     assert workspace_ids(headers) == [personal_draft]
 
 
@@ -1483,8 +1587,8 @@ def test_expired_excel_preview_ticket_explains_failure_to_its_issuing_session(cl
     from app.core.security import token_hash
     from app.services.excel_preview_tickets import issue_excel_preview_ticket
 
-    client = client_factory(auth_mock_enabled=True)
-    mock_login(client)
+    client = client_factory(auth_mock_enabled=True, admin_user_ids="mock-user")
+    csrf = str(mock_login(client)["csrfToken"])
     settings = client.app.state.settings
     draft_id = _insert_draft(client)
     session_cookie = client.cookies[settings.session_cookie_name]
@@ -1501,6 +1605,14 @@ def test_expired_excel_preview_ticket_explains_failure_to_its_issuing_session(cl
     reference = original.json()["requestId"]
     recovered = client.get(f"{base}/native-failure", headers=headers)
     assert recovered.json()["data"] == {**original.json()["error"], "requestId": reference}
+    lookup = client.post(
+        "/api/admin/diagnostics/request-logs/search",
+        headers={"X-CSRF-Token": csrf},
+        json={"requestId": reference},
+    )
+    latest = lookup.json()["data"]["latest"]
+    assert latest["status"] == 401 and latest["errorCode"] == "EXCEL_PREVIEW_TICKET_INVALID"
+    assert credential not in lookup.text
     client.cookies.clear()
     assert client.get(f"{base}/native-failure", headers=headers).status_code == 401
     mock_login(client)
@@ -1511,7 +1623,7 @@ def test_expired_excel_preview_ticket_explains_failure_to_its_issuing_session(cl
 def test_native_excel_500_reuses_safe_error_and_original_reference(
     client_factory, monkeypatch, synthetic_preview_catalog, failure_stage,
 ):
-    client = client_factory(auth_mock_enabled=True)
+    client = client_factory(auth_mock_enabled=True, admin_user_ids="mock-user")
     token = mock_login(client)["csrfToken"]
     draft_id = _insert_draft(client)
     base = f"/api/reimbursements/drafts/{draft_id}/excel-preview"
@@ -1546,6 +1658,7 @@ def test_native_excel_500_reuses_safe_error_and_original_reference(
             monkeypatch.setattr(Session, "get", read_session)
 
         headers = {"X-Reimbursement-Download-Token": download_token}
+        requests.cookies.clear()
         native = requests.get(f"{base}/native", headers={
             **headers, "X-Request-ID": "synthetic-native-500",
         })
@@ -1553,12 +1666,21 @@ def test_native_excel_500_reuses_safe_error_and_original_reference(
         assert desktop.json()["error"] == native.json()["error"] == {
             "code": "INTERNAL_ERROR", "message": "服务暂时不可用",
         }
-        recovered = requests.get(f"{base}/native-failure", headers=headers)
+        recovered = client.get(f"{base}/native-failure", headers=headers)
         assert recovered.json()["data"] == {
             **native.json()["error"], "requestId": "synthetic-native-500",
         }
         assert "synthetic-private" not in desktop.text + native.text + recovered.text
         assert generation_calls == (1 if failure_stage == "session" else 2)
+        if failure_stage == "generation":
+            lookup = client.post(
+                "/api/admin/diagnostics/request-logs/search", headers={"X-CSRF-Token": token},
+                json={"requestId": "synthetic-native-500"},
+            )
+            assert lookup.status_code == 200, lookup.text
+            latest = lookup.json()["data"]["latest"]
+            assert latest["status"] == 500
+            assert latest["operation"].endswith("/excel-preview/native")
     finally:
         requests.close()
 
@@ -1603,9 +1725,11 @@ def test_excel_preview_releases_sync_session_before_generation(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("itinerary", [False, True])
+@pytest.mark.parametrize("draft_changed", [False, True])
 async def test_cancelled_ocr_finishes_as_failed_and_releases_worker_copy(
     client_factory,
     itinerary,
+    draft_changed,
 ) -> None:
     client = client_factory(auth_mock_enabled=True)
     csrf = str(mock_login(client)["csrfToken"])
@@ -1646,6 +1770,7 @@ async def test_cancelled_ocr_finishes_as_failed_and_releases_worker_copy(
             session_factory=client.app.state.database_session_factory,
             staging=client.app.state.reimbursement_staging,
             ocr_service=BlockingOcrService(),  # type: ignore[arg-type]
+            request_id="fixture-ocr-cancelled",
         )
     )
     await asyncio.wait_for(started.wait(), timeout=5)
@@ -1656,6 +1781,10 @@ async def test_cancelled_ocr_finishes_as_failed_and_releases_worker_copy(
         assert draft.revision == 3
         assert draft.status == "DRAFT"
         assert file.ocr_status == "RUNNING"
+        assert json.loads(file.ocr_result_json)["requestId"] == "fixture-ocr-cancelled"
+        if draft_changed:
+            draft.revision += 1
+            database.commit()
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
@@ -1663,9 +1792,12 @@ async def test_cancelled_ocr_finishes_as_failed_and_releases_worker_copy(
     with client.app.state.database_session_factory() as database:
         draft = database.get(ReimbursementDraft, draft_id)
         file = database.get(ReimbursementDraftFile, file_id)
-        assert draft is not None and draft.revision == 3
+        assert draft is not None and draft.revision == (4 if draft_changed else 3)
         assert file is not None and file.ocr_status == "FAILED"
-        assert "OCR_CANCELLED" in str(file.ocr_result_json)
+        result = json.loads(file.ocr_result_json)
+        expected_error = "OCR_RESULT_CONFLICT" if draft_changed else "OCR_CANCELLED"
+        assert result["error"]["code"] == expected_error
+        assert result["error"]["requestId"] == "fixture-ocr-cancelled"
         if itinerary:
-            assert json.loads(file.ocr_result_json)["kind"] == "itinerary"
+            assert result["kind"] == "itinerary"
     assert not list((client.app.state.settings.temp_dir / ".spool").glob("ocr-*"))

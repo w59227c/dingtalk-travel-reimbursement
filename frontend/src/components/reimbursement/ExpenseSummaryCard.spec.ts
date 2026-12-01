@@ -98,6 +98,40 @@ describe('ExpenseSummaryCard', () => {
     wrapper.unmount()
   })
 
+  it.each([false, true])('reuses the Excel button for retry and clears the failure after success, mobile=%s', async (mobile) => {
+    const drafts = useReimbursementDraftStore()
+    drafts.currentDraft = draft()
+    let finishRetry!: () => void
+    const preview = vi.spyOn(drafts, mobile ? 'openExcelPreviewInDingTalk' : 'downloadExcelPreview')
+      .mockRejectedValueOnce(new Error('生成 Excel 预览超时，请重试（请求编号 synthetic-preview）'))
+      .mockImplementationOnce(() => new Promise<void>(resolve => { finishRetry = resolve }))
+    const wrapper = mount(ExpenseSummaryCard, { props: { mobile }, global: { plugins: [ElementPlus] } })
+    const action = wrapper.get('.excel-download-action button')
+    const defaultLabel = mobile ? '打开 Excel' : '预览 Excel'
+    expect(action.text()).toBe(defaultLabel)
+    await action.trigger('click')
+    await flushPromises()
+
+    const alert = wrapper.get('.excel-preview-failure')
+    expect(alert.text()).toContain('生成 Excel 预览超时')
+    expect(alert.find('[aria-label="复制请求编号"]').exists()).toBe(true)
+    expect(alert.findAll('button')).toHaveLength(1)
+    expect(wrapper.findAll('.excel-download-action button')).toHaveLength(1)
+    expect(action.text()).toBe('重试预览')
+    expect(action.attributes('aria-describedby')).toBe(alert.get('.el-alert__title > span').attributes('id'))
+
+    await action.trigger('click')
+    await flushPromises()
+    expect(preview).toHaveBeenCalledTimes(2)
+    expect(action.text()).toBe('重试预览')
+    expect(action.classes()).toContain('is-loading')
+    finishRetry()
+    await flushPromises()
+    expect(wrapper.find('.excel-preview-failure').exists()).toBe(false)
+    expect(action.text()).toBe(defaultLabel)
+    wrapper.unmount()
+  })
+
   it.each([false, true])('coalesces preview clicks while preparing saved content, mobile=%s', async (mobile) => {
     const drafts = useReimbursementDraftStore()
     drafts.currentDraft = draft()
@@ -238,7 +272,7 @@ describe('ExpenseSummaryCard', () => {
     await nextTick()
     expect(wrapper.find('.el-alert').exists()).toBe(false)
     expect(wrapper.find('.field-error').exists()).toBe(false)
-    expect(wrapper.find('.excel-preview-help').exists()).toBe(true)
+    expect(wrapper.find('.excel-preview-help').exists()).toBe(mobile)
     expect(button.attributes('aria-describedby')).toBeUndefined()
     expect(button.attributes('disabled')).toBeUndefined()
     await button.trigger('click')
@@ -303,15 +337,19 @@ describe('ExpenseSummaryCard', () => {
   it.each([false, true])('keeps recalculation available for a deduplicated calculation failure, mobile=%s', async (mobile) => {
     useReimbursementDraftStore().currentDraft = draft()
     const expense = useExpenseStore()
-    const error = '出差补助金额计算失败，请重试'
+    const error = '出差补助金额计算失败，请重试（请求编号 synthetic-total-id）'
     expense.calculationError = error
     const recalculate = vi.spyOn(expense, 'refreshCalculations').mockResolvedValue(undefined)
     const wrapper = mount(ExpenseSummaryCard, {
       props: { mobile, previewDisabledReason: error },
       global: { plugins: [ElementPlus] },
     })
-    expect(wrapper.text().split(error)).toHaveLength(2)
-    await wrapper.get('.el-alert button').trigger('click')
+    const alert = wrapper.get('.summary-calculation-error')
+    expect(alert.text()).toContain('出差补助金额计算失败')
+    expect(alert.text()).not.toContain('请重试')
+    expect(alert.get('.request-reference').text()).toContain('synthetic-total-id')
+    expect(wrapper.text().split('出差补助金额计算失败')).toHaveLength(2)
+    await alert.get('.el-alert__description button').trigger('click')
     expect(recalculate).toHaveBeenCalledOnce()
     expect(wrapper.get('.excel-download-action button').attributes()).toHaveProperty('disabled')
     wrapper.unmount()
@@ -325,7 +363,7 @@ describe('ExpenseSummaryCard', () => {
       global: { plugins: [ElementPlus] },
     })
 
-    expect(wrapper.text()).toContain('出差补助金额计算失败，请重试')
+    expect(wrapper.text()).toContain('出差补助金额计算失败')
     expect(wrapper.get('.grand-total strong').text()).toBe('待计算')
     expect(wrapper.findAll('button').some((button) => button.text().trim() === '重新计算')).toBe(true)
     wrapper.unmount()

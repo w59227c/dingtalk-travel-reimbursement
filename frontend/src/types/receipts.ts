@@ -3,6 +3,7 @@ import type { RailType } from '@/types/expenses'
 export interface OcrReceiptError {
   code: string
   message: string
+  requestId?: string
 }
 
 export interface OcrReceiptCandidate {

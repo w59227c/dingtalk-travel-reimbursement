@@ -1089,7 +1089,7 @@ async def test_changing_upstream_adapter_does_not_reuse_previous_results():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("days", "windows"), [(30, 1), (120, 1), (183, 2), (365, 4)])
+@pytest.mark.parametrize(("days", "windows"), [(30, 1), (31, 2), (120, 4)])
 async def test_directory_and_category_only_scan_one_template_per_window(days, windows):
     from datetime import timedelta
 
@@ -1122,6 +1122,7 @@ async def test_directory_and_category_only_scan_one_template_per_window(days, wi
     assert not workflow.list_queries and not workflow.detail_reads
     await scan()
     assert len(workflow.list_queries) == windows
+    assert all(q["end_time"] - q["start_time"] < 30 * 86_400_000 for q in workflow.list_queries)
     assert workflow.directory_reads == 1
     await scan()
     assert len(workflow.list_queries) == windows

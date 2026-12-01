@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ActionableAlert from '@/components/ActionableAlert.vue'
 import { ElMessageBox } from 'element-plus'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
@@ -17,6 +18,7 @@ const departmentIds = ref<string[]>([])
 const loading = ref(false)
 const saving = ref(false)
 const error = ref('')
+const readFailed = ref(false)
 const notice = ref('')
 let activeRequest: AbortController | undefined
 
@@ -27,6 +29,7 @@ const formValue = computed(() => ({
 const dirty = computed(() => snapshot.value !== null
   && (JSON.stringify(formValue.value.employeeUserIds) !== JSON.stringify([...snapshot.value.employeeUserIds].sort())
     || JSON.stringify(formValue.value.departmentIds) !== JSON.stringify([...snapshot.value.departmentIds].sort())))
+defineExpose({ hasUnsavedChanges: dirty, isSaving: saving })
 
 function adopt(value: ReimbursementDelegationSettings): void {
   snapshot.value = value
@@ -40,12 +43,16 @@ async function load(): Promise<void> {
   activeRequest = request
   loading.value = true
   error.value = ''
+  readFailed.value = false
   notice.value = ''
   try {
     const next = await getReimbursementDelegationSettings(request.signal)
     if (!request.signal.aborted) adopt(next)
   } catch (cause) {
-    if (!request.signal.aborted) error.value = apiErrorMessage(cause, '代报权限加载失败，请重试')
+    if (!request.signal.aborted) {
+      readFailed.value = true
+      error.value = apiErrorMessage(cause, '代报权限加载失败，请重试')
+    }
   } finally {
     if (activeRequest === request) {
       activeRequest = undefined
@@ -73,6 +80,7 @@ async function save(): Promise<void> {
   activeRequest = request
   saving.value = true
   error.value = ''
+  readFailed.value = false
   notice.value = ''
   const value = { ...formValue.value, revision: snapshot.value.revision }
   const inputs = JSON.stringify(formValue.value)
@@ -109,6 +117,7 @@ watch(
     loading.value = false
     saving.value = false
     error.value = ''
+    readFailed.value = false
     notice.value = ''
     if (admin) void load()
   },
@@ -121,66 +130,103 @@ onBeforeUnmount(() => activeRequest?.abort())
   <el-card
     id="reimbursement-delegation"
     shadow="never"
+    class="settings-config-card"
+    role="region"
+    aria-labelledby="reimbursement-delegation-heading"
+    tabindex="-1"
   >
     <template #header>
-      <strong>代报权限</strong>
+      <div class="settings-card-heading">
+        <h2 id="reimbursement-delegation-heading">
+          代报权限
+        </h2>
+      </div>
     </template>
-    <p class="delegation-help">
-      名单中的员工及部门成员可以帮同事报销。代报时只显示抄送给经办人的已通过出差审批。
+    <p class="field-help settings-card-intro">
+      所选员工及所选部门的直接成员可以为同事办理差旅报销。经办人只能关联抄送给自己的已通过出差审批。
     </p>
-    <div class="delegation-inputs">
-      <div>
-        <strong>允许代报的部门</strong>
+    <div>
+      <div class="settings-card-row">
+        <p class="settings-card-label">
+          允许代报的部门
+        </p>
         <DirectoryGrantField
           v-model="departmentIds"
           kind="department"
           :mobile="mobile"
           label="允许代报的部门"
           :disabled="loading || saving || !snapshot"
+          inline
         />
       </div>
-      <div>
-        <strong>允许代报的员工</strong>
+      <div class="settings-card-row">
+        <p class="settings-card-label">
+          允许代报的员工
+        </p>
         <DirectoryGrantField
           v-model="employeeUserIds"
           kind="employee"
+          :mobile="mobile"
           label="允许代报的员工"
           :disabled="loading || saving || !snapshot"
+          inline
         />
       </div>
     </div>
-    <p
-      v-if="error || notice"
-      :role="error ? 'alert' : 'status'"
-      :class="{ 'delegation-error': error }"
+    <ActionableAlert
+      v-if="readFailed"
+      :message="error"
+      omit-retry-hint
+      class="settings-card-feedback"
     >
-      {{ error || notice }}
-    </p>
-    <div class="delegation-actions">
-      <el-button
-        type="primary"
-        :disabled="!dirty || loading"
-        :loading="saving"
-        @click="save"
+      <template #actions>
+        <el-button
+          link
+          type="primary"
+          aria-label="重新加载代报权限"
+          :disabled="saving"
+          :loading="loading"
+          @click="reload"
+        >
+          重新加载
+        </el-button>
+      </template>
+    </ActionableAlert>
+    <ActionableAlert
+      v-else-if="error"
+      :message="error"
+      omit-retry-hint
+      class="settings-card-feedback"
+    />
+    <div class="settings-card-actions">
+      <p
+        v-if="notice"
+        class="field-help"
+        role="status"
       >
-        保存代报权限
-      </el-button>
-      <el-button
-        :disabled="saving"
-        :loading="loading"
-        @click="reload"
-      >
-        重新加载代报权限
-      </el-button>
+        {{ notice }}
+      </p>
+      <div class="settings-card-buttons">
+        <el-button
+          v-if="!readFailed"
+          link
+          type="primary"
+          aria-label="重新加载代报权限"
+          :disabled="saving"
+          :loading="loading"
+          @click="reload"
+        >
+          重新加载
+        </el-button>
+        <el-button
+          type="primary"
+          :disabled="!dirty || loading"
+          :loading="saving"
+          @click="save"
+        >
+          保存代报权限
+        </el-button>
+      </div>
     </div>
   </el-card>
 </template>
-
-<style scoped>
-.delegation-help { margin: 0 0 12px; }
-.delegation-inputs { display: grid; gap: 10px; }
-.delegation-inputs strong { display: inline-block; margin-bottom: 4px; }
-.delegation-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
-.delegation-actions :deep(.el-button) { margin: 0; }
-.delegation-error { color: var(--el-color-danger); }
-</style>

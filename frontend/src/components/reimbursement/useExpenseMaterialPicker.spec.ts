@@ -70,6 +70,19 @@ describe('expense material selection transactions', () => {
       expect(picker.proof.selection.value).toEqual([])
       expect(picker.proof.changed.value).toBe(false)
     })
+    it('keeps the picker open when more than 100 files are selected', () => {
+      files.value = Array.from({ length: 101 }, (_, index) => file(`proof-${index}`, kind))
+      const expense = items.value[0]!
+      picker.proof.open(expense, kind)
+      picker.proof.selection.value = files.value.map(entry => entry.id)
+      picker.proof.confirm()
+      expect(picker.proof.error.value).toContain('最多关联 100 份')
+      expect(picker.proof.visible.value).toBe(true)
+      expect(expense[fields[kind]]).toBeUndefined()
+      picker.proof.selection.value.pop()
+      picker.proof.confirm()
+      expect(expense[fields[kind]]).toHaveLength(100)
+    })
     it('requires reopening if that association changed while the picker was open', () => {
       picker.proof.open(items.value[0]!, kind)
       picker.proof.selection.value = [selectedId]
@@ -138,29 +151,35 @@ describe('expense material selection transactions', () => {
     editor.visible.value = true; editor.pickerOnly.value = true
     picker.itinerary.reset()
   }
-  it('requires choosing one previously selected file before changing multiple to single', () => {
-    openItinerary(['synthetic-itinerary-1', 'synthetic-itinerary-2'])
-    picker.itinerary.query.value = '合成路线'
-    picker.itinerary.toggleMode()
-    expect(picker.itinerary.mode.value).toBe('keep-one')
-    expect(picker.itinerary.query.value).toBe('')
-    picker.itinerary.confirm()
+  it('rejects the 101st itinerary and saves the corrected selection', () => {
+    files.value = Array.from({ length: 101 }, (_, index) => file(`itinerary-${index}`, 'itinerary'))
+    const ids = files.value.map(entry => entry.id)
+    openItinerary([ids[0]!])
+    picker.itinerary.choose(ids)
+    expect(picker.itinerary.confirm()).toBe('每笔费用最多关联 100 份行程单')
+    expect(items.value[0]!.itineraryFileIds).toEqual([ids[0]])
     expect(editor.visible.value).toBe(true)
-    picker.itinerary.choose('synthetic-foreign')
-    expect(picker.itinerary.mode.value).toBe('keep-one')
-    picker.itinerary.choose('synthetic-itinerary-2')
-    expect(picker.itinerary.mode.value).toBe('single')
-    expect(items.value[0]!.itineraryFileIds).toEqual(['synthetic-itinerary-1', 'synthetic-itinerary-2'])
+    picker.itinerary.choose(ids.slice(0, 100))
+    expect(picker.itinerary.confirm()).toBeNull()
+    expect(items.value[0]!.itineraryFileIds).toHaveLength(100)
+  })
+  it('changes multiple selected files only when the selection is confirmed', () => {
+    openItinerary(['synthetic-itinerary-2', 'synthetic-itinerary-1'])
+    expect(editor.state.itineraryFileIds).toEqual(['synthetic-itinerary-2', 'synthetic-itinerary-1'])
+    picker.itinerary.choose(['synthetic-itinerary-2'])
+    expect(editor.state.itineraryFileIds).toEqual(['synthetic-itinerary-2'])
+    expect(items.value[0]!.itineraryFileIds).toEqual(['synthetic-itinerary-2', 'synthetic-itinerary-1'])
     picker.itinerary.confirm()
     expect(items.value[0]!.itineraryFileIds).toEqual(['synthetic-itinerary-2'])
     expect(items.value[0]!.itineraryAutoMatchDisabled).toBe(true)
     expect(editor.visible.value).toBe(false)
   })
-  it('cancels the keep-one transition without discarding any selected files', () => {
-    openItinerary(['synthetic-itinerary-1', 'synthetic-itinerary-2'])
-    picker.itinerary.toggleMode(); picker.itinerary.toggleMode()
-    expect(picker.itinerary.mode.value).toBe('multiple')
-    expect(editor.state.itineraryFileIds).toHaveLength(2)
+  it('keeps the existing one-file selection when the picker is reopened', () => {
+    openItinerary(['synthetic-itinerary-1'])
+    picker.itinerary.confirm()
+    expect(editor.state.itineraryFileIds).toEqual(['synthetic-itinerary-1'])
+    expect(items.value[0]!.itineraryFileIds).toEqual(['synthetic-itinerary-1'])
+    expect(picker.itinerary.changed.value).toBe(false)
   })
   it('allows an explicit empty selection and an explicit retry of automatic matching', () => {
     openItinerary(['synthetic-itinerary-1'])

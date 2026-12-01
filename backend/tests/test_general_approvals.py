@@ -40,18 +40,23 @@ def test_signed_cursor_with_accumulated_failures_fits_route_limit():
 
 
 @pytest.mark.parametrize(
-    ("filters", "span", "status"),
+    ("filters", "expected_from", "expected_to", "error_code"),
     [
-        ({}, 120, 200),
-        ({"from": "2025-11-27", "to": "2026-11-26"}, 365, 200),
-        ({"days": 365}, 365, 200),
-        ({"from": "2025-11-26", "to": "2026-11-26"}, 366, 422),
-        ({"from": "2026-11-26", "to": "2026-11-27"}, 2, 422),
-        ({"from": "2026-11-01"}, None, 422),
+        ({}, "2026-10-28", "2026-11-26", None),
+        ({"from": "2025-11-27", "to": "2025-12-26"}, "2025-11-27", "2025-12-26", None),
+        ({"days": 30}, "2026-10-28", "2026-11-26", None),
+        ({"days": 31}, None, None, "VALIDATION_ERROR"),
+        ({"from": "2025-11-27", "to": "2025-12-27"}, None, None,
+         "GENERAL_APPROVAL_QUERY_WINDOW_INVALID"),
+        ({"from": "2025-11-26", "to": "2025-11-27"}, None, None,
+         "GENERAL_APPROVAL_QUERY_WINDOW_INVALID"),
+        ({"from": "2026-11-26", "to": "2026-11-27"}, None, None,
+         "GENERAL_APPROVAL_QUERY_WINDOW_INVALID"),
+        ({"from": "2026-11-01"}, None, None, "GENERAL_APPROVAL_QUERY_WINDOW_INVALID"),
     ],
 )
-def test_general_query_defaults_to_120_days_and_accepts_a_full_year(
-    client_factory, monkeypatch, filters, span, status,
+def test_general_query_defaults_to_and_limits_each_search_to_30_calendar_days(
+    client_factory, monkeypatch, filters, expected_from, expected_to, error_code,
 ):
     # UTC is still on the previous date: the default must include Shanghai today.
     class ShanghaiClock(datetime):
@@ -71,25 +76,19 @@ def test_general_query_defaults_to_120_days_and_accepts_a_full_year(
     workflow = EmptyWorkflow()
     client.app.state.dingtalk_workflow = workflow
     response = client.get("/api/oa/general-approvals", params={"processCode": "PROC-A", **filters})
-    assert response.status_code == status, response.text
-    if status != 200:
-        assert response.json()["error"]["code"] == "GENERAL_APPROVAL_QUERY_WINDOW_INVALID"
+    if error_code:
+        assert response.status_code == 422, response.text
+        assert response.json()["error"]["code"] == error_code
         assert workflow.list_queries == []
         return
+    assert response.status_code == 200, response.text
     assert response.json()["data"]["complete"] is True
-    windows = sorted((q["start_time"], q["end_time"]) for q in workflow.list_queries)
     shanghai = ZoneInfo("Asia/Shanghai")
-    today = date(2026, 11, 26)
-    start = datetime.combine(today - timedelta(days=span - 1), time.min, shanghai)
-    end = datetime.combine(today + timedelta(days=1), time.min, shanghai)
-    assert windows[0][0] == int(start.timestamp() * 1000)
-    assert windows[-1][1] == int(end.timestamp() * 1000) - 1
-    assert len(windows) == (span + 119) // 120
-    assert all(last - first + 1 <= 120 * 86400000 for first, last in windows)
-    assert all(
-        left[1] + 1 == right[0]
-        for left, right in zip(windows[:-1], windows[1:], strict=True)
-    )
+    start = datetime.combine(date.fromisoformat(expected_from), time.min, shanghai)
+    end = datetime.combine(date.fromisoformat(expected_to) + timedelta(days=1), time.min, shanghai)
+    (query,) = workflow.list_queries
+    assert query["start_time"] == int(start.timestamp() * 1000)
+    assert query["end_time"] == int(end.timestamp() * 1000) - 1
 
 
 class SearchWorkflow:

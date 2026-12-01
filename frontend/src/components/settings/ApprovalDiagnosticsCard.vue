@@ -1,10 +1,13 @@
 <script setup lang="ts">
+import ActionableAlert from '@/components/ActionableAlert.vue'
+import RequestErrorMessage from '@/components/RequestErrorMessage.vue'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
 import { diagnoseTravelApproval } from '@/api/approvalDiagnostics'
 import { apiErrorMessage } from '@/api/errors'
+import ApprovalQueryRangePicker from '@/components/ApprovalQueryRangePicker.vue'
 import { useAuthStore } from '@/stores/auth'
-import { APPROVAL_QUERY_HINT, approvalQueryDateError, approvalQueryStartDisabled, approvalQueryEndDisabled } from '@/utils/approvalQueryDates'
+import { APPROVAL_QUERY_DATE_HINT, approvalQueryDateError, type ApprovalQueryRange } from '@/utils/approvalQueryDates'
 import type {
   ApprovalDiagnosticCheckStatus,
   ApprovalDiagnosticCounts,
@@ -17,18 +20,37 @@ const auth = useAuthStore()
 const userId = ref('')
 const identifier = ref('')
 const identifierKind = ref<ApprovalIdentifierKind>('auto')
-const fromDate = ref('')
-const toDate = ref('')
+const dateRange = ref<ApprovalQueryRange>(null)
 const keyword = ref('')
-const startCalendarMonth = computed(() => toDate.value ? new Date(`${toDate.value}T00:00:00`) : undefined)
-const endCalendarMonth = computed(() => fromDate.value ? new Date(`${fromDate.value}T00:00:00`) : undefined)
 const loading = ref(false)
 const errorMessage = ref('')
+const employeeError = ref('')
+const identifierError = ref('')
+const dateRangeError = ref('')
 const report = ref<ApprovalDiagnosticReport | null>(null)
 const summaryOpen = ref(false)
 const copyMessage = ref('')
 let generation = 0
 let controller: AbortController | null = null
+
+const outcomeLabels: Record<ApprovalDiagnosticReport['outcome'], string> = {
+  visible: '可关联',
+  unselectable: '不可关联',
+  excluded: '本次查询未返回',
+  not_found: '本次未定位到审批',
+  incomplete: '诊断未完成',
+  blocked: '诊断受阻',
+}
+const resultReason = computed(() => {
+  if (!report.value) return ''
+  if (report.value.outcome === 'unselectable') {
+    return report.value.checks.find(check => check.status === 'failed'
+      && ['accounting', 'eligibility'].includes(check.key))?.message ?? report.value.summary
+  }
+  return report.value.summary
+})
+const resultScopeNote = '结果仅反映本次输入和当前配置，不代表员工之前那次请求。未完成的检查不会视为通过。'
+
 
 const resultType = computed(() => {
   if (report.value?.outcome === 'visible') return 'success'
@@ -37,16 +59,14 @@ const resultType = computed(() => {
 })
 const checkedAt = computed(() => report.value
   ? new Date(report.value.checkedAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' }) : '')
-const safeSummary = computed(() => report.value ? JSON.stringify({
-  requestId: report.value.requestId,
-  checkedAt: report.value.checkedAt,
-  outcome: report.value.outcome,
-  summary: report.value.summary,
-  configVersion: report.value.configVersion,
-  queryWindow: report.value.queryWindow,
-  counts: report.value.counts,
-  checks: report.value.checks.map(({ key, status }) => ({ key, status })),
-  error: report.value.error,
+const diagnosticSummary = computed(() => report.value ? JSON.stringify({
+  input: {
+    userId: userId.value.trim(),
+    approvalIdentifier: identifier.value.trim(),
+    identifierKind: identifierKind.value,
+    keyword: keyword.value.trim() || undefined,
+  },
+  ...report.value,
 }, null, 2) : '')
 const metrics: { key: Exclude<keyof ApprovalDiagnosticCounts, 'exclusions'>, label: string }[] = [
   { key: 'templates', label: '查询模板数' },
@@ -70,12 +90,15 @@ function invalidate(): void {
   loading.value = false
   report.value = null
   errorMessage.value = ''
+  employeeError.value = ''
+  identifierError.value = ''
+  dateRangeError.value = ''
   copyMessage.value = ''
   summaryOpen.value = false
 }
 
-watch([userId, identifier, identifierKind, fromDate, toDate, keyword], invalidate)
-watch(() => [auth.session?.user.userId, auth.isAdmin], invalidate)
+watch([userId, identifier, identifierKind, dateRange, keyword], invalidate)
+watch([() => auth.session?.user.userId, () => auth.isAdmin], invalidate)
 onBeforeUnmount(invalidate)
 
 function reset(): void {
@@ -83,8 +106,7 @@ function reset(): void {
   userId.value = ''
   identifier.value = ''
   identifierKind.value = 'auto'
-  fromDate.value = ''
-  toDate.value = ''
+  dateRange.value = null
   keyword.value = ''
 }
 
@@ -92,11 +114,13 @@ async function run(): Promise<void> {
   if (loading.value) return
   invalidate()
   if (!userId.value.trim() || !identifier.value.trim()) {
-    errorMessage.value = '请填写员工 userId 和审批编号或实例 ID'
+    if (!userId.value.trim()) employeeError.value = '请输入员工 userId'
+    if (!identifier.value.trim()) identifierError.value = '请输入审批编号或实例 ID'
     return
   }
-  const dateError = approvalQueryDateError(fromDate.value, toDate.value)
-  if (dateError) { errorMessage.value = dateError; return }
+  const [from, to] = dateRange.value ?? ['', '']
+  const dateError = approvalQueryDateError(from, to)
+  if (dateError) { dateRangeError.value = dateError; return }
   controller = new AbortController()
   const activeController = controller
   const version = generation
@@ -105,7 +129,7 @@ async function run(): Promise<void> {
     const result = await diagnoseTravelApproval({
       userId: userId.value.trim(), approvalIdentifier: identifier.value.trim(),
       identifierKind: identifierKind.value,
-      ...(fromDate.value ? { from: fromDate.value, to: toDate.value } : {}),
+      ...(from ? { from, to } : {}),
       ...(keyword.value.trim() ? { keyword: keyword.value.trim() } : {}),
     }, activeController.signal)
     if (version === generation && !activeController.signal.aborted) report.value = result
@@ -122,10 +146,12 @@ async function run(): Promise<void> {
 }
 
 async function copySummary(): Promise<void> {
+  const version = generation
   try {
-    await navigator.clipboard.writeText(safeSummary.value)
-    copyMessage.value = '已复制脱敏摘要'
+    await navigator.clipboard.writeText(diagnosticSummary.value)
+    if (version === generation) copyMessage.value = '已复制诊断摘要'
   } catch {
+    if (version !== generation) return
     summaryOpen.value = true
     copyMessage.value = '请选中下方摘要手动复制'
   }
@@ -136,13 +162,20 @@ async function copySummary(): Promise<void> {
   <el-card
     id="approval-diagnostics"
     shadow="never"
-    class="content-card approval-diagnostics-card"
+    class="content-card settings-config-card approval-diagnostics-card"
     data-testid="approval-diagnostics-card"
+    role="region"
+    aria-labelledby="approval-diagnostics-heading"
+    tabindex="-1"
   >
     <template #header>
-      <strong>出差审批诊断</strong>
+      <div class="settings-card-heading">
+        <h2 id="approval-diagnostics-heading">
+          出差审批诊断
+        </h2>
+      </div>
     </template>
-    <p class="field-help">
+    <p class="field-help settings-card-intro">
       管理员可按员工 userId 复现审批查询，查看查不到或不可选择的原因。诊断只读取数据，不修改审批、草稿或模板配置。
     </p>
     <el-form
@@ -153,7 +186,10 @@ async function copySummary(): Promise<void> {
         class="diagnostic-form-grid"
         :class="{ 'diagnostic-form-grid--mobile': props.mobile }"
       >
-        <el-form-item label="员工 userId">
+        <el-form-item
+          label="员工 userId"
+          :error="employeeError"
+        >
           <el-input
             v-model="userId"
             aria-label="诊断员工 userId"
@@ -163,7 +199,10 @@ async function copySummary(): Promise<void> {
             placeholder="钉钉员工 userId"
           />
         </el-form-item>
-        <el-form-item label="审批编号 / 实例 ID">
+        <el-form-item
+          label="审批编号 / 实例 ID"
+          :error="identifierError"
+        >
           <el-input
             v-model="identifier"
             aria-label="诊断审批编号或实例 ID"
@@ -177,40 +216,21 @@ async function copySummary(): Promise<void> {
       <details class="diagnostic-advanced">
         <summary>更多查询条件</summary>
         <p class="field-help">
-          {{ APPROVAL_QUERY_HINT }}可还原员工页面的日期范围和关键词。
+          {{ APPROVAL_QUERY_DATE_HINT }}开始诊断后按所填范围和关键词复现员工查询。
         </p>
         <div
           class="diagnostic-form-grid"
           :class="{ 'diagnostic-form-grid--mobile': props.mobile }"
         >
-          <el-form-item label="查询开始日期">
-            <el-date-picker
-              v-model="fromDate"
-              type="date"
-              value-format="YYYY-MM-DD"
-              format="YYYY-MM-DD"
-              aria-label="诊断查询开始日期"
-              popper-class="approval-query-picker"
+          <el-form-item
+            label="查询日期范围"
+            :error="dateRangeError"
+          >
+            <ApprovalQueryRangePicker
+              v-model="dateRange"
+              label="诊断查询日期范围"
+              :mobile="props.mobile"
               :disabled="loading"
-              placeholder="默认最近 120 天"
-              :editable="false"
-              :disabled-date="(date: Date) => approvalQueryStartDisabled(date, toDate)"
-              :default-value="startCalendarMonth"
-            />
-          </el-form-item>
-          <el-form-item label="查询结束日期">
-            <el-date-picker
-              v-model="toDate"
-              type="date"
-              value-format="YYYY-MM-DD"
-              format="YYYY-MM-DD"
-              aria-label="诊断查询结束日期"
-              popper-class="approval-query-picker"
-              :disabled="loading"
-              placeholder="默认今天"
-              :editable="false"
-              :disabled-date="(date: Date) => approvalQueryEndDisabled(date, fromDate)"
-              :default-value="endCalendarMonth"
             />
           </el-form-item>
           <el-form-item label="原查询关键词">
@@ -244,16 +264,19 @@ async function copySummary(): Promise<void> {
           </el-form-item>
         </div>
       </details>
-      <div class="diagnostic-actions">
+      <div class="settings-card-actions">
+        <el-button
+          native-type="button"
+          @click="reset"
+        >
+          {{ loading ? '取消并清空' : '清空' }}
+        </el-button>
         <el-button
           type="primary"
           native-type="submit"
           :loading="loading"
         >
           开始诊断
-        </el-button>
-        <el-button @click="reset">
-          {{ loading ? '取消并清空' : '清空' }}
         </el-button>
       </div>
     </el-form>
@@ -264,13 +287,9 @@ async function copySummary(): Promise<void> {
       :closable="false"
       show-icon
     />
-    <el-alert
+    <ActionableAlert
       v-if="errorMessage"
-      :title="errorMessage"
-      type="error"
-      :closable="false"
-      show-icon
-      role="alert"
+      :message="errorMessage"
     />
     <section
       v-if="report"
@@ -278,135 +297,155 @@ async function copySummary(): Promise<void> {
       aria-label="审批诊断结果"
       aria-live="polite"
     >
-      <el-alert
-        :title="report.summary"
-        :type="resultType"
-        :closable="false"
-        show-icon
-      />
-      <p class="field-help">
-        本次范围：{{ report.queryWindow.from }} 至 {{ report.queryWindow.to }} · {{ checkedAt }}
-      </p>
-      <p
-        v-if="report.counts"
-        class="field-help"
-      >
-        以下数量统计员工查询阶段；额外的目标回查不计入这些数量。
-      </p>
-      <dl
-        v-if="report.counts"
-        class="diagnostic-metrics"
-        :class="{ 'diagnostic-metrics--mobile': props.mobile }"
-      >
+      <div class="diagnostic-overview">
+        <el-tag :type="resultType === 'error' ? 'danger' : resultType">
+          {{ outcomeLabels[report.outcome] }}
+        </el-tag>
+        <p class="diagnostic-overview__reason">
+          {{ resultReason }}
+        </p>
         <div
-          v-for="metric in metrics"
-          :key="metric.key"
+          v-if="report.hints.length"
+          class="diagnostic-overview__guidance"
         >
-          <dt>{{ metric.label }}</dt><dd>{{ report.counts[metric.key] ?? '未完成' }}</dd>
-        </div>
-      </dl>
-      <el-descriptions
-        v-if="report.record"
-        :column="props.mobile ? 1 : 2"
-        border
-      >
-        <el-descriptions-item label="发起人与输入 userId">
-          {{ report.record.ownerMatches ? '一致' : '不一致' }}
-        </el-descriptions-item>
-        <el-descriptions-item label="审批状态">
-          {{ report.record.status === 'COMPLETED' ? '已完成' : report.record.status === 'RUNNING' ? '进行中' : report.record.status === 'TERMINATED' ? '已撤销' : '其他或未知状态' }}
-        </el-descriptions-item>
-        <el-descriptions-item label="审批结果">
-          {{ report.record.result === 'agree' ? '同意' : report.record.result === 'refuse' ? '拒绝' : '其他或未给出' }}
-        </el-descriptions-item>
-        <el-descriptions-item label="行程类型">
-          {{ report.record.sameDay === null ? '未确认' : report.record.sameDay ? '同日行程' : '跨日行程' }}
-        </el-descriptions-item>
-        <el-descriptions-item
-          v-if="report.record.createdDate"
-          label="审批发起日期"
-        >
-          {{ report.record.createdDate }}
-        </el-descriptions-item>
-        <el-descriptions-item
-          v-if="report.record.startDate"
-          label="行程日期"
-        >
-          {{ report.record.startDate }} 至 {{ report.record.endDate }}
-        </el-descriptions-item>
-      </el-descriptions>
-      <ol class="diagnostic-checks">
-        <li
-          v-for="item in report.checks"
-          :key="item.key"
-        >
-          <div>
-            <el-tag
-              :type="checkTypes[item.status]"
-              size="small"
+          <strong>下一步</strong>
+          <ul class="diagnostic-hints">
+            <li
+              v-for="hint in report.hints"
+              :key="hint"
             >
-              {{ checkLabels[item.status] }}
-            </el-tag><strong>{{ item.label }}</strong>
-          </div>
-          <p>{{ item.message }}</p>
-        </li>
-      </ol>
-      <ul class="diagnostic-hints">
-        <li
-          v-for="hint in report.hints"
-          :key="hint"
+              {{ hint }}
+            </li>
+          </ul>
+        </div>
+        <p class="diagnostic-request-id">
+          <RequestErrorMessage :request-id="report.requestId" />
+        </p>
+      </div>
+      <details class="diagnostic-details">
+        <summary>查看检查详情</summary>
+        <p
+          v-if="report.summary !== resultReason"
+          class="field-help"
         >
-          {{ hint }}
-        </li>
-      </ul>
-      <p
-        v-if="report.error"
-        class="field-help"
-      >
-        错误代码：{{ report.error.code }}<span v-if="report.error.upstreamErrorCode"> · 钉钉错误：{{ report.error.upstreamErrorCode }}</span>
-      </p>
-      <p class="field-help diagnostic-request-id">
-        诊断编号：{{ report.requestId }}
-      </p>
-      <p class="field-help">
-        结果仅反映本次输入和当前配置，不代表员工之前那次请求。未完成的检查不会视为通过。
-      </p>
-      <el-button @click="copySummary">
-        复制脱敏摘要
-      </el-button>
-      <p
-        v-if="copyMessage"
-        class="field-help"
-        role="status"
-      >
-        {{ copyMessage }}
-      </p>
-      <details
-        :open="summaryOpen"
-        class="diagnostic-summary"
-      >
-        <summary>查看脱敏摘要</summary>
-        <el-input
-          type="textarea"
-          :model-value="safeSummary"
-          readonly
-          :rows="8"
-          aria-label="脱敏诊断摘要"
-        />
+          {{ report.summary }}
+        </p>
+        <p class="field-help">
+          本次范围：{{ report.queryWindow.from }} 至 {{ report.queryWindow.to }} · {{ checkedAt }}
+        </p>
+        <p
+          v-if="report.counts"
+          class="field-help"
+        >
+          以下数量统计员工查询阶段；额外的目标回查不计入这些数量。
+        </p>
+        <dl
+          v-if="report.counts"
+          class="diagnostic-metrics"
+          :class="{ 'diagnostic-metrics--mobile': props.mobile }"
+        >
+          <div
+            v-for="metric in metrics"
+            :key="metric.key"
+          >
+            <dt>{{ metric.label }}</dt><dd>{{ report.counts[metric.key] ?? '未完成' }}</dd>
+          </div>
+        </dl>
+        <el-descriptions
+          v-if="report.record"
+          :column="props.mobile ? 1 : 2"
+          border
+        >
+          <el-descriptions-item label="发起人与输入 userId">
+            {{ report.record.ownerMatches ? '一致' : '不一致' }}
+          </el-descriptions-item>
+          <el-descriptions-item label="审批状态">
+            {{ report.record.status === 'COMPLETED' ? '已完成' : report.record.status === 'RUNNING' ? '进行中' : report.record.status === 'TERMINATED' ? '已终止' : '其他或未知状态' }}
+          </el-descriptions-item>
+          <el-descriptions-item label="审批结果">
+            {{ report.record.result === 'agree' ? '同意' : report.record.result === 'refuse' ? '拒绝' : '其他或未给出' }}
+          </el-descriptions-item>
+          <el-descriptions-item label="行程类型">
+            {{ report.record.sameDay === null ? '未确认' : report.record.sameDay ? '同日行程' : '跨日行程' }}
+          </el-descriptions-item>
+          <el-descriptions-item
+            v-if="report.record.createdDate"
+            label="审批发起日期"
+          >
+            {{ report.record.createdDate }}
+          </el-descriptions-item>
+          <el-descriptions-item
+            v-if="report.record.startDate"
+            label="行程日期"
+          >
+            {{ report.record.startDate }} 至 {{ report.record.endDate }}
+          </el-descriptions-item>
+        </el-descriptions>
+        <ol class="diagnostic-checks">
+          <li
+            v-for="item in report.checks"
+            :key="item.key"
+          >
+            <div>
+              <el-tag
+                :type="checkTypes[item.status]"
+                size="small"
+              >
+                {{ checkLabels[item.status] }}
+              </el-tag><strong>{{ item.label }}</strong>
+            </div>
+            <p>{{ item.message }}</p>
+          </li>
+        </ol>
+        <p
+          v-if="report.error"
+          class="field-help"
+        >
+          错误代码：{{ report.error.code }}<span v-if="report.error.upstreamErrorCode"> · 钉钉错误：{{ report.error.upstreamErrorCode }}</span>
+        </p>
+        <p class="field-help">
+          {{ resultScopeNote }}
+        </p>
       </details>
+      <div class="diagnostic-export">
+        <el-button @click="copySummary">
+          复制诊断摘要
+        </el-button>
+        <p
+          v-if="copyMessage"
+          class="field-help"
+          role="status"
+        >
+          {{ copyMessage }}
+        </p>
+        <details
+          :open="summaryOpen"
+          class="diagnostic-summary"
+        >
+          <summary>查看诊断摘要</summary>
+          <el-input
+            type="textarea"
+            :model-value="diagnosticSummary"
+            readonly
+            :rows="8"
+            aria-label="诊断摘要"
+          />
+        </details>
+      </div>
     </section>
   </el-card>
 </template>
 
 <style scoped>
-.approval-diagnostics-card { margin-bottom: 20px; }
 .diagnostic-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 18px; }
 .diagnostic-form-grid--mobile { grid-template-columns: minmax(0, 1fr); }
+@media (max-width: 640px) {
+  .diagnostic-form-grid { grid-template-columns: minmax(0, 1fr); }
+}
 .diagnostic-form-grid :deep(.el-date-editor), .diagnostic-form-grid :deep(.el-select) { width: 100%; }
-.diagnostic-advanced { margin-bottom: 18px; }
+.diagnostic-advanced > summary { margin: 0; }
 summary { cursor: pointer; font-weight: 600; margin-bottom: 12px; }
-.diagnostic-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 18px; }
-.diagnostic-actions :deep(.el-button + .el-button) { margin-left: 0; }
+.diagnostic-advanced[open] > .field-help { margin-bottom: 10px; }
 .approval-diagnostics-card :deep(.el-alert) { margin-top: 12px; }
 .diagnostic-report { margin-top: 20px; overflow-wrap: anywhere; }
 .diagnostic-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin: 18px 0; }
@@ -419,6 +458,30 @@ summary { cursor: pointer; font-weight: 600; margin-bottom: 12px; }
 .diagnostic-checks li > div { display: flex; align-items: center; gap: 10px; }
 .diagnostic-checks p { margin: 6px 0; color: var(--el-text-color-regular); overflow-wrap: anywhere; }
 .diagnostic-hints { padding-left: 22px; line-height: 1.7; }
+.diagnostic-overview {
+  padding: 14px 16px;
+  border: 1px solid var(--el-border-color-light);
+  border-radius: 8px;
+}
+.diagnostic-overview__reason {
+  margin: 8px 0 0;
+  color: var(--el-text-color-primary);
+  font-weight: 600;
+}
+.diagnostic-overview__guidance {
+  display: grid;
+  gap: 4px;
+  margin-top: 10px;
+  color: var(--el-text-color-regular);
+}
+.diagnostic-overview__guidance .diagnostic-hints { margin: 0; }
+.diagnostic-overview .diagnostic-request-id { margin: 6px 0 0; }
+.diagnostic-details { margin: 12px 0; padding: 10px 14px; border: 1px solid var(--el-border-color-light); border-radius: 8px; }
+.diagnostic-details > summary { margin: 0; }
+.diagnostic-details[open] > summary { margin-bottom: 8px; }
+.diagnostic-details .diagnostic-checks { margin-block: 12px; }
+.diagnostic-export { display: grid; justify-items: start; gap: 6px; }
+.diagnostic-export .diagnostic-summary { width: 100%; margin-top: 0; }
 .diagnostic-request-id { overflow-wrap: anywhere; }
 .diagnostic-summary { margin-top: 14px; }
 </style>

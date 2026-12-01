@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import ExpenseMaterialGroup from './ExpenseMaterialGroup.vue'
 import ExpenseMaterialFile from './ExpenseMaterialFile.vue'
 import type { ExpenseItem } from '@/types/expenses'
@@ -11,22 +11,38 @@ const props = withDefaults(defineProps<{
   files: ReimbursementDraftFile[]
   disabled: boolean
   previewLoading: boolean
+  mobile?: boolean
   hasItinerarySuggestion?: boolean
   allowPurged?: boolean
   allowPreview?: boolean
+  canAddOptionalPaymentProof?: boolean
 }>(), { allowPreview: true })
 const emit = defineEmits<{
   preview: [file: ReimbursementDraftFile]
   purpose: [file: ReimbursementDraftFile]
   manage: [kind: 'payment_proof' | 'hotel_bill' | 'waybill']
   itinerary: []
+  'unlink-payment-proof': [fileId: string]
 }>()
+const materials = ref<HTMLElement | null>(null)
 const missing = computed(() => missingExpenseMaterials(props.item, props.files, { allowPurged: props.allowPurged }))
 const paymentFiles = computed(() => linkedExpenseProofs(props.item, props.files, 'payment_proof', { allowPurged: props.allowPurged }))
 const hotelFiles = computed(() => linkedExpenseProofs(props.item, props.files, 'hotel_bill', { allowPurged: props.allowPurged }))
 const receiptFiles = computed(() => linkedExpenseProofs(props.item, props.files, 'other', { allowPurged: props.allowPurged }))
 const waybills = computed(() => linkedExpenseProofs(props.item, props.files, 'waybill', { allowPurged: props.allowPurged }))
 const canLinkWaybill = computed(() => props.allowPreview && (isCourierExpense(props.item) || waybills.value.length > 0))
+
+async function unlinkPaymentProof(event: MouseEvent, fileId: string): Promise<void> {
+  const button = event.currentTarget as HTMLButtonElement
+  const restoreFocus = document.activeElement === button
+  emit('unlink-payment-proof', fileId)
+  await nextTick()
+  if (!restoreFocus || button.isConnected || document.activeElement !== document.body) return
+  const target = materials.value?.closest('.el-table__row, .expense-mobile-card')
+    ?.querySelector<HTMLElement>('.expense-item-card__description')
+  target?.focus({ preventScroll: true })
+}
+
 function hotelSummary(file: ReimbursementDraftFile): string {
   const details = file.hotelBillDetails
   if (!details) return props.allowPreview ? '请预览核对住宿信息。' : ''
@@ -38,6 +54,7 @@ function hotelSummary(file: ReimbursementDraftFile): string {
 
 <template>
   <div
+    ref="materials"
     class="expense-materials"
     :data-expense-material-id="item.id"
     tabindex="-1"
@@ -183,7 +200,7 @@ function hotelSummary(file: ReimbursementDraftFile): string {
       </p>
     </ExpenseMaterialGroup>
     <ExpenseMaterialGroup
-      v-if="missing.includes('付款凭证') || paymentFiles.length"
+      v-if="missing.includes('付款凭证') || paymentFiles.length || canAddOptionalPaymentProof"
       label="付款凭证"
       :count="paymentFiles.length || undefined"
       data-testid="payment-proof-group"
@@ -216,6 +233,10 @@ function hotelSummary(file: ReimbursementDraftFile): string {
         :preview-available="allowPreview && file.status !== 'PURGED'"
         :preview-loading="previewLoading"
         class="attached-material"
+        :class="{
+          'payment-proof-with-unlink': allowPreview,
+          'payment-proof-with-unlink--mobile': allowPreview && mobile,
+        }"
         data-testid="payment-proof-attached"
         @preview="emit('preview', file)"
       >
@@ -224,13 +245,13 @@ function hotelSummary(file: ReimbursementDraftFile): string {
           #actions
         >
           <el-button
-            type="primary"
             plain
             size="small"
             :disabled="disabled"
-            @click="emit('purpose', file)"
+            :aria-label="`解除关联 ${file.name}`"
+            @click="unlinkPaymentProof($event, file.id)"
           >
-            修改用途
+            解除关联
           </el-button>
         </template>
       </ExpenseMaterialFile>
@@ -242,4 +263,8 @@ function hotelSummary(file: ReimbursementDraftFile): string {
 .expense-materials { display: grid; gap: 12px; margin-top: 4px; padding-top: 12px; border-top: 1px solid #e4e7ed; outline-offset: 4px; }
 .expense-materials:empty { display: none; }
 .material-needed { margin: 0; padding: 8px 10px; border-radius: 8px; background: #fff8ed; color: #8b5a16; font-size: 12px; line-height: 1.6; }
+.payment-proof-with-unlink { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.payment-proof-with-unlink :deep(.material-preview) { flex: 1 1 5.5em; min-width: 0; }
+.payment-proof-with-unlink :deep(.material-actions) { flex: none; margin-inline-start: auto; }
+.payment-proof-with-unlink--mobile :deep(.material-actions .el-button) { min-height: 44px; }
 </style>

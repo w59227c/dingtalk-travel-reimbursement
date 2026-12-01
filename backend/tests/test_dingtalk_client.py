@@ -42,9 +42,13 @@ async def test_attempt_counts_include_token_and_retries_without_logging_request_
             {"operation": "organization_token", "trigger": "approval_browse", "attempts": 1},
             {"operation": "workflow_instance_read", "trigger": "approval_browse", "attempts": 2},
         ]
-        rendered = [JsonFormatter().format(record) for record in caplog.records
-                    if record.name == "app.integrations.dingtalk.usage"]
-        assert len(rendered) == 3
+        records = [
+            record for record in caplog.records if record.name == "app.integrations.dingtalk.usage"
+        ]
+        assert [record.transport_status for record in records] == [200, 503, 200]
+        assert [record.upstream_api for record in records] == ["openapi"] * 3
+        assert all(record.duration_ms >= 0 for record in records)
+        rendered = [JsonFormatter().format(record) for record in records]
         assert json.loads(rendered[-1])["apiRetry"] is True
         assert all(
             "synthetic-private" not in record and "https://" not in record for record in rendered
@@ -206,7 +210,7 @@ async def test_list_date_rejection_is_actionable_and_never_treated_as_an_outage(
         assert caught.value.code == "DINGTALK_QUERY_TIME_INVALID"
         assert caught.value.status_code == 422
         assert caught.value.upstream_code == code
-        assert "365" in caught.value.message and "180" in caught.value.message
+        assert "365 个自然日" in caught.value.message and "30 天" in caught.value.message
         assert "private" not in caught.value.message
         assert len(calls) == 1
     finally:

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -212,6 +212,7 @@ class ReimbursementQuotaCoordinator:
         expires_at: datetime,
         attachment_kind: str = "other",
         ocr_result_json: str | None = None,
+        upload_operation_id: str | None = None,
     ) -> QuotaReservation:
         _require_positive_size(reserved_bytes)
         _require_sort_order(sort_order)
@@ -261,6 +262,7 @@ class ReimbursementQuotaCoordinator:
                         id=record_id,
                         draft_id=draft.id,
                         sort_order=sort_order,
+                        upload_operation_id=upload_operation_id,
                         processing_role=processing_role.value,
                         attachment_kind=attachment_kind,
                         file_status=ReimbursementDraftFileStatus.RESERVED.value,
@@ -941,7 +943,9 @@ class ReimbursementQuotaCoordinator:
                 )
         return reclaimed
 
-    def reclaim_expired(self, *, now: datetime | None = None) -> int:
+    def reclaim_expired(
+        self, *, now: datetime | None = None, on_failure: Callable[[Exception], None] | None = None,
+    ) -> int:
         """Delete expired drafts and release abandoned local write attempts.
 
         Draft deletion reuses the durable two-phase delete intent and is isolated
@@ -1006,6 +1010,8 @@ class ReimbursementQuotaCoordinator:
             except (ApiError, ReimbursementQuotaError) as exc:
                 if isinstance(exc, ApiError) and exc.code == "REIMBURSEMENT_RECOVERY_BUSY":
                     continue
+                if on_failure is not None:
+                    on_failure(exc)
                 _LOGGER.error(
                     "Failed to reclaim expired reimbursement draft",
                     extra={"exception_type": type(exc).__name__},
@@ -1043,6 +1049,8 @@ class ReimbursementQuotaCoordinator:
                 try:
                     self._staging.discard_reservation(reservation)
                 except (OSError, ReimbursementStagingError) as exc:
+                    if on_failure is not None:
+                        on_failure(exc)
                     _LOGGER.error(
                         "Failed to reclaim expired draft file reservation",
                         extra={"exception_type": type(exc).__name__},
@@ -1083,6 +1091,8 @@ class ReimbursementQuotaCoordinator:
                 try:
                     self._staging.discard_reservation(reservation)
                 except (OSError, ReimbursementStagingError) as exc:
+                    if on_failure is not None:
+                        on_failure(exc)
                     _LOGGER.error(
                         "Failed to reclaim expired generated upload reservation",
                         extra={"exception_type": type(exc).__name__},
@@ -1108,6 +1118,8 @@ class ReimbursementQuotaCoordinator:
                     missing_ok=True,
                 )
             except (OSError, ReimbursementStagingError) as exc:
+                if on_failure is not None:
+                    on_failure(exc)
                 _LOGGER.error(
                     "Failed to reclaim deleting draft file",
                     extra={"exception_type": type(exc).__name__},

@@ -79,7 +79,7 @@ def client_factory(settings_factory):
             )
             connection.execute(text("DELETE FROM alembic_version"))
             connection.execute(
-                text("INSERT INTO alembic_version (version_num) VALUES ('20261127_0031')")
+                text("INSERT INTO alembic_version (version_num) VALUES ('20261130_0032')")
             )
         client = TestClient(application)
         client.__enter__()

@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { ArrowLeft, ArrowRight } from '@element-plus/icons-vue'
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import pdfWorkerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url'
 import { ensurePromiseWithResolvers } from '@/utils/pdfRuntime'
+import ActionableAlert from '@/components/ActionableAlert.vue'
+import MaterialPreviewToolbar from './MaterialPreviewToolbar.vue'
 
 const props = defineProps<{
   source: Blob
@@ -17,8 +18,10 @@ const surface = ref<HTMLElement | null>(null)
 const canvas = ref<HTMLCanvasElement | null>(null)
 const pageNumber = ref(1)
 const pageCount = ref(0)
+const zoom = ref(100)
 const loading = ref(false)
 const rendering = ref(false)
+const failedRender = ref<{ page: number; zoom: number } | null>(null)
 
 type LoadingTask = { promise: Promise<PdfDocument>; destroy: () => Promise<void> }
 type RenderTask = { promise: Promise<void>; cancel: () => void }
@@ -44,6 +47,7 @@ let resizeObserver: ResizeObserver | null = null
 let loadGeneration = 0
 let renderGeneration = 0
 let failedGeneration = -1
+let hasRenderedPage = false
 
 function isCancelledRender(error: unknown): boolean {
   return error instanceof Error && error.name === 'RenderingCancelledException'
@@ -78,51 +82,74 @@ function boundedScale(viewport: PdfViewport, cssScale: number): number {
   return Math.max(0.1, Math.min(requested, maxEdgeScale, maxPixelScale))
 }
 
-async function renderPage(): Promise<void> {
-  const document = pdfDocument
+async function renderPage(nextPage = pageNumber.value, nextZoom = zoom.value): Promise<void> {
+  const pdf = pdfDocument
   const currentCanvas = canvas.value
   const currentSurface = surface.value
-  if (!document || !currentCanvas || !currentSurface) return
+  if (!pdf || !currentCanvas || !currentSurface) return
 
   const generation = ++renderGeneration
   const currentLoadGeneration = loadGeneration
   renderTask?.cancel()
   renderTask = null
   rendering.value = true
+  failedRender.value = null
   try {
-    const page = await document.getPage(pageNumber.value)
+    const page = await pdf.getPage(nextPage)
     if (generation !== renderGeneration) return
     const baseViewport = page.getViewport({ scale: 1 })
-    const availableWidth = Math.max(currentSurface.clientWidth - 24, 280)
-    const cssScale = availableWidth / baseViewport.width
+    const surfaceWidth = currentSurface.clientWidth
+    const availableWidth = Math.max(surfaceWidth - 24, 1)
+    const cssScale = availableWidth * nextZoom / (100 * baseViewport.width)
     const renderScale = boundedScale(baseViewport, cssScale)
     const viewport = page.getViewport({ scale: renderScale })
-    const context = currentCanvas.getContext('2d')
-    if (!context) throw new Error('canvas unavailable')
+    const nextCanvas = document.createElement('canvas')
+    const context = nextCanvas.getContext('2d')
+    const visibleContext = currentCanvas.getContext('2d')
+    if (!context || !visibleContext) throw new Error('canvas unavailable')
 
-    currentCanvas.width = Math.ceil(viewport.width)
-    currentCanvas.height = Math.ceil(viewport.height)
-    currentCanvas.style.width = `${Math.ceil(baseViewport.width * cssScale)}px`
-    currentCanvas.style.height = `${Math.ceil(baseViewport.height * cssScale)}px`
-    const task = page.render({ canvas: currentCanvas, canvasContext: context, viewport })
+    nextCanvas.width = Math.ceil(viewport.width)
+    nextCanvas.height = Math.ceil(viewport.height)
+    const task = page.render({ canvas: nextCanvas, canvasContext: context, viewport })
     renderTask = task
     await task.promise
-    if (generation === renderGeneration && renderTask === task) renderTask = null
+    if (generation !== renderGeneration) return
+    const latestWidth = currentSurface.clientWidth
+    if (latestWidth > 0 && latestWidth !== surfaceWidth) {
+      renderTask = null
+      await renderPage(nextPage, nextZoom)
+      return
+    }
+    currentCanvas.width = nextCanvas.width
+    currentCanvas.height = nextCanvas.height
+    currentCanvas.style.width = `${Math.ceil(baseViewport.width * cssScale)}px`
+    currentCanvas.style.height = `${Math.ceil(baseViewport.height * cssScale)}px`
+    visibleContext.drawImage(nextCanvas, 0, 0)
+    pageNumber.value = nextPage
+    zoom.value = nextZoom
+    hasRenderedPage = true
   } catch (error) {
     if (generation === renderGeneration && !isCancelledRender(error)) {
-      fail(currentLoadGeneration, '手机端 PDF 页面渲染失败')
+      if (hasRenderedPage) failedRender.value = { page: nextPage, zoom: nextZoom }
+      else fail(currentLoadGeneration, '手机端 PDF 页面渲染失败')
     }
   } finally {
-    if (generation === renderGeneration) rendering.value = false
+    if (generation === renderGeneration) {
+      renderTask = null
+      rendering.value = false
+    }
   }
 }
 
 async function loadDocument(): Promise<void> {
   const generation = ++loadGeneration
   failedGeneration = -1
+  hasRenderedPage = false
+  failedRender.value = null
   loading.value = true
   pageNumber.value = 1
   pageCount.value = 0
+  zoom.value = 100
   await releaseDocument()
   try {
     ensurePromiseWithResolvers()
@@ -151,16 +178,19 @@ async function loadDocument(): Promise<void> {
   }
 }
 
-async function changePage(nextPage: number): Promise<void> {
-  if (nextPage < 1 || nextPage > pageCount.value || nextPage === pageNumber.value) return
-  pageNumber.value = nextPage
-  await nextTick()
-  await renderPage()
+function changePage(nextPage: number): void {
+  if (nextPage < 1 || nextPage > pageCount.value || nextPage === pageNumber.value || rendering.value) return
+  void renderPage(nextPage)
 }
 
 watch(() => props.source, () => {
   void loadDocument()
 }, { immediate: true })
+
+function changeZoom(value: number): void {
+  if (value === zoom.value || loading.value || rendering.value) return
+  void renderPage(pageNumber.value, value)
+}
 
 onMounted(() => {
   if (typeof ResizeObserver === 'undefined' || !surface.value) return
@@ -169,7 +199,7 @@ onMounted(() => {
     const width = entries[0]?.contentRect.width ?? 0
     if (!width || Math.abs(width - previousWidth) < 1) return
     previousWidth = width
-    void renderPage()
+    if (!rendering.value && !failedRender.value) void renderPage()
   })
   resizeObserver.observe(surface.value)
 })
@@ -187,30 +217,33 @@ onBeforeUnmount(() => {
     class="client-pdf-preview"
     data-testid="client-pdf-preview"
   >
-    <nav
-      v-if="pageCount > 1"
-      class="client-pdf-preview__toolbar"
-      aria-label="PDF 翻页"
+    <ActionableAlert
+      v-if="failedRender"
+      message="无法显示请求的 PDF 页面，当前页面已保留"
     >
-      <el-button
-        text
-        :icon="ArrowLeft"
-        :disabled="pageNumber <= 1 || loading || rendering"
-        aria-label="上一页"
-        @click="changePage(pageNumber - 1)"
-      />
-      <span>第 {{ pageNumber }} / {{ pageCount }} 页</span>
-      <el-button
-        text
-        :icon="ArrowRight"
-        :disabled="pageNumber >= pageCount || loading || rendering"
-        aria-label="下一页"
-        @click="changePage(pageNumber + 1)"
-      />
-    </nav>
+      <template #actions>
+        <el-button
+          type="primary"
+          link
+          @click="renderPage(failedRender.page, failedRender.zoom)"
+        >
+          重试预览
+        </el-button>
+      </template>
+    </ActionableAlert>
+    <MaterialPreviewToolbar
+      v-if="pageCount && !loading"
+      :zoom="zoom"
+      :page="pageCount > 1 ? pageNumber : undefined"
+      :page-count="pageCount"
+      :busy="rendering"
+      @zoom="changeZoom"
+      @page="changePage"
+    />
     <div
       ref="surface"
       class="client-pdf-preview__surface"
+      :class="{ 'client-pdf-preview__surface--zoomed': zoom > 100 }"
       :aria-busy="loading || rendering"
     >
       <div
@@ -239,18 +272,6 @@ onBeforeUnmount(() => {
   overflow: hidden;
   background: #f2f4f7;
 }
-.client-pdf-preview__toolbar {
-  display: flex;
-  min-height: 42px;
-  flex: none;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  border-bottom: 1px solid var(--el-border-color-light);
-  background: #fff;
-  color: var(--el-text-color-regular);
-  font-size: 13px;
-}
 .client-pdf-preview__surface {
   position: relative;
   display: flex;
@@ -267,6 +288,8 @@ onBeforeUnmount(() => {
   background: #fff;
   box-shadow: 0 2px 10px rgb(16 24 40 / 12%);
 }
+.client-pdf-preview__surface--zoomed { justify-content: flex-start; }
+.client-pdf-preview__surface--zoomed .client-pdf-preview__canvas { flex: none; max-width: none; }
 .client-pdf-preview__canvas--hidden { visibility: hidden; }
 .client-pdf-preview__state {
   position: absolute;

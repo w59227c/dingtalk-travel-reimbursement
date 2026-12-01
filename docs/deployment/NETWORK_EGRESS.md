@@ -25,7 +25,7 @@ Accept: application/vnd.github.raw+json
 GET https://raw.githubusercontent.com/NateScarlet/holiday-cn/master/{year}.json
 ```
 
-两条通道是同一仓库、分支和年度文件，服务端直接接收并校验 JSON，不跟随重定向或使用第三方镜像。主 API 无需 GitHub 账号或 token。一次最多尝试 API、raw、API 三次，短退避及所有请求合计最多 20 秒；API 明确限流后本轮不再请求 API。404 视为尚未提供，不进行无意义重试；已有完整年度不会重复获取或覆盖。日历提示区提供同一份网络说明。
+两条通道是同一仓库、分支和年度文件，服务端直接接收并校验 JSON，不跟随重定向或使用第三方镜像。主 API 无需 GitHub 账号或 token。一次最多尝试 API、raw、API 三次，短退避及所有请求合计最多 20 秒；API 明确限流后本轮不再请求 API。404 视为尚未提供，不进行无意义重试；已有完整年度不会重复获取或覆盖。
 
 附件默认仅接受 HTTPS、443 端口且位于 `trans.dingtalk.com` 及其子域的地址。如果企业使用了其他合法钉钉上传域名，必须先核验钉钉实际返回的域名，再同时调整 `DINGTALK_STORAGE_UPLOAD_HOST_SUFFIXES` 和防火墙；不要为规避上传失败放开任意域名、IP URL 或关闭 TLS 校验。
 

@@ -1,8 +1,7 @@
 <script setup lang="ts" generic="Row extends { processInstanceId: string; title: string; businessId: string; linkedOnly: boolean; linkedOnlyLabel?: string }">
 import { computed, ref, watch } from 'vue'
-import {
-  APPROVAL_QUERY_HINT, GENERAL_APPROVAL_QUERY_HINT, approvalQueryEndDisabled, approvalQueryStartDisabled,
-} from '@/utils/approvalQueryDates'
+import ApprovalQueryRangePicker from '@/components/ApprovalQueryRangePicker.vue'
+import { APPROVAL_QUERY_HINT, GENERAL_APPROVAL_QUERY_HINT, type ApprovalQueryRange } from '@/utils/approvalQueryDates'
 
 const props = defineProps<{
   kind: 'travel' | 'general'
@@ -21,11 +20,10 @@ const props = defineProps<{
   selectionHelp?: string
   searchLabel?: string
 }>()
-const fromDate = defineModel<string>('fromDate', { required: true })
-const toDate = defineModel<string>('toDate', { required: true })
+const dateRange = defineModel<ApprovalQueryRange>('dateRange', { required: true })
 const keyword = defineModel<string>('keyword', { required: true })
 const expanded = defineModel<boolean>('expanded', { default: true })
-const emit = defineEmits<{ search: []; toggle: [row: Row, checked: boolean] }>()
+const emit = defineEmits<{ search: []; toggle: [row: Row, checked: boolean]; dayChange: [day: string] }>()
 const pageSize = 10
 const page = ref(1)
 const general = computed(() => props.kind === 'general')
@@ -41,10 +39,7 @@ const orderedRows = computed<Row[]>((previous) => {
 const pageCount = computed(() => Math.max(1, Math.ceil(orderedRows.value.length / pageSize)))
 const visibleRows = computed(() => orderedRows.value.slice((page.value - 1) * pageSize, page.value * pageSize))
 const filtersOpen = ref(false)
-const hasFilters = computed(() => Boolean(fromDate.value || toDate.value || keyword.value.trim()))
-const startCalendarMonth = computed(() => toDate.value ? new Date(`${toDate.value}T00:00:00`) : undefined)
-const endCalendarMonth = computed(() => fromDate.value ? new Date(`${fromDate.value}T00:00:00`) : undefined)
-const dateLimit = computed(() => general.value ? 365 : 180)
+const hasFilters = computed(() => Boolean(dateRange.value || keyword.value.trim()))
 const headingId = computed(() => `${props.kind}-approval-heading`)
 const filtersId = computed(() => general.value ? 'general-approval-filters' : 'approval-query-filters')
 const contentId = computed(() => `${props.kind}-approval-content`)
@@ -140,29 +135,12 @@ function search() {
           >
             <slot name="category-filter" />
           </div>
-          <el-date-picker
-            v-model="fromDate"
-            type="date"
-            value-format="YYYY-MM-DD"
-            :placeholder="mobile ? '开始日期' : '查询开始日期'"
-            :editable="false"
-            :disabled-date="(date: Date) => approvalQueryStartDisabled(date, toDate, undefined, dateLimit)"
-            :default-value="startCalendarMonth"
-            :aria-label="general ? '审批查询开始日期' : '出差审批查询开始日期'"
-            popper-class="approval-query-picker"
-            class="full-width"
-          />
-          <el-date-picker
-            v-model="toDate"
-            type="date"
-            value-format="YYYY-MM-DD"
-            :placeholder="mobile ? '结束日期' : '查询结束日期'"
-            :editable="false"
-            :disabled-date="(date: Date) => approvalQueryEndDisabled(date, fromDate, undefined, dateLimit)"
-            :default-value="endCalendarMonth"
-            :aria-label="general ? '审批查询结束日期' : '出差审批查询结束日期'"
-            popper-class="approval-query-picker"
-            class="full-width"
+          <ApprovalQueryRangePicker
+            v-model="dateRange"
+            :mobile="mobile"
+            :disabled="readonly"
+            :label="general ? '审批查询日期范围' : '出差审批查询日期范围'"
+            @day-change="emit('dayChange', $event)"
           />
           <el-input
             v-model="keyword"
@@ -236,11 +214,14 @@ function search() {
               name="details"
               :row="row"
             />
-            <small v-if="row.businessId">审批编号：{{ row.businessId }}</small>
             <slot
               name="accounting"
               :row="row"
             />
+            <small
+              v-if="row.businessId"
+              class="approval-business-id reference-number"
+            >审批编号：{{ row.businessId }}</small>
             <small
               v-if="unavailableReason?.(row)"
               role="status"
@@ -261,9 +242,11 @@ function search() {
         aria-label="审批结果分页"
       />
 
-      <p class="field-help">
-        {{ maxReached ? `已选满 ${maxSelections} 张。取消已选审批后可继续选择。`
-          : selectionHelp || '选中的审批会自动保存。找不到时可筛选日期或标题。' }}
+      <p
+        v-if="maxReached || selectionHelp"
+        class="field-help"
+      >
+        {{ maxReached ? `已选满 ${maxSelections} 张。取消已选审批后可继续选择。` : selectionHelp }}
       </p>
     </div>
   </section>

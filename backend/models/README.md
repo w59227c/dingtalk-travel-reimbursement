@@ -4,7 +4,7 @@
 [GitHub Actions 镜像构建说明](../../docs/GITHUB_ACTIONS_SETUP.md)。下面的目录布局仍用于本机
 开发和 `docker-compose.yml` 的显式模型挂载。
 
-此目录不提交模型二进制。macOS arm64 本地测试和 Linux 生产部署都需要先在受控流程中取得并
+此目录不提交模型二进制。macOS arm64 本地测试和 Linux 源码部署使用宿主目录时，先在受控流程中取得并
 校验 `PP-OCRv6_small_det`、`PP-OCRv6_small_rec` ONNX 制品的来源和 SHA-256。
 
 只使用官方“推理模型”，不要放训练模型。来源 URL、官方归档 SHA-256、解压后每个文件的
@@ -32,6 +32,6 @@ backend/models/onnx/
 make ocr-models-check
 ```
 
-生产环境把这两个目录只读挂载到 `/opt/expense/models`。应用显式使用本地路径并禁用 PaddleX
+源码 Compose 把这两个目录只读挂载到 `/opt/expense/models`。GHCR 镜像在同一路径内置制品。应用显式使用本地路径并禁用 PaddleX
 模型源联网检查，运行时不下载模型。OCR 默认启用；未提供经过验证的制品时，
 `/api/ready` 必须返回未就绪，不能将缺少 OCR 的服务标记为可上线。

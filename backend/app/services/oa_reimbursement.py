@@ -14,7 +14,15 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.errors import ApiError
+from app.core.request_diagnostics import (
+    RequestDiagnostics,
+    SystemIssue,
+    diagnostic_exception_type,
+    diagnostic_scope,
+    record_diagnostic,
+)
 from app.core.request_id import bind_request_id, reset_request_id, submission_request_id
+from app.domain.approval_dates import APPROVAL_QUERY_DAYS
 from app.integrations.dingtalk.client import (
     DINGTALK_ACCESS_CONFIGURATION_ERRORS,
     MAX_OA_PROCESS_INSTANCE_ID_LENGTH,
@@ -183,6 +191,7 @@ class SubmissionLease:
     token: str
     status_version: int
     status: ReimbursementSubmissionStatus
+    operator_user_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -395,7 +404,7 @@ class SubmissionStatePort(Protocol):
         business_id: str,
         approval_url: str | None,
         now: datetime,
-    ) -> None: ...
+    ) -> SubmissionLease: ...
 
 
 class SubmissionMaterializer(Protocol):
@@ -963,6 +972,7 @@ class DatabaseSubmissionState:
         staging: ReimbursementStaging,
         materializer: SnapshotSubmissionMaterializer,
         generated_reservation_seconds: int,
+        diagnostics: RequestDiagnostics | None = None,
     ) -> None:
         if not worker_id.strip():
             raise ValueError("worker_id must not be blank")
@@ -974,6 +984,7 @@ class DatabaseSubmissionState:
         self._staging = staging
         self._materializer = materializer
         self._generated_reservation_seconds = generated_reservation_seconds
+        self._diagnostics = diagnostics
 
     def claim_due(
         self,
@@ -990,10 +1001,14 @@ class DatabaseSubmissionState:
                 worker_id=worker_id,
                 lease_seconds=lease_seconds,
                 now=now,
+                diagnostics=self._diagnostics,
             )
         if claim is None:
             return None
-        return _work_lease(claim.lease, ReimbursementSubmissionStatus(claim.status))
+        return replace(
+            _work_lease(claim.lease, ReimbursementSubmissionStatus(claim.status)),
+            operator_user_id=claim.operator_user_id,
+        )
 
     def renew(
         self,
@@ -1397,6 +1412,10 @@ class DatabaseSubmissionState:
                 error_code=error_code,
                 error_message=error_message,
             )
+        record_diagnostic(
+            "oa", operation="worker_transition",
+            phase=ReimbursementSubmissionStatus.MANUAL_REVIEW.value, errorCode=error_code,
+        )
 
     def confirm_orphan_cleanup(
         self,
@@ -1531,9 +1550,9 @@ class DatabaseSubmissionState:
         business_id: str,
         approval_url: str | None,
         now: datetime,
-    ) -> None:
+    ) -> SubmissionLease:
         with self._session_factory() as database:
-            complete_verified_submission(
+            version = complete_verified_submission(
                 database,
                 lease=_quota_lease(lease),
                 worker_id=self._worker_id,
@@ -1542,6 +1561,7 @@ class DatabaseSubmissionState:
                 approval_url=approval_url,
                 now=max(_utc_now(), _as_utc(now)),
             )
+        return replace_lease_terminal(lease, ReimbursementSubmissionStatus.SUBMITTED, version)
 
     def _release_failed_generated(
         self,
@@ -1671,6 +1691,7 @@ class DurableOAReimbursementWorker:
         lease_seconds: int,
         poll_interval_seconds: float,
         clock: Callable[[], datetime] | None = None,
+        diagnostics: RequestDiagnostics | None = None,
     ) -> None:
         if not worker_id.strip():
             raise ValueError("worker_id must not be blank")
@@ -1685,6 +1706,7 @@ class DurableOAReimbursementWorker:
         self._lease_seconds = lease_seconds
         self._poll_interval_seconds = poll_interval_seconds
         self._clock = clock or _utc_now
+        self._diagnostics = diagnostics
 
     async def run_once(self) -> bool:
         try:
@@ -1706,29 +1728,53 @@ class DurableOAReimbursementWorker:
         )
         if lease is None:
             return False
-        request_context = bind_request_id(submission_request_id(lease.submission_id))
+        request_id = submission_request_id(lease.submission_id)
+        request_context = bind_request_id(request_id)
         try:
-            await self._processor.process(lease)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            # A processor must persist expected business failures itself. An
-            # unexpected bug is intentionally left to lease-expiry recovery.
-            logger.exception(
-                "Reimbursement worker iteration failed",
-                extra={
-                    "submission_id": lease.submission_id,
-                    "exception_type": type(exc).__name__,
-                },
-            )
+            with diagnostic_scope(
+                self._diagnostics, request_id, corp_id=lease.corp_id,
+                employee_id=lease.operator_user_id or lease.user_id,
+            ):
+                record_diagnostic("oa", operation="worker_attempt", phase=lease.status.value)
+                try:
+                    await self._processor.process(lease)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    # Unexpected failures are left to lease-expiry recovery.
+                    record_diagnostic(
+                        "oa", operation="worker_failure", phase=lease.status.value,
+                        errorCode="INTERNAL_ERROR", exceptionType=diagnostic_exception_type(exc),
+                    )
+                    logger.exception(
+                        "Reimbursement worker iteration failed",
+                        extra={"exception_type": type(exc).__name__},
+                    )
         finally:
             reset_request_id(request_context)
         return True
 
     async def run(self, stop: asyncio.Event) -> None:
         while not stop.is_set():
-            if await self.run_once():
-                continue
+            try:
+                claimed = await self.run_once()
+            except Exception as exc:
+                # A claim can fail before there is a lease to recover. Keep polling at
+                # the configured interval so transient contention does not stop the worker.
+                logger.error(
+                    "Reimbursement worker poll failed",
+                    extra={"exception_type": type(exc).__name__},
+                )
+                if self._diagnostics is not None:
+                    self._diagnostics.observe_system(
+                        SystemIssue.OA_WORKER_POLL, failed=True,
+                        reason=diagnostic_exception_type(exc),
+                    )
+            else:
+                if self._diagnostics is not None:
+                    self._diagnostics.observe_system(SystemIssue.OA_WORKER_POLL, failed=False)
+                if claimed:
+                    continue
             try:
                 await asyncio.wait_for(stop.wait(), timeout=self._poll_interval_seconds)
             except TimeoutError:
@@ -2009,7 +2055,7 @@ class OAReimbursementProcessor:
         try:
             await self._storage.put_prepared_upload(prepared=prepared)
         except asyncio.CancelledError:
-            await self._persist_cancellation(
+            await self._persist_state(
                 self._state.mark_upload_retryable,
                 lease,
                 upload,
@@ -2031,7 +2077,7 @@ class OAReimbursementProcessor:
             attachment = await self._storage.commit_prepared_upload(prepared=prepared)
             _validate_committed_attachment(approval_file, attachment)
         except asyncio.CancelledError:
-            await self._persist_cancellation(
+            await self._persist_state(
                 self._state.mark_upload_commit_uncertain,
                 lease,
                 upload,
@@ -2074,7 +2120,7 @@ class OAReimbursementProcessor:
         try:
             created = await self._workflow.create_process_instance(command)
         except asyncio.CancelledError:
-            await self._persist_cancellation(
+            await self._persist_state(
                 self._state.transition,
                 lease,
                 to_status=ReimbursementSubmissionStatus.RECONCILING,
@@ -2233,7 +2279,7 @@ class OAReimbursementProcessor:
         query_start = started - _RECONCILIATION_CLOCK_SKEW
         query_end = min(
             self._clock() + _RECONCILIATION_CLOCK_SKEW,
-            query_start + timedelta(days=120),
+            query_start + timedelta(days=APPROVAL_QUERY_DAYS, milliseconds=-1),
         )
         next_token = 0
         matches: list[WorkflowProcessInstance] = []
@@ -2404,7 +2450,7 @@ class OAReimbursementProcessor:
             )
             return
         try:
-            await self._state_call(
+            await self._persist_state(
                 self._state.complete_submission,
                 lease,
                 process_instance_id=instance.instance_id,
@@ -2661,19 +2707,33 @@ class OAReimbursementProcessor:
 
     @staticmethod
     async def _state_call(function: Callable[..., _T], *args: object, **kwargs: object) -> _T:
-        return await asyncio.to_thread(function, *args, **kwargs)
+        result = await asyncio.to_thread(function, *args, **kwargs)
+        if isinstance(result, SubmissionLease) and args and isinstance(args[0], SubmissionLease):
+            code = kwargs.get("error_code") or kwargs.get("confirmation_code")
+            next_attempt_at = kwargs.get("next_attempt_at")
+            if args[0].status is not result.status or code:
+                record_diagnostic(
+                    "oa", operation="worker_transition", phase=result.status.value,
+                    errorCode=code if isinstance(code, str) else None,
+                    nextAttemptAt=(
+                        _as_utc(next_attempt_at).isoformat()
+                        if isinstance(next_attempt_at, datetime) else None
+                    ),
+                )
+        return result
 
-    @staticmethod
-    async def _persist_cancellation(
+    async def _persist_state(
+        self,
         function: Callable[..., object],
         *args: object,
         **kwargs: object,
     ) -> None:
-        task = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
+        task = asyncio.create_task(self._state_call(function, *args, **kwargs))
         try:
             await asyncio.shield(task)
         except asyncio.CancelledError:
             await task
+            raise
 
 
 class _UploadCommitUncertain(RuntimeError):

@@ -4,6 +4,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from app.core.config import Settings
+from app.core.request_diagnostics import SystemIssue
 from app.core.request_id import request_id_for
 from app.services.readiness import check_readiness
 
@@ -22,6 +23,11 @@ async def ready(request: Request) -> JSONResponse:
         check_readiness,
         settings,
         request.app.state.database_engine,
+    )
+    failed_checks = [key for key, value in report.checks.items() if value == "not_ready"]
+    request.app.state.request_diagnostics.observe_system(
+        SystemIssue.SERVICE_READINESS, failed=not report.ready,
+        reason=",".join(failed_checks) or None,
     )
     data = {
         "status": "ready" if report.ready else "not_ready",

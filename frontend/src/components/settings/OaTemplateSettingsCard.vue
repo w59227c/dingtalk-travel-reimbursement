@@ -1,8 +1,9 @@
 <script setup lang="ts">
+import ActionableAlert from '@/components/ActionableAlert.vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onMounted, reactive, ref } from 'vue'
 
-import { apiErrorCode, apiErrorMessage } from '@/api/errors'
+import { apiErrorCode, apiErrorMessage, splitRequestError, withRequestId } from '@/api/errors'
 import {
   confirmOaTemplateCatalog,
   getOaTemplateCatalog,
@@ -50,9 +51,13 @@ const saving = ref(false)
 const confirming = ref(false)
 const catalogConflict = ref(false)
 const unsavedAfterSave = ref(false)
+const savedInput = ref('')
+const hasUnsavedChanges = computed(() => unsavedAfterSave.value || (savedInput.value !== '' && inputSignature() !== savedInput.value))
+defineExpose({ hasUnsavedChanges, isSaving: saving })
 const busy = computed(() => loading.value || inspecting.value || saving.value || confirming.value)
 const loadError = ref('')
 const inspectError = ref('')
+const saveError = ref('')
 const catalogWarning = ref('')
 const inspected = ref(false)
 const expectedConfigVersion = ref<number | null>(null)
@@ -68,6 +73,33 @@ const reimbursement = reactive({
   confirmedSchemaFingerprint: null as string | null,
 })
 const travelProfiles = ref<EditableTravelProfile[]>([])
+const reimbursementExpanded = ref(true)
+const openTravelProfiles = reactive(new Set<number>())
+const reimbursementTemplateName = computed(() =>
+  reimbursement.schema?.templateName || reimbursement.schema?.title || reimbursement.processCode,
+)
+const reimbursementTemplateStatus = computed(() => {
+  if (inspectError.value) return { label: '检查失败', type: 'danger' } as const
+  if (compatibilityStatus.value === 'UNCONFIGURED' && !reimbursement.processCode && !catalogWarning.value) {
+    return { label: '未配置', type: 'info' } as const
+  }
+  if (!submissionReady.value || compatibilityStatus.value !== 'COMPATIBLE' || !reimbursement.schema) {
+    return { label: '需重新确认', type: 'warning' } as const
+  }
+  return { label: '检查通过', type: 'success' } as const
+})
+
+function syncReimbursementExpanded(event: Event): void {
+  if (event.currentTarget instanceof HTMLDetailsElement) {
+    reimbursementExpanded.value = event.currentTarget.open
+  }
+}
+
+function syncTravelExpanded(profile: EditableTravelProfile, event: Event): void {
+  if (!(event.currentTarget instanceof HTMLDetailsElement)) return
+  if (event.currentTarget.open) openTravelProfiles.add(profile.localId)
+  else openTravelProfiles.delete(profile.localId)
+}
 
 const statusView = computed(() => {
   const values: Record<OaTemplateCompatibilityStatus, {
@@ -182,6 +214,7 @@ function resetForm(): void {
     mappings: {},
     confirmedSchemaFingerprint: null,
   })
+  openTravelProfiles.clear()
   travelProfiles.value = [blankTravelProfile()]
 }
 
@@ -210,6 +243,7 @@ async function load(preserveOnError = false): Promise<void> {
   loading.value = true
   loadError.value = ''
   inspectError.value = ''
+  saveError.value = ''
   catalogWarning.value = ''
   inspected.value = false
   try {
@@ -232,10 +266,13 @@ async function load(preserveOnError = false): Promise<void> {
         catalogWarning.value = '已保存的目录当前无法读取，请按钉钉现有模板重新配置并确认。'
       }
     }
+    savedInput.value = inputSignature()
     catalogConflict.value = false
     unsavedAfterSave.value = false
+    reimbursementExpanded.value = reimbursementTemplateStatus.value.type !== 'success'
   } catch (error) {
     if (requestId !== loadRequestId) return
+    reimbursementExpanded.value = true
     const message = apiErrorMessage(error, 'OA 模板目录加载失败，请重试')
     if (preserveOnError) inspectError.value = message
     else loadError.value = message
@@ -268,6 +305,7 @@ function applyCatalog(catalog: OaTemplateCatalog): void {
     mappings: { ...catalog.reimbursement.mappings },
     confirmedSchemaFingerprint: catalog.confirmedSchemaFingerprint,
   })
+  openTravelProfiles.clear()
   travelProfiles.value = catalog.travelProfiles.map(profileFromCatalog)
   compatibilityStatus.value = catalog.compatibilityStatus
   submissionReady.value = catalog.isSubmissionReady
@@ -296,7 +334,9 @@ function addTravelProfile(): void {
     ElMessage.warning(`最多配置 ${MAX_TRAVEL_PROFILES} 个出差审批模板`)
     return
   }
-  travelProfiles.value.push(blankTravelProfile())
+  const profile = blankTravelProfile()
+  travelProfiles.value.push(profile)
+  openTravelProfiles.add(profile.localId)
   invalidateContractProof()
 }
 
@@ -305,7 +345,8 @@ function removeTravelProfile(index: number): void {
     ElMessage.warning('至少保留一个出差审批模板')
     return
   }
-  travelProfiles.value.splice(index, 1)
+  const [removed] = travelProfiles.value.splice(index, 1)
+  if (removed) openTravelProfiles.delete(removed.localId)
   invalidateContractProof()
 }
 
@@ -358,7 +399,7 @@ function travelContractChanged(): void {
 function validateHeaders(): string | null {
   reimbursement.processCode = reimbursement.processCode.trim()
   if (!PROCESS_CODE_PATTERN.test(reimbursement.processCode)) {
-    return '报销 processCode 只能包含字母、数字、下划线和连字符，长度不超过 128 位'
+    return '报销 processCode 只能包含字母、数字、下划线和连字符，最多 128 个字符'
   }
   if (travelProfiles.value.length === 0) return '至少配置一个出差审批模板'
   const profileKeys = new Set<string>()
@@ -391,6 +432,7 @@ async function inspectCatalog(): Promise<void> {
   if (busy.value || catalogConflict.value) return
   const validationError = validateHeaders()
   if (validationError !== null) {
+    if (!PROCESS_CODE_PATTERN.test(reimbursement.processCode)) reimbursementExpanded.value = true
     ElMessage.warning(validationError)
     return
   }
@@ -409,10 +451,12 @@ async function inspectCatalog(): Promise<void> {
     })
     if (requestId !== inspectionRequestId) return
     applyInspection(result)
+    if (reimbursementTemplateStatus.value.type !== 'success') reimbursementExpanded.value = true
     ElMessage.success('已读取并检查当前钉钉模板')
   } catch (error) {
     if (requestId !== inspectionRequestId) return
     inspectError.value = apiErrorMessage(error, '钉钉模板读取失败，请检查 processCode 和应用权限')
+    reimbursementExpanded.value = true
   } finally {
     if (requestId === inspectionRequestId) inspecting.value = false
   }
@@ -644,6 +688,7 @@ async function saveCatalog(): Promise<void> {
 
   let recheckSchema = false
   saving.value = true
+  saveError.value = ''
   try {
     const saved = await confirmOaTemplateCatalog(payload)
     if (inputSignature() !== sentInput) {
@@ -654,20 +699,24 @@ async function saveCatalog(): Promise<void> {
     } else {
       applyCatalog(saved)
       applyInspection(inspectionFromCatalog(saved))
+      savedInput.value = inputSignature()
       unsavedAfterSave.value = false
       ElMessage.success('OA 模板目录已保存')
     }
   } catch (error) {
     const code = apiErrorCode(error)
+    const message = apiErrorMessage(error, 'OA 模板目录保存失败，请重试')
+    const { requestId } = splitRequestError(message)
     if (code === 'OA_TEMPLATE_CONFIGURATION_CHANGED') {
       catalogConflict.value = true
       invalidateContractProof()
+      saveError.value = withRequestId('目录已被其他管理员更新，本页修改已保留。', requestId)
     } else if (code === 'OA_TEMPLATE_SCHEMA_CHANGED') {
-      ElMessage.warning('钉钉模板在保存前发生变化，请重新检查字段后再保存')
+      saveError.value = withRequestId('钉钉模板在保存前发生变化，请核对字段后再保存。', requestId)
       invalidateContractProof()
       recheckSchema = true
     } else {
-      ElMessage.error(apiErrorMessage(error, 'OA 模板目录保存失败，请重试'))
+      saveError.value = message
     }
   } finally {
     saving.value = false
@@ -702,7 +751,7 @@ function inspectionFromCatalog(catalog: OaTemplateCatalog): OaTemplateCatalogIns
       <div class="oa-template-heading">
         <div>
           <h2>差旅报销模板</h2>
-          <p>预算选项在报销时自动同步，无需重新保存目录。修改模板或字段映射时，先读取检查，再保存整个目录。</p>
+          <p>预算选项在报销时自动同步，无需重新保存目录。修改模板或字段映射时，先读取检查，再保存差旅模板目录。</p>
         </div>
         <div class="oa-template-status">
           <el-tag :type="statusView.tagType">
@@ -713,15 +762,13 @@ function inspectionFromCatalog(catalog: OaTemplateCatalog): OaTemplateCatalogIns
       </div>
     </template>
 
-    <el-alert
+    <ActionableAlert
       v-if="loadError"
-      :title="loadError"
-      type="error"
-      show-icon
-      :closable="false"
+      :message="loadError"
+      omit-retry-hint
       class="admin-load-error"
     >
-      <template #default>
+      <template #actions>
         <el-button
           link
           type="primary"
@@ -730,7 +777,7 @@ function inspectionFromCatalog(catalog: OaTemplateCatalog): OaTemplateCatalogIns
           重新加载
         </el-button>
       </template>
-    </el-alert>
+    </ActionableAlert>
 
     <template v-else>
       <el-alert
@@ -748,24 +795,23 @@ function inspectionFromCatalog(catalog: OaTemplateCatalog): OaTemplateCatalogIns
         :closable="false"
         class="oa-template-alert"
       />
-      <el-alert
+      <ActionableAlert
         v-if="inspectError"
-        :title="inspectError"
-        type="error"
-        show-icon
-        :closable="false"
+        :message="inspectError"
         class="oa-template-alert"
       />
 
-      <el-alert
-        v-if="catalogConflict"
-        title="目录已被其他管理员更新，本页修改已保留。"
-        type="warning"
-        show-icon
-        :closable="false"
+      <ActionableAlert
+        v-if="saveError || catalogConflict"
+        :message="saveError || '目录已被其他管理员更新，本页修改已保留。'"
+        :type="catalogConflict ? 'warning' : 'error'"
+        omit-retry-hint
         class="oa-template-alert"
       >
-        <template #default>
+        <template
+          v-if="catalogConflict"
+          #actions
+        >
           <el-button
             link
             type="primary"
@@ -775,7 +821,7 @@ function inspectionFromCatalog(catalog: OaTemplateCatalog): OaTemplateCatalogIns
             重新加载目录
           </el-button>
         </template>
-      </el-alert>
+      </ActionableAlert>
       <el-alert
         v-if="unsavedAfterSave"
         title="已保存提交的配置；本页还有后续修改，请重新检查后保存。"
@@ -789,100 +835,117 @@ function inspectionFromCatalog(catalog: OaTemplateCatalog): OaTemplateCatalogIns
         label-position="top"
         :disabled="busy"
       >
-        <section
-          class="oa-template-section"
+        <details
+          class="oa-template-section oa-reimbursement-disclosure"
+          :open="reimbursementExpanded"
           aria-labelledby="reimbursement-template-heading"
+          @toggle="syncReimbursementExpanded"
         >
-          <h3 id="reimbursement-template-heading">
-            报销审批模板
-          </h3>
-          <el-form-item label="报销 processCode">
-            <el-input
-              v-model="reimbursement.processCode"
-              maxlength="128"
-              placeholder="例如 PROC-REIMBURSEMENT"
-              class="full-width"
-              aria-label="报销 processCode"
-              @input="reimbursementProcessCodeChanged"
-            />
-          </el-form-item>
-
-          <div
-            v-if="reimbursement.schema"
-            class="oa-template-schema-summary"
-          >
-            <strong>{{ reimbursement.schema.templateName || reimbursement.schema.title }}</strong>
-            <span>当前指纹：<code>{{ displayFingerprint(reimbursement.schema.schemaFingerprint) }}</code></span>
-            <span>已确认指纹：<code>{{ displayFingerprint(reimbursement.confirmedSchemaFingerprint) }}</code></span>
-            <small
-              v-if="compatibilityStatus === 'COMPATIBLE' && reimbursement.confirmedSchemaFingerprint !== reimbursement.schema.schemaFingerprint"
+          <summary class="oa-reimbursement-disclosure__summary">
+            <h3 id="reimbursement-template-heading">
+              报销审批模板
+            </h3>
+            <el-tag
+              size="small"
+              :type="reimbursementTemplateStatus.type"
             >
-              仅发布时间或选项发生兼容更新，已自动同步，无需重新确认字段映射。
-            </small>
-          </div>
-
-          <div
-            v-if="reimbursement.logicalFields.length"
-            class="oa-template-mapping-grid"
-          >
-            <el-form-item
-              v-for="field in reimbursement.logicalFields"
-              :key="field.key"
-              :label="field.label"
+              {{ reimbursementTemplateStatus.label }}
+            </el-tag>
+            <span
+              v-if="reimbursementTemplateName"
+              class="oa-reimbursement-disclosure__name"
             >
-              <el-select
-                v-model="reimbursement.mappings[field.key]"
-                filterable
-                :clearable="field.required === false"
-                value-on-clear=""
+              {{ reimbursementTemplateName }}
+            </span>
+          </summary>
+          <div class="oa-reimbursement-disclosure__content">
+            <el-form-item label="报销 processCode">
+              <el-input
+                v-model="reimbursement.processCode"
+                maxlength="128"
+                placeholder="例如 PROC-REIMBURSEMENT"
                 class="full-width"
-                :aria-label="`${field.label}字段映射`"
-                placeholder="选择 OA 控件"
-                @change="reimbursementMappingChanged(field.key)"
-              >
-                <el-option
-                  v-for="component in compatibleComponents(reimbursement.schema, field.key)"
-                  :key="component.componentId"
-                  :label="componentDisplay(component)"
-                  :value="component.componentId"
-                />
-              </el-select>
-              <div class="field-help">
-                {{ field.required === false ? '代报提交必需。' : '' }}支持 {{ field.supportedComponentTypes.join(' / ') }}
-              </div>
+                aria-label="报销 processCode"
+                @input="reimbursementProcessCodeChanged"
+              />
             </el-form-item>
+
+            <div
+              v-if="reimbursement.schema"
+              class="oa-template-schema-summary"
+            >
+              <span>当前指纹：<code>{{ displayFingerprint(reimbursement.schema.schemaFingerprint) }}</code></span>
+              <span>已确认指纹：<code>{{ displayFingerprint(reimbursement.confirmedSchemaFingerprint) }}</code></span>
+              <small
+                v-if="compatibilityStatus === 'COMPATIBLE' && reimbursement.confirmedSchemaFingerprint !== reimbursement.schema.schemaFingerprint"
+              >
+                仅发布时间或选项发生兼容更新，已自动同步，无需重新确认字段映射。
+              </small>
+            </div>
+
+            <div
+              v-if="reimbursement.logicalFields.length"
+              class="oa-template-mapping-grid"
+            >
+              <el-form-item
+                v-for="field in reimbursement.logicalFields"
+                :key="field.key"
+                :label="field.label"
+              >
+                <el-select
+                  v-model="reimbursement.mappings[field.key]"
+                  filterable
+                  :clearable="field.required === false"
+                  value-on-clear=""
+                  class="full-width"
+                  :aria-label="`${field.label}字段映射`"
+                  placeholder="选择 OA 控件"
+                  @change="reimbursementMappingChanged(field.key)"
+                >
+                  <el-option
+                    v-for="component in compatibleComponents(reimbursement.schema, field.key)"
+                    :key="component.componentId"
+                    :label="componentDisplay(component)"
+                    :value="component.componentId"
+                  />
+                </el-select>
+                <div class="field-help">
+                  {{ field.required === false ? '代报提交必需。' : '' }}支持 {{ field.supportedComponentTypes.join(' / ') }}
+                </div>
+              </el-form-item>
+            </div>
+            <p
+              v-else
+              class="oa-template-placeholder"
+            >
+              填写 processCode 并点击“读取并检查模板”后，在这里映射报销字段。
+            </p>
+            <el-alert
+              v-if="reimbursement.schema && !inspected"
+              title="保存任何修改前，都要重新读取钉钉当前模板；这样可以避免用过期字段覆盖目录。"
+              type="info"
+              :closable="false"
+              show-icon
+              class="oa-template-alert"
+            />
+            <el-alert
+              v-if="unmappedRequiredComponents(reimbursement.schema, reimbursement.mappings).length"
+              :title="`还有未映射的必填控件：${unmappedRequiredComponents(reimbursement.schema, reimbursement.mappings).map((item) => item.label).join('、')}`"
+              type="warning"
+              :closable="false"
+              show-icon
+              class="oa-template-alert"
+            />
+            <el-alert
+              v-if="relatedApprovalPolicyError"
+              :title="relatedApprovalPolicyError"
+              type="error"
+              :closable="false"
+              show-icon
+              class="oa-template-alert"
+            />
           </div>
-          <p
-            v-else
-            class="oa-template-placeholder"
-          >
-            填写 processCode 并点击“读取并检查模板”后，在这里映射报销字段。
-          </p>
-          <el-alert
-            v-if="reimbursement.schema && !inspected"
-            title="保存任何修改前，都要重新读取钉钉当前模板；这样可以避免用过期字段覆盖目录。"
-            type="info"
-            :closable="false"
-            show-icon
-            class="oa-template-alert"
-          />
-          <el-alert
-            v-if="unmappedRequiredComponents(reimbursement.schema, reimbursement.mappings).length"
-            :title="`还有未映射的必填控件：${unmappedRequiredComponents(reimbursement.schema, reimbursement.mappings).map((item) => item.label).join('、')}`"
-            type="warning"
-            :closable="false"
-            show-icon
-            class="oa-template-alert"
-          />
-          <el-alert
-            v-if="relatedApprovalPolicyError"
-            :title="relatedApprovalPolicyError"
-            type="error"
-            :closable="false"
-            show-icon
-            class="oa-template-alert"
-          />
-        </section>
+        </details>
 
         <section
           class="oa-template-section"
@@ -897,6 +960,7 @@ function inspectionFromCatalog(catalog: OaTemplateCatalog): OaTemplateCatalogIns
             </div>
             <el-button
               plain
+              class="settings-card-action"
               :disabled="travelProfiles.length >= MAX_TRAVEL_PROFILES"
               @click="addTravelProfile"
             >
@@ -904,17 +968,30 @@ function inspectionFromCatalog(catalog: OaTemplateCatalog): OaTemplateCatalogIns
             </el-button>
           </div>
 
-          <article
+          <component
+            :is="travelProfiles.length > 1 ? 'details' : 'article'"
             v-for="(profile, index) in travelProfiles"
             :key="profile.localId"
+            :open="travelProfiles.length > 1 && openTravelProfiles.has(profile.localId)"
             class="oa-travel-profile"
             :aria-label="`出差模板 ${index + 1}`"
+            @toggle="syncTravelExpanded(profile, $event)"
           >
+            <summary v-if="travelProfiles.length > 1">
+              {{ profile.displayName || `出差模板 ${index + 1}` }}
+              <el-tag
+                size="small"
+                type="info"
+              >
+                {{ inspected ? '已读取' : '请先读取检查' }}
+              </el-tag>
+            </summary>
             <div class="oa-travel-profile-heading">
               <strong>{{ profile.displayName || `出差模板 ${index + 1}` }}</strong>
               <el-button
                 link
                 type="danger"
+                class="settings-card-action"
                 @click="removeTravelProfile(index)"
               >
                 删除
@@ -1048,31 +1125,33 @@ function inspectionFromCatalog(catalog: OaTemplateCatalog): OaTemplateCatalogIns
             >
               检查模板后映射开始日期、结束日期，并选择对应的报销出差类别。
             </p>
-          </article>
+          </component>
         </section>
 
-        <div class="oa-template-actions">
+        <div class="settings-card-actions">
           <span
             v-if="saveDisabledReason"
             class="field-help oa-template-save-reason"
             role="status"
           >{{ saveDisabledReason }}</span>
-          <el-button
-            :loading="inspecting"
-            :disabled="busy || catalogConflict"
-            @click="inspectCatalog"
-          >
-            读取并检查模板
-          </el-button>
-          <el-button
-            type="primary"
-            :loading="saving"
-            :disabled="Boolean(saveDisabledReason) || busy"
-            :title="saveDisabledReason"
-            @click="saveCatalog"
-          >
-            保存整个目录
-          </el-button>
+          <div class="settings-card-buttons">
+            <el-button
+              :loading="inspecting"
+              :disabled="busy || catalogConflict"
+              @click="inspectCatalog"
+            >
+              读取并检查模板
+            </el-button>
+            <el-button
+              type="primary"
+              :loading="saving"
+              :disabled="Boolean(saveDisabledReason) || busy"
+              :title="saveDisabledReason"
+              @click="saveCatalog"
+            >
+              保存差旅模板目录
+            </el-button>
+          </div>
         </div>
       </el-form>
     </template>

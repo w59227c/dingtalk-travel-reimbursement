@@ -763,6 +763,7 @@ def _worker(
         lease_seconds=lease_seconds,
         poll_interval_seconds=0.01,
         clock=clock,
+        diagnostics=client.app.state.request_diagnostics,
     )
 
 
@@ -1669,6 +1670,14 @@ def test_subsidy_only_unknown_commit_retains_excel_and_never_recreates_oa(
     submission_id = submitted.json()["data"]["submissionId"]
     status = client.get(f"/api/oa/reimbursements/submissions/{submission_id}").json()["data"]
     assert status["status"] == "MANUAL_REVIEW"
+    diagnostics = client.app.state.request_diagnostics.search(
+        client.app.state.settings.dingtalk_corp_id, "integration-admin",
+        status["error"]["requestId"], None,
+    )
+    assert any(
+        event.get("phase") == "MANUAL_REVIEW" and event.get("errorCode") == status["error"]["code"]
+        for event in diagnostics["events"]
+    )
     assert workflow.create_calls == 0
     assert storage.commit_calls == 1
     with client.app.state.database_session_factory() as database:
@@ -2528,7 +2537,7 @@ def test_validation_shares_membership_pages_across_related_approvals(
     assert workflow.travel_detail_calls == 2
 
 
-def test_validation_splits_a_180_day_membership_window_before_querying_dingtalk(
+def test_validation_splits_a_legacy_180_day_membership_window_into_30_day_queries(
     enabled_manual_worker_client,
 ) -> None:
     reimbursement_schema, travel_schema, travel_type = _schemas()
@@ -2549,11 +2558,11 @@ def test_validation_splits_a_180_day_membership_window_before_querying_dingtalk(
         ) -> WorkflowInstanceIdPage:
             assert process_code == TRAVEL_PROCESS_CODE
             assert next_token == 0
-            assert end_time - start_time < 120 * 24 * 60 * 60 * 1000
+            assert end_time - start_time < 30 * 86_400_000
             self.query_calls += 1
             self.query_ranges.append((start_time, end_time))
             return WorkflowInstanceIdPage(
-                () if len(self.query_ranges) == 1 else (TRAVEL_INSTANCE_ID,),
+                (TRAVEL_INSTANCE_ID,) if len(self.query_ranges) == 6 else (),
                 None,
             )
 
@@ -2593,8 +2602,13 @@ def test_validation_splits_a_180_day_membership_window_before_querying_dingtalk(
     assert result.json()["data"]["status"] == ReimbursementSubmissionStatus.SUBMITTED.value
     assert workflow.query_ranges[0][0] == listed_from_ms
     assert workflow.query_ranges[-1][1] == listed_to_ms
-    assert workflow.query_ranges[0][1] + 1 == workflow.query_ranges[1][0]
-    assert len(workflow.query_ranges) == 2
+    assert all(
+        earlier[1] + 1 == later[0]
+        for earlier, later in zip(
+            workflow.query_ranges[:-1], workflow.query_ranges[1:], strict=True,
+        )
+    )
+    assert len(workflow.query_ranges) == 6
     assert workflow.create_calls == 1
 
 

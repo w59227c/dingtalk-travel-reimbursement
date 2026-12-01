@@ -10,6 +10,7 @@ from typing import Any
 from PIL import Image
 
 from app.core.errors import ApiError
+from app.core.ocr_stages import measure_ocr_stage
 from app.ocr.engine import OcrRuntimeError, PaddleLocalOcrEngine
 from app.ocr.extractors import (
     PASSENGER_OCCURRENCE_DATE_PREFIX,
@@ -128,13 +129,14 @@ def extract_pdf_text_worker(
 
     try:
         apply_worker_limits(raw_worker_limits)
-        inspection = inspect_single_page_pdf(
-            Path(path),
-            PdfLimits(**raw_pdf_limits),
-            extract_text=True,
-        )
-        lines = [(line, 1.0) for line in inspection.text.splitlines() if line.strip()]
-        _append_passenger_fields(lines, inspection.text, inspection.layout_text, pdf_path=path)
+        with measure_ocr_stage("read_file"):
+            inspection = inspect_single_page_pdf(
+                Path(path),
+                PdfLimits(**raw_pdf_limits),
+                extract_text=True,
+            )
+            lines = [(line, 1.0) for line in inspection.text.splitlines() if line.strip()]
+            _append_passenger_fields(lines, inspection.text, inspection.layout_text, pdf_path=path)
         return {
             "ok": True,
             "lines": lines,
@@ -174,30 +176,31 @@ def recognize_document_worker(
     try:
         apply_worker_limits(raw_worker_limits)
         pdf_limits = PdfLimits(**raw_pdf_limits)
-        invoice_qr = invoice_qr_to_payload(
-            decode_invoice_qr(
-                Path(path),
-                extension,
-                render_dpi=pdf_limits.render_dpi,
-            )
-        )
-        if extension == "pdf" and prefer_pdf_text:
-            inspection = inspect_single_page_pdf(
-                Path(path),
-                pdf_limits,
-                extract_text=True,
-            )
-            if _pdf_text_is_sufficient(inspection.text):
-                lines = [(line, 1.0) for line in inspection.text.splitlines() if line.strip()]
-                _append_passenger_fields(
-                    lines, inspection.text, inspection.layout_text, pdf_path=path
+        with measure_ocr_stage("read_file"):
+            invoice_qr = invoice_qr_to_payload(
+                decode_invoice_qr(
+                    Path(path),
+                    extension,
+                    render_dpi=pdf_limits.render_dpi,
                 )
-                return {
-                    "ok": True,
-                    "lines": lines,
-                    "source": "pdf_text",
-                    "invoiceQr": invoice_qr,
-                }
+            )
+            if extension == "pdf" and prefer_pdf_text:
+                inspection = inspect_single_page_pdf(
+                    Path(path),
+                    pdf_limits,
+                    extract_text=True,
+                )
+                if _pdf_text_is_sufficient(inspection.text):
+                    lines = [(line, 1.0) for line in inspection.text.splitlines() if line.strip()]
+                    _append_passenger_fields(
+                        lines, inspection.text, inspection.layout_text, pdf_path=path
+                    )
+                    return {
+                        "ok": True,
+                        "lines": lines,
+                        "source": "pdf_text",
+                        "invoiceQr": invoice_qr,
+                    }
 
         settings = WorkerOcrSettings(
             ocr_detection_model_dir=Path(raw_ocr_settings["ocr_detection_model_dir"]),
@@ -206,8 +209,9 @@ def recognize_document_worker(
             ocr_cpu_threads=int(raw_ocr_settings["ocr_cpu_threads"]),
             ocr_memory_profile=str(raw_ocr_settings.get("ocr_memory_profile", "standard")),
         )
-        engine = cached_ocr_engine(settings)
-        lines = engine.recognize(path)
+        with measure_ocr_stage("model"):
+            engine = cached_ocr_engine(settings)
+            lines = engine.recognize(path)
         return {
             "ok": True,
             "lines": [(line.text, line.confidence) for line in lines],

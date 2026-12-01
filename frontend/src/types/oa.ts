@@ -162,6 +162,7 @@ export interface GeneralOaTemplate {
   templateName: string
   configVersion: number
   status: 'COMPATIBLE' | 'DRIFTED'
+  schemaFingerprint: string
 }
 
 export interface GeneralOaTemplateInspection {

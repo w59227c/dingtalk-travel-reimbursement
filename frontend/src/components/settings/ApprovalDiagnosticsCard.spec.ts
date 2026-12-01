@@ -12,7 +12,7 @@ vi.mock('@/api/approvalDiagnostics', () => ({ diagnoseTravelApproval: vi.fn() })
 
 const report: ApprovalDiagnosticReport = {
   requestId: 'synthetic-request-1', checkedAt: '2026-08-31T00:00:00Z',
-  queryWindow: { from: '2026-08-01', to: '2026-08-31' }, identifierKind: 'business_id',
+  queryWindow: { from: '2026-08-01', to: '2026-08-30' }, identifierKind: 'business_id',
   configVersion: 7, outcome: 'visible', summary: '审批在当前条件下可以查询并选择',
   checks: [{ key: 'dates', label: '日期字段解析', status: 'passed', message: '日期可解析，属于同日行程；同日不会被排除' }],
   counts: { templates: 2, listRequests: 2, listed: 3, detailsRead: 3, evaluated: 3, excluded: 0, returned: 3, unselectable: 0, exclusions: [] },
@@ -45,11 +45,12 @@ describe.each([false, true])('ApprovalDiagnosticsCard, mobile=%s', (mobile) => {
 
   it('rejects unavailable historical dates and constrains the diagnostic date controls', async () => {
     const wrapper = render(); await fill(wrapper)
-    const dates = wrapper.findAllComponents({ name: 'ElDatePicker' })
-    expect(dates[0]!.props('disabledDate')(new Date(2025, 9, 29))).toBe(true)
-    expect(dates[1]!.props('disabledDate')(new Date(2026, 9, 30))).toBe(true)
-    dates[0]!.vm.$emit('update:modelValue', '2025-01-01')
-    dates[1]!.vm.$emit('update:modelValue', '2025-05-31')
+    const picker = wrapper.getComponent({ name: 'ElDatePicker' })
+    expect(picker.props('type')).toBe('daterange')
+    expect(picker.props('singlePanel')).toBe(mobile)
+    expect(picker.props('disabledDate')(new Date(2025, 9, 29))).toBe(true)
+    expect(picker.props('disabledDate')(new Date(2026, 9, 30))).toBe(true)
+    picker.vm.$emit('update:modelValue', ['2025-01-01', '2025-05-31'])
     await flushPromises(); await wrapper.get('form').trigger('submit')
     expect(wrapper.text()).toContain('最近 365 个自然日')
     expect(diagnoseTravelApproval).not.toHaveBeenCalled()
@@ -61,12 +62,15 @@ describe.each([false, true])('ApprovalDiagnosticsCard, mobile=%s', (mobile) => {
     expect(wrapper.get('.diagnostic-form-grid').classes().includes('diagnostic-form-grid--mobile')).toBe(mobile)
     expect(diagnoseTravelApproval).not.toHaveBeenCalled()
     await wrapper.get('form').trigger('submit')
-    expect(wrapper.text()).toContain('请填写员工 userId')
+    await vi.waitFor(() => {
+      expect(wrapper.findAll('.el-form-item__error').map(error => error.text()))
+        .toEqual(['请输入员工 userId', '请输入审批编号或实例 ID'])
+    })
     expect(diagnoseTravelApproval).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 
-  it('runs the diagnosis and explains same-day visibility without exposing inputs in the summary', async () => {
+  it('includes the current administrator input and returned record in the diagnostic summary', async () => {
     const wrapper = render()
     await fill(wrapper)
     await wrapper.get('form').trigger('submit')
@@ -77,29 +81,28 @@ describe.each([false, true])('ApprovalDiagnosticsCard, mobile=%s', (mobile) => {
     expect(wrapper.text()).toContain('审批在当前条件下可以查询并选择')
     expect(wrapper.text()).toContain('同日不会被排除')
     expect(wrapper.text()).toContain('synthetic-request-1')
-    const summary = wrapper.get('[aria-label="脱敏诊断摘要"]').element as HTMLTextAreaElement
-    expect(summary.value).not.toContain('synthetic-employee')
-    expect(summary.value).not.toContain('202608010800000000001')
-    expect(summary.value).not.toContain('2026-08-10')
-    expect(JSON.parse(summary.value).counts.returned).toBe(3)
+    const summary = JSON.parse(wrapper.get<HTMLTextAreaElement>('[aria-label="诊断摘要"]').element.value)
+    expect(summary.input).toMatchObject({ userId: 'synthetic-employee', approvalIdentifier: '202608010800000000001' })
+    expect(summary.record).toEqual(report.record)
+    expect(summary.counts.returned).toBe(3)
     wrapper.unmount()
   })
 
-  it('replays explicit dates and keyword and rejects an incomplete date range', async () => {
+  it('replays explicit dates and keyword and rejects overlong date ranges', async () => {
     const wrapper = render()
     await fill(wrapper)
-    const dates = wrapper.findAllComponents({ name: 'ElDatePicker' })
-    dates[0]!.vm.$emit('update:modelValue', '2026-08-01')
+    const picker = wrapper.getComponent({ name: 'ElDatePicker' })
+    picker.vm.$emit('update:modelValue', ['2026-08-01', '2026-08-31'])
     await flushPromises()
     await wrapper.get('form').trigger('submit')
-    expect(wrapper.text()).toContain('同时填写开始和结束日期')
+    await vi.waitFor(() => expect(wrapper.get('.el-form-item__error').text()).toContain('单次查询最多 30 天'))
     expect(diagnoseTravelApproval).not.toHaveBeenCalled()
-    dates[1]!.vm.$emit('update:modelValue', '2026-08-31')
+    picker.vm.$emit('update:modelValue', ['2026-08-01', '2026-08-30'])
     await wrapper.get('[aria-label="诊断查询关键词"]').setValue(' TARGET ')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(diagnoseTravelApproval).toHaveBeenCalledWith(expect.objectContaining({
-      from: '2026-08-01', to: '2026-08-31', keyword: 'TARGET',
+      from: '2026-08-01', to: '2026-08-30', keyword: 'TARGET',
     }), expect.any(AbortSignal))
     wrapper.unmount()
   })
@@ -133,7 +136,11 @@ describe.each([false, true])('ApprovalDiagnosticsCard, mobile=%s', (mobile) => {
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(wrapper.text()).toContain('会出现在列表中，但当前不可选择')
-    expect(wrapper.text()).toContain('预算代码无法唯一对应')
+    const result = wrapper.get('.diagnostic-overview')
+    expect(result.text()).toContain('不可关联')
+    expect(result.text()).toContain('预算代码无法唯一对应')
+    expect(result.find('[aria-label="复制请求编号"]').exists()).toBe(true)
+    expect(wrapper.get('details.diagnostic-details').attributes('open')).toBeUndefined()
     expect(wrapper.text()).toContain('未通过')
     wrapper.unmount()
   })
@@ -180,7 +187,7 @@ describe.each([false, true])('ApprovalDiagnosticsCard, mobile=%s', (mobile) => {
     await fill(wrapper)
     await wrapper.get('form').trigger('submit')
     await flushPromises()
-    await wrapper.findAll('button').find((button) => button.text() === '复制脱敏摘要')!.trigger('click')
+    await wrapper.findAll('button').find((button) => button.text() === '复制诊断摘要')!.trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('请选中下方摘要手动复制')
     expect(wrapper.get('.diagnostic-summary').attributes('open')).toBeDefined()

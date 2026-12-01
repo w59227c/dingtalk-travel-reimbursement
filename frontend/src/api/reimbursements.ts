@@ -64,6 +64,7 @@ export interface UploadReimbursementDraftFileOptions extends ReimbursementReques
   attachmentKind?: ReimbursementDraftFile['attachmentKind']
   autoClassify?: boolean
   manualItineraryAssociation?: boolean
+  uploadOperationId?: string
   onProgress?: (percent: number) => void
 }
 
@@ -344,6 +345,7 @@ export async function uploadReimbursementDraftFile(
         attachmentKind: options.attachmentKind ?? 'other',
         ...(options.autoClassify ? { autoClassify: true } : {}),
         ...(options.manualItineraryAssociation ? { manualItineraryAssociation: true } : {}),
+        ...(options.uploadOperationId ? { uploadOperationId: options.uploadOperationId } : {}),
       },
       signal: options.signal,
       timeout: 120_000,

@@ -1,20 +1,32 @@
 <script setup lang="ts">
+import ActionableAlert from '@/components/ActionableAlert.vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 
 import { apiErrorCode, apiErrorMessage } from '@/api/errors'
 import { recoverReimbursementSubmission } from '@/api/submissionRecovery'
+import RequestErrorMessage from '@/components/RequestErrorMessage.vue'
 import { useAuthStore } from '@/stores/auth'
+import { REIMBURSEMENT_SUBMISSION_PROGRESS_LABELS } from '@/stores/reimbursementSubmission'
 import type { ReimbursementSubmission } from '@/types/reimbursements'
 
 const props = withDefaults(defineProps<{ mobile?: boolean }>(), { mobile: false })
 const auth = useAuthStore()
 let generation = 0
+let recoveryOperation = 0
 const submissionId = ref('')
+const recoveryPath = ref<'attach' | 'cleanup'>()
 const processInstanceId = ref('')
-const verificationNote = ref('')
+const notes = reactive({ attach: '', cleanup: '' })
+const verificationNote = computed({
+  get: () => recoveryPath.value ? notes[recoveryPath.value] : '',
+  set: (value: string) => {
+    if (recoveryPath.value) notes[recoveryPath.value] = value
+  },
+})
 const recovering = ref(false)
 const result = ref<ReimbursementSubmission | null>(null)
+const actionError = ref('')
 const resultStatusLabel = computed(() => {
   switch (result.value?.status) {
     case 'VERIFYING': return '正在重新核对审批'
@@ -26,21 +38,35 @@ const resultStatusLabel = computed(() => {
     default: return '处理状态已更新，请继续核对'
   }
 })
+const resultDetail = computed(() => {
+  const current = result.value
+  if (current?.processInstanceId) return `审批实例：${current.processInstanceId}`
+  return '请稍后刷新报销单查看最新状态'
+})
 
 function invalidate(): void {
   generation += 1
+  recoveryOperation += 1
   result.value = null
+  actionError.value = ''
   recovering.value = false
 }
-watch([submissionId, processInstanceId, verificationNote], () => {
+watch([submissionId, recoveryPath, processInstanceId, verificationNote], () => {
   generation += 1
   result.value = null
+  actionError.value = ''
 }, { flush: 'sync' })
-watch(() => [auth.session?.user.userId, auth.isAdmin], () => {
+function clearEvidence(): void {
+  recoveryPath.value = undefined
+  processInstanceId.value = ''
+  notes.attach = ''
+  notes.cleanup = ''
+}
+watch(() => submissionId.value.trim(), clearEvidence, { flush: 'sync' })
+watch([() => auth.session?.user.userId, () => auth.isAdmin], () => {
   invalidate()
   submissionId.value = ''
-  processInstanceId.value = ''
-  verificationNote.value = ''
+  clearEvidence()
 }, { flush: 'sync' })
 onBeforeUnmount(invalidate)
 
@@ -51,13 +77,16 @@ async function attachInstance(): Promise<void> {
   const instance = processInstanceId.value.trim()
   const note = verificationNote.value.trim()
   if (!submission || !instance || !note) {
-    ElMessage.error('请填写提交记录 ID、钉钉审批实例 ID 和核对说明')
+    ElMessage.error('请填写提交编号、钉钉审批实例 ID 和核对说明')
     return
   }
   if (Array.from(instance).length > 128) {
     ElMessage.error('钉钉审批实例 ID 最多 128 字符，请核对后重新填写')
     return
   }
+  const operation = ++recoveryOperation
+  result.value = null
+  actionError.value = ''
   recovering.value = true
   try {
     const recovered = await recoverReimbursementSubmission(submission, {
@@ -67,12 +96,12 @@ async function attachInstance(): Promise<void> {
     })
     if (version !== generation) return
     result.value = recovered
-    ElMessage.success('已恢复审批回读，系统将继续核对')
+    if (recovered.status === 'VERIFYING') ElMessage.success('已恢复审批回读，系统将继续核对')
   } catch (error) {
     if (version !== generation) return
-    ElMessage.error(apiErrorMessage(error, '恢复审批核对失败'))
+    actionError.value = apiErrorMessage(error, '恢复审批核对失败')
   } finally {
-    if (version === generation) recovering.value = false
+    if (operation === recoveryOperation) recovering.value = false
   }
 }
 
@@ -82,27 +111,35 @@ async function confirmNotCreated(): Promise<void> {
   const submission = submissionId.value.trim()
   const note = verificationNote.value.trim()
   if (!submission || !note) {
-    ElMessage.error('请填写提交记录 ID 和核对说明')
+    ElMessage.error('请填写提交编号和核对说明')
     return
   }
+  const operation = ++recoveryOperation
   recovering.value = true
   try {
-    await ElMessageBox.confirm(
-      '仅在钉钉中确认这次 OA 确实没有创建时继续。系统会清理已上传但未关联的附件。',
-      '确认 OA 未创建',
-      {
-        type: 'warning',
-        confirmButtonText: '确认未创建',
-        cancelButtonText: '取消',
-        showClose: false,
-        closeOnClickModal: false,
-      },
-    )
-  } catch {
-    if (version === generation) recovering.value = false
-    return
+    try {
+      await ElMessageBox.confirm(
+        '仅在钉钉中确认这次 OA 确实没有创建时继续。系统会清理已上传但未关联的附件。',
+        '确认 OA 未创建',
+        {
+          type: 'warning',
+          confirmButtonText: '确认未创建',
+          cancelButtonText: '取消',
+          showClose: false,
+          closeOnClickModal: false,
+        },
+      )
+    } catch {
+      return
+    }
+    if (version === generation) {
+      result.value = null
+      actionError.value = ''
+      await recoverNotCreated(submission, note, false, version)
+    }
+  } finally {
+    if (operation === recoveryOperation) recovering.value = false
   }
-  if (version === generation) await recoverNotCreated(submission, note, false, version)
 }
 
 async function recoverNotCreated(
@@ -111,7 +148,6 @@ async function recoverNotCreated(
   confirmUncertainUploadsAbsent: boolean,
   version: number,
 ): Promise<void> {
-  recovering.value = true
   try {
     const recovered = await recoverReimbursementSubmission(submission, {
       action: 'CONFIRM_NOT_CREATED',
@@ -120,7 +156,7 @@ async function recoverNotCreated(
     })
     if (version !== generation) return
     result.value = recovered
-    ElMessage.success('已进入自动清理流程')
+    if (recovered.status === 'ORPHAN_CLEANUP') ElMessage.success('已进入自动清理流程')
   } catch (error) {
     if (version !== generation) return
     if (
@@ -145,9 +181,7 @@ async function recoverNotCreated(
       if (version === generation) await recoverNotCreated(submission, note, true, version)
       return
     }
-    ElMessage.error(apiErrorMessage(error, '异常提交恢复失败'))
-  } finally {
-    if (version === generation) recovering.value = false
+    actionError.value = apiErrorMessage(error, '异常提交恢复失败')
   }
 }
 </script>
@@ -156,39 +190,83 @@ async function recoverNotCreated(
   <el-card
     id="submission-recovery"
     shadow="never"
-    class="submission-recovery-card"
+    class="settings-config-card"
+    role="region"
+    aria-labelledby="submission-recovery-heading"
+    tabindex="-1"
   >
     <template #header>
-      <strong>异常提交恢复</strong>
+      <div class="settings-card-heading">
+        <h2 id="submission-recovery-heading">
+          异常提交恢复
+        </h2>
+      </div>
     </template>
     <details class="recovery-details">
-      <summary>展开人工核对与恢复</summary><p class="field-help">
-        先按提交记录核对钉钉审批，再选择处理方式。只有回读核对或附件清理，不会重新创建 OA。
+      <summary>
+        <span class="recovery-expand">展开人工核对与恢复</span>
+        <span class="recovery-collapse">收起人工核对与恢复</span>
+      </summary>
+      <p class="field-help recovery-intro">
+        先在钉钉核对报销审批，再继续回读已有审批，或在确认未创建审批后清理未关联附件。
       </p>
       <el-alert
-        title="仅处理停在“需要人工核对”的报销提交；普通失败会由系统自动重试。"
+        :title="`仅处理报销单显示「${REIMBURSEMENT_SUBMISSION_PROGRESS_LABELS.MANUAL_REVIEW}」的记录。可重试的失败由系统自动重试。`"
         type="info"
         :closable="false"
         show-icon
+        class="recovery-scope"
       />
       <el-form
         label-position="top"
         :disabled="recovering"
+        @submit.prevent
       >
-        <el-form-item label="提交记录 ID">
+        <el-form-item label="提交编号">
           <el-input
             v-model="submissionId"
             maxlength="36"
-            placeholder="由报销人页面上的异常信息提供"
+            placeholder="填写报销单异常提示中的提交编号"
           />
+          <p class="field-help recovery-note-help">
+            更换提交编号后，请重新核对并填写。
+          </p>
         </el-form-item>
-        <el-form-item label="已找到的钉钉审批实例 ID（可选）">
+        <el-form-item label="核对结果">
+          <el-radio-group
+            v-model="recoveryPath"
+            aria-label="核对结果"
+            class="recovery-paths"
+            :class="{ 'recovery-paths--mobile': props.mobile }"
+            :disabled="recovering || !submissionId.trim()"
+          >
+            <el-radio
+              value="attach"
+              border
+            >
+              已找到审批
+            </el-radio>
+            <el-radio
+              value="cleanup"
+              border
+            >
+              确认未创建
+            </el-radio>
+          </el-radio-group>
+        </el-form-item>
+        <el-form-item
+          v-if="recoveryPath === 'attach'"
+          label="钉钉审批实例 ID"
+        >
           <el-input
             v-model="processInstanceId"
-            placeholder="确认 OA 已创建时填写"
+            placeholder="填写已找到的钉钉审批实例 ID"
           />
         </el-form-item>
-        <el-form-item label="核对说明">
+        <el-form-item
+          v-if="recoveryPath"
+          label="核对说明"
+        >
           <el-input
             v-model="verificationNote"
             type="textarea"
@@ -196,20 +274,20 @@ async function recoverNotCreated(
             data-testid="verification-note"
             maxlength="500"
             show-word-limit
-            placeholder="例如：在钉钉审批列表按发起人和提交当天查询，未找到对应报销"
+            :placeholder="recoveryPath === 'attach'
+              ? '例如：按发起人和提交日期查到审批，并核对报销表单内容一致'
+              : '例如：已按发起人、提交时段和报销内容核对钉钉审批，确认未创建'"
           />
           <p class="field-help recovery-note-help">
             记录核对位置、查询时间范围和结果，随本次恢复操作保存，便于追溯。
           </p>
         </el-form-item>
-        <p class="field-help">
-          已找到 OA：填写实例 ID 后继续回读；确认 OA 未创建：填写核对说明后进入附件清理。
-        </p>
         <div
-          class="submission-recovery-actions"
-          :class="{ 'submission-recovery-actions--mobile': props.mobile }"
+          v-if="recoveryPath"
+          class="settings-card-actions"
         >
           <el-button
+            v-if="recoveryPath === 'attach'"
             type="primary"
             :loading="recovering"
             @click="attachInstance"
@@ -217,6 +295,7 @@ async function recoverNotCreated(
             绑定审批并继续核对
           </el-button>
           <el-button
+            v-else
             type="danger"
             plain
             :disabled="recovering"
@@ -227,43 +306,42 @@ async function recoverNotCreated(
         </div>
       </el-form>
     </details>
+    <ActionableAlert
+      v-if="actionError"
+      :message="actionError"
+      class="submission-recovery-result"
+    />
     <el-alert
-      v-if="result"
+      v-else-if="result"
       class="submission-recovery-result"
       :type="result.status === 'SUBMITTED' ? 'success' : result.status === 'MANUAL_REVIEW' || result.status === 'FAILED_FINAL' ? 'warning' : 'info'"
       :closable="false"
       :title="resultStatusLabel"
-      :description="result.error?.message || (result.processInstanceId ? `审批实例：${result.processInstanceId}` : '请稍后刷新报销单查看最新状态')"
+      :description="result.error ? undefined : resultDetail"
       show-icon
-    />
+    >
+      <template
+        v-if="result.error"
+        #default
+      >
+        <RequestErrorMessage
+          :message="result.error.message"
+          :request-id="result.error.requestId"
+        />
+      </template>
+    </el-alert>
   </el-card>
 </template>
 
 <style scoped>
-.submission-recovery-card {
-  margin-bottom: 20px;
-}
-
-.submission-recovery-actions {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-
-.submission-recovery-card :deep(.el-alert) {
-  margin-bottom: 18px;
-}
-
-.submission-recovery-result {
-  margin-top: 18px;
-  margin-bottom: 0 !important;
-}
-</style>
-
-<style scoped>
 .recovery-details summary { cursor: pointer; color: var(--el-color-primary); }
+.recovery-collapse, .recovery-details[open] .recovery-expand { display: none; }
+.recovery-details[open] .recovery-collapse { display: inline; }
+.recovery-intro { margin: 12px 0; }
+.recovery-scope { margin-bottom: 16px; }
+.recovery-paths { display: grid; width: 100%; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.recovery-paths :deep(.el-radio) { justify-content: flex-start; margin: 0; width: 100%; }
+.recovery-paths--mobile :deep(.el-radio) { min-height: 44px; padding-inline: 8px; }
 .recovery-note-help { width: 100%; margin: 6px 0 0; font-size: 12px; line-height: 1.6; }
-.submission-recovery-actions--mobile { align-items: stretch; flex-direction: column; }
-.submission-recovery-actions--mobile :deep(.el-button + .el-button) { margin-left: 0; }
+.submission-recovery-result { margin-top: 18px; overflow-wrap: anywhere; }
 </style>

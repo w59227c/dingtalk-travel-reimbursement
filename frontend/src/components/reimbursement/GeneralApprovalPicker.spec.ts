@@ -137,7 +137,7 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
   it.each([
     ['permission', '请联系管理员开通后再试'],
     ['rate', '触发短时限流'],
-    ['date', '普通费用可查最近 365 个自然日'],
+    ['date', '请在最近 365 个自然日内选择不超过 30 天的范围'],
     ['timeout', '等待钉钉响应超时'],
   ] as const)('explains a partial %s result without losing the candidate', async (reason, message) => {
     vi.mocked(listGeneralApprovals).mockResolvedValueOnce({
@@ -154,7 +154,6 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     expect(wrapper.text()).not.toContain('当前范围已查完')
     expect(listGeneralApprovals).toHaveBeenCalledOnce()
     if (reason === 'date') {
-      expect(wrapper.text()).not.toContain('不超过 180 天')
       expect(wrapper.text()).not.toContain('重新加载')
       if (mobile) expect(wrapper.get('[aria-label="筛选审批"]').attributes('aria-expanded')).toBe('true')
     }
@@ -189,26 +188,34 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     expect(wrapper.emitted('update:modelValue')?.at(-1)).toEqual([[]])
   })
 
-  it('explains the 120-day default and allows expanding the query to the full 365-day range', async () => {
+  it('explains the 30-day default and queries an earlier range of at most 30 days', async () => {
     const wrapper = mountPicker(mobile)
     await openPicker(wrapper)
     await flushPromises()
     if (mobile) await wrapper.get('button[aria-label="筛选审批"]').trigger('click')
-    expect(wrapper.get('.travel-query-help').text()).toContain('默认查询近 120 天')
-    expect(wrapper.get('.travel-query-help').text()).toContain('较早审批可调整日期')
+    expect(wrapper.get('.travel-query-help').text()).toContain('默认最近 30 天，单次最多 30 天')
     expect(wrapper.get('.travel-query-help').text()).toContain('最近 365 个自然日')
-    expect(wrapper.text()).not.toContain('默认近半年')
     expect(listGeneralApprovals).toHaveBeenCalledTimes(1)
-    const dates = wrapper.findAllComponents({ name: 'ElDatePicker' })
-    dates[0]!.vm.$emit('update:modelValue', '2025-11-26')
-    dates[1]!.vm.$emit('update:modelValue', '2026-11-25')
+    const picker = wrapper.getComponent({ name: 'ElDatePicker' })
+    expect(picker.props('modelValue')).toEqual(['2026-10-27', '2026-11-25'])
+    picker.vm.$emit('calendar-change', [new Date(2025, 10, 26), null])
     await flushPromises()
-    expect(dates[0]!.props('disabledDate')(new Date(2025, 10, 26))).toBe(false)
-    expect(dates[0]!.props('disabledDate')(new Date(2025, 10, 25))).toBe(true)
+    expect(picker.props('disabledDate')(new Date(2025, 11, 26))).toBe(true)
+    expect(picker.props('disabledDate')(new Date(2025, 11, 25))).toBe(false)
+    expect(listGeneralApprovals).toHaveBeenCalledTimes(1)
+    picker.vm.$emit('update:modelValue', ['2025-11-26', '2025-12-26'])
+    await flushPromises()
+    await wrapper.findAll('button').find(button => button.text() === '查询审批')!.trigger('click')
+    expect(wrapper.text()).toContain('单次查询最多 30 天')
+    expect(listGeneralApprovals).toHaveBeenCalledTimes(1)
+    picker.vm.$emit('update:modelValue', ['2025-11-26', '2025-12-25'])
+    await flushPromises()
+    expect(picker.props('disabledDate')(new Date(2025, 10, 26))).toBe(false)
+    expect(picker.props('disabledDate')(new Date(2025, 10, 25))).toBe(true)
     await wrapper.findAll('button').find(button => button.text() === '查询审批')!.trigger('click')
     await flushPromises()
     expect(listGeneralApprovals).toHaveBeenLastCalledWith({ processCode: types[0]!.processCode,
-      from: '2025-11-26', to: '2026-11-25',
+      from: '2025-11-26', to: '2025-12-25',
     }, expect.any(AbortSignal))
     expect(wrapper.find('[data-testid="general-approval-query-complete"]').exists()).toBe(true)
   })
@@ -254,9 +261,8 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     await openPicker(wrapper, { modelValue: [first.processInstanceId], savedApprovals: [first] })
     await flushPromises()
     if (mobile) await wrapper.get('button[aria-label="筛选审批"]').trigger('click')
-    const dates = wrapper.findAllComponents({ name: 'ElDatePicker' })
-    dates[0]!.vm.$emit('update:modelValue', '2026-11-01')
-    dates[1]!.vm.$emit('update:modelValue', '2026-11-25')
+    const picker = wrapper.getComponent({ name: 'ElDatePicker' })
+    picker.vm.$emit('update:modelValue', ['2026-11-01', '2026-11-25'])
     await flushPromises()
     await wrapper.findAll('button').find(button => button.text() === '查询审批')!.trigger('click')
     await flushPromises()
@@ -368,9 +374,8 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     await openPicker(wrapper)
     await flushPromises()
     if (mobile) await wrapper.get('button[aria-label="筛选审批"]').trigger('click')
-    const dates = wrapper.findAllComponents({ name: 'ElDatePicker' })
-    dates[0]!.vm.$emit('update:modelValue', range.from)
-    dates[1]!.vm.$emit('update:modelValue', range.to)
+    const picker = wrapper.getComponent({ name: 'ElDatePicker' })
+    picker.vm.$emit('update:modelValue', [range.from, range.to])
     await flushPromises()
     await wrapper.findAll('button').find(button => button.text() === '查询审批')!.trigger('click')
     await flushPromises()
@@ -451,9 +456,8 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     const wrapper = mountPicker(mobile)
     await wrapper.setProps({ expanded: true })
     await flushPromises()
-    const dates = wrapper.findAllComponents({ name: 'ElDatePicker' })
-    dates[0]!.vm.$emit('update:modelValue', '2026-11-01')
-    dates[1]!.vm.$emit('update:modelValue', '2026-11-15')
+    const picker = wrapper.getComponent({ name: 'ElDatePicker' })
+    picker.vm.$emit('update:modelValue', ['2026-11-01', '2026-11-15'])
     await openPicker(wrapper, { modelValue: [last.processInstanceId], savedApprovals: [last] })
     const query = { from: '2026-11-01', to: '2026-11-15', processCode: types[0]!.processCode }
     expect(list.mock.calls.map(([params]) => params)).toEqual([
@@ -632,7 +636,7 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
       const toolbar = wrapper.get('.travel-query-grid')
       expect(toolbar.classes()).toContain('travel-query-grid--category')
       expect(toolbar.get('.approval-query-category [aria-label="审批类别"]').isVisible()).toBe(true)
-      expect(toolbar.get('input[aria-label="审批查询开始日期"]').isVisible()).toBe(true)
+      expect(toolbar.get('.approval-query-range').isVisible()).toBe(true)
       expect(toolbar.get('input[aria-label="搜索本人审批"]').isVisible()).toBe(true)
     }
     await wrapper.setProps({ readonly: true })
@@ -663,11 +667,12 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
   })
 
   it.each([
-    { status: 'RUNNING', result: null, label: '审批中' },
-    { status: 'TERMINATED', result: 'agree', label: '已终止' },
-    { status: 'COMPLETED', result: 'refuse', label: '已拒绝' },
-    { status: 'COMPLETED', result: null, label: '已完成' },
-  ])('displays and allows associating an employee approval in $status / $result', async ({ status, result, label }) => {
+    { status: 'RUNNING', result: null, label: '审批中', tone: 'is-running' },
+    { status: 'TERMINATED', result: 'agree', label: '已终止', tone: 'is-terminated' },
+    { status: 'COMPLETED', result: 'refuse', label: '已拒绝', tone: 'is-refused' },
+    { status: 'COMPLETED', result: null, label: '已完成', tone: '' },
+    { status: 'SUSPENDED', result: 'agree', label: '状态未知', tone: '' },
+  ])('displays and allows associating an employee approval in $status / $result', async ({ status, result, label, tone }) => {
     const entry = { ...first, status, result }
     vi.mocked(listGeneralApprovals).mockResolvedValue({ items: [entry], complete: true,
       templates: [{ processCode: first.processCode!, name: '采购申请' }] })
@@ -676,6 +681,7 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     await flushPromises()
     const row = wrapper.get('.travel-approval-row')
     expect(row.get('.approval-row-status').text()).toBe(label)
+    if (tone) expect(row.get('.approval-row-status').classes()).toContain(tone)
     expect(wrapper.text()).not.toContain('请取消关联后再办理')
     expect(wrapper.text()).not.toContain('仅查询本人发起且已通过')
     await row.get('input[type="checkbox"]').setValue(true)
@@ -700,9 +706,8 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     expect(wrapper.text()).toContain('请求编号 synthetic-limit-reference')
     expect(wrapper.text()).not.toContain('当前范围已查完')
     expect(wrapper.text()).not.toContain('重试查询')
-    const dates = wrapper.findAllComponents({ name: 'ElDatePicker' })
-    dates[0]!.vm.$emit('update:modelValue', '2026-11-01')
-    dates[1]!.vm.$emit('update:modelValue', '2026-11-15')
+    const picker = wrapper.getComponent({ name: 'ElDatePicker' })
+    picker.vm.$emit('update:modelValue', ['2026-11-01', '2026-11-15'])
     await flushPromises()
     await wrapper.get('button.travel-query-button').trigger('click')
     await flushPromises()
@@ -719,9 +724,8 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
       .mockResolvedValueOnce({ items: [], complete: true, templates: types })
     const wrapper = mountPicker(mobile)
     await openPicker(wrapper)
-    const dates = wrapper.findAllComponents({ name: 'ElDatePicker' })
-    dates[0]!.vm.$emit('update:modelValue', '2026-11-01')
-    dates[1]!.vm.$emit('update:modelValue', '2026-11-15')
+    const picker = wrapper.getComponent({ name: 'ElDatePicker' })
+    picker.vm.$emit('update:modelValue', ['2026-11-01', '2026-11-15'])
     await flushPromises()
     await wrapper.findAll('button').find(button => button.text() === '查询审批')!.trigger('click')
     await flushPromises()
@@ -829,12 +833,16 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     expect(wrapper.text()).toContain(first.title)
     const retry = () => wrapper.findAll('button').find(button => button.text() === '重试关联详情')!.trigger('click')
     const unreadable = wrapper.findAll('.travel-approval-row').find(row => row.text().includes('钉钉应用权限不足'))!
-    expect(unreadable.text()).toContain('请联系管理员（请求编号 synthetic-legacy-reference）')
+    expect(unreadable.text()).toContain('请联系管理员')
+    expect(unreadable.get('.request-reference').text()).toContain('synthetic-legacy-reference')
+    expect(unreadable.find('button[aria-label="复制请求编号"]').exists()).toBe(true)
     expect(unreadable.get('input[type="checkbox"]').attributes('disabled')).toBeUndefined()
     await retry()
     await flushPromises()
-    expect(wrapper.text()).toContain('服务暂时不可用（请求编号 synthetic-legacy-retry）')
-    expect(unreadable.text()).toContain('请联系管理员（请求编号 synthetic-legacy-reference）')
+    const alert = wrapper.findAll('.actionable-alert').find(entry => entry.text().includes('服务暂时不可用'))!
+    expect(alert.get('.request-reference').text()).toContain('synthetic-legacy-retry')
+    expect(alert.get('.el-alert__description button').text()).toBe('重试关联详情')
+    expect(unreadable.get('.request-reference').text()).toContain('synthetic-legacy-reference')
     expect(unreadable.text()).not.toContain('synthetic-legacy-retry')
     expect(wrapper.text()).toContain(first.title)
     await retry()
@@ -845,6 +853,23 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     expect(read).toHaveBeenCalledTimes(3)
     expect(read).toHaveBeenLastCalledWith('synthetic-draft', [last.processInstanceId], expect.any(AbortSignal))
     expect(listGeneralApprovals).not.toHaveBeenCalled()
+  })
+
+  it('marks the previous default range as stale at Shanghai midnight before a new query', async () => {
+    vi.setSystemTime(new Date('2026-11-26T15:59:59Z'))
+    vi.mocked(listGeneralApprovals).mockResolvedValueOnce({ items: [first], complete: true })
+    const wrapper = mountPicker(mobile)
+    try {
+      await openPicker(wrapper)
+      await flushPromises()
+      expect(wrapper.text()).toContain('当前范围已查完')
+      vi.setSystemTime(new Date('2026-11-26T16:00:00Z'))
+      document.dispatchEvent(new Event('visibilitychange'))
+      await flushPromises()
+      expect(wrapper.text()).toContain('默认日期范围已更新')
+      expect(wrapper.text()).not.toContain('当前范围已查完')
+      expect(wrapper.text()).toContain(first.title)
+    } finally { wrapper.unmount() }
   })
 
   it('starts on category selection and reaches later matches without a continuation click', async () => {
@@ -955,9 +980,8 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     const signal = vi.mocked(listGeneralApprovals).mock.calls[1]![1]
     await wrapper.get('input[aria-label="搜索本人审批"]').setValue('后续审批')
     expect(signal.aborted).toBe(false)
-    const dates = wrapper.findAllComponents({ name: 'ElDatePicker' })
-    dates[0]!.vm.$emit('update:modelValue', '2026-11-01')
-    dates[1]!.vm.$emit('update:modelValue', '2026-11-25')
+    const picker = wrapper.getComponent({ name: 'ElDatePicker' })
+    picker.vm.$emit('update:modelValue', ['2026-11-01', '2026-11-25'])
     await flushPromises()
     expect(signal.aborted).toBe(true)
     expect(wrapper.text()).toContain('日期范围已修改')
@@ -1183,7 +1207,8 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     const wrapper = mountPicker(mobile)
     await openPicker(wrapper, { modelValue: [selected.processInstanceId], savedApprovals: [selected] })
     await flushPromises()
-    wrapper.findAllComponents({ name: 'ElDatePicker' })[0]!.vm.$emit('update:modelValue', '2026-11-01')
+    const picker = wrapper.getComponent({ name: 'ElDatePicker' })
+    picker.vm.$emit('update:modelValue', ['2026-10-01', '2026-11-10'])
     await flushPromises()
     wrapper.getComponent({ name: 'ElSelect' }).vm.$emit('change', 'synthetic-travel')
     await flushPromises()
@@ -1192,9 +1217,9 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     expect(wrapper.findAll('.travel-approval-row')).toHaveLength(1)
     expect(wrapper.get('.travel-approval-row').text()).toContain(selected.title)
     expect(wrapper.get('.travel-approval-row').text()).toContain('已关联')
-    expect(wrapper.text()).toContain('自定义日期范围需要同时填写开始和结束日期')
+    expect(wrapper.text()).toContain('单次查询最多 30 天')
     expect(wrapper.find('[data-testid="general-approval-query-complete"]').exists()).toBe(false)
-    wrapper.findAllComponents({ name: 'ElDatePicker' })[1]!.vm.$emit('update:modelValue', '2026-11-10')
+    picker.vm.$emit('update:modelValue', ['2026-11-01', '2026-11-10'])
     await wrapper.findAll('button').find(button => button.text() === '查询审批')!.trigger('click')
     await flushPromises()
     expect(listGeneralApprovals).toHaveBeenLastCalledWith({ processCode: types[1]!.processCode,

@@ -1,8 +1,10 @@
 <script setup lang="ts">
+import ActionableAlert from '@/components/ActionableAlert.vue'
+import { Close } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 
-import { apiErrorMessage } from '@/api/errors'
+import { apiErrorCode, apiErrorMessage } from '@/api/errors'
 import { getExpenseCategories } from '@/api/expenses'
 import {
   createReceiptKeyword,
@@ -13,6 +15,8 @@ import {
 import type { ReceiptKeywordMapping, ReceiptKeywordTransportType, WelfareKeywordType } from '@/api/receiptKeywords'
 import type { ExpenseCategoryMetadata } from '@/types/expenses'
 
+defineProps<{ mobile?: boolean }>()
+
 const keywordMappings = ref<ReceiptKeywordMapping[]>([])
 const keywordCategories = ref<ExpenseCategoryMetadata[]>([])
 const loading = ref(false)
@@ -21,11 +25,16 @@ const loadError = ref('')
 const dialogOpen = ref(false)
 const editingKeywordId = ref<number | null>(null)
 const validationError = ref('')
+const saveError = ref('')
+const deleteError = ref('')
 const form = reactive({ keyword: '', categoryId: '', transportType: 'other' as ReceiptKeywordTransportType,
   welfareType: 'other' as WelfareKeywordType })
 let disposed = false
 let editorVersion = 0
 let loadVersion = 0
+const editorBaseline = ref('')
+const hasUnsavedChanges = computed(() => dialogOpen.value && editorSignature() !== editorBaseline.value)
+defineExpose({ hasUnsavedChanges, isSaving: saving })
 onBeforeUnmount(() => { disposed = true; editorVersion++; loadVersion++ })
 const transportGroups: Array<{ id: ReceiptKeywordTransportType; label: string }> = [
   { id: 'other', label: '通用' },
@@ -94,9 +103,11 @@ function openCreate(categoryId: string, subgroup: ReceiptKeywordTransportType | 
   editorVersion++
   editingKeywordId.value = null
   validationError.value = ''
+  saveError.value = ''
   Object.assign(form, { keyword: '', categoryId,
     transportType: subgroup === 'express' ? 'other' : subgroup,
     welfareType: subgroup === 'express' ? 'express' : 'other' })
+  editorBaseline.value = editorSignature()
   dialogOpen.value = true
 }
 
@@ -105,12 +116,14 @@ function openEdit(mapping: ReceiptKeywordMapping): void {
   editorVersion++
   editingKeywordId.value = mapping.id
   validationError.value = ''
+  saveError.value = ''
   Object.assign(form, {
     keyword: mapping.keyword,
     categoryId: mapping.categoryId,
     welfareType: mapping.welfareType ?? 'other',
     transportType: mapping.transportType ?? 'other',
   })
+  editorBaseline.value = editorSignature()
   dialogOpen.value = true
 }
 
@@ -140,15 +153,29 @@ async function save(): Promise<void> {
     return
   }
   saving.value = true
+  saveError.value = ''
   const version = editorVersion, signature = editorSignature()
+  const editedId = editingKeywordId.value
+  const existingIds = new Set(keywordMappings.value.map(mapping => mapping.id))
+  const input = { keyword, categoryId: form.categoryId,
+    ...(form.categoryId === 'local_transport' ? { transportType: form.transportType } : {}),
+    ...(form.categoryId === 'employee_welfare' ? { welfareType: form.welfareType } : {}),
+  }
   try {
-    const input = { keyword, categoryId: form.categoryId,
-      ...(form.categoryId === 'local_transport' ? { transportType: form.transportType } : {}),
-      ...(form.categoryId === 'employee_welfare' ? { welfareType: form.welfareType } : {}),
+    let saved: ReceiptKeywordMapping | undefined
+    try {
+      saved = editedId === null ? await createReceiptKeyword(input) : await updateReceiptKeyword(editedId, input)
+    } catch (error) {
+      if (!disposed && version === editorVersion && apiErrorCode(error) === null) {
+        try {
+          const mappings = await listReceiptKeywords()
+          saved = mappings.find(mapping => (editedId === null ? !existingIds.has(mapping.id) : mapping.id === editedId)
+            && mapping.keyword === input.keyword && mapping.categoryId === input.categoryId
+            && mapping.transportType === input.transportType && mapping.welfareType === input.welfareType)
+        } catch { /* Keep editing when the save cannot be confirmed. */ }
+      }
+      if (!saved) throw error
     }
-    const saved = editingKeywordId.value === null
-      ? await createReceiptKeyword(input)
-      : await updateReceiptKeyword(editingKeywordId.value, input)
     if (disposed || version !== editorVersion) return
     if (editorSignature() === signature) {
       dialogOpen.value = false
@@ -161,7 +188,10 @@ async function save(): Promise<void> {
     }
     await load()
   } catch (error) {
-    if (!disposed && version === editorVersion) ElMessage.error(apiErrorMessage(error, '分类关键词保存失败，请重试'))
+    if (!disposed && version === editorVersion) {
+      if (apiErrorCode(error) === 'RECEIPT_KEYWORD_EXISTS') validationError.value = '该关键词已存在'
+      else saveError.value = apiErrorMessage(error, '分类关键词保存失败，请重试')
+    }
   } finally {
     if (!disposed) saving.value = false
   }
@@ -170,6 +200,7 @@ async function save(): Promise<void> {
 async function remove(mapping: ReceiptKeywordMapping): Promise<void> {
   if (saving.value || loading.value || disposed) return
   saving.value = true
+  deleteError.value = ''
   try {
     await ElMessageBox.confirm(`确定删除关键词“${mapping.keyword}”吗？`, '删除分类关键词', {
       type: 'warning',
@@ -185,7 +216,7 @@ async function remove(mapping: ReceiptKeywordMapping): Promise<void> {
     await load()
   } catch (error) {
     if (disposed || error === 'cancel' || error === 'close') return
-    ElMessage.error(apiErrorMessage(error, '分类关键词删除失败，请重试'))
+    deleteError.value = apiErrorMessage(error, '分类关键词删除失败，请重试')
   } finally {
     if (!disposed) saving.value = false
   }
@@ -197,24 +228,41 @@ async function remove(mapping: ReceiptKeywordMapping): Promise<void> {
     id="receipt-keywords"
     v-loading="loading"
     shadow="never"
+    class="settings-config-card"
+    role="region"
+    aria-labelledby="receipt-keywords-heading"
+    tabindex="-1"
   >
-    <div class="settings-keyword-heading">
-      <div>
-        <h2>票据分类关键词</h2>
-        <p>按费用类别维护关键词；点击关键词可修改，点击 × 可删除。</p>
-        <p>不同类别同时命中时保留为“其他”；专用票据仍会结合版式结构识别。</p>
-        <p>市内交通费分为通用、网约车、出租车；网约车关键词用于识别交通类型，并要求关联行程单。</p>
+    <template #header>
+      <div class="settings-card-heading">
+        <h2 id="receipt-keywords-heading">
+          票据分类关键词
+        </h2>
       </div>
+    </template>
+    <ActionableAlert
+      v-if="deleteError"
+      :message="deleteError"
+      class="settings-card-feedback"
+    />
+    <div class="settings-card-intro keyword-help">
+      <p class="field-help">
+        按费用类别维护关键词。选择关键词可修改，选择旁边的 × 可删除。
+      </p>
+      <p class="field-help">
+        按关键词分类时，命中多个类别会归为「其他」。专用票据可由版式和专用规则确定类别。
+      </p>
+      <p class="field-help">
+        市内交通费分为通用、网约车和出租车。最终选定的交通类型为网约车时，需关联行程单。
+      </p>
     </div>
-    <el-alert
+    <ActionableAlert
       v-if="loadError"
-      :title="loadError"
-      type="error"
-      show-icon
-      :closable="false"
+      :message="loadError"
+      omit-retry-hint
       class="admin-load-error"
     >
-      <template #default>
+      <template #actions>
         <el-button
           link
           type="primary"
@@ -223,7 +271,7 @@ async function remove(mapping: ReceiptKeywordMapping): Promise<void> {
           重新加载
         </el-button>
       </template>
-    </el-alert>
+    </ActionableAlert>
     <div
       v-else
       class="settings-keyword-groups"
@@ -239,7 +287,7 @@ async function remove(mapping: ReceiptKeywordMapping): Promise<void> {
           v-if="group.category.id === 'other'"
           class="settings-keyword-tags"
         >
-          <span class="settings-keyword-empty">未命中或冲突时自动归入，无需配置关键词</span>
+          <span class="settings-keyword-empty">关键词未命中或命中多个类别时归入此类，无需配置关键词</span>
         </div>
         <div
           v-else
@@ -260,15 +308,31 @@ async function remove(mapping: ReceiptKeywordMapping): Promise<void> {
               <el-tag
                 v-for="mapping in subgroup.mappings"
                 :key="mapping.id"
-                :closable="!saving"
-                :aria-disabled="saving"
                 disable-transitions
                 class="settings-keyword-tag"
-                title="点击修改关键词"
-                @click="openEdit(mapping)"
-                @close.stop="remove(mapping)"
               >
-                {{ mapping.keyword }}
+                <button
+                  type="button"
+                  class="keyword-edit settings-card-action"
+                  :aria-label="`修改关键词 ${mapping.keyword}`"
+                  :disabled="saving"
+                  @click="openEdit(mapping)"
+                >
+                  {{ mapping.keyword }}
+                </button>
+                <button
+                  type="button"
+                  class="keyword-remove settings-card-action"
+                  :aria-label="`删除关键词 ${mapping.keyword}`"
+                  :disabled="saving"
+                  @click="remove(mapping)"
+                >
+                  <Close
+                    class="keyword-remove-icon"
+                    aria-hidden="true"
+                    focusable="false"
+                  />
+                </button>
               </el-tag>
               <span
                 v-if="subgroup.mappings.length === 0"
@@ -278,7 +342,9 @@ async function remove(mapping: ReceiptKeywordMapping): Promise<void> {
             <el-button
               link
               type="primary"
+              class="settings-card-action"
               :disabled="saving"
+              :aria-label="`为${group.category.name}${subgroup.label}添加关键词`"
               @click="openCreate(group.category.id, subgroup.id)"
             >
               添加
@@ -297,6 +363,7 @@ async function remove(mapping: ReceiptKeywordMapping): Promise<void> {
     :close-on-click-modal="!saving"
     :close-on-press-escape="!saving"
     width="min(520px, calc(100vw - 32px))"
+    :class="{ 'settings-dialog--mobile': mobile }"
   >
     <el-form
       label-position="top"
@@ -378,6 +445,11 @@ async function remove(mapping: ReceiptKeywordMapping): Promise<void> {
         </el-select>
       </el-form-item>
     </el-form>
+    <ActionableAlert
+      v-if="saveError"
+      :message="saveError"
+      omit-retry-hint
+    />
     <template #footer>
       <el-button
         :disabled="saving"
@@ -398,6 +470,25 @@ async function remove(mapping: ReceiptKeywordMapping): Promise<void> {
 </template>
 
 <style scoped>
+.keyword-help { display: grid; gap: 4px; }
+.keyword-help .field-help { margin: 0; }
+.settings-keyword-tag { max-width: 100%; height: auto; padding: 0; }
+.settings-keyword-tag :deep(.el-tag__content) { min-width: 0; display: flex; align-items: stretch; }
+.keyword-edit, .keyword-remove {
+  color: inherit;
+  font: inherit;
+  background: transparent;
+  border: 0;
+  border-radius: var(--el-border-radius-base);
+  cursor: pointer;
+}
+.keyword-edit { min-width: 0; min-height: 22px; padding: 2px 6px; text-align: start; overflow-wrap: anywhere; }
+.keyword-remove { display: grid; place-items: center; min-width: 22px; padding: 0 4px; }
+.keyword-remove-icon { width: 14px; height: 14px; }
+.keyword-edit:enabled:hover, .keyword-remove:enabled:hover { background: var(--el-color-primary-light-8); }
+.keyword-edit:focus-visible, .keyword-remove:focus-visible { outline: 2px solid var(--el-color-primary); outline-offset: -2px; }
+.keyword-edit:disabled, .keyword-remove:disabled { cursor: default; opacity: 0.65; }
+:global(.page-shell--mobile) .keyword-remove { min-width: 44px; }
 .settings-keyword-subgroups { min-width: 0; grid-column: 2 / -1; }
 .settings-keyword-subgroup { display: flex; align-items: center; gap: 12px; }
 .settings-keyword-subgroup + .settings-keyword-subgroup { margin-top: 12px; }

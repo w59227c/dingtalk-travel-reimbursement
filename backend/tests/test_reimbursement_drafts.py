@@ -187,7 +187,7 @@ def _selection(instance_id: str = "travel-1") -> dict[str, object]:
     return {
         "processInstanceId": instance_id,
         "profileKey": "domestic",
-        "queryWindow": {"from": "2026-05-01", "to": "2026-08-28"},
+        "queryWindow": {"from": "2026-07-30", "to": "2026-08-28"},
     }
 
 
@@ -1651,7 +1651,7 @@ def test_related_approvals_are_reverified_and_atomically_replace_the_snapshot(
         "startDate": "2026-09-01",
         "endDate": "2026-09-02",
         "queryWindow": {
-            "startTimeMs": 1777564800000,
+            "startTimeMs": 1785340800000,
             "endTimeMs": 1787932799999,
         },
         "verifiedAt": data["relatedApprovals"][0]["verifiedAt"],

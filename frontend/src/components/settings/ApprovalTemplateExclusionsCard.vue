@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ActionableAlert from '@/components/ActionableAlert.vue'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { apiErrorCode, apiErrorMessage, withRequestId } from '@/api/errors'
@@ -29,6 +30,8 @@ let settingsRequest: AbortController | undefined
 const originalCodes = computed(() => policy.value?.excludedTemplates.map(item => item.processCode) ?? [])
 const signature = (codes: string[]) => JSON.stringify([...codes].sort())
 const dirty = computed(() => signature(selected.value) !== signature(originalCodes.value) || policy.value?.valid === false)
+const hasUnsavedChanges = computed(() => dialogOpen.value && signature(selected.value) !== signature(originalCodes.value))
+defineExpose({ hasUnsavedChanges, isSaving: saving })
 const additions = computed(() => selected.value.some(code => !originalCodes.value.includes(code)))
 const canSave = computed(() => !!policy.value && !saving.value && !conflict.value && dirty.value
   && (!additions.value || directoryComplete.value))
@@ -86,12 +89,9 @@ async function loadDirectory(): Promise<void> {
       const previousPicks = directory.value.filter(item => picked.has(item.processCode))
       directory.value = [...new Map([...previousPicks, ...result.items]
         .map(item => [item.processCode, item])).values()]
-      directoryError.value = withRequestId(
-        result.limitReached
-          ? '企业模板目录达到读取上限，暂不能新增排除项。仍可取消已有排除项。'
-          : '企业模板目录尚未读取完整，暂不能新增排除项；当前选择仍可取消。',
-        result.requestId,
-      )
+      directoryError.value = result.limitReached
+        ? '企业模板目录达到读取上限，暂不能新增排除项。仍可取消已有排除项。'
+        : withRequestId('企业模板目录尚未读取完整，暂不能新增排除项；当前选择仍可取消。', result.requestId)
     }
   } catch (error) {
     if (active && dialogOpen.value && !controller.signal.aborted) {
@@ -169,42 +169,65 @@ onBeforeUnmount(() => {
 <template>
   <el-card
     id="general-approval-query-policy"
-    class="approval-exclusions-card"
-    :class="{ 'approval-exclusions-card--mobile': props.mobile }"
     data-testid="approval-exclusions-card"
     shadow="never"
+    class="settings-config-card"
+    role="region"
+    aria-labelledby="general-approval-query-policy-heading"
+    tabindex="-1"
   >
     <template #header>
-      <strong>普通费用关联审批查询范围</strong>
+      <div class="settings-card-heading">
+        <h2 id="general-approval-query-policy-heading">
+          普通费用关联审批查询范围
+        </h2>
+      </div>
     </template>
-    <p class="field-help">
-      从企业全部模板中选择要排除的类别。普通费用只可查询员工在钉钉可见且未排除的类别。
+    <p class="field-help settings-card-intro">
+      员工可在普通费用报销中查询钉钉对本人可见、且未被排除的审批类别。
     </p>
-    <el-alert
+    <ActionableAlert
       v-if="loadError"
-      :title="loadError"
-      type="error"
-      :closable="false"
+      :message="loadError"
+      omit-retry-hint
+      class="settings-card-feedback"
     >
-      <el-button
-        text
-        type="primary"
-        @click="loadPolicy"
-      >
-        重新加载
-      </el-button>
-    </el-alert>
+      <template #actions>
+        <el-button
+          link
+          type="primary"
+          class="settings-card-action"
+          @click="loadPolicy"
+        >
+          重新加载
+        </el-button>
+      </template>
+    </ActionableAlert>
     <el-alert
       v-else-if="policy?.valid === false"
       title="查询范围配置无效，请打开选择窗口，清空选择后保存以恢复员工可见类别。"
       type="error"
+      show-icon
       :closable="false"
+      class="settings-card-feedback"
     />
     <div class="exclusions-summary">
-      <span v-if="policy?.valid">{{ policy.excludedTemplates.length ? `已排除 ${policy.excludedTemplates.length} 个模板` : '当前未排除任何模板' }}</span>
+      <div>
+        <p class="settings-card-label">
+          排除模板
+        </p>
+        <p
+          v-if="policy?.valid || loading"
+          class="exclusions-status"
+          role="status"
+        >
+          {{ loading ? '正在加载查询范围…' : policy?.excludedTemplates.length ? `已排除 ${policy.excludedTemplates.length} 个模板` : '当前未排除任何模板' }}
+        </p>
+      </div>
       <el-button
         :loading="loading"
         :disabled="!policy || !!loadError"
+        class="settings-card-action"
         data-testid="choose-excluded-templates"
         @click="open"
       >
@@ -227,13 +250,14 @@ onBeforeUnmount(() => {
     <el-dialog
       :model-value="dialogOpen"
       title="选择要排除的审批模板"
-      :width="props.mobile ? 'calc(100% - 24px)' : '680px'"
+      :width="props.mobile ? 'calc(100% - 24px)' : 'min(680px, calc(100% - 32px))'"
       :top="props.mobile ? '4vh' : '12vh'"
       :show-close="!saving"
       :close-on-click-modal="false"
       :close-on-press-escape="!saving"
       append-to-body
       class="approval-exclusions-dialog"
+      :class="{ 'settings-dialog--mobile': props.mobile }"
       @update:model-value="onDialogChange"
     >
       <p class="field-help exclusions-dialog-intro">
@@ -241,8 +265,7 @@ onBeforeUnmount(() => {
       </p>
       <el-alert
         v-if="policy?.valid === false"
-        class="invalid-policy-alert"
-        title="当前配置无效，可直接恢复全部参与查询并保存。"
+        title="当前配置无效。清空排除项并保存后，将按员工在钉钉可见的类别查询。"
         type="error"
         :closable="false"
       />
@@ -254,30 +277,36 @@ onBeforeUnmount(() => {
         :disabled="saving"
       />
       <div class="exclusions-dialog-toolbar">
-        <span>已选择排除 {{ selected.length }} 项</span>
-        <el-button
-          text
-          :disabled="saving || (!selected.length && policy?.valid !== false)"
-          data-testid="restore-all-templates"
-          @click="selected = []"
+        <span
+          class="exclusions-status"
+          role="status"
         >
-          清空选择
-        </el-button>
-        <el-button
-          text
-          type="primary"
-          :loading="directoryLoading"
-          :disabled="saving"
-          @click="loadDirectory"
-        >
-          更新模板
-        </el-button>
+          已选 {{ selected.length }} 项
+        </span>
+        <div class="exclusions-dialog-buttons">
+          <el-button
+            link
+            :disabled="saving || (!selected.length && policy?.valid !== false)"
+            data-testid="restore-all-templates"
+            @click="selected = []"
+          >
+            清空选择
+          </el-button>
+          <el-button
+            link
+            type="primary"
+            :loading="directoryLoading"
+            :disabled="saving"
+            @click="loadDirectory"
+          >
+            刷新模板
+          </el-button>
+        </div>
       </div>
-      <el-alert
+      <ActionableAlert
         v-if="directoryError"
-        :title="directoryError"
+        :message="directoryError"
         type="warning"
-        :closable="false"
       />
       <el-alert
         v-else-if="directoryNotice"
@@ -292,79 +321,142 @@ onBeforeUnmount(() => {
         role="group"
         aria-label="企业审批模板"
       >
-        <div
+        <el-checkbox
           v-for="item in rows"
           :key="item.processCode"
           class="template-option"
           :data-template-code="item.processCode"
+          :model-value="selected.includes(item.processCode)"
+          :disabled="saving || (!directoryComplete && !selected.includes(item.processCode) && !originalCodes.includes(item.processCode))"
+          :aria-label="`排除 ${item.name || '未命名审批单'}（${item.processCode}）`"
+          @change="toggle(item.processCode, Boolean($event))"
         >
-          <el-checkbox
-            :model-value="selected.includes(item.processCode)"
-            :disabled="saving || (!directoryComplete && !selected.includes(item.processCode) && !originalCodes.includes(item.processCode))"
-            :aria-label="`排除 ${item.name || '未命名审批单'}（${item.processCode}）`"
-            @change="toggle(item.processCode, Boolean($event))"
-          >
-            <span class="template-option-text"><strong>{{ item.name || '未命名审批单' }}</strong><small>{{ item.processCode }}</small><small v-if="item.unavailable">当前目录未找到，原排除设置仍保留</small></span>
-          </el-checkbox>
-        </div>
+          <span class="template-option-text">
+            <strong>{{ item.name || '未命名审批单' }}</strong>
+            <small>{{ item.processCode }}</small>
+            <small v-if="item.unavailable">当前目录未找到，原排除设置仍保留</small>
+          </span>
+        </el-checkbox>
         <p
           v-if="!rows.length && !directoryLoading"
-          class="field-help"
+          class="field-help template-empty"
         >
           {{ keyword ? '没有匹配的模板' : '暂无可显示的模板' }}
         </p>
       </div>
-      <el-alert
+      <ActionableAlert
         v-if="saveError"
-        :title="saveError"
-        type="error"
-        :closable="false"
+        :message="saveError"
+        omit-retry-hint
       >
-        <el-button
+        <template
           v-if="conflict"
-          text
-          type="primary"
-          @click="loadPolicy"
+          #actions
         >
-          重新加载设置并重选
-        </el-button>
-      </el-alert>
+          <el-button
+            link
+            type="primary"
+            :loading="loading"
+            @click="loadPolicy"
+          >
+            重新加载设置并重选
+          </el-button>
+        </template>
+      </ActionableAlert>
       <template #footer>
-        <el-button
-          :disabled="saving"
-          @click="close"
-        >
-          取消
-        </el-button>
-        <el-button
-          type="primary"
-          :loading="saving"
-          :disabled="!canSave"
-          data-testid="save-template-exclusions"
-          @click="save"
-        >
-          保存排除设置
-        </el-button>
+        <div class="exclusions-dialog-buttons">
+          <el-button
+            :disabled="saving"
+            @click="close"
+          >
+            取消
+          </el-button>
+          <el-button
+            type="primary"
+            :loading="saving"
+            :disabled="!canSave"
+            data-testid="save-template-exclusions"
+            @click="save"
+          >
+            保存排除设置
+          </el-button>
+        </div>
       </template>
     </el-dialog>
   </el-card>
 </template>
 
 <style scoped>
-.approval-exclusions-card :deep(.el-card__body) { display: flex; flex-direction: column; gap: 12px; }
-.field-help { margin: 0; }
-.exclusions-dialog-intro { margin-bottom: 12px; }
-.invalid-policy-alert { margin-bottom: 12px; }
-.exclusions-summary, .excluded-tags, .exclusions-dialog-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
-.exclusions-summary { justify-content: space-between; }
-.excluded-tags :deep(.el-tag) { max-width: 100%; height: auto; min-height: 24px; white-space: normal; overflow-wrap: anywhere; }
-.exclusions-dialog-toolbar { margin: 12px 0; justify-content: space-between; }
-.template-options { min-height: 100px; max-height: 45vh; overflow-y: auto; margin: 12px 0; }
-.template-option { padding: 12px 8px; border-bottom: 1px solid var(--el-border-color-lighter); }
-.template-option :deep(.el-checkbox) { width: 100%; height: auto; align-items: flex-start; white-space: normal; }
+.exclusions-dialog-intro { margin: 0; }
+.exclusions-summary {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+}
+.settings-card-feedback + .exclusions-summary { margin-top: 12px; }
+.exclusions-status { margin: 0; color: var(--el-text-color-regular); font-size: 13px; line-height: 1.5; }
+.excluded-tags, .exclusions-dialog-toolbar, .exclusions-dialog-buttons {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+.excluded-tags { margin-top: 10px; }
+.excluded-tags :deep(.el-tag) {
+  max-width: 100%;
+  height: auto;
+  min-height: 24px;
+  padding-block: 3px;
+  line-height: 1.5;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.exclusions-dialog-toolbar { justify-content: space-between; }
+.exclusions-dialog-buttons { justify-content: flex-end; margin-inline-start: auto; }
+.exclusions-dialog-buttons :deep(.el-button) { margin: 0; }
+.template-options {
+  max-height: 46dvh;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 6px;
+}
+.template-options[aria-busy="true"] { min-height: 56px; }
+.template-option {
+  width: 100%;
+  height: auto;
+  min-height: 48px;
+  padding: 9px 10px;
+  margin: 0;
+  align-items: flex-start;
+  white-space: normal;
+}
+.template-option + .template-option { border-top: 1px solid var(--el-border-color-lighter); }
+.template-option:not(.is-disabled):hover { background: var(--el-fill-color-light); }
+.template-option.is-checked { background: var(--el-color-primary-light-9); }
 .template-option :deep(.el-checkbox__input) { margin-top: 4px; }
 .template-option :deep(.el-checkbox__label) { min-width: 0; }
-.template-option-text { min-width: 0; display: flex; flex-direction: column; gap: 4px; overflow-wrap: anywhere; }
+.template-option-text { min-width: 0; display: flex; flex-direction: column; gap: 2px; line-height: 1.35; overflow-wrap: anywhere; }
 .template-option-text small { color: var(--el-text-color-secondary); }
-.approval-exclusions-card--mobile .exclusions-summary { align-items: flex-start; }
+.template-empty { margin: 0; padding: 10px; }
+</style>
+
+<style>
+.approval-exclusions-dialog {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100dvh - var(--el-dialog-margin-top, 12vh) - 16px);
+}
+.approval-exclusions-dialog > .el-dialog__header,
+.approval-exclusions-dialog > .el-dialog__footer { flex-shrink: 0; }
+.approval-exclusions-dialog > .el-dialog__body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  overflow-y: auto;
+}
+.approval-exclusions-dialog > .el-dialog__body > :not(.template-options) { flex-shrink: 0; }
+.approval-exclusions-dialog.settings-dialog--mobile .exclusions-dialog-toolbar .el-button { min-height: 44px; }
 </style>

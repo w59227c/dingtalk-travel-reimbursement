@@ -108,6 +108,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
+      actions: read
       contents: read
       packages: write
     steps:
@@ -128,11 +129,7 @@ jobs:
           repository="$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
           printf 'backend=ghcr.io/%s-backend\n' "$repository" >> "$GITHUB_OUTPUT"
           printf 'web=ghcr.io/%s-web\n' "$repository" >> "$GITHUB_OUTPUT"
-          if [[ "$REF_TYPE" == branch && "$REF_NAME" == main ]]; then
-            printf 'tags=sha-%s,main\n' "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
-          elif [[ "$REF_TYPE" == tag ]]; then
-            printf 'tags=sha-%s,%s\n' "$GITHUB_SHA" "$REF_NAME" >> "$GITHUB_OUTPUT"
-          else
+          if [[ "$REF_TYPE" != tag && ( "$REF_TYPE" != branch || "$REF_NAME" != main ) ]]; then
             echo 'Only main or a validated version tag may publish images.' >&2
             exit 1
           fi
@@ -155,39 +152,72 @@ jobs:
           provenance: false
       - name: Verify offline OCR and final image integration
         run: bash scripts/smoke-images.sh expense-backend:ci expense-web:ci
+      - name: Prevent older runs from replacing main
+        if: github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          newer_runs=$(gh api --paginate \
+            "repos/${GITHUB_REPOSITORY}/actions/workflows/docker-publish.yml/runs?branch=main&event=push&per_page=100" \
+            --jq '.workflow_runs[] | [.id, .run_number, .conclusion] | @tsv' \
+            | awk -v run="$GITHUB_RUN_NUMBER" '$2 > run')
+          while IFS=$'\t' read -r run_id run_number conclusion; do
+            [[ -n "$run_id" ]] || continue
+            if [[ "$conclusion" == success ]]; then
+              echo "::error::A newer run ($run_number) already published main."
+              exit 1
+            fi
+            promotion=$(gh api --paginate \
+              "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/jobs?filter=all&per_page=100" \
+              --jq '.jobs[].steps[]? | select(.started_at != null and .conclusion != "skipped") | select(
+                .name == "Promote verified images"
+                or .name == "Publish tested images and write release manifest"
+                or .name == "Push verified images with Buildx"
+              ) | .name')
+            if [[ -n "$promotion" ]]; then
+              echo "::error::A newer run ($run_number) already reached main promotion. Finish that release or publish a newer commit."
+              exit 1
+            fi
+          done <<< "$newer_runs"
       - name: Log in to GHCR after all checks pass
         uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Push verified images with Buildx
-        uses: docker/bake-action@82490499d2e5613fcead7e128237ef0b0ea210f7 # v7.0.0
+      - name: Push and verify images for this release attempt
         env:
           BACKEND_REPOSITORY: ${{ steps.names.outputs.backend }}
           WEB_REPOSITORY: ${{ steps.names.outputs.web }}
-          PUBLISH_TAGS: ${{ steps.names.outputs.tags }}
-          IMAGE_SOURCE: https://github.com/${{ github.repository }}
-          IMAGE_REVISION: ${{ github.sha }}
-        with:
-          source: .
-          files: docker-bake.hcl
-          targets: publish
-          push: true
-          provenance: false
-      - name: Verify published images and write release manifest
-        env:
-          BACKEND_REPOSITORY: ${{ steps.names.outputs.backend }}
-          WEB_REPOSITORY: ${{ steps.names.outputs.web }}
-          REF_TYPE: ${{ github.ref_type }}
-          REF_NAME: ${{ github.ref_name }}
         run: |
           python3 - <<'PY'
           import hashlib
           import json
           import os
+          import re
           import subprocess
-          from pathlib import Path
+          import tarfile
+          from pathlib import Path, PurePosixPath
+
+          def local_config_digest(image_id):
+              # The Docker store can use a manifest digest as the image ID.
+              # Docker exports identify the same configuration in either store.
+              command = ["docker", "image", "save", image_id]
+              records = []
+              with subprocess.Popen(command, stdout=subprocess.PIPE) as saved:
+                  with tarfile.open(fileobj=saved.stdout, mode="r|*") as archive:
+                      for member in archive:
+                          if member.name == "manifest.json":
+                              records = json.load(archive.extractfile(member))
+                  if saved.wait():
+                      raise SystemExit(f"Cannot export tested image {image_id}")
+              if len(records) != 1:
+                  raise SystemExit(f"Expected one exported image for {image_id}")
+              config_hash = PurePosixPath(records[0]["Config"]).stem
+              if not re.fullmatch(r"[0-9a-f]{64}", config_hash):
+                  raise SystemExit(f"Invalid configuration digest for {image_id}")
+              return f"sha256:{config_hash}"
 
           def inspect_remote(reference):
               raw = subprocess.check_output([
@@ -227,27 +257,60 @@ jobs:
                   Path("backend/app/ocr/model_manifest.json").read_bytes()
               ).hexdigest(),
           }
-          for service in ("backend", "web"):
-              repository = os.environ[f"{service.upper()}_REPOSITORY"]
-              local = json.loads(subprocess.check_output([
+          tested = {
+              service: json.loads(subprocess.check_output([
                   "docker", "image", "inspect", f"expense-{service}:ci"
-              ]))[0]
-              tags = [f"sha-{release['revision']}"]
-              if os.environ["REF_TYPE"] == "branch" and os.environ["REF_NAME"] == "main":
-                  tags.append("main")
-              elif os.environ["REF_TYPE"] == "tag":
-                  tags.append(os.environ["REF_NAME"])
+              ]))[0]["Id"]
+              for service in ("backend", "web")
+          }
+          configs = {service: local_config_digest(image_id) for service, image_id in tested.items()}
+          # Runs for main and tags may build the same commit independently.
+          # Keep each attempt's tested pair addressable after later promotions.
+          release_tag = (
+              f"sha-{release['revision']}-{os.environ['GITHUB_RUN_ID']}"
+              f"-{os.environ['GITHUB_RUN_ATTEMPT']}"
+          )
+          release["image_tag"] = release_tag
+          for service, image_id in tested.items():
+              repository = os.environ[f"{service.upper()}_REPOSITORY"]
+              reference = f"{repository}:{release_tag}"
+              subprocess.run(["docker", "tag", image_id, reference], check=True)
+              subprocess.run(["docker", "push", reference], check=True)
+              digest, config_digest = inspect_remote(reference)
+              if config_digest != configs[service]:
+                  raise SystemExit(f"Pushed {reference} differs from the tested image")
+              release[f"{service}_image"] = f"{repository}@{digest}"
 
-              published_digest = None
-              for tag in tags:
-                  digest, config_digest = inspect_remote(f"{repository}:{tag}")
-                  if config_digest != local["Id"]:
-                      raise SystemExit(f"Pushed {service}:{tag} differs from the tested image")
-                  if published_digest is not None and digest != published_digest:
-                      raise SystemExit(f"Published {service} tags do not reference the same manifest")
-                  published_digest = digest
-              release[f"{service}_image"] = f"{repository}@{published_digest}"
-          Path("release.json").write_text(json.dumps(release, indent=2) + "\n")
+          Path("release.json").write_text(json.dumps(release, indent=2) + "\n", encoding="utf-8")
+          PY
+      - name: Promote verified images
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
+
+          release = json.loads(Path("release.json").read_text(encoding="utf-8"))
+          # Both repositories have verified images. Promote the exact manifests,
+          # using digests so a concurrent build for the same commit cannot change them.
+          for service in ("backend", "web"):
+              source = release[f"{service}_image"]
+              repository, expected_digest = source.rsplit("@", 1)
+              reference = f"{repository}:{os.environ['REF_NAME']}"
+              subprocess.run([
+                  "docker", "buildx", "imagetools", "create", "--prefer-index=false",
+                  "--tag", reference, source,
+              ], check=True)
+              raw = subprocess.check_output([
+                  "docker", "buildx", "imagetools", "inspect", "--raw", reference,
+              ])
+              digest = "sha256:" + hashlib.sha256(raw).hexdigest()
+              if digest != expected_digest:
+                  raise SystemExit(f"Promoted {reference} differs from {source}")
           PY
       - name: Retain the published image manifest
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

@@ -11,12 +11,14 @@ from multiprocessing.connection import Connection
 from typing import Any
 
 from app.core.logging import configure_logging
+from app.core.ocr_stages import bind_ocr_progress, current_ocr_stages
 from app.core.request_id import bind_request_id, current_request_id, reset_request_id
 from app.services.process_jobs import (
     _FreshProcessFailure,
     _shield_process_cleanup,
-    _wait_for_descriptor,
+    receive_process_result,
     run_in_fresh_process,
+    send_ocr_progress,
 )
 
 
@@ -26,10 +28,14 @@ def _entry(connection: Connection, idle_seconds: float, max_jobs: int) -> None:
         for _ in range(max_jobs):
             if not connection.poll(idle_seconds):
                 return
-            function, args, request_id = connection.recv()
+            function, args, request_id, trace_ocr = connection.recv()
             token = bind_request_id(request_id)
             try:
-                result = function(*args)
+                with bind_ocr_progress(
+                    (lambda progress: send_ocr_progress(connection, progress))
+                    if trace_ocr else None
+                ):
+                    result = function(*args)
                 connection.send(("ok", result))
                 failed = isinstance(result, dict) and result.get("ok") is False
                 del result, function, args
@@ -112,9 +118,10 @@ class WarmOcrProcess:
             self._profile = profile
         try:
             assert self._connection is not None
-            self._connection.send((function, args, current_request_id()))
-            await _wait_for_descriptor(self._connection.fileno())
-            kind, result = self._connection.recv()
+            self._connection.send((
+                function, args, current_request_id(), current_ocr_stages.get() is not None,
+            ))
+            kind, result = await receive_process_result(self._connection)
             self._jobs += 1
             self._last_used = time.monotonic()
             if kind != "ok":

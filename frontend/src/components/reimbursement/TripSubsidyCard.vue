@@ -1,6 +1,8 @@
 <script setup lang="ts">
+import RequestErrorMessage from '@/components/RequestErrorMessage.vue'
 import { computed, ref } from 'vue'
 
+import ActionableAlert from '@/components/ActionableAlert.vue'
 import { useExpenseStore } from '@/stores/expense'
 import { useReimbursementDraftStore } from '@/stores/reimbursementDraft'
 import type { ExcludedPeriodInput, SubsidyResult, TripInput, TripType } from '@/types/expenses'
@@ -270,8 +272,7 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
       />
       <el-alert
         v-else-if="!expense.includeSubsidy"
-        title="本报销单不申请出差补助"
-        description="费用明细仍可正常填写和提交。"
+        title="本单不申请出差补助"
         type="info"
         :closable="false"
       />
@@ -380,7 +381,10 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
             class="subsidy-window-error"
             role="alert"
           >
-            {{ drafts.reimbursementOptionsError }}
+            <RequestErrorMessage
+              :message="drafts.reimbursementOptionsError"
+              inline
+            />
           </p>
 
           <section
@@ -507,21 +511,24 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
         >
           {{ expense.policyInputError }}
         </p>
-        <el-alert
+        <ActionableAlert
           v-if="subsidyCalculationError"
-          :title="subsidyCalculationError"
-          type="error"
-          :closable="false"
+          :message="subsidyCalculationError"
+          :omit-retry-hint="!props.readonly"
           class="subsidy-calculation-error"
         >
-          <el-button
-            :disabled="props.readonly"
-            :loading="expense.calculating"
-            @click="expense.refreshCalculations()"
-          >
-            重新计算
-          </el-button>
-        </el-alert>
+          <template #actions>
+            <el-button
+              type="primary"
+              link
+              :disabled="props.readonly"
+              :loading="expense.calculating"
+              @click="expense.refreshCalculations()"
+            >
+              重新计算
+            </el-button>
+          </template>
+        </ActionableAlert>
       </template>
     </el-form>
   </el-card>
@@ -540,6 +547,7 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
 }
 
 .subsidy-item {
+  --expense-reference-color: var(--expense-reference-on-tint);
   margin-top: 16px;
   padding: 18px;
   border: 1px solid var(--el-border-color-light);

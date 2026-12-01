@@ -14,6 +14,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.api import reimbursement_submissions as api
 from app.core.config import get_settings
+from app.core.request_id import submission_request_id
 from app.models.reimbursement import (
     ReimbursementDraft,
     ReimbursementDraftFile,
@@ -130,6 +131,18 @@ def test_admin_can_attach_known_instance_to_manual_review_submission(client_fact
         headers={"X-CSRF-Token": login["csrfToken"]},
     )
     assert repeated.status_code == 200
+    timeline = client.post(
+        "/api/admin/diagnostics/request-logs/search",
+        json={"requestId": submission_request_id(submission_id)},
+        headers={"X-CSRF-Token": login["csrfToken"]},
+    )
+    assert timeline.status_code == 200, timeline.text
+    events = timeline.json()["data"]["events"]
+    assert [(event["operation"], event["phase"]) for event in events] == [
+        ("admin_recovery", "VERIFYING"),
+    ]
+    assert payload["verificationNote"] not in timeline.text
+    assert payload["processInstanceId"] not in timeline.text
     with client.app.state.database_session_factory() as database:
         assert database.query(ReimbursementSubmissionRecoveryAudit).count() == 1
 
@@ -143,7 +156,7 @@ def test_migration_releases_only_audited_invalid_bindings_and_allows_recovery(
     config = Config()
     config.set_main_option("script_location", str(Path(__file__).parents[1] / "migrations"))
     try:
-        command.upgrade(config, "20261125_0030")
+        command.upgrade(config, "head")
         client = client_factory(
             database_url=url, auth_mock_enabled=True, auth_mock_user_id="admin-1",
             admin_user_ids="admin-1", dingtalk_oa_worker_enabled=False,
@@ -152,6 +165,7 @@ def test_migration_releases_only_audited_invalid_bindings_and_allows_recovery(
         ids = [_persist_submission_for_mock_user(client)[1] for _ in range(3)]
         for submission_id in ids:
             _manual_review_checkpoint(client, submission_id)
+        command.downgrade(config, "20261125_0030")
         historical_ids = ("invalid\tinstance", "normal-instance", "bad\x7fid")
         with client.app.state.database_session_factory() as database:
             for index, instance_id in enumerate(historical_ids):
@@ -167,7 +181,6 @@ def test_migration_releases_only_audited_invalid_bindings_and_allows_recovery(
                 row.status = "VERIFYING"
                 row.status_version += 1
             database.commit()
-        command.stamp(config, "20261125_0030")
         command.upgrade(config, "head")
         with client.app.state.database_session_factory() as database:
             restored = database.get(ReimbursementSubmission, ids[0])

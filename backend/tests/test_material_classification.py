@@ -397,15 +397,14 @@ def test_failed_auto_classification_keeps_the_actionable_ocr_error(
         raise ApiError("OCR_TIMEOUT", "材料识别超时，请重试或确认用途", 504)
 
     monkeypatch.setattr(client.app.state.ocr_service, "recognize_material_file", timed_out)
-    recognized = _recognize(
-        client,
-        csrf,
-        draft_id,
-        uploaded["file"]["id"],
-        uploaded["revision"],
+    response = client.post(
+        f"/api/reimbursements/drafts/{draft_id}/files/{uploaded['file']['id']}/ocr",
+        headers={"X-CSRF-Token": csrf},
+        json={"expectedRevision": uploaded["revision"], "tripYear": 2026},
     )
+    assert response.status_code == 200, response.text
 
-    file = recognized["file"]
+    file = response.json()["data"]["file"]
     assert file["ocrStatus"] == "FAILED"
     assert file["ocrResult"] is None
     assert file["materialClassification"] == {
@@ -416,6 +415,7 @@ def test_failed_auto_classification_keeps_the_actionable_ocr_error(
         "error": {
             "code": "OCR_TIMEOUT",
             "message": "材料识别超时，请重试或确认用途",
+            "requestId": response.headers["X-Request-ID"],
         },
     }
 

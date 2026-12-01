@@ -11,6 +11,8 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings
 from app.core.errors import ApiError, internal_api_error
+from app.core.ocr_stages import capture_ocr_stages
+from app.core.request_diagnostics import set_diagnostic_identity
 from app.core.request_id import request_id_for
 from app.database.session import get_db
 from app.models.reimbursement import ReimbursementAttachmentKind, ReimbursementDraftFileRole
@@ -170,6 +172,9 @@ async def upload_file(
     manual_itinerary_association: Annotated[
         bool, Query(alias="manualItineraryAssociation")
     ] = False,
+    upload_operation_id: Annotated[
+        str | None, Query(alias="uploadOperationId", pattern=r"^[0-9a-f]{32}$")
+    ] = None,
 ) -> dict[str, object]:
     _require_multipart(request)
     actor = draft_actor(current)
@@ -211,6 +216,7 @@ async def upload_file(
                 attachment_kind=attachment_kind,
                 auto_classify=auto_classify,
                 manual_itinerary_association=manual_itinerary_association,
+                upload_operation_id=upload_operation_id,
                 settings=settings,
                 session_factory=session_factory,
                 quota=quota,
@@ -472,24 +478,36 @@ async def recognize_file(
     # do not retain the authentication read transaction during OCR.
     database.rollback()
     ocr_service: OcrService = request.app.state.ocr_service
-    result = await recognize_draft_file(
-        actor=actor,
-        draft_id=draft_id,
-        file_id=file_id,
-        expected_revision=body.expected_revision,
-        reference_year=body.trip_year,
-        settings=request.app.state.settings,
-        session_factory=request.app.state.database_session_factory,
-        staging=request.app.state.reimbursement_staging,
-        ocr_service=ocr_service,
-        allow_upload_overlap=body.allow_upload_overlap,
-        session_id_hash=current.record.session_id_hash if body.allow_upload_overlap else None,
-    )
+    with capture_ocr_stages() as stages:
+        request.state.ocr_stages = stages
+        result = await recognize_draft_file(
+            actor=actor,
+            draft_id=draft_id,
+            file_id=file_id,
+            expected_revision=body.expected_revision,
+            reference_year=body.trip_year,
+            settings=request.app.state.settings,
+            session_factory=request.app.state.database_session_factory,
+            staging=request.app.state.reimbursement_staging,
+            ocr_service=ocr_service,
+            allow_upload_overlap=body.allow_upload_overlap,
+            session_id_hash=current.record.session_id_hash if body.allow_upload_overlap else None,
+            request_id=request_id_for(request),
+        )
+    file_data = serialize_draft_file(result.file)
+    if file_data["ocrStatus"] == "FAILED":
+        for result_key in ("ocrResult", "materialClassification"):
+            outcome = file_data.get(result_key)
+            failure = outcome.get("error") if isinstance(outcome, dict) else None
+            code = failure.get("code") if isinstance(failure, dict) else None
+            if isinstance(code, str) and code:
+                request.state.diagnostic_error_code = code
+                break
     return success(
         {
             "draftId": draft_id,
             "revision": result.revision,
-            "file": serialize_draft_file(result.file),
+            "file": file_data,
         }
     )
 
@@ -567,6 +585,20 @@ async def create_excel_preview_ticket(
     )
 
 
+def _native_preview_session(
+    database: Session, settings: Settings, session_id_hash: str,
+) -> UserSession | None:
+    record = database.get(UserSession, session_id_hash)
+    if (
+        record is None
+        or record.expires_at <= utc_now()
+        or record.corp_id != settings.dingtalk_corp_id
+        or not str(record.dingtalk_union_id or "").strip()
+    ):
+        return None
+    return record
+
+
 @router.get("/reimbursements/drafts/{draft_id}/excel-preview/native")
 async def download_native_excel_preview(
     draft_id: str,
@@ -592,7 +624,10 @@ async def download_native_excel_preview(
             401,
         )
         if isinstance(exc, ExpiredExcelPreviewTicket) and exc.ticket.draft_id == draft_id:
-            failures.remember(token, exc.ticket, error, request_id_for(request))
+            record = _native_preview_session(database, settings, exc.ticket.session_id_hash)
+            if record is not None:
+                set_diagnostic_identity(record.corp_id, record.dingtalk_user_id)
+                failures.remember(token, exc.ticket, error, request_id_for(request))
         raise error from exc
     if ticket.draft_id != draft_id:
         raise ApiError(
@@ -601,13 +636,8 @@ async def download_native_excel_preview(
             401,
         )
     try:
-        record = database.get(UserSession, ticket.session_id_hash)
-        if (
-            record is None
-            or record.expires_at <= utc_now()
-            or record.corp_id != settings.dingtalk_corp_id
-            or not str(record.dingtalk_union_id or "").strip()
-        ):
+        record = _native_preview_session(database, settings, ticket.session_id_hash)
+        if record is None:
             raise ApiError(
                 "EXCEL_PREVIEW_TICKET_INVALID",
                 "登录状态已失效，请从公司钉钉工作台重新进入",
@@ -617,6 +647,7 @@ async def download_native_excel_preview(
             record=record,
             departments=deserialize_departments(record.departments_json),
         )
+        set_diagnostic_identity(record.corp_id, record.dingtalk_user_id)
         current = await restore_reimbursement_context(
             request, database, current, ticket.reimbursement_context
         )

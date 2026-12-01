@@ -1,7 +1,7 @@
 .approval-filter-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 12px 0; color: var(--el-text-color-secondary); font-size: 13px; }
 .approval-filter-category { flex: 1; min-width: 0; max-width: 260px; }
 .approval-filter-heading > .el-button { flex: none; }
-.travel-query-help { margin: 8px 0 0; color: var(--el-text-color-secondary); font-size: 12px; line-height: 1.6; }
+.travel-query-help { margin: 8px 0 0; color: #667085; font-size: 12px; line-height: 1.6; }
 .plain-fieldset {
   container: approval-filters / inline-size;
   min-width: 0;
@@ -40,7 +40,7 @@
 
 .travel-query-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1fr) auto;
   gap: 10px;
 }
 
@@ -49,11 +49,6 @@
   min-width: 0;
   width: 100%;
   max-width: 100%;
-}
-
-.travel-query-grid--mobile > :nth-child(3),
-.travel-query-grid--mobile > :nth-child(4) {
-  grid-column: 1 / -1;
 }
 
 :slotted(.travel-query-alert),
@@ -82,6 +77,7 @@
 }
 
 .travel-approval-row.is-selected {
+  --expense-reference-color: var(--expense-reference-on-tint);
   border-color: var(--el-color-primary-light-5);
   background: var(--el-color-primary-light-9);
 }
@@ -95,10 +91,10 @@
   line-height: 1.45;
 }
 
-.travel-approval-main small {
-  color: var(--el-text-color-secondary);
-  overflow-wrap: anywhere;
-}
+.approval-business-id { font-size: 12px; }
+
+.travel-approval-main small { overflow-wrap: anywhere; }
+.travel-approval-main small:not(.reference-number) { color: var(--el-text-color-secondary); }
 
 
 .travel-approval-title {
@@ -112,14 +108,22 @@
 .travel-approval-title strong { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .travel-approval-section--mobile .is-filtered-selection .travel-approval-title strong { flex-basis: 100%; }
 
-@container approval-filters (min-width: 640px) {
-  .travel-query-grid:not(.travel-query-grid--mobile) {
-    grid-template-columns: repeat(2, minmax(0, 1fr)) minmax(0, 1.2fr) 112px;
-  }
-  .travel-query-grid--category:not(.travel-query-grid--mobile) {
-    grid-template-columns: repeat(3, minmax(0, 1fr)) minmax(0, 1.3fr) 112px;
+@container approval-filters (max-width: 639px) {
+  .travel-query-grid > .approval-query-range,
+  .travel-query-grid > .approval-query-category {
+    grid-column: 1 / -1;
   }
 }
+
+@container approval-filters (min-width: 640px) {
+  .travel-query-grid:not(.travel-query-grid--mobile) {
+    grid-template-columns: minmax(270px, 1.4fr) minmax(0, 1fr) 112px;
+  }
+  .travel-query-grid--category:not(.travel-query-grid--mobile) {
+    grid-template-columns: minmax(0, 1fr) minmax(270px, 1.4fr) minmax(0, 1.2fr) 112px;
+  }
+}
+.travel-query-grid--mobile > .approval-query-range { grid-column: 1 / -1; }
 
 @container approval-filters (max-width: 319px) {
   .travel-query-grid {

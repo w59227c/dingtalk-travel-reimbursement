@@ -160,7 +160,7 @@ class GeneralWorkflow(LocalWorkflowBoundary):
             )
         source = await super().get_process_instance(instance_id)
         if instance_id == TRAVEL_INSTANCE_ID:
-            # Keep an older request to exercise queries beyond the 120-day general default.
+            # Keep an older request to exercise historical searches outside the default.
             created = self.approval_time - timedelta(days=140)
             return replace(
                 source,
@@ -344,6 +344,49 @@ def test_general_budget_refresh_preserves_the_draft_and_requires_reselection_onl
         },
     )
     assert duplicate.status_code == 409
+
+
+def test_admin_general_template_reports_the_persisted_schema_fingerprint(client_factory):
+    client = client_factory(auth_mock_enabled=True, admin_user_ids="mock-user")
+    workflow = GeneralWorkflow()
+    client.app.state.dingtalk_workflow = workflow
+    path = "/api/admin/oa/templates/general"
+    assert client.get(path).status_code == 401
+    headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
+    assert client.get(path).json()["data"] is None
+    body = {
+        "processCode": GENERAL_CODE,
+        "schemaFingerprint": workflow.general.fingerprint,
+        "expectedConfigVersion": 0,
+    }
+    assert client.put(path, json=body).status_code == 403
+    saved = client.put(path, headers=headers, json=body)
+    assert saved.status_code == 200, saved.text
+    stored = client.get(path).json()["data"]
+    assert stored == saved.json()["data"]
+    assert stored["schemaFingerprint"] == workflow.general.fingerprint
+    assert stored["status"] == "COMPATIBLE"
+
+
+def test_general_template_save_rechecks_session_after_remote_schema(client_factory):
+    client = client_factory(auth_mock_enabled=True, admin_user_ids="mock-user")
+    headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
+
+    class Workflow(GeneralWorkflow):
+        async def get_form_schema(self, process_code):
+            result = await super().get_form_schema(process_code)
+            with client.app.state.database_session_factory() as database:
+                database.query(UserSession).delete()
+                database.commit()
+            return result
+
+    workflow = Workflow()
+    client.app.state.dingtalk_workflow = workflow
+    response = client.put("/api/admin/oa/templates/general", headers=headers, json={
+        "processCode": GENERAL_CODE, "schemaFingerprint": workflow.general.fingerprint,
+        "expectedConfigVersion": 0,
+    })
+    assert response.status_code == 401, response.text
 
 
 def test_general_template_confirmation_and_excel_share_draft_binding(client_factory, monkeypatch):
@@ -1814,7 +1857,8 @@ def test_travel_approval_response_rejects_a_session_changed_during_read(
     )
     today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
     response = client.get("/api/oa/travel-approvals", params={
-        "from": (today - timedelta(days=179)).isoformat(), "to": today.isoformat(),
+        "from": (today - timedelta(days=145)).isoformat(),
+        "to": (today - timedelta(days=116)).isoformat(),
         "reuseRecentOptions": True,
     })
     assert response.status_code == 401, response.text
@@ -1842,8 +1886,8 @@ def test_general_approval_page_limit_carries_across_signed_continuations(
             following = next_token + 1 if next_token < 2 or last_page == "has_more" else None
             return WorkflowInstanceIdPage((PURCHASE_INSTANCE,), following)
 
-    client = client_factory(auth_mock_enabled=True)
-    mock_login(client)
+    client = client_factory(auth_mock_enabled=True, admin_user_ids="mock-user")
+    csrf = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
     workflow = RepeatingWorkflow()
     asyncio.run(configure_profiles(client.app, workflow))
     params = {"processCode": PURCHASE_CODE}
@@ -1868,6 +1912,17 @@ def test_general_approval_page_limit_carries_across_signed_continuations(
     assert result["batchIncompleteReasons"] == result["incompleteReasons"]
     if last_page != "complete":
         assert result["requestId"] == response.headers["X-Request-ID"]
+    diagnostics = client.post(
+        "/api/admin/diagnostics/request-logs/search", headers=csrf,
+        json={"requestId": response.headers["X-Request-ID"]},
+    )
+    assert diagnostics.status_code == 200, diagnostics.text
+    latest = diagnostics.json()["data"]["latest"]
+    assert latest["kind"] == "http" and latest["status"] == 200
+    if last_page == "complete":
+        assert "incompleteReasons" not in latest
+    else:
+        assert latest["incompleteReasons"] == expected_reasons[last_page]
 
 
 def test_general_approval_template_filter_uses_directory_codes_and_preserves_search(client_factory):
@@ -1935,7 +1990,8 @@ def test_general_cannot_browse_an_old_template_after_employee_loses_visibility(c
     assert recent["complete"] is True
     today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
     response = client.get("/api/oa/general-approvals", params={
-        "from": (today - timedelta(days=364)).isoformat(), "to": today.isoformat(),
+        "from": (today - timedelta(days=145)).isoformat(),
+        "to": (today - timedelta(days=116)).isoformat(),
         "processCode": TRAVEL_PROCESS_CODE,
     })
     assert response.status_code == 422, response.text

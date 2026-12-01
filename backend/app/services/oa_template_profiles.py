@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Final
@@ -365,6 +366,7 @@ async def confirm_template_catalog(
     reimbursement_mappings: dict[str, str],
     travel_profiles: list[TravelProfileConfirmation],
     administrator_user_id: str,
+    authorize_write: Callable[[], Awaitable[None]] | None = None,
 ) -> dict[str, object]:
     if not _FINGERPRINT_PATTERN.fullmatch(reimbursement_schema_fingerprint):
         raise _mapping_error("报销模板 Schema 指纹格式无效")
@@ -436,6 +438,8 @@ async def confirm_template_catalog(
         reimbursement_process_code=reimbursement_process_code,
         allowed_travel_process_codes=list(allowed_process_codes),
     )
+    if authorize_write is not None:
+        await authorize_write()
 
     now = utc_now()
     values = {

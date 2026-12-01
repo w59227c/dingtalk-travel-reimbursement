@@ -210,7 +210,7 @@ def test_travel_list_ignores_claimed_identity_and_process_code(settings_factory)
         response = client.get(
             "/api/oa/travel-approvals",
             params={
-                "from": "2026-05-01",
+                "from": "2026-07-30",
                 "to": "2026-08-28",
                 "q": "target",
                 "userId": "attacker",
@@ -262,7 +262,7 @@ def test_travel_list_ignores_claimed_identity_and_process_code(settings_factory)
     ]
 
 
-def test_travel_list_defaults_to_latest_120_calendar_dates(settings_factory) -> None:
+def test_travel_list_defaults_to_latest_30_calendar_dates(settings_factory) -> None:
     workflow = FakeWorkflow()
     with _client(settings_factory, workflow=workflow) as client:
         assert client.get("/api/oa/reimbursements/options").status_code == 200
@@ -274,7 +274,7 @@ def test_travel_list_defaults_to_latest_120_calendar_dates(settings_factory) -> 
     query_window = response.json()["data"]["queryWindow"]
     assert (
         date.fromisoformat(query_window["to"]) - date.fromisoformat(query_window["from"])
-    ).days == 119
+    ).days == 29
 
 
 def test_invalid_window_is_rejected_before_workflow(settings_factory) -> None:
@@ -286,11 +286,12 @@ def test_invalid_window_is_rejected_before_workflow(settings_factory) -> None:
         )
         too_large = client.get(
             "/api/oa/travel-approvals",
-            params={"from": "2026-03-01", "to": "2026-09-01"},
+            params={"from": "2026-08-01", "to": "2026-08-31"},
         )
 
     assert missing_endpoint.status_code == 422
     assert too_large.status_code == 422
+    assert "30 天" in too_large.json()["error"]["message"]
     assert workflow.list_calls == []
 
 

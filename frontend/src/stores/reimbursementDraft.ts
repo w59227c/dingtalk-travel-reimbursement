@@ -86,13 +86,14 @@ interface UnconfirmedSave {
   approvals: string
 }
 
-interface MutationOptions {
+interface MutationOptions<T extends RevisionedResult> {
   reloadAfterFailure?: boolean
   retryRevisionConflictOnce?: boolean
   reconcileApprovalReadback?: boolean
   removingFileIds?: readonly string[]
   pipeline?: FilePipeline
   benignErrorCodes?: readonly string[]
+  reconcileReadback?: (draft: ReimbursementDraft, error: unknown) => T | undefined
 }
 
 function inputAfterRemovingFiles(input: ReimbursementDraftInput, ids: ReadonlySet<string>): ReimbursementDraftInput {
@@ -101,15 +102,13 @@ function inputAfterRemovingFiles(input: ReimbursementDraftInput, ids: ReadonlySe
   return {
     ...input,
     items: input.items.filter((item) => !item.sourceFileId || retain(item.sourceFileId)).map((item) => {
-      const receipts = item.receiptAttachmentFileIds?.filter(retain)
       return {
         ...item,
         itineraryFileIds: item.itineraryFileIds?.filter(retain),
         paymentProofFileIds: item.paymentProofFileIds?.filter(retain),
         hotelBillFileIds: item.hotelBillFileIds?.filter(retain),
         waybillFileIds: item.waybillFileIds?.filter(retain),
-        // The backend omits this optional field after the last receipt is removed.
-        receiptAttachmentFileIds: receipts?.length ? receipts : undefined,
+        receiptAttachmentFileIds: item.receiptAttachmentFileIds?.filter(retain),
       }
     }),
     dismissedOcrFileIds: input.dismissedOcrFileIds.filter(retain),
@@ -860,7 +859,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     ) => Promise<T>,
     apply: (result: T, draftId: string, context: RequestContext) => void,
     fallbackMessage: string,
-    options: MutationOptions = {},
+    options: MutationOptions<T> = {},
   ): Promise<T> {
     let target = requireCurrentDraft()
     const draftId = target.id
@@ -914,9 +913,16 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
           // A newer revision is safe to reuse only if the server still holds the
           // same business input. The view may still be editing the old snapshot.
           const inputChanged = refreshed && readback !== null && !options.reconcileApprovalReadback
-            && (JSON.stringify(readback.input) !== JSON.stringify(inputAfterRemovingFiles(target.input, removedFileIds))
+            && (inputSignature(readback.input) !== inputSignature(inputAfterRemovingFiles(target.input, removedFileIds))
               || JSON.stringify(readback.relatedApprovals) !== JSON.stringify(target.relatedApprovals)
+              || readback.department.id !== target.department.id
+              || readback.workspaceRetired || readback.recoveryPending
               || !['DRAFT', 'REVIEW_READY'].includes(readback.status))
+          if (refreshed && readback && !(error instanceof UnconfirmedSaveConflict) && !inputChanged
+            && accepts(context) && intentVersion === currentIntentVersion) {
+            const reconciled = options.reconcileReadback?.(readback, error)
+            if (reconciled) return reconciled
+          }
           if (
             conflict
             && refreshed
@@ -970,7 +976,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     request: (draftId: string, expectedRevision: number, signal: AbortSignal) => Promise<T>,
     apply: (result: T, draftId: string, context: RequestContext) => void,
     fallbackMessage: string,
-    options: MutationOptions = {},
+    options: MutationOptions<T> = {},
   ): Promise<T> {
     if (filePipeline) return Promise.reject(new Error('请等待本批文件处理完成'))
     const draftId = requireCurrentDraft().id
@@ -1191,6 +1197,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     autoClassify = false,
     pipelineId?: number,
     manualItineraryAssociation = false,
+    uploadOperationId?: string,
   ): Promise<ReimbursementDraftFileMutation> {
     if (uploading.value) throw new Error('已有文件正在上传，请稍后再试')
     const pipeline = pipelineId === undefined ? null : requireFilePipeline(pipelineId)
@@ -1199,6 +1206,8 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     const requestVersion = ++uploadRequestVersion
     uploading.value = true
     uploadProgress.value = 0
+    const benignErrorCodes = ['REIMBURSEMENT_FILE_DUPLICATE']
+    if (attachmentKind === 'itinerary') benignErrorCodes.push('FILE_TOO_LARGE')
     try {
       const result = await (pipeline ? performMutation : mutateCurrent)(
         (draftId, revision, signal) => uploadReimbursementDraftFile(
@@ -1210,6 +1219,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
             attachmentKind,
             ...(autoClassify ? { autoClassify: true } : {}),
             ...(manualItineraryAssociation ? { manualItineraryAssociation: true } : {}),
+            ...(uploadOperationId ? { uploadOperationId } : {}),
             signal,
             onProgress: (percent) => {
               if (
@@ -1222,8 +1232,20 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
         pipeline ? (result, draftId, context) => applyPipelineFileMutation(result, draftId, context, pipeline) : applyFileMutation,
         '文件上传失败，请检查格式后重试',
         pipeline
-          ? { pipeline, benignErrorCodes: ['REIMBURSEMENT_FILE_DUPLICATE'] }
-          : { reloadAfterFailure: true, benignErrorCodes: ['REIMBURSEMENT_FILE_DUPLICATE'] },
+          ? { pipeline, benignErrorCodes }
+          : {
+              reloadAfterFailure: true,
+              benignErrorCodes,
+              reconcileReadback: (draft, error) => {
+                if (!uploadOperationId) return
+                if (axios.isAxiosError(error) && error.response && error.response.status < 500
+                  && apiErrorCode(error) !== 'REIMBURSEMENT_DRAFT_REVISION_CONFLICT') return
+                const uploaded = files.value.find(candidate => candidate.uploadOperationId === uploadOperationId
+                  && candidate.status === 'ACTIVE' && candidate.role === role
+                  && candidate.attachmentKind === attachmentKind && candidate.sizeBytes === file.size)
+                if (uploaded) return { draftId: draft.id, revision: draft.revision, file: uploaded }
+              },
+            },
       )
       if (pipeline && isFilePipelineActive(pipeline.id)) pipeline.uploadedIds.add(result.file.id)
       return result

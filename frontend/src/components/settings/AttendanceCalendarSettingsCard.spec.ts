@@ -4,6 +4,7 @@ import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { DefineComponent } from 'vue'
 import { applyAttendanceNotice, deleteAttendanceCalendar, getAttendanceCalendarEditor, listAttendanceCalendars, parseAttendanceNotice, attendanceSyncStatus, checkAttendanceYear } from '@/api/attendanceCalendars'
+import { ReportedApiError } from '@/api/errors'
 import { useAuthStore } from '@/stores/auth'
 import type { AttendanceCalendarCorrection, AttendanceCalendarYear, AttendanceNoticePreview } from '@/types/attendance'
 import AttendanceCalendarSettingsCard from './AttendanceCalendarSettingsCard.vue'
@@ -33,6 +34,23 @@ beforeEach(() => {
   vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue(undefined as never)
 })
 describe.each([false, true])('paste-only annual notice flow, mobile=%s', (mobile) => {
+  it('retries a failed parse from the original footer action', async () => {
+    vi.mocked(parseAttendanceNotice)
+      .mockRejectedValueOnce(new ReportedApiError('ATTENDANCE_PARSE_TIMEOUT', '读取解析结果超时，请重试', 'fixture-parse-timeout'))
+    const wrapper = card(mobile)
+    await paste(wrapper)
+    await parse(wrapper)
+    const error = wrapper.get('.el-dialog .actionable-alert')
+    expect(error.text()).toContain('读取解析结果超时')
+    expect(error.text()).not.toContain('请重试')
+    expect(error.get('.request-reference').text()).toContain('fixture-parse-timeout')
+    await button(wrapper, '重试解析').trigger('click')
+    await flushPromises()
+    expect(parseAttendanceNotice).toHaveBeenCalledTimes(2)
+    expect(parseAttendanceNotice).toHaveBeenLastCalledWith('合成完整通知', expect.any(AbortSignal))
+    expect(wrapper.find('.el-dialog .actionable-alert').exists()).toBe(false)
+  })
+
   it('loads a saved annual source for editing with a fixed year and confirms the exact preview', async () => {
     const wrapper = card(mobile); await flushPromises()
     await wrapper.get('[aria-label="修改 2042 年安排"]').trigger('click'); await flushPromises()
@@ -73,9 +91,11 @@ describe.each([false, true])('paste-only annual notice flow, mobile=%s', (mobile
     expect(ElMessageBox.confirm).not.toHaveBeenCalled()
     await button(wrapper, '手动填写').trigger('click'); await flushPromises()
     expect(wrapper.findComponent(correctionEditor).props('yearLocked')).toBe(false)
+    expect(wrapper.get('.notice-steps [aria-current="step"]').text()).toContain('手动填写日期')
     wrapper.findComponent(correctionEditor).vm.$emit('update:modelValue', structuredClone(editForm.correction)); await flushPromises()
     await button(wrapper, '生成预览').trigger('click'); await flushPromises()
     expect(parseAttendanceNotice).toHaveBeenCalledWith('', expect.any(AbortSignal), editForm.correction)
+    expect(wrapper.get('.notice-steps [aria-current="step"]').text()).toContain('核对并保存')
   })
   it('preserves local edits on a conflict and explicitly previews again against the latest baseline', async () => {
     const wrapper = card(mobile); await flushPromises()
@@ -137,22 +157,89 @@ describe.each([false, true])('paste-only annual notice flow, mobile=%s', (mobile
     const waiting = { year: 2042, status: 'retry' as const, lastAttemptAt: '2041-11-01T00:00:00Z', nextAttemptAt: '2041-11-06T00:00:00Z', completedAt: null, errorCode: 'unavailable', message: '暂无完整年度安排' }
     const state = { enabled: true, startMonth: 11, intervalDays: 5, source: 'holiday_cn', items: [waiting] }
     vi.mocked(attendanceSyncStatus).mockResolvedValue(state)
-    vi.mocked(checkAttendanceYear).mockResolvedValue({ ...state, items: [{ ...waiting, status: 'completed', nextAttemptAt: null, errorCode: '', message: '' }] })
+    vi.mocked(checkAttendanceYear)
+      .mockRejectedValueOnce(Object.assign(new Error('合成年份获取超时'), {
+        isAxiosError: true, response: { status: 504, data: {
+          requestId: 'synthetic-year-fetch',
+          error: { message: '获取年度安排超时，请重试' },
+        } },
+      }))
+      .mockResolvedValue({ ...state, items: [{ ...waiting, status: 'completed', nextAttemptAt: null, errorCode: '', message: '' }] })
     const wrapper = card(mobile); await flushPromises()
-    expect(wrapper.text()).toContain('每年 11 月 1 日起，每 5 天')
-    expect(wrapper.text()).toContain('一次最多尝试 3 次，总时限 20 秒')
-    expect(wrapper.text()).toContain('api.github.com 的 TCP 443')
-    expect(wrapper.text()).toContain('raw.githubusercontent.com 的 TCP 443')
+    expect(wrapper.get('.calendar-sync-toolbar').text()).toContain('已开启')
+    expect(wrapper.get('.calendar-sync-toolbar').text()).toContain('刷新状态')
+    expect(wrapper.get('.calendar-fetch').text()).toContain('按年份获取')
+    expect(wrapper.text()).not.toContain('联网要求与重试')
+    expect(wrapper.text()).not.toContain('TCP 443')
     expect(wrapper.text()).toContain('等待重试')
-    wrapper.findComponent({ name: 'ElInputNumber' }).vm.$emit('update:modelValue', 2042)
+    const picker = wrapper.get('.calendar-fetch').getComponent({ name: 'ElDatePicker' })
+    expect(picker.props('type')).toBe('year')
+    picker.vm.$emit('update:modelValue', new Date(2042, 0, 1))
     await flushPromises(); await button(wrapper, '立即获取').trigger('click'); await flushPromises()
     expect(checkAttendanceYear).toHaveBeenCalledWith(2042, expect.any(AbortSignal))
-    expect(wrapper.text()).toContain('本轮自动获取已完成')
+    const alert = wrapper.get('.calendar-fetch [role="alert"]')
+    expect(alert.text()).not.toContain('请重试')
+    expect(alert.get('.request-reference').text()).toContain('synthetic-year-fetch')
+    expect(alert.find('[aria-label="复制请求编号"]').exists()).toBe(true)
+    await button(wrapper, '立即获取').trigger('click'); await flushPromises()
+    expect(checkAttendanceYear).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('.calendar-fetch [role="alert"]').exists()).toBe(false)
+    expect(wrapper.get('.calendar-fetch [role="status"]').text()).toBe('2042 年安排已维护')
+    expect(wrapper.get('.calendar-years').text()).toContain('2042 年')
+  })
+  it('labels failed and cached status reads and refreshes without checking a year online', async () => {
+    const pending = { year: 2042, status: 'pending' as const, lastAttemptAt: null, nextAttemptAt: '2041-11-06T00:00:00Z', completedAt: null, errorCode: '', message: '' }
+    const paused = { enabled: false, startMonth: 11, intervalDays: 5, source: 'holiday_cn', items: [pending] }
+    vi.mocked(attendanceSyncStatus).mockResolvedValue(paused).mockRejectedValueOnce(new Error('合成读取失败'))
+    const wrapper = card(mobile); await flushPromises()
+    expect(wrapper.get('.calendar-sync-toolbar [role="status"]').text()).toBe('读取失败')
+    expect(wrapper.get('.calendar-sync [role="alert"]').text()).toBe('合成读取失败')
+    await button(wrapper, '刷新状态').trigger('click'); await flushPromises()
+    expect(wrapper.get('.calendar-sync-toolbar [role="status"]').text()).toBe('后台已暂停')
+    expect(wrapper.get('.calendar-sync-jobs').text()).toContain('尚未获取')
+    expect(wrapper.get('.calendar-sync-jobs').text()).not.toContain('下次检查')
+    expect(wrapper.find('.calendar-sync [role="alert"]').exists()).toBe(false)
+    vi.mocked(attendanceSyncStatus).mockRejectedValueOnce(new Error('合成刷新失败'))
+    await button(wrapper, '刷新状态').trigger('click'); await flushPromises()
+    expect(wrapper.get('.calendar-sync-toolbar [role="status"]').text()).toBe('显示上次状态')
+    expect(wrapper.get('.calendar-sync-jobs').text()).toContain('2042 年')
+    expect(wrapper.get('.calendar-years').text()).toContain('2042 年')
+    expect(checkAttendanceYear).not.toHaveBeenCalled()
+  })
+  it('shows the manual save failure and treats a held lease as deferred', async () => {
+    const year = new Date().getFullYear()
+    const state = { enabled: false, startMonth: 11, intervalDays: 5, source: 'holiday_cn', items: [{
+      year, status: 'running' as const, lastAttemptAt: null, nextAttemptAt: null,
+      completedAt: null, errorCode: '', message: '',
+    }] }
+    vi.mocked(attendanceSyncStatus).mockResolvedValue(state)
+    vi.mocked(checkAttendanceYear)
+      .mockResolvedValueOnce({ ...state, attempt: {
+        year, outcome: 'failed', errorCode: 'CALENDAR_SYNC_STORAGE',
+        message: '保存节假日安排失败，可稍后重试或手动录入。', requestId: 'synthetic-calendar-storage',
+      } })
+      .mockResolvedValueOnce({ ...state, attempt: { year, outcome: 'deferred' } })
+    const wrapper = card(mobile)
+    await flushPromises()
+    const calendarReads = vi.mocked(listAttendanceCalendars).mock.calls.length
+    await button(wrapper, '立即获取').trigger('click')
+    await flushPromises()
+    const alert = wrapper.get('.calendar-fetch [role="alert"]')
+    expect(alert.text()).toContain('保存节假日安排失败')
+    expect(alert.get('.request-reference').text()).toContain('synthetic-calendar-storage')
+    expect(wrapper.get('.calendar-sync-jobs').text()).toContain('获取任务尚未结束')
+    await button(wrapper, '立即获取').trigger('click')
+    await flushPromises()
+    const feedback = wrapper.get('.calendar-fetch [role="status"]')
+    expect(feedback.text()).toContain('获取尚未完成')
+    expect(feedback.classes()).not.toContain('calendar-success')
+    expect(wrapper.find('.calendar-fetch [role="alert"]').exists()).toBe(false)
+    expect(listAttendanceCalendars).toHaveBeenCalledTimes(calendarReads)
   })
   it('parses without saving, shows source and diff, and explicitly confirms the exact preview', async () => {
     const wrapper = card(mobile); await paste(wrapper)
     expect(wrapper.find('input[type=file]').exists()).toBe(false)
-    expect(wrapper.findComponent({ name: 'ElDatePicker' }).exists()).toBe(false)
+    expect(wrapper.findAllComponents({ name: 'ElDatePicker' }).map(picker => picker.props('type'))).toEqual(['year'])
     expect(wrapper.findComponent({ name: 'ElDialog' }).props('fullscreen')).toBe(mobile)
     expect(wrapper.get('a[href="https://www.gov.cn/"]').text()).toBe('中国政府网')
     expect(wrapper.text()).toContain(`搜索“${new Date().getFullYear()}年部分节假日安排的通知”`)
@@ -404,7 +491,8 @@ describe.each([false, true])('paste-only annual notice flow, mobile=%s', (mobile
     vi.mocked(parseAttendanceNotice).mockRejectedValueOnce(new Error('合成网络问题'))
     focus.mockClear()
     await button(wrapper, '生成修正预览').trigger('click'); await flushPromises()
-    expect(focus.mock.contexts).toContain(wrapper.get('p.calendar-error').element)
-    expect(wrapper.get('p.calendar-error').text()).toContain('网络问题')
+    const feedback = wrapper.findAll('.el-alert--error').find(alert => alert.text().includes('网络问题'))
+    expect(feedback).toBeDefined()
+    expect(focus.mock.contexts).toContain(feedback?.element.closest('[tabindex="-1"]'))
   })
 })

@@ -1,18 +1,27 @@
-import { createRouter, createWebHistory } from 'vue-router'
+import { createRouter, createWebHistory, START_LOCATION } from 'vue-router'
 
 import { pinia } from '@/pinia'
 import { useAuthStore } from '@/stores/auth'
+import { consumeSettingsReadingAnchor, savedSettingsScroll, settingsScrollTargets } from '@/utils/settingsScroll'
 import ReimburseView from '@/views/ReimburseView.vue'
 
 const router = createRouter({
   history: createWebHistory(import.meta.env.BASE_URL),
-  scrollBehavior(to) {
-    if (['#oa-template-catalog', '#general-oa-template'].includes(to.hash)) {
-      const directory = document.querySelector<HTMLElement>('.settings-section-nav')
-      document.getElementById('oa-template-catalog')?.focus({ preventScroll: true })
-      const top = directory && getComputedStyle(directory).flexDirection !== 'column' ? directory.offsetHeight + 24 : 24
-      return { el: '#oa-template-catalog', top }
-    }
+  scrollBehavior(to, from) {
+    if (!to.meta.requiresAdmin) return
+    const readingAnchor = consumeSettingsReadingAnchor(to.hash)
+    if (readingAnchor && from.name === to.name) return
+    const saved = from === START_LOCATION ? savedSettingsScroll() : undefined
+    const hash = saved ? `#${saved.sectionId}` : to.hash === '#general-oa-template' ? '#oa-template-catalog' : to.hash
+    if (!hash) return
+    const directory = document.querySelector<HTMLElement>('.settings-section-nav')
+    if (!directory || !Array.from(directory.querySelectorAll('a')).some(link => link.getAttribute('href') === hash)) return
+    const target = document.getElementById(hash.slice(1))
+    if (!target?.parentElement) return
+    settingsScrollTargets.set(target.parentElement, { section: target, top: saved?.top })
+    target.focus({ preventScroll: true })
+    const top = saved?.top ?? (getComputedStyle(directory).flexDirection === 'column' ? 24 : directory.offsetHeight + 24)
+    return { el: target, top }
   },
   routes: [
     {
@@ -47,7 +56,7 @@ router.beforeEach(async (to, from) => {
   const auth = useAuthStore(pinia)
   const existingSession = !!auth.session
   await auth.bootstrap()
-  if (to.meta.requiresAdmin && existingSession) {
+  if (to.meta.requiresAdmin && existingSession && from.name !== to.name) {
     // Settings may have granted or revoked this user's role since bootstrap.
     // Do not authorize an admin page from the cached client-side flag alone.
     try { await auth.refreshMe() }

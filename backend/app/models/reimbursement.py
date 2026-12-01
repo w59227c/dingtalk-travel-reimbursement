@@ -365,6 +365,16 @@ class ReimbursementDraftFile(Base):
             "draft_id",
             "file_status",
         ),
+        Index(
+            "uq_reimbursement_draft_files_upload_operation",
+            "draft_id",
+            "upload_operation_id",
+            unique=True,
+            sqlite_where=text(
+                "upload_operation_id IS NOT NULL "
+                "AND (file_status != 'PURGED' OR sha256 IS NOT NULL)"
+            ),
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
@@ -373,6 +383,7 @@ class ReimbursementDraftFile(Base):
         index=True,
     )
     sort_order: Mapped[int] = mapped_column(Integer)
+    upload_operation_id: Mapped[str | None] = mapped_column(String(32))
     processing_role: Mapped[str] = mapped_column(String(32))
     attachment_kind: Mapped[str] = mapped_column(
         String(32), default="other", server_default="other"

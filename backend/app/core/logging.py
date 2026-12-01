@@ -4,6 +4,7 @@ import json
 import logging
 from datetime import UTC, datetime
 
+from app.core.request_diagnostics import DiagnosticLogHandler
 from app.core.request_id import current_request_id
 
 
@@ -33,6 +34,7 @@ class JsonFormatter(logging.Formatter):
             ("upstream_api", "upstreamApi"),
             ("upstream_operation", "upstreamOperation"),
             ("upstream_http_status", "upstreamHttpStatus"),
+            ("transport_status", "transportStatus"),
             ("upstream_error_code", "upstreamErrorCode"),
             ("upstream_subcode", "upstreamSubcode"),
             ("upstream_request_id", "upstreamRequestId"),
@@ -51,10 +53,16 @@ class JsonFormatter(logging.Formatter):
 def configure_logging(level: str) -> None:
     handler = logging.StreamHandler()
     handler.setFormatter(JsonFormatter())
+    handler.setLevel(level)
     root = logging.getLogger()
     root.handlers.clear()
     root.addHandler(handler)
+    root.addHandler(DiagnosticLogHandler())
     root.setLevel(level)
+    # These events must reach the indexed handler even when console output
+    # is limited to warnings or errors.
+    for name in DiagnosticLogHandler.logger_names:
+        logging.getLogger(name).setLevel(logging.DEBUG)
 
     # Uvicorn normally keeps a non-propagating handler that prints traceback
     # exception bodies, including SQL bound parameters. Use the same safe

@@ -1,11 +1,13 @@
 import asyncio
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Path, Query, Request
+from fastapi import APIRouter, Depends, Path, Query, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy.orm import Session
 
 from app.core.errors import ApiError
+from app.core.request_diagnostics import SystemIssue
+from app.core.request_id import request_id_for
 from app.database.session import get_db
 from app.schemas.common import success
 from app.services.attendance_calendar import (
@@ -18,6 +20,7 @@ from app.services.attendance_calendar import (
     list_calendars,
     preview_notice,
 )
+from app.services.attendance_calendar_sync import MESSAGES
 from app.services.sessions import CurrentSession, require_admin, require_admin_csrf
 
 router = APIRouter(tags=["attendance-calendars"])
@@ -40,9 +43,21 @@ async def calendar_sync_status(
 async def calendar_sync_check(
     body: FetchYear,
     request: Request,
+    response: Response,
     _current: Annotated[CurrentSession, Depends(require_admin_csrf)],
 ):
-    return success(await request.app.state.attendance_calendar_sync.check(body.year, force=True))
+    request_id = request_id_for(request)
+    result = await request.app.state.attendance_calendar_sync.check(
+        body.year, force=True, request_id=request_id,
+    )
+    attempt: dict[str, object] = {"year": body.year, "outcome": result.outcome}
+    if result.error_code:
+        code = f"CALENDAR_SYNC_{result.error_code.upper()}"
+        request.state.diagnostic_error_code = code
+        attempt.update(errorCode=code, message=MESSAGES[result.error_code], requestId=request_id)
+    elif result.outcome == "deferred":
+        response.status_code = status.HTTP_202_ACCEPTED
+    return success({**result.status, "attempt": attempt})
 
 
 async def _body(request: Request, model: type[NoticeInput]):
@@ -98,7 +113,13 @@ async def apply_calendar(
     _current: Annotated[CurrentSession, Depends(require_admin_csrf)],
 ):
     body = await _body(request, NoticeApply)
-    return success(apply_notice(database, body))
+    result = apply_notice(database, body)
+    for year in result["items"]:
+        if year["complete"]:
+            request.app.state.request_diagnostics.observe_system(
+                SystemIssue.CALENDAR_FETCH, failed=False, subject=year["year"],
+            )
+    return success(result)
 
 
 @router.delete("/admin/attendance-calendars/{year}")

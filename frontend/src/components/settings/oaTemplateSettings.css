@@ -5,8 +5,7 @@
 
 .oa-template-heading,
 .oa-template-section-heading,
-.oa-travel-profile-heading,
-.oa-template-actions {
+.oa-travel-profile-heading {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
@@ -102,14 +101,7 @@
   color: var(--el-text-color-secondary);
 }
 
-.oa-template-actions {
-  justify-content: flex-end;
-  margin-top: 24px;
-}
-
 .oa-template-save-reason {
-  align-self: center;
-  margin-right: auto;
   color: var(--el-color-warning-dark-2);
 }
 
@@ -123,13 +115,61 @@
   .oa-template-header-grid {
     grid-template-columns: 1fr;
   }
+}
 
-  .oa-template-actions {
-    align-items: stretch;
-    flex-direction: column;
-  }
+details.oa-travel-profile > summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+details.oa-travel-profile[open] > summary {
+  margin-bottom: 12px;
+}
+details.oa-travel-profile > summary .el-tag {
+  margin-left: 8px;
+}
 
-  .oa-template-actions :deep(.el-button + .el-button) {
-    margin-left: 0;
-  }
+.oa-reimbursement-disclosure {
+  border: 1px solid var(--el-border-color-light);
+  border-radius: 10px;
+}
+.oa-reimbursement-disclosure__summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 12px 14px;
+  list-style: none;
+  cursor: pointer;
+}
+.oa-reimbursement-disclosure__summary::-webkit-details-marker {
+  display: none;
+}
+.oa-reimbursement-disclosure__summary::before {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-inline-end: 1.5px solid currentColor;
+  border-block-end: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  content: '';
+}
+.oa-reimbursement-disclosure[open] > .oa-reimbursement-disclosure__summary::before {
+  transform: rotate(45deg);
+}
+.oa-reimbursement-disclosure__summary:focus-visible,
+details.oa-travel-profile > summary:focus-visible {
+  outline: 2px solid var(--el-color-primary);
+  outline-offset: -3px;
+  border-radius: 10px;
+}
+.oa-reimbursement-disclosure__name {
+  flex: 1 1 170px;
+  min-width: 0;
+  color: var(--el-text-color-regular);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.oa-reimbursement-disclosure__content {
+  padding: 14px;
+  border-top: 1px solid var(--el-border-color-light);
 }

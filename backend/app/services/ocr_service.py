@@ -5,6 +5,7 @@ from datetime import date
 
 from app.core.config import Settings
 from app.core.errors import ApiError
+from app.core.ocr_stages import measure_ocr_stage
 from app.domain.categories import CATEGORY_BY_ID, ExpenseCategory
 from app.domain.money import money_string, original_amount_string
 from app.ocr.extractors import normalized_lines
@@ -311,7 +312,8 @@ class OcrService:
                 return normalized_lines(
                     [OcrLine(text=str(line), confidence=float(score)) for line, score in raw_lines]
                 )
-        return normalized_lines(self._engine.recognize(str(stored.path)))
+        with measure_ocr_stage("model"):
+            return normalized_lines(self._engine.recognize(str(stored.path)))
 
     async def _ocr_lines(
         self,

@@ -114,7 +114,7 @@ export function expenseReviewWarnings(item: ExpenseItem, files: readonly Reimbur
 }
 
 const HINTS: Record<string, readonly [ExpenseReviewField, string]> = {
-  MANUAL_REVIEW_REQUIRED: ['category', '识别依据不足，请核对费用类别和原件'],
+  MANUAL_REVIEW_REQUIRED: ['category', '请核对费用类别和原件'],
   MISSING_AMOUNT: ['amount', '请填写人民币报销金额'],
   MISSING_DATE: ['date', '请补充发生日期'],
   MISSING_DESCRIPTION: ['description', '请补充费用说明'],
@@ -132,6 +132,10 @@ const HINTS: Record<string, readonly [ExpenseReviewField, string]> = {
   ITINERARY_IDENTIFIER_MISMATCH: ['itinerary', '发票或订单编号与关联行程不一致，请核对关联'],
 }
 
+export function expenseReviewHintForWarning(code: string): readonly [ExpenseReviewField, string] | undefined {
+  return Object.hasOwn(HINTS, code) ? HINTS[code] : undefined
+}
+
 export function expenseReviewHints(item: ExpenseItem, files: readonly ReimbursementDraftFile[]): ExpenseReviewHint[] {
   const seen = new Set<string>()
   const warnings = expenseReviewWarnings(item, files)
@@ -141,9 +145,11 @@ export function expenseReviewHints(item: ExpenseItem, files: readonly Reimbursem
     if (DATE_PLACEHOLDERS.includes(code) && (warnings.includes('MISSING_DATE') || warnings.includes('ITINERARY_DATE_MISMATCH'))) return []
     if (code === 'INVOICE_DATE_USED_AS_OCCURRENCE' && warnings.includes('QR_ISSUE_DATE_USED')) return []
     if (code === 'QR_AMOUNT_REQUIRES_REVIEW' && warnings.includes('QR_AMOUNT_MISMATCH')) return []
-    const [field, message] = HINTS[code] ?? ['description', '识别内容存在疑点，请对照原件核对']
+    const [field, message] = expenseReviewHintForWarning(code) ?? ['description', '识别内容存在疑点，请对照原件核对']
     if (seen.has(message)) return []
     seen.add(message)
     return [{ code, field, message }]
   })
 }
+
+export interface ExpenseMaterialFocus { itemId?: string; fileId?: string; upload?: 'failed' | 'pending' }

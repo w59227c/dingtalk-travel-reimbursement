@@ -1,7 +1,6 @@
 import ElementPlus from 'element-plus'
 import { DOMWrapper, flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { DefineComponent } from 'vue'
 import {
   getGeneralApprovalQueryPolicy, getGeneralApprovalQueryTemplates, updateGeneralApprovalQueryPolicy,
   type GeneralApprovalQueryPolicy,
@@ -19,14 +18,14 @@ const templates = [
 ]
 const empty: GeneralApprovalQueryPolicy = { excludedTemplates: [], revision: 'a'.repeat(64), valid: true }
 const saved: GeneralApprovalQueryPolicy = { excludedTemplates: [templates[0]!], revision: 'b'.repeat(64), valid: true }
-const mounted: VueWrapper[] = []
+const mounted: Array<Pick<VueWrapper, 'unmount'>> = []
 function checkbox(code: string) {
   const input = document.querySelector<HTMLInputElement>(`[data-template-code="${code}"] input[type="checkbox"]`)
   if (!input) throw new Error(`Missing checkbox ${code}`)
   return new DOMWrapper(input)
 }
 async function open(mobile: boolean) {
-  const wrapper = mount(ApprovalTemplateExclusionsCard as DefineComponent<{ mobile: boolean }>, {
+  const wrapper = mount(ApprovalTemplateExclusionsCard, {
     props: { mobile }, attachTo: document.body, global: { plugins: [ElementPlus] },
   })
   mounted.push(wrapper)
@@ -43,7 +42,7 @@ function dialogButton(testId: string) {
 }
 async function refreshDirectory() {
   const refresh = [...document.querySelectorAll('.approval-exclusions-dialog button')]
-    .find(button => button.textContent?.trim() === '更新模板')!
+    .find(button => button.textContent?.trim() === '刷新模板')!
   await new DOMWrapper(refresh).trigger('click')
   await flushPromises()
 }
@@ -63,7 +62,10 @@ describe.each([false, true])('approval template exclusions, mobile=%s', mobile =
   it('opens all templates on demand, searches without merging same-name templates, and saves codes', async () => {
     const wrapper = await open(mobile)
     expect(getGeneralApprovalQueryTemplates).toHaveBeenCalledTimes(1)
-    expect(wrapper.getComponent({ name: 'ElDialog' }).props('width')).toBe(mobile ? 'calc(100% - 24px)' : '680px')
+    expect(wrapper.getComponent({ name: 'ElDialog' }).props('width'))
+      .toBe(mobile ? 'calc(100% - 24px)' : 'min(680px, calc(100% - 32px))')
+    expect(wrapper.get('h2').text()).toBe('普通费用关联审批查询范围')
+    expect(wrapper.get('[role="status"]').text()).toBe('当前未排除任何模板')
     expect(document.querySelectorAll('[data-template-code]')).toHaveLength(3)
     const search = document.querySelector<HTMLInputElement>('input[aria-label="搜索审批模板"]')!
     await new DOMWrapper(search).setValue('同名模板')
@@ -72,11 +74,12 @@ describe.each([false, true])('approval template exclusions, mobile=%s', mobile =
     expect(checkbox('PROC-C').exists()).toBe(true)
     await new DOMWrapper(search).setValue('')
     await checkbox('PROC-A').setValue(true)
+    expect(document.querySelector('.exclusions-dialog-toolbar [role="status"]')?.textContent?.trim()).toBe('已选 1 项')
     await dialogButton('save-template-exclusions').trigger('click')
     await flushPromises()
     expect(updateGeneralApprovalQueryPolicy).toHaveBeenCalledWith(['PROC-A'], empty.revision, expect.any(AbortSignal))
     expect(wrapper.getComponent({ name: 'ElDialog' }).props('modelValue')).toBe(false)
-    expect(wrapper.text()).toContain('已排除 1 个模板')
+    expect(wrapper.get('[role="status"]').text()).toBe('已排除 1 个模板')
     expect(wrapper.text()).toContain(templates[0]!.name)
   })
 
@@ -119,7 +122,8 @@ describe.each([false, true])('approval template exclusions, mobile=%s', mobile =
     expect(wrapper.getComponent({ name: 'ElDialog' }).props('modelValue')).toBe(true)
     const dialog = document.querySelector('.approval-exclusions-dialog')!
     expect(dialog.textContent).toContain(limitReached ? '达到读取上限' : '尚未读取完整')
-    expect(dialog.textContent).toContain('请求编号 synthetic-directory-reference')
+    if (limitReached) expect(dialog.textContent).not.toContain('synthetic-directory-reference')
+    else expect(dialog.textContent).toContain('请求编号 synthetic-directory-reference')
   })
 
   it('shows unavailable exclusions separately without losing their selection', async () => {

@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 import socket
+import sqlite3
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from time import perf_counter
@@ -25,10 +26,19 @@ from app.api.receipt_keywords import router as receipt_keywords_router
 from app.api.reimbursement_files import router as reimbursement_files_router
 from app.api.reimbursement_submissions import router as reimbursement_submissions_router
 from app.api.reimbursements import router as reimbursements_router
+from app.api.request_diagnostics import router as request_diagnostics_router
 from app.api.settings import router as settings_router
 from app.core.config import Settings, get_settings
 from app.core.errors import ApiError, error_response, install_error_handlers
 from app.core.logging import configure_logging
+from app.core.request_diagnostics import (
+    RequestDiagnostics,
+    SystemIssue,
+    diagnostic_exception_type,
+    diagnostic_scope,
+    record_diagnostic,
+    set_diagnostic_identity,
+)
 from app.core.request_id import bind_request_id, request_id_from_header, reset_request_id
 from app.database.session import create_database_engine, create_session_factory
 from app.integrations.dingtalk.client import DingTalkOpenAPIClient, api_call_trigger
@@ -51,10 +61,15 @@ from app.services.oa_reimbursement import (
 )
 from app.services.ocr_service import OcrService
 from app.services.process_jobs import KillableProcessRunner
+from app.services.reimbursement_ocr_state import install_ocr_recovery_diagnostics
 from app.services.reimbursement_options_reader import ReimbursementOptionsReader
 from app.services.reimbursement_quota import ReimbursementQuotaCoordinator
 from app.services.reimbursement_staging import ReimbursementStaging
-from app.services.sessions import SessionCleanupGate, purge_expired_sessions
+from app.services.sessions import (
+    SessionCleanupGate,
+    purge_expired_sessions,
+    read_diagnostic_identity,
+)
 from app.services.temp_files import cleanup_expired_temp_files
 from app.services.warm_ocr_process import WarmOcrProcess
 
@@ -77,9 +92,14 @@ def create_app(
         max_object_bytes=runtime_settings.upload_max_file_bytes,
     )
     database_engine = create_database_engine(runtime_settings.database_url)
+    request_diagnostics = RequestDiagnostics(
+        database_engine.url.database, employee_secret=runtime_settings.session_secret,
+    )
     database_session_factory = create_session_factory(database_engine)
+    install_ocr_recovery_diagnostics(database_session_factory, request_diagnostics)
     calendar_sync = AttendanceCalendarSync(
-        database_session_factory, enabled=runtime_settings.attendance_calendar_sync_enabled
+        database_session_factory, enabled=runtime_settings.attendance_calendar_sync_enabled,
+        diagnostics=request_diagnostics,
     )
     reimbursement_quota = ReimbursementQuotaCoordinator(
         database_engine,
@@ -126,6 +146,7 @@ def create_app(
         quota=reimbursement_quota,
         staging=reimbursement_staging,
         materializer=oa_materializer,
+        diagnostics=request_diagnostics,
         generated_reservation_seconds=max(
             runtime_settings.dingtalk_oa_worker_lease_seconds * 2,
             int(runtime_settings.dingtalk_storage_upload_timeout_seconds) + 60,
@@ -152,6 +173,7 @@ def create_app(
         maintenance=oa_maintenance,
         lease_seconds=runtime_settings.dingtalk_oa_worker_lease_seconds,
         poll_interval_seconds=runtime_settings.dingtalk_oa_worker_poll_interval_seconds,
+        diagnostics=request_diagnostics,
     )
 
     def cleanup_retired_reimbursements(draft_id: str | None = None) -> None:
@@ -172,14 +194,27 @@ def create_app(
             )
 
     def cleanup_expired_reimbursements() -> None:
+        failure: Exception | None = None
+
+        def remember_failure(error: Exception) -> None:
+            nonlocal failure
+            failure = error
+
         try:
-            reclaimed = reimbursement_quota.reclaim_expired()
+            reclaimed = reimbursement_quota.reclaim_expired(on_failure=remember_failure)
         except Exception as exc:
             logger.error(
                 "Reimbursement staging cleanup failed",
                 extra={"exception_type": type(exc).__name__},
             )
+            request_diagnostics.observe_system(
+                SystemIssue.STAGING_CLEANUP, failed=True, reason=diagnostic_exception_type(exc),
+            )
             return
+        request_diagnostics.observe_system(
+            SystemIssue.STAGING_CLEANUP, failed=failure is not None,
+            reason=diagnostic_exception_type(failure) if failure is not None else None,
+        )
         if reclaimed:
             logger.info(
                 "Reclaimed expired reimbursement staging records",
@@ -201,6 +236,26 @@ def create_app(
                 extra={"reclaimed_count": reclaimed},
             )
 
+    def cleanup_temporary_files(*, startup: bool = False) -> None:
+        try:
+            cleanup_expired_temp_files(runtime_settings, file_coordinator)
+        except Exception as exc:
+            request_diagnostics.observe_system(
+                SystemIssue.TEMP_FILE_CLEANUP, failed=True, reason=diagnostic_exception_type(exc),
+            )
+            if startup:
+                try:
+                    request_diagnostics.flush()
+                except (OSError, sqlite3.Error):
+                    logger.warning("Temporary-file cleanup diagnostic could not be written")
+                raise
+            logger.error(
+                "Periodic temporary-file cleanup failed",
+                extra={"exception_type": type(exc).__name__},
+            )
+        else:
+            request_diagnostics.observe_system(SystemIssue.TEMP_FILE_CLEANUP, failed=False)
+
     async def periodic_temp_cleanup(stop: asyncio.Event) -> None:
         next_expiry_cleanup = perf_counter() + runtime_settings.temp_cleanup_interval_seconds
         while not stop.is_set():
@@ -213,17 +268,7 @@ def create_app(
                 await asyncio.to_thread(cleanup_retired_reimbursements)
                 if perf_counter() < next_expiry_cleanup:
                     continue
-                try:
-                    await asyncio.to_thread(
-                        cleanup_expired_temp_files,
-                        runtime_settings,
-                        file_coordinator,
-                    )
-                except Exception as exc:
-                    logger.error(
-                        "Periodic temporary-file cleanup failed",
-                        extra={"exception_type": type(exc).__name__},
-                    )
+                await asyncio.to_thread(cleanup_temporary_files)
                 await asyncio.to_thread(cleanup_expired_reimbursements)
                 next_expiry_cleanup = (
                     perf_counter() + runtime_settings.temp_cleanup_interval_seconds
@@ -265,14 +310,34 @@ def create_app(
             Path(runtime_settings.temp_dir).mkdir(parents=True, exist_ok=True, mode=0o700)
             prepare_spool_directory(runtime_settings)
             reimbursement_staging.prepare()
-            cleanup_expired_temp_files(runtime_settings, file_coordinator)
+            cleanup_temporary_files(startup=True)
             cleanup_interrupted_reimbursements()
             cleanup_retired_reimbursements()
             cleanup_expired_reimbursements()
             with database_session_factory() as database:
                 purge_expired_sessions(database)
             session_cleanup_gate.mark_completed()
-            await ocr_service.ensure_ready()
+            try:
+                await ocr_service.ensure_ready()
+            except Exception as exc:
+                request_diagnostics.observe_system(
+                    SystemIssue.OCR_STARTUP, failed=True, reason=diagnostic_exception_type(exc),
+                )
+                try:
+                    await asyncio.to_thread(request_diagnostics.flush)
+                except (OSError, sqlite3.Error):
+                    logger.warning("OCR startup diagnostic could not be written")
+                raise
+            if runtime_settings.ocr_enabled and (
+                runtime_settings.app_env == "production" or (ocr_engine and ocr_engine.is_fake)
+            ):
+                request_diagnostics.observe_system(SystemIssue.OCR_STARTUP, failed=False)
+            diagnostics_stop = asyncio.Event()
+            diagnostics_task = asyncio.create_task(request_diagnostics.run(diagnostics_stop))
+            resources.callback(request_diagnostics.close)
+            resources.push_async_callback(
+                stop_periodic_temp_cleanup, diagnostics_stop, diagnostics_task
+            )
             if runtime_settings.attendance_calendar_sync_enabled:
                 calendar_stop = asyncio.Event()
                 calendar_task = asyncio.create_task(calendar_sync.run(calendar_stop))
@@ -304,6 +369,7 @@ def create_app(
         lifespan=lifespan,
     )
     application.state.settings = runtime_settings
+    application.state.request_diagnostics = request_diagnostics
     application.state.database_engine = database_engine
     application.state.database_session_factory = database_session_factory
     application.state.attendance_calendar_sync = calendar_sync
@@ -335,69 +401,125 @@ def create_app(
         request.state.request_id = request_id
         token = bind_request_id(request_id)
         trigger = {
+            "/api/auth/dingtalk": "login",
             "/api/oa/general-approvals": "approval_browse",
             "/api/oa/travel-approvals": "approval_browse",
             "/api/oa/reimbursements/options": "display_options",
         }.get(request.url.path, "business_request")
         usage_token = api_call_trigger.set(trigger)
         started_at = perf_counter()
-        try:
-            path_parts = request.url.path.split("/")
-            is_reimbursement_file_upload = (
-                len(path_parts) == 6
-                and path_parts[1:4] == ["api", "reimbursements", "drafts"]
-                and bool(path_parts[4])
-                and path_parts[5] == "files"
-            )
-            is_file_upload = is_reimbursement_file_upload or (
-                request.url.path == "/api/admin/receipts/diagnose"
-            )
-            if request.method == "POST" and is_file_upload:
-                declared_length = request.headers.get("Content-Length")
-                if declared_length:
-                    try:
-                        if int(declared_length) > runtime_settings.upload_max_request_bytes:
-                            return error_response(
-                                request,
-                                "REQUEST_TOO_LARGE",
-                                "上传请求体超过限制",
-                                413,
+        status_code: int | None = None
+        ocr_cancelled = False
+        guarded_route: str | None = None
+        diagnostics_request = request.url.path.startswith("/api/admin/diagnostics/request-logs/")
+        request_store = None if diagnostics_request else request_diagnostics
+        with diagnostic_scope(request_store, request_id):
+            try:
+                path_parts = request.url.path.split("/")
+                if (
+                    len(path_parts) == 6
+                    and path_parts[1:4] == ["api", "reimbursements", "drafts"]
+                    and path_parts[4]
+                    and path_parts[5] == "files"
+                ):
+                    guarded_route = "/api/reimbursements/drafts/{draft_id}/files"
+                elif request.url.path == "/api/admin/receipts/diagnose":
+                    guarded_route = "/api/admin/receipts/diagnose"
+
+                if request.method == "POST" and guarded_route:
+                    declared_length = request.headers.get("Content-Length")
+                    if declared_length:
+                        early_response = None
+                        try:
+                            if int(declared_length) > runtime_settings.upload_max_request_bytes:
+                                early_response = error_response(
+                                    request, "REQUEST_TOO_LARGE", "上传请求体超过限制", 413
+                                )
+                        except ValueError:
+                            early_response = error_response(
+                                request, "MALFORMED_REQUEST", "请求长度无效", 400
                             )
-                    except ValueError:
-                        return error_response(
-                            request,
-                            "MALFORMED_REQUEST",
-                            "请求长度无效",
-                            400,
+                        if early_response is not None:
+                            set_diagnostic_identity(
+                                *await asyncio.to_thread(read_diagnostic_identity, request)
+                            )
+                            status_code = early_response.status_code
+                            return early_response
+                    received_bytes = 0
+                    original_receive = request._receive
+
+                    async def limited_receive():
+                        nonlocal received_bytes
+                        message = await original_receive()
+                        if message.get("type") == "http.request":
+                            received_bytes += len(message.get("body", b""))
+                            if received_bytes > runtime_settings.upload_max_request_bytes:
+                                raise ApiError("REQUEST_TOO_LARGE", "上传请求体超过限制", 413)
+                        return message
+
+                    request._receive = limited_receive
+                response = await call_next(request)
+                response.headers["X-Request-ID"] = request_id
+                status_code = response.status_code
+                return response
+            except asyncio.CancelledError:
+                stages = getattr(request.state, "ocr_stages", None)
+                if stages is not None:
+                    ocr_cancelled = True
+                    if stages.active:
+                        stages.stop_worker(started_at, perf_counter(), "cancelled")
+                    request.state.diagnostic_error_code = "OCR_CANCELLED"
+                raise
+            except Exception as exc:
+                status_code = 500
+                request.state.diagnostic_exception_type = diagnostic_exception_type(exc)
+                stages = getattr(request.state, "ocr_stages", None)
+                request.state.diagnostic_error_code = (
+                    "OCR_CANCELLED"
+                    if stages is not None and any(
+                        timing["outcome"] == "cancelled" for timing in stages.entries()
+                    )
+                    else "INTERNAL_ERROR"
+                )
+                raise
+            finally:
+                try:
+                    if status_code is not None or ocr_cancelled:
+                        route = getattr(request.scope.get("route"), "path", None) or guarded_route
+                        if (
+                            route and request.url.path.startswith("/api/")
+                            and not route.startswith("/api/")
+                        ):
+                            route = "/api" + route
+                        duration = round((perf_counter() - started_at) * 1000, 2)
+                        code = getattr(request.state, "diagnostic_error_code", None)
+                        if route and route.startswith("/api/"):
+                            stages = getattr(request.state, "ocr_stages", None)
+                            record_diagnostic(
+                                "http", operation=route, method=request.method,
+                                status=status_code, durationMs=duration, errorCode=code,
+                                exceptionType=getattr(
+                                    request.state, "diagnostic_exception_type", None,
+                                ),
+                                incompleteReasons=getattr(
+                                    request.state, "diagnostic_incomplete_reasons", None,
+                                ),
+                                ocrStages=(stages.entries() or None) if stages else None,
+                                **getattr(request.state, "diagnostic_upstream", {}),
+                            )
+                        logger.info(
+                            "Request completed",
+                            extra={
+                                "method": request.method,
+                                "path": route or "(unmatched)",
+                                "status_code": status_code,
+                                "duration_ms": duration,
+                                "error_code": code,
+                            },
                         )
-                received_bytes = 0
-                original_receive = request._receive
-
-                async def limited_receive():
-                    nonlocal received_bytes
-                    message = await original_receive()
-                    if message.get("type") == "http.request":
-                        received_bytes += len(message.get("body", b""))
-                        if received_bytes > runtime_settings.upload_max_request_bytes:
-                            raise ApiError("REQUEST_TOO_LARGE", "上传请求体超过限制", 413)
-                    return message
-
-                request._receive = limited_receive
-            response = await call_next(request)
-            response.headers["X-Request-ID"] = request_id
-            logger.info(
-                "Request completed",
-                extra={
-                    "method": request.method,
-                    "path": request.url.path,
-                    "status_code": response.status_code,
-                    "duration_ms": round((perf_counter() - started_at) * 1000, 2),
-                },
-            )
-            return response
-        finally:
-            api_call_trigger.reset(usage_token)
-            reset_request_id(token)
+                finally:
+                    api_call_trigger.reset(usage_token)
+                    reset_request_id(token)
 
     install_error_handlers(application)
     application.include_router(health_router, prefix="/api")
@@ -414,6 +536,7 @@ def create_app(
     application.include_router(reimbursements_router, prefix="/api")
     application.include_router(reimbursement_files_router, prefix="/api")
     application.include_router(reimbursement_submissions_router, prefix="/api")
+    application.include_router(request_diagnostics_router, prefix="/api")
     return application
 
 

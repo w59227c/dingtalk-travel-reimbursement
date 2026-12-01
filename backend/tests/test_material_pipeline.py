@@ -118,8 +118,14 @@ def test_ocr_completion_claims_current_state_before_writing(
             assert draft.revision == (3 if overlap else 4)
         assert file.processing_role == "ATTACHMENT_ONLY"
         assert file.ocr_status == "FAILED"
-        assert "OCR_RESULT_CONFLICT" in file.ocr_result_json
+        error = json.loads(file.ocr_result_json)["_materialClassification"]["error"]
+        assert error["code"] == "OCR_RESULT_CONFLICT"
+        assert error["requestId"] == response.headers["X-Request-ID"]
     assert response.status_code == 409, response.text
+    if change == "input":
+        listed = client.get(f"/api/reimbursements/drafts/{draft_id}/files")
+        assert listed.status_code == 200
+        assert listed.json()["data"]["items"][0]["materialClassification"]["error"] == error
 
 
 def test_upload_finishes_while_single_ocr_slot_is_busy_and_both_results_persist(

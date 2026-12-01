@@ -2,7 +2,8 @@
 import { onBeforeUnmount, ref, watch } from 'vue'
 
 import { listReimbursementEmployees } from '@/api/auth'
-import { apiErrorCode, apiErrorMessage } from '@/api/errors'
+import { apiErrorCode, apiErrorMessage, withApiErrorRequestId } from '@/api/errors'
+import ActionableAlert from '@/components/ActionableAlert.vue'
 import type { ReimbursementEmployee } from '@/types/auth'
 
 const open = defineModel<boolean>({ required: true })
@@ -48,7 +49,7 @@ async function search(): Promise<void> {
   } catch (cause) {
     if (!request.signal.aborted && open.value) {
       error.value = ['REIMBURSEMENT_EMPLOYEE_SEARCH_UNAVAILABLE', 'DINGTALK_PERMISSION_MISSING'].includes(apiErrorCode(cause) ?? '')
-        ? '钉钉姓名搜索不可用，请输入准确的员工 userId 后重试'
+        ? withApiErrorRequestId('钉钉姓名搜索不可用，请输入准确的员工 userId 后重试', cause)
         : apiErrorMessage(cause, '员工查询失败，请重试')
     }
   } finally {
@@ -100,13 +101,11 @@ function invalidateResults(): void {
     <p class="employee-search-help">
       姓名搜索不可用时，可以用准确的员工 userId 搜索。
     </p>
-    <p
+    <ActionableAlert
       v-if="error || props.switchError"
-      class="employee-picker-error"
-      role="alert"
-    >
-      {{ error || props.switchError }}
-    </p>
+      :message="error || props.switchError"
+      :omit-retry-hint="Boolean(error)"
+    />
     <p
       v-if="searched && !matches.length"
       role="status"
@@ -183,9 +182,5 @@ function invalidateResults(): void {
 .employee-match span {
   font-size: 12px;
   overflow-wrap: anywhere;
-}
-
-.employee-picker-error {
-  color: var(--el-color-danger);
 }
 </style>

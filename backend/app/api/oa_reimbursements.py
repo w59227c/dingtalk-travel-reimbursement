@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from datetime import date
-from typing import Annotated
+from typing import Annotated, cast
 
 from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.orm import Session
@@ -11,6 +11,7 @@ from app.core.errors import ApiError
 from app.core.request_id import request_id_for
 from app.core.security import token_hash
 from app.database.session import get_db
+from app.domain.approval_dates import APPROVAL_QUERY_DAYS
 from app.integrations.dingtalk.workflow import DingTalkWorkflowClient
 from app.models.reimbursement import ReimbursementKind
 from app.schemas.common import success
@@ -89,7 +90,7 @@ async def get_current_user_general_approvals(
     request: Request,
     database: Annotated[Session, Depends(get_db)],
     current: Annotated[CurrentSession, Depends(get_reimbursement_session)],
-    days: Annotated[int, Query(ge=1, le=365)] = 120,
+    days: Annotated[int, Query(ge=1, le=APPROVAL_QUERY_DAYS)] = APPROVAL_QUERY_DAYS,
     from_date: Annotated[date | None, Query(alias="from")] = None,
     to_date: Annotated[date | None, Query(alias="to")] = None,
     query: Annotated[str, Query(alias="q", max_length=100)] = "",
@@ -136,7 +137,9 @@ async def get_current_user_general_approvals(
         or live.reimbursement_union_id != union_id
     ):
         raise ApiError("UNAUTHORIZED", "登录状态已失效，请重新进入", 401)
-    if result["batchIncompleteReasons"]:
+    incomplete_reasons = cast(list[str], result["batchIncompleteReasons"])
+    if incomplete_reasons:
+        request.state.diagnostic_incomplete_reasons = incomplete_reasons
         result["requestId"] = request_id_for(request)
     return success(result)
 

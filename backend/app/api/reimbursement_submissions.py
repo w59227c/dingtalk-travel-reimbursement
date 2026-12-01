@@ -33,6 +33,7 @@ from app.services.reimbursement_context import (
     require_reimbursement_csrf,
 )
 from app.services.reimbursement_drafts import draft_actor, history_draft_actor, require_owned_draft
+from app.services.reimbursement_recovery import failed_recovery_availability
 from app.services.reimbursement_submissions import (
     admin_confirm_manual_review_not_created,
     admin_resume_manual_review_with_instance,
@@ -118,7 +119,7 @@ async def submit_reimbursement(
         draft_id=draft_id,
     )
     if existing is not None:
-        return success(_submission_data(existing))
+        return success(_submission_data(database, existing))
 
     settings = request.app.state.settings
     if not settings.dingtalk_oa_worker_enabled:
@@ -240,7 +241,7 @@ async def submit_reimbursement(
         actor=actor,
         submission_id=result.submission_id,
     )
-    return success(_submission_data(submission))
+    return success(_submission_data(database, submission))
 
 
 @router.get("/oa/reimbursements/submissions/{submission_id}")
@@ -255,7 +256,7 @@ def get_reimbursement_submission(
         submission_id=submission_id,
         allow_submitted_beneficiary=True,
     )
-    return success(_submission_data(submission))
+    return success(_submission_data(database, submission))
 
 
 @router.post("/admin/oa/reimbursements/submissions/{submission_id}/recover")
@@ -278,6 +279,7 @@ def recover_reimbursement_submission_as_admin(
             process_instance_id=body.process_instance_id or "",
             admin_user_id=current.record.dingtalk_user_id,
             verification_note=body.verification_note,
+            diagnostics=request.app.state.request_diagnostics,
         )
     else:
         submission = admin_confirm_manual_review_not_created(
@@ -287,8 +289,9 @@ def recover_reimbursement_submission_as_admin(
             admin_user_id=current.record.dingtalk_user_id,
             verification_note=body.verification_note,
             confirm_uncertain_uploads_absent=body.confirm_uncertain_uploads_absent,
+            diagnostics=request.app.state.request_diagnostics,
         )
-    return success(_submission_data(submission))
+    return success(_submission_data(database, submission))
 
 
 @router.post("/oa/reimbursements/submissions/{submission_id}/recheck")
@@ -301,15 +304,17 @@ def recheck_reimbursement_submission(
     actor = draft_actor(current)
     existing = require_owned_submission(database, actor=actor, submission_id=submission_id)
     if existing.status == ReimbursementSubmissionStatus.SUBMITTED.value:
-        return success(_submission_data(existing))
+        return success(_submission_data(database, existing))
     if not request.app.state.settings.dingtalk_oa_worker_enabled:
         raise ApiError("OA_SUBMISSION_DISABLED", "审批核对服务尚未启用，请联系管理员", 503)
     return success(
         _submission_data(
+            database,
             request_submission_recheck(
                 database,
                 actor=actor,
                 submission_id=submission_id,
+                diagnostics=request.app.state.request_diagnostics,
             )
         )
     )
@@ -332,10 +337,10 @@ def get_reimbursement_submission_for_draft(
     )
     if submission is None:
         raise ApiError("REIMBURSEMENT_SUBMISSION_NOT_FOUND", "提交记录不存在", 404)
-    return success(_submission_data(submission))
+    return success(_submission_data(database, submission))
 
 
-def _submission_data(submission: ReimbursementSubmission) -> dict[str, object]:
+def _submission_data(database: Session, submission: ReimbursementSubmission) -> dict[str, object]:
     error = None
     if submission.last_error_code is not None:
         error = {
@@ -353,6 +358,10 @@ def _submission_data(submission: ReimbursementSubmission) -> dict[str, object]:
         "businessId": submission.business_id,
         "approvalUrl": submission.approval_url,
         "error": error,
+        **(
+            {"recoveryAvailability": failed_recovery_availability(database, submission)}
+            if submission.status == ReimbursementSubmissionStatus.FAILED_FINAL.value else {}
+        ),
         "pollAfterMs": 0 if submission.status in _TERMINAL_STATUSES else 1500,
         "createdAt": _timestamp(submission.created_at),
         "updatedAt": _timestamp(submission.updated_at),

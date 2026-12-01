@@ -1,8 +1,10 @@
 <script setup lang="ts">
+import ActionableAlert from '@/components/ActionableAlert.vue'
+import RequestErrorMessage from '@/components/RequestErrorMessage.vue'
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 import { ElMessageBox } from 'element-plus'
 import { matchedRouteKey, onBeforeRouteLeave } from 'vue-router'
-import { apiErrorCode, apiErrorMessage } from '@/api/errors'
+import { apiErrorCode, apiErrorMessage, withRequestId } from '@/api/errors'
 import { applyAttendanceNotice, deleteAttendanceCalendar, getAttendanceCalendarEditor, listAttendanceCalendars, parseAttendanceNotice, attendanceSyncStatus, checkAttendanceYear } from '@/api/attendanceCalendars'
 import { useAuthStore } from '@/stores/auth'
 import type { AttendanceCalendarCorrection, AttendanceCalendarDay, AttendanceCalendarEditContext, AttendanceCalendarYear, AttendanceNoticePreview, AttendanceSyncStatus } from '@/types/attendance'
@@ -18,9 +20,38 @@ const timorUrl = `https://timor.tech/api/holiday/year/${exampleYear}/`
 const holidayCnUrl = `https://raw.githubusercontent.com/NateScarlet/holiday-cn/master/${exampleYear}.json`
 const years = ref<AttendanceCalendarYear[]>([])
 const sync = ref<AttendanceSyncStatus | null>(null), fetchYear = ref(exampleYear)
+const fetchYearDate = computed({
+  get(): Date {
+    const date = new Date()
+    date.setFullYear(fetchYear.value, 0, 1)
+    date.setHours(0, 0, 0, 0)
+    return date
+  },
+  set(date: Date) {
+    fetchYear.value = date.getFullYear()
+  },
+})
+function fetchYearOutsideRange(date: Date): boolean {
+  const year = date.getFullYear()
+  return year < 1 || year > 9999
+}
 const syncJobs = computed(() => sync.value?.items.filter((job) => job.year >= exampleYear || job.status !== 'completed') ?? [])
+const syncReadFailed = ref(false)
 const standalone = ref(false), manualBaseline = ref('')
-const busy = ref(false), loaded = ref(false), error = ref(''), message = ref(''), open = ref(false)
+type CalendarOperation = 'load' | 'fetch' | 'action'
+const operation = ref<CalendarOperation>()
+const lastOperation = ref<CalendarOperation>()
+const busy = computed(() => operation.value !== undefined)
+const syncIndicator = computed<{ label: string; type: 'info' | 'success' | 'warning' | 'danger' }>(() => {
+  if (operation.value === 'load') return { label: sync.value ? '正在刷新' : '正在读取', type: 'info' }
+  if (syncReadFailed.value) return sync.value ? { label: '显示上次状态', type: 'warning' } : { label: '读取失败', type: 'danger' }
+  if (!sync.value) return { label: '尚未读取', type: 'info' }
+  return sync.value.enabled ? { label: '已开启', type: 'success' } : { label: '后台已暂停', type: 'info' }
+})
+const loaded = ref(false), error = ref(''), message = ref(''), open = ref(false)
+const syncLoadError = computed(() => lastOperation.value === 'load' && !open.value
+  ? error.value.replace(/^(?:节假日获取状态读取超时|等待服务响应超时)(?=[，。]|（请求编号 |$)/u, '查询超时')
+  : '')
 const mode = ref<'paste' | 'correct' | 'review' | 'view'>('paste'), text = ref('')
 const preview = ref<AttendanceNoticePreview | null>(null), viewed = ref<AttendanceCalendarYear | null>(null)
 const correction = ref<AttendanceCalendarCorrection | null>(null)
@@ -71,30 +102,35 @@ async function revealFeedback(): Promise<void> {
   target?.scrollIntoView?.({ block: 'start' })
 }
 function invalidate(): void {
-  generation++; controller?.abort(); controller = null; busy.value = false; open.value = false
+  generation++; controller?.abort(); controller = null; operation.value = undefined; open.value = false
   text.value = ''; preview.value = null; correction.value = null; viewed.value = null; error.value = ''; message.value = ''
   editing.value = null; editConflict.value = false
 }
-watch(() => [auth.session?.user.userId, auth.isAdmin], () => { invalidate(); years.value = []; loaded.value = false }, { flush: 'sync' })
+watch([() => auth.session?.user.userId, () => auth.isAdmin], () => {
+  invalidate(); years.value = []; loaded.value = false; sync.value = null; syncReadFailed.value = false; lastOperation.value = undefined
+}, { flush: 'sync' })
 watch(text, () => { preview.value = null; correction.value = null; error.value = ''; if (mode.value === 'review' || mode.value === 'correct') mode.value = 'paste' }, { flush: 'sync' })
 function beforeUnload(event: BeforeUnloadEvent): void { if (unsaved.value) event.preventDefault() }
 const routeRecord = inject(matchedRouteKey, undefined)
-if (routeRecord?.value) onBeforeRouteLeave(async () => !busy.value && await discard())
+if (routeRecord?.value) onBeforeRouteLeave(async () => (!busy.value || operation.value === 'load') && await discard())
 onBeforeUnmount(() => { window.removeEventListener('beforeunload', beforeUnload); invalidate() })
-async function run(action: (signal: AbortSignal) => Promise<void>): Promise<void> {
+async function run(action: (signal: AbortSignal) => Promise<void>, kind: CalendarOperation = 'action'): Promise<void> {
   if (busy.value) return
   const active = new AbortController(), version = generation
-  controller = active; busy.value = true; error.value = ''; message.value = ''
+  controller = active; operation.value = kind; error.value = ''; message.value = ''
+  lastOperation.value = kind
   try { await action(active.signal) }
   catch (failure) {
     if (version === generation && !active.signal.aborted) {
-      error.value = apiErrorMessage(failure, '日历操作失败，请重试')
+      if (kind === 'load') syncReadFailed.value = true
+      error.value = apiErrorMessage(failure, kind === 'load' ? '暂时无法读取日历和获取状态'
+        : kind === 'fetch' ? '暂时无法获取该年度安排，请重试或手动录入' : '日历操作失败，请重试')
       if (apiErrorCode(failure) === 'ATTENDANCE_CALENDAR_CONFLICT') { preview.value = null; mode.value = correction.value ? 'correct' : 'paste'; editConflict.value = !!editing.value }
     }
   }
   finally {
     if (version === generation) {
-      busy.value = false; controller = null
+      operation.value = undefined; controller = null
       // Loading changes can replace dialog slot nodes; focus the settled DOM.
       if (open.value && (error.value || preview.value && !preview.value.canSave)) await revealFeedback()
     }
@@ -121,21 +157,37 @@ async function edit(item: AttendanceCalendarYear): Promise<void> {
     if (!signal.aborted) startManual(initial.correction, initial.editContext)
   })
 }
-const statusLabels = { scheduled: '等待年度获取开始', pending: '等待获取', running: '正在获取', retry: '等待重试', completed: '已维护，本轮已完成', paused: '已删除，自动获取已暂停' }
+const statusLabels = { scheduled: '等待年度获取开始', pending: '等待获取', running: '获取任务尚未结束', retry: '等待重试', completed: '已维护，本轮已完成', paused: '已删除，自动获取已暂停' }
+function jobStatusLabel(status: AttendanceSyncStatus['items'][number]['status']): string {
+  if (sync.value?.enabled === false) {
+    if (status === 'pending' || status === 'scheduled') return '尚未获取'
+    if (status === 'retry') return '上次获取失败'
+  }
+  return statusLabels[status]
+}
 function timeLabel(value: string | null): string { return value ? new Date(value).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) : '—' }
 async function fetchOnline(): Promise<void> {
-  if (!fetchYear.value) return
+  const year = fetchYear.value
+  if (!year) return
   await run(async (signal) => {
-    const state = await checkAttendanceYear(fetchYear.value, signal)
+    const state = await checkAttendanceYear(year, signal)
     if (signal.aborted) return
-    sync.value = state
+    sync.value = state; syncReadFailed.value = false
+    if (state.attempt?.outcome === 'failed') {
+      error.value = withRequestId(state.attempt.message, state.attempt.requestId)
+      return
+    }
+    if (state.attempt?.outcome === 'deferred') {
+      message.value = `${year} 年获取尚未完成，请稍后刷新状态。`
+      return
+    }
     const items = await listAttendanceCalendars(signal)
     if (signal.aborted) return
     years.value = items; loaded.value = true
-    const job = state.items.find((item) => item.year === fetchYear.value)
-    if (job?.status === 'completed') message.value = `${fetchYear.value} 年安排已维护，本轮自动获取已完成`
-    else if (job?.message) error.value = job.message
-  })
+    const job = state.items.find((item) => item.year === year)
+    if (job?.status === 'completed') message.value = `${year} 年安排已维护`
+    else if (job?.message) error.value = withRequestId(job.message, job.requestId)
+  }, 'fetch')
 }
 async function close(done?: () => void): Promise<void> {
   if (busy.value || !await discard()) return
@@ -146,9 +198,14 @@ async function load(): Promise<void> {
     const [items, status] = await Promise.all([listAttendanceCalendars(signal), attendanceSyncStatus(signal)])
     if (!signal.aborted) {
       if (!loaded.value && items.some((item) => item.year === exampleYear && item.complete)) fetchYear.value = Math.min(9999, exampleYear + 1)
-      years.value = items; sync.value = status; loaded.value = true
+      years.value = items; sync.value = status; loaded.value = true; syncReadFailed.value = false
     }
-  })
+  }, 'load')
+}
+async function refreshSyncStatus(signal: AbortSignal): Promise<void> {
+  const status = await attendanceSyncStatus(signal)
+  if (signal.aborted) return
+  sync.value = status; syncReadFailed.value = false
 }
 onMounted(() => { window.addEventListener('beforeunload', beforeUnload); void load() })
 async function view(item: AttendanceCalendarYear): Promise<void> {
@@ -212,7 +269,7 @@ async function save(): Promise<void> {
     if (signal.aborted) return
     years.value = result.items; loaded.value = true; open.value = false; text.value = ''; preview.value = null
     message.value = result.unchanged ? `${result.year} 年安排与已保存内容一致，无需更新` : `${result.year} 年安排已保存，相关年度安排已同步更新`
-    sync.value = await attendanceSyncStatus(signal)
+    await refreshSyncStatus(signal)
   })
 }
 async function remove(item: AttendanceCalendarYear): Promise<void> {
@@ -226,7 +283,7 @@ async function remove(item: AttendanceCalendarYear): Promise<void> {
     if (signal.aborted) return
     const items = await deleteAttendanceCalendar(item.year, item.revision, signal)
     if (!signal.aborted) { years.value = items; open.value = false; viewed.value = null; message.value = `${item.year} 年年度安排已删除` }
-    sync.value = await attendanceSyncStatus(signal)
+    await refreshSyncStatus(signal)
   })
 }
 </script>
@@ -235,19 +292,27 @@ async function remove(item: AttendanceCalendarYear): Promise<void> {
   <el-card
     id="attendance-calendar"
     shadow="never"
-    class="content-card calendar-settings-card"
+    class="settings-config-card calendar-settings-card"
+    role="region"
+    aria-labelledby="attendance-calendar-heading"
+    tabindex="-1"
     data-testid="attendance-calendar-settings"
   >
     <template #header>
-      <div class="calendar-card-heading">
-        <strong>节假日与调休</strong><div class="calendar-entry-actions">
+      <div class="settings-card-heading calendar-card-heading">
+        <h2 id="attendance-calendar-heading">
+          节假日与调休
+        </h2>
+        <div class="calendar-entry-actions">
           <el-button
+            class="settings-card-action"
             :disabled="busy"
             @click="manual"
           >
             手动填写
           </el-button><el-button
             type="primary"
+            class="settings-card-action"
             :disabled="busy"
             @click="paste"
           >
@@ -257,68 +322,124 @@ async function remove(item: AttendanceCalendarYear): Promise<void> {
       </div>
     </template>
     <p class="calendar-intro">
-      系统自动获取年度安排；也可粘贴内容或手动填写，维护市内出差的默认出勤日历。
+      维护市内出差补助的默认出勤日历。
     </p>
     <section
       class="calendar-sync"
       :class="{ 'is-mobile': props.mobile }"
-      aria-label="年度日历自动获取"
+      :aria-labelledby="`${sourceId}-sync-heading`"
     >
-      <div class="calendar-sync-heading">
-        <strong>自动获取</strong><el-tag
-          size="small"
-          :type="sync?.enabled ? 'success' : 'info'"
-        >
-          {{ sync?.enabled ? '已开启' : sync ? '后台已暂停' : '正在读取' }}
-        </el-tag>
-      </div>
-      <p>每年 11 月 1 日起，每 5 天从 holiday-cn 获取下一年安排，校验通过后自动保存，成功后结束本轮。首次启动会补查当年。</p>
-      <ul
-        v-if="sync"
-        class="calendar-sync-jobs"
-      >
-        <li
-          v-for="job in syncJobs"
-          :key="job.year"
-        >
-          <div><strong>{{ job.year }} 年</strong><span>{{ statusLabels[job.status] }}</span></div>
-          <small v-if="job.lastAttemptAt">上次检查：{{ timeLabel(job.lastAttemptAt) }}</small>
-          <small v-if="job.nextAttemptAt">下次检查：{{ timeLabel(job.nextAttemptAt) }}</small>
-          <small
-            v-if="job.message"
-            class="calendar-error"
-          >{{ job.message }}</small>
-        </li>
-      </ul>
-      <div class="calendar-fetch-action">
-        <label>获取年份<el-input-number
-          v-model="fetchYear"
-          :min="1"
-          :max="9999"
-          :precision="0"
-          :disabled="busy"
-          aria-label="联网获取年份"
-        /></label><el-button
-          :disabled="busy || !fetchYear"
-          :loading="busy && !open"
-          @click="fetchOnline"
-        >
-          立即获取
-        </el-button><el-button
-          link
+      <div class="calendar-sync-toolbar">
+        <div class="calendar-sync-heading">
+          <h3 :id="`${sourceId}-sync-heading`">
+            自动获取
+          </h3>
+          <el-tag
+            size="small"
+            :type="syncIndicator.type"
+            role="status"
+          >
+            {{ syncIndicator.label }}
+          </el-tag>
+        </div>
+        <el-button
+          class="settings-card-action calendar-sync-refresh"
+          :loading="operation === 'load'"
           :disabled="busy"
           @click="load"
         >
           刷新状态
         </el-button>
       </div>
-      <small>立即获取用于补齐缺失年份；已维护的年份会保留。已有安排可点击“修改”，也可粘贴新内容重新核对。</small>
-      <details class="calendar-network-help">
-        <summary>联网要求与重试</summary>
-        <p>优先通过 GitHub 官方 API 读取 holiday-cn，原始文件地址备用；一次最多尝试 3 次，总时限 20 秒，无需连续点击。</p>
-        <p>服务器须放行 api.github.com 的 TCP 443；备用地址为 raw.githubusercontent.com 的 TCP 443。未发布该年数据、网络失败和数据校验失败会分别提示，也可粘贴或手动填写。</p>
-      </details>
+      <p
+        v-if="sync?.enabled"
+        class="calendar-sync-help"
+      >
+        每年 11 月起检查下一年的安排，首次启动也会补查缺失的当年安排。
+      </p>
+      <RequestErrorMessage
+        v-if="syncLoadError"
+        :message="syncLoadError"
+        omit-retry-hint
+        role="alert"
+        class="calendar-status-feedback calendar-sync-status-note"
+      />
+      <ul
+        v-if="syncJobs.length"
+        class="calendar-sync-jobs"
+      >
+        <li
+          v-for="job in syncJobs"
+          :key="job.year"
+        >
+          <div><strong>{{ job.year }} 年</strong><span>{{ jobStatusLabel(job.status) }}</span></div>
+          <small v-if="job.lastAttemptAt">上次检查：{{ timeLabel(job.lastAttemptAt) }}</small>
+          <small v-if="sync?.enabled && job.nextAttemptAt">下次检查：{{ timeLabel(job.nextAttemptAt) }}</small>
+          <small
+            v-if="job.message && !(lastOperation === 'fetch' && job.year === fetchYear && error)"
+            class="calendar-error"
+          ><RequestErrorMessage
+            :message="job.message"
+            :request-id="job.requestId"
+          /></small>
+        </li>
+      </ul>
+      <section
+        class="calendar-fetch"
+        :aria-labelledby="`${sourceId}-fetch-heading`"
+      >
+        <h3 :id="`${sourceId}-fetch-heading`">
+          按年份获取
+        </h3>
+        <div class="calendar-fetch-action">
+          <label :for="`${sourceId}-fetch-year`">年份</label>
+          <el-date-picker
+            :id="`${sourceId}-fetch-year`"
+            v-model="fetchYearDate"
+            type="year"
+            format="YYYY"
+            :editable="false"
+            :clearable="false"
+            :disabled="busy"
+            :disabled-date="fetchYearOutsideRange"
+            class="calendar-fetch-year"
+            popper-class="calendar-fetch-year-picker"
+            placeholder="选择年份"
+            aria-label="联网获取年份"
+          />
+          <el-button
+            type="primary"
+            plain
+            class="settings-card-action"
+            :disabled="busy || !fetchYear"
+            :loading="operation === 'fetch'"
+            @click="fetchOnline"
+          >
+            立即获取
+          </el-button>
+        </div>
+        <p class="calendar-sync-help">
+          补齐缺失年份，已维护的安排会保留。
+        </p>
+        <ActionableAlert
+          v-if="lastOperation === 'fetch' && error && !open"
+          :message="error"
+          omit-retry-hint
+          class="calendar-status-feedback"
+        />
+        <p
+          v-if="lastOperation === 'fetch' && message"
+          role="status"
+          class="calendar-status-feedback"
+          :class="{ 'calendar-success': sync?.attempt?.outcome !== 'deferred' }"
+        >
+          {{ message }}
+        </p>
+      </section>
     </section>
+    <h3 class="calendar-years-heading">
+      已维护的年度安排
+    </h3>
     <p
       v-if="!years.length && loaded"
       class="calendar-muted"
@@ -344,6 +465,7 @@ async function remove(item: AttendanceCalendarYear): Promise<void> {
           <el-button
             link
             type="primary"
+            class="settings-card-action"
             :disabled="busy"
             :aria-label="`查看 ${item.year} 年日历`"
             @click="view(item)"
@@ -353,6 +475,7 @@ async function remove(item: AttendanceCalendarYear): Promise<void> {
             v-if="item.complete"
             link
             type="primary"
+            class="settings-card-action"
             :disabled="busy"
             :aria-label="`修改 ${item.year} 年安排`"
             @click="edit(item)"
@@ -362,6 +485,7 @@ async function remove(item: AttendanceCalendarYear): Promise<void> {
             v-if="item.complete"
             link
             type="danger"
+            class="settings-card-action"
             :disabled="busy"
             :aria-label="`删除 ${item.year} 年安排`"
             @click="remove(item)"
@@ -372,35 +496,37 @@ async function remove(item: AttendanceCalendarYear): Promise<void> {
       </li>
     </ul>
     <p
-      v-if="busy && !open"
+      v-if="busy && operation !== 'fetch' && !open"
       role="status"
       class="calendar-muted"
     >
       正在读取日历…
     </p>
-    <p
-      v-if="!open && error"
-      role="alert"
-      class="calendar-error"
+    <ActionableAlert
+      v-if="!open && error && lastOperation === 'action'"
+      :message="error"
+      omit-retry-hint
     >
-      {{ error }} <el-button
-        link
-        type="primary"
-        :disabled="busy"
-        @click="load"
-      >
-        重新加载
-      </el-button>
-    </p>
+      <template #actions>
+        <el-button
+          link
+          type="primary"
+          :disabled="busy"
+          @click="load"
+        >
+          重新加载
+        </el-button>
+      </template>
+    </ActionableAlert>
     <p
-      v-if="message"
+      v-if="message && lastOperation !== 'fetch'"
       role="status"
       class="calendar-success"
     >
       {{ message }}
     </p>
     <p class="calendar-footnote">
-      仅影响新带入的默认日期；实际加班可补选，已保存的出勤选择保持不变。
+      年度安排用于带入默认出勤日。实际加班可补选，已保存的出勤选择会保留。
     </p>
     <el-dialog
       v-model="open"
@@ -408,6 +534,7 @@ async function remove(item: AttendanceCalendarYear): Promise<void> {
       width="960px"
       :fullscreen="props.mobile"
       class="calendar-notice-dialog"
+      :class="{ 'settings-dialog--mobile': props.mobile }"
       :before-close="close"
       :close-on-click-modal="false"
       :close-on-press-escape="!busy"
@@ -418,9 +545,16 @@ async function remove(item: AttendanceCalendarYear): Promise<void> {
           class="notice-steps"
           aria-label="录入步骤"
         >
-          <li :class="{ active: mode === 'paste' || mode === 'correct' }">
+          <li
+            :class="{ active: mode !== 'review' }"
+            :aria-current="mode !== 'review' ? 'step' : undefined"
+          >
             {{ editing ? '1 修改日期' : standalone ? '1 手动填写日期' : '1 粘贴完整内容' }}
-          </li><li :class="{ active: mode === 'review' }">
+          </li>
+          <li
+            :class="{ active: mode === 'review' }"
+            :aria-current="mode === 'review' ? 'step' : undefined"
+          >
             2 核对并保存
           </li>
         </ol>
@@ -667,9 +801,9 @@ async function remove(item: AttendanceCalendarYear): Promise<void> {
             <section
               ref="calendarPanel"
               class="notice-calendar-panel"
-              aria-label="保存后的日历预览"
+              aria-label="保存结果预览"
             >
-              <strong class="notice-preview-label">保存后的日历</strong>
+              <strong class="notice-preview-label">保存结果预览</strong>
               <div
                 v-if="preview.changes.length > 1"
                 class="notice-year-options"
@@ -750,15 +884,16 @@ async function remove(item: AttendanceCalendarYear): Promise<void> {
           :mobile="props.mobile"
         />
       </template>
-      <p
+      <div
         v-if="error"
         ref="requestFeedback"
-        role="alert"
         tabindex="-1"
-        class="calendar-error"
       >
-        {{ error }}
-      </p>
+        <ActionableAlert
+          :message="error"
+          :omit-retry-hint="mode === 'paste'"
+        />
+      </div>
       <template #footer>
         <div class="notice-footer">
           <span>{{ mode === 'view' ? viewed?.complete ? '可修改原年度安排，保存前需核对差异' : '跨年日期请到对应来源年度修改' : mode === 'paste' ? '解析不会修改已保存的安排' : mode === 'correct' ? '请完整核对全年放假与补班安排' : preview?.unchanged ? '内容一致，已有日历无需更新' : '确认保存后生效，已有出勤选择保持不变' }}</span><div>
@@ -781,7 +916,7 @@ async function remove(item: AttendanceCalendarYear): Promise<void> {
               :disabled="busy || !text.trim()"
               @click="parse"
             >
-              解析内容
+              {{ error ? '重试解析' : '解析内容' }}
             </el-button><el-button
               v-else-if="mode === 'correct'"
               type="primary"
@@ -807,18 +942,62 @@ async function remove(item: AttendanceCalendarYear): Promise<void> {
 </template>
 
 <style scoped>
-.calendar-card-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.calendar-card-heading { flex-wrap: wrap; }
+.settings-card-heading.calendar-card-heading { align-items: center; flex-wrap: wrap; }
 .calendar-entry-actions { display: flex; gap: 8px; flex-wrap: wrap; }.calendar-entry-actions :deep(.el-button + .el-button) { margin-left: 0; }
-.calendar-sync { padding: 16px; margin-bottom: 20px; background: var(--el-fill-color-light); border-radius: 6px; min-width: 0; }
-.calendar-sync-heading { display: flex; align-items: center; gap: 10px; }
-.calendar-sync p, .calendar-sync small { font-size: 12px; color: var(--el-text-color-secondary); line-height: 1.7; }
-.calendar-network-help { margin-top: 10px; }.calendar-network-help p { margin: 8px 0 0; }
-.calendar-sync-jobs { list-style: none; padding: 0; display: grid; grid-template-columns: repeat(auto-fit,minmax(220px,1fr)); gap: 12px; }
+.calendar-sync {
+  --expense-reference-color: var(--expense-reference-on-tint);
+  padding: 16px;
+  margin-bottom: 20px;
+  background: var(--el-fill-color-light);
+  border-radius: 8px;
+  min-width: 0;
+}
+.calendar-sync-toolbar, .calendar-sync-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.calendar-sync-toolbar { justify-content: space-between; }
+.calendar-sync-refresh {
+  flex: none;
+  margin-inline-start: auto;
+  position: relative;
+}
+.calendar-sync-refresh :deep(.el-icon.is-loading) {
+  position: absolute;
+  inset-inline-start: 3px;
+  font-size: 11px;
+}
+.calendar-sync-refresh :deep(.el-icon.is-loading + span) { margin-inline-start: 0; }
+
+.calendar-sync h3, .calendar-years-heading { margin: 0; font-size: 14px; }
+.calendar-sync-help { margin: 6px 0 0; }
+.calendar-sync-help, .calendar-sync-jobs small { font-size: 12px; color: var(--el-text-color-secondary); line-height: 1.7; }
+.calendar-sync-jobs { list-style: none; padding: 0; margin: 12px 0 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 8px; }
 .calendar-sync.is-mobile .calendar-sync-jobs { grid-template-columns: minmax(0,1fr); }
-.calendar-sync-jobs li { padding: 10px 12px; background: var(--el-bg-color); border-radius: 4px; }
+.calendar-sync-jobs li {
+  --expense-reference-color: var(--expense-reference-on-white);
+  padding: 10px 12px;
+  background: var(--el-bg-color);
+  border-radius: 4px;
+}
 .calendar-sync-jobs li > div { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; font-size: 13px; }.calendar-sync-jobs small { display: block; }
-.calendar-fetch-action { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 14px 0 8px; }.calendar-fetch-action label { display: flex; align-items: center; gap: 8px; font-size: 13px; }.calendar-fetch-action :deep(.el-button + .el-button) { margin-left: 0; }
+.calendar-fetch { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--el-border-color-lighter); }
+.calendar-fetch-action { display: grid;
+  gap: 8px;
+  align-items: center;
+  margin-top: 8px;
+  font-size: 13px;
+  grid-template-columns: max-content minmax(0, 132px) max-content;
+  justify-content: start;
+}
+.calendar-fetch-action :deep(.el-date-editor.calendar-fetch-year) { width: 100%; min-width: 0; }
+.calendar-sync.is-mobile { padding: 12px; }
+.calendar-status-feedback { margin: 8px 0 0; overflow-wrap: anywhere; }
+.calendar-sync-status-note {
+  display: block;
+  color: var(--el-text-color-regular);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.calendar-sync-status-note :deep(.request-reference) { margin-top: 0; }
+.calendar-sync-status-note :deep(.request-reference > .el-button) { height: 24px; }
 .calendar-intro { margin: 0 0 16px; color: var(--el-text-color-regular); line-height: 1.7; }
 .calendar-intro a, .calendar-source-guide a { color: var(--el-color-primary); text-decoration: underline; text-underline-offset: 2px; }
 .calendar-source-guide { margin-bottom: 18px; padding: 10px 14px; background: var(--el-fill-color-light); border-radius: 4px; color: var(--el-text-color-regular); line-height: 1.7; }
@@ -826,12 +1005,25 @@ async function remove(item: AttendanceCalendarYear): Promise<void> {
 .notice-review-heading .notice-source-label { margin-bottom: 6px; color: var(--el-color-primary); }
 .calendar-muted, .calendar-footnote { color: var(--el-text-color-secondary); line-height: 1.6; }
 .calendar-footnote { margin: 14px 0 0; font-size: 12px; }
-.calendar-years { list-style: none; margin: 0; padding: 0; }
-.calendar-years li { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 0; border-top: 1px solid var(--el-border-color-lighter); }
+.calendar-years { list-style: none; margin: 8px 0 0; padding: 0; }
+.calendar-years li { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; padding: 12px 0; border-top: 1px solid var(--el-border-color-lighter); }
 .calendar-year-info { min-width: 0; }.calendar-year-info strong { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }.calendar-year-info small { display: block; color: var(--el-text-color-secondary); margin-top: 6px; }
 .calendar-year-actions { display: flex; flex-shrink: 0; gap: 14px; }.calendar-year-actions :deep(.el-button + .el-button) { margin-left: 0; }
 .calendar-error { color: var(--el-color-danger); line-height: 1.6; }.calendar-success { color: var(--el-color-success); }
-.notice-steps { display: flex; list-style: none; padding: 0; margin: 0 0 24px; gap: 20px; color: var(--el-text-color-placeholder); font-size: 13px; }.notice-steps .active { color: var(--el-color-primary); font-weight: 600; }
+.notice-steps {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: center;
+  gap: 10px;
+  list-style: none;
+  padding: 12px;
+  margin: 0 0 24px;
+  border-radius: 6px;
+  background: var(--el-fill-color-light);
+  color: var(--el-text-color-secondary);
+  font-size: 13px;
+}
+.notice-steps .active { color: var(--el-color-primary); font-weight: 600; }
 .notice-input-label { display: block; margin-bottom: 8px; font-weight: 600; }
 .notice-review-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 16px; flex-wrap: wrap; }.notice-review-heading h3 { margin: 0 0 8px; font-size: 20px; }.notice-review-heading p { margin: 0; color: var(--el-text-color-secondary); font-size: 13px; }
 .notice-review-actions { display: flex; gap: 8px; flex-wrap: wrap; }.notice-review-actions :deep(.el-button + .el-button) { margin-left: 0; }
@@ -852,9 +1044,15 @@ async function remove(item: AttendanceCalendarYear): Promise<void> {
 .notice-calendar-panel .calendar-footnote { margin: 0 0 12px; }
 .notice-differences { padding-top: 10px; margin-top: 20px; border-top: 1px solid var(--el-border-color-lighter); }.notice-differences h4 { margin: 8px 0 12px; }.notice-differences details { margin: 10px 0; line-height: 1.7; }.notice-differences ul { padding-left: 18px; font-size: 12px; }
 details { font-size: 12px; color: var(--el-text-color-secondary); }summary { cursor: pointer; }details p { white-space: pre-wrap; overflow-wrap: anywhere; }
-.notice-footer { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }.notice-footer > span { font-size: 12px; color: var(--el-text-color-secondary); text-align: left; }.notice-footer > div { display: flex; gap: 8px; flex-wrap: wrap; margin-left: auto; }.notice-footer :deep(.el-button + .el-button) { margin-left: 0; }
+.notice-footer { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+.notice-footer > span { font-size: 12px; color: var(--el-text-color-secondary); text-align: left; }
+.notice-footer > div { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; margin-left: auto; }
+.notice-footer :deep(.el-button + .el-button) { margin-left: 0; }
 </style>
 <style>
+.calendar-fetch-year-picker { max-width: calc(100vw - 24px); }
+.calendar-fetch-year-picker .el-date-picker { width: min(322px, calc(100vw - 24px)); }
+.calendar-fetch-year-picker .el-picker-panel__content { width: auto; margin: 10px; }
 .calendar-notice-dialog { max-width: calc(100vw - 32px); max-height: calc(100dvh - 64px); margin: 32px auto; border-radius: 8px; display: flex; flex-direction: column; }
 .calendar-notice-dialog .el-dialog__body { flex: 1; overflow-y: auto; min-height: 0; }.calendar-notice-dialog .el-dialog__header, .calendar-notice-dialog .el-dialog__footer { flex-shrink: 0; }
 .calendar-notice-dialog .el-dialog__footer { border-top: 1px solid var(--el-border-color-lighter); padding-top: 14px; }

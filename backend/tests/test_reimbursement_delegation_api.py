@@ -418,6 +418,17 @@ def test_directory_selection_and_admin_department_authorization(delegation_api):
     assert other.get(f"{directory}/departments").status_code == 403
     assert member.put(settings_path, json=body).status_code == 403
 
+    lookup_count = len(delegation_api.department_lookups)
+    diagnostic_path = "/api/admin/diagnostics/request-logs"
+    csrf = {CSRF_HEADER: member_session["csrfToken"]}
+    assert member.post(
+        f"{diagnostic_path}/employees", headers=csrf, json={"query": OPERATOR},
+    ).status_code == 200
+    assert member.post(
+        f"{diagnostic_path}/list", headers=csrf, json={"employeeId": OPERATOR},
+    ).status_code == 200
+    assert len(delegation_api.department_lookups) == lookup_count
+
     delegation_api.departments[OPERATOR] = 12
     _assert_error(
         member.put(settings_path, json=body, headers={CSRF_HEADER: member_session["csrfToken"]}),

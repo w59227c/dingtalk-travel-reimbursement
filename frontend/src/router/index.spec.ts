@@ -30,11 +30,26 @@ describe.each([
     expect(router.currentRoute.value.path).toBe(home)
   })
 
+  it('keeps settings open when changing only the directory anchor', async () => {
+    const auth = useAuthStore(pinia)
+    auth.session = { user: { userId: 'synthetic-admin', name: '合成管理员' }, departments: [], selectedDepartment: null, csrfToken: 'synthetic-csrf', isAdmin: true }
+    vi.spyOn(auth, 'bootstrap').mockResolvedValue(undefined)
+    const refresh = vi.spyOn(auth, 'refreshMe').mockResolvedValueOnce(undefined)
+      .mockRejectedValue(new Error('network unavailable'))
+    await router.push(home!)
+    await router.push(settings!)
+    await router.push(`${settings}#receipt-diagnostics`)
+    expect(router.currentRoute.value.fullPath).toBe(`${settings}#receipt-diagnostics`)
+    expect(refresh).toHaveBeenCalledOnce()
+  })
+
   it('returns to reimbursement when refreshing a delegated session fails', async () => {
     const auth = useAuthStore(pinia)
     auth.session = { user: { userId: 'synthetic-beneficiary', name: '合成报销人' }, operator: { userId: 'synthetic-admin', name: '合成管理员' }, departments: [], selectedDepartment: null, csrfToken: 'synthetic-csrf', isAdmin: true }
     vi.spyOn(auth, 'bootstrap').mockResolvedValue(undefined)
     const refresh = vi.spyOn(auth, 'refreshMe').mockResolvedValue(undefined)
+    await router.push(home!)
+    refresh.mockClear()
     await router.push(settings!)
     expect(router.currentRoute.value.path).toBe(settings)
 

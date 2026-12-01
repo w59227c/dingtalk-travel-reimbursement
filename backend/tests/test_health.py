@@ -10,6 +10,7 @@ from sqlalchemy import event
 
 from app.core.config import Settings
 from app.core.logging import JsonFormatter
+from app.core.request_diagnostics import SystemIssue
 from app.core.request_id import current_request_id
 from app.main import create_app
 from app.services.reimbursement_quota import ReimbursementQuotaCoordinator
@@ -41,6 +42,31 @@ def test_health_returns_success_envelope_and_request_id(tmp_path: Path) -> None:
     assert (tmp_path / "reimbursement-staging" / "generated").is_dir()
 
 
+def test_temporary_file_cleanup_records_startup_failure_and_recovers_on_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services.temp_files import cleanup_expired_temp_files
+
+    settings = make_test_settings(tmp_path)
+    settings.attendance_calendar_sync_enabled = False
+
+    def fail_cleanup(*_args):
+        raise PermissionError("synthetic private path")
+
+    monkeypatch.setattr("app.main.cleanup_expired_temp_files", fail_cleanup)
+    with pytest.raises(PermissionError), TestClient(create_app(settings)):
+        pass
+    monkeypatch.setattr("app.main.cleanup_expired_temp_files", cleanup_expired_temp_files)
+    app = create_app(settings)
+    with TestClient(app):
+        events = app.state.request_diagnostics.list_system(
+            "synthetic-corp", "synthetic-actor", hours=1, before_id=None,
+        )["items"]
+        event = next(row for row in events if row["code"] == SystemIssue.TEMP_FILE_CLEANUP)
+        assert event["reason"] == "PermissionError"
+        assert event["resolvedAt"] >= event["lastAt"]
+
+
 def test_reimbursement_staging_is_reclaimed_on_startup_and_periodically(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -48,7 +74,7 @@ def test_reimbursement_staging_is_reclaimed_on_startup_and_periodically(
     calls = 0
     periodic_call = threading.Event()
 
-    def record_reclaim(_coordinator: ReimbursementQuotaCoordinator) -> int:
+    def record_reclaim(_coordinator: ReimbursementQuotaCoordinator, *, on_failure) -> int:
         nonlocal calls
         calls += 1
         if calls >= 2:

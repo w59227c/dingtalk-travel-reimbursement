@@ -25,6 +25,7 @@ from pypdf.generic import (
 from starlette.datastructures import UploadFile
 
 from app.core.errors import ApiError
+from app.core.ocr_stages import capture_ocr_stages
 from app.ocr import image_validation, workers
 from app.ocr.pdf_inspection import PdfLimits, inspect_single_page_pdf
 from app.ocr.workers import (
@@ -270,8 +271,11 @@ async def test_process_admission_queue_rejects_only_after_waiter_bound() -> None
     while runner.waiting_jobs != 1:
         await asyncio.sleep(0)
 
-    with pytest.raises(ProcessJobBusy, match="queue is full"):
+    with capture_ocr_stages() as stages, pytest.raises(ProcessJobBusy, match="queue is full"):
         await runner.run(str, "overflow", timeout_seconds=5)
+    stage, = stages.entries()
+    assert stage["stage"] == "queue"
+    assert stage["outcome"] == "failed"
 
     release_active.set()
     assert await asyncio.gather(active, waiting) == ["active", "waiting"]

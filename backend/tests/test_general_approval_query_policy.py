@@ -115,8 +115,8 @@ def test_exclusions_survive_new_sessions_and_do_not_become_a_fixed_allowlist(adm
     assert rejected.json()["error"]["code"] == "GENERAL_APPROVAL_TEMPLATE_EXCLUDED"
 
 
-@pytest.mark.parametrize("days,windows", [(120, 1), (365, 4)])
-def test_skip_calls_before_upstream_and_all_excluded_is_a_scoped_empty_result(admin, days, windows):
+@pytest.mark.parametrize("days", [1, 30])
+def test_skip_calls_before_upstream_and_all_excluded_is_a_scoped_empty_result(admin, days):
     class EmptyWorkflow(BudgetWorkflow):
         async def list_process_instance_ids(self, **query):
             self.list_queries.append(query)
@@ -137,7 +137,7 @@ def test_skip_calls_before_upstream_and_all_excluded_is_a_scoped_empty_result(ad
         if not cursor:
             assert page["complete"] is True
             break
-    assert len(workflow.list_queries) == windows
+    assert len(workflow.list_queries) == 1
     assert workflow.detail_reads == 0
     assert save_policy(admin, [item.process_code for item in workflow.templates]).status_code == 200
     workflow.list_queries.clear()

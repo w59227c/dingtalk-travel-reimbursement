@@ -3,6 +3,8 @@ import type { OcrReceiptCandidate } from '@/types/receipts'
 import type { ReimbursementAttachmentKind, ReimbursementDraftFile } from '@/types/reimbursements'
 import { moneyToCents } from '@/utils/money'
 
+export const MAX_EXPENSE_MATERIALS_PER_KIND = 100
+
 export const expenseProofFields = {
   itinerary: 'itineraryFileIds',
   payment_proof: 'paymentProofFileIds',

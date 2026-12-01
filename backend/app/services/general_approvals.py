@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 from app.core.errors import ApiError
 from app.core.security import token_hash, tokens_match
+from app.domain.approval_dates import APPROVAL_HISTORY_DAYS, APPROVAL_QUERY_DAYS
 from app.integrations.dingtalk.client import ACTIONABLE_DINGTALK_READ_ERRORS, DingTalkOpenAPIError
 from app.integrations.dingtalk.workflow import (
     TEMPLATE_DIRECTORY_LIMIT_ERROR,
@@ -128,11 +129,17 @@ def general_approval_date_range(
             "请选择有效的开始日期和结束日期",
             422,
         )
-    earliest = today - timedelta(days=364)
+    earliest = today - timedelta(days=APPROVAL_HISTORY_DAYS - 1)
     if from_date < earliest or to_date > today:
         raise ApiError(
             "GENERAL_APPROVAL_QUERY_WINDOW_INVALID",
             f"审批发起日期须在 {earliest} 至 {today} 内（上海时间）",
+            422,
+        )
+    if (to_date - from_date).days >= APPROVAL_QUERY_DAYS:
+        raise ApiError(
+            "GENERAL_APPROVAL_QUERY_WINDOW_INVALID",
+            f"单次查询最多 {APPROVAL_QUERY_DAYS} 天，请缩小日期范围",
             422,
         )
     return from_date, to_date
@@ -141,7 +148,7 @@ def general_approval_date_range(
 def approval_windows(first: date, last: date) -> list[tuple[int, int]]:
     windows = []
     while last >= first:
-        start = max(first, last - timedelta(days=119))
+        start = max(first, last - timedelta(days=APPROVAL_QUERY_DAYS - 1))
         windows.append(
             (
                 int(datetime.combine(start, time.min, _SHANGHAI).timestamp() * 1000),

@@ -1245,10 +1245,19 @@ describe('persistent reimbursement draft store', () => {
     expect(store.files).toEqual([])
   })
 
-  it.each([false, true].flatMap((changed) => [
-    { changed, remaining: [] as string[] }, { changed, remaining: ['file-2'] },
-  ]))('compares canonical receipt references after a lost deletion response, changed=$changed remaining=$remaining', async ({ changed, remaining }) => {
+  it.each((['receiptAttachmentFileIds', 'waybillFileIds'] as const).flatMap(field =>
+    [false, true].flatMap(changed => [
+      { field, changed, remaining: [] as string[] }, { field, changed, remaining: ['file-2'] },
+    ]),
+  ))('compares $field after a lost deletion response, changed=$changed remaining=$remaining', async ({ field, changed, remaining }) => {
     const { before, readback: after } = deletedReceiptReadbackFixture(remaining)
+    if (field === 'waybillFileIds') {
+      for (const state of [before, after]) {
+        const { receiptAttachmentFileIds, ...item } = state.items[0]!
+        state.items[0] = { ...item, category: 'employee_welfare', welfareType: 'express',
+          ...(receiptAttachmentFileIds ? { waybillFileIds: receiptAttachmentFileIds } : {}) }
+      }
+    }
     if (changed) after.items[0]!.amount = '88.88'
     vi.mocked(createReimbursementDraft).mockResolvedValue({ ...draft(), input: before })
     vi.mocked(deleteReimbursementDraftFile).mockRejectedValueOnce(new Error('response lost'))
@@ -1259,7 +1268,7 @@ describe('persistent reimbursement draft store', () => {
     await store.createDraft(before)
     store.files = ['file-1', ...remaining].map((id) => ({ ...serverFile(id), role: 'ATTACHMENT_ONLY' }))
     await expect(store.removeFile('file-1')).rejects.toThrow('response lost')
-    expect(store.currentDraft?.input.items[0]?.receiptAttachmentFileIds).toEqual(remaining.length ? remaining : undefined)
+    expect(store.currentDraft?.input.items[0]?.[field]).toEqual(remaining.length ? remaining : undefined)
     expect(store.revisionConflict).toBe(changed)
     expect(store.currentDraft?.input.items[0]?.amount).toBe(changed ? '88.88' : '44.89')
     expect(deleteReimbursementDraftFile).toHaveBeenCalledOnce()
@@ -1317,6 +1326,39 @@ describe('persistent reimbursement draft store', () => {
     expect(store.files.map((file) => file.id)).toEqual(['reserved-file'])
     expect(store.mutationError).toContain('票据文件处理超过资源限制')
     expect(store.mutationError).toContain('已同步报销内容最新状态')
+  })
+
+  it.each([
+    { matching: true, staleRevision: false, departmentChanged: false, recovered: true },
+    { matching: true, staleRevision: true, departmentChanged: false, recovered: true },
+    { matching: false, staleRevision: false, departmentChanged: false, recovered: false },
+    { matching: true, staleRevision: false, departmentChanged: true, recovered: false },
+  ])('recovers only a matching upload on an unchanged draft %j', async ({
+    matching, staleRevision, departmentChanged, recovered,
+  }) => {
+    const operation = 'a'.repeat(32)
+    const file = new File(['bytes'], '凭证.png')
+    const stored = { ...serverFile('stored-proof'), name: file.name, sizeBytes: file.size,
+      role: 'ATTACHMENT_ONLY' as const, attachmentKind: 'payment_proof' as const,
+      uploadOperationId: matching ? operation : 'b'.repeat(32) }
+    vi.mocked(createReimbursementDraft).mockResolvedValue(draft())
+    const failure = staleRevision
+      ? responseError('REIMBURSEMENT_DRAFT_REVISION_CONFLICT', '报销内容已更新', 409)
+      : new Error('response lost')
+    vi.mocked(uploadReimbursementDraftFile).mockRejectedValueOnce(failure)
+    const readback = draft('draft-1', 2)
+    if (departmentChanged) readback.department = { id: 'other-dept', name: '另一部门' }
+    vi.mocked(getReimbursementDraft).mockResolvedValue(readback)
+    vi.mocked(listReimbursementDraftFiles).mockResolvedValue({ draftId: 'draft-1', revision: 2, items: [stored] })
+    const store = useReimbursementDraftStore()
+    await store.createDraft(input)
+
+    const result = store.uploadFile(file, 'ATTACHMENT_ONLY', 'payment_proof', false, undefined, false, operation)
+    if (recovered) {
+      await expect(result).resolves.toEqual({ draftId: 'draft-1', revision: 2, file: stored })
+      expect(store.mutationError).toBe('')
+    } else await expect(result).rejects.toBe(failure)
+    expect(uploadReimbursementDraftFile).toHaveBeenCalledOnce()
   })
 
   it('reloads authoritative state after an OCR failure without replaying OCR', async () => {

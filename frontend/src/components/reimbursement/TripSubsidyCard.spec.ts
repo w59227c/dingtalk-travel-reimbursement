@@ -192,13 +192,19 @@ describe('TripSubsidyCard', () => {
     expect(wrapper.get('.subsidy-preview').text()).toContain('补助 ¥250.00')
   })
 
-  it('shows a subsidy calculation failure inside the subsidy card', async () => {
+  it.each([false, true])('shows a retryable calculation failure inside the subsidy card, mobile=%s', async (mobile) => {
     const expense = useExpenseStore()
-    const wrapper = mountCard()
+    const wrapper = mountCard('business', approvals, false, mobile)
+    const retry = vi.spyOn(expense, 'refreshCalculations').mockResolvedValue(undefined)
     expense.calculationError = '出差补助金额计算失败，请重试'
     await nextTick()
 
-    expect(wrapper.text()).toContain('出差补助金额计算失败，请重试')
+    const alert = wrapper.get('.subsidy-calculation-error')
+    expect(alert.get('.el-alert__title').text()).toBe('出差补助金额计算失败')
+    expect(alert.find('.el-alert__icon').exists()).toBe(true)
+    await alert.get('button').trigger('click')
+    expect(retry).toHaveBeenCalledOnce()
+    wrapper.unmount()
   })
 
   it('edits morning and afternoon per approval without exact-time inputs', async () => {

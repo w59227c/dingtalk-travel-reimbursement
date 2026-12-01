@@ -58,6 +58,7 @@ OCR 检查需要已下载模型及锁定的 OCR 依赖；测试只能使用合�
 | 业务规则、补助、Excel 与材料限制 | [产品与业务契约](docs/PRODUCT_CONTRACT.md) |
 | 自动保存、状态机、OA 提交、恢复与清理 | [OA 集成设计](docs/DINGTALK_OA_INTEGRATION_DESIGN.md) |
 | 依赖、本地启动、钉钉联调 | [本地开发与联调](docs/DEVELOPMENT.md) |
+| 报销与设置界面、桌面和手机验收 | [前端界面规范](docs/FRONTEND_UI_GUIDELINES.md) |
 | 服务器镜像部署、升级与回滚 | [部署指南](docs/deployment/README.md) |
 | 就绪检查、备份与源码部署 | [运行与运维](docs/OPERATIONS.md) |
 | CI 与镜像发布配置 | [GitHub Actions](docs/GITHUB_ACTIONS_SETUP.md) |

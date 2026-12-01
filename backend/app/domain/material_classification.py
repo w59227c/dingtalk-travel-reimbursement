@@ -11,6 +11,7 @@ def failed_material_classification(
     *,
     code: str,
     message: str,
+    request_id: str | None = None,
 ) -> dict[str, object]:
     """Keep a failed automatic classification actionable without making it an expense."""
 
@@ -19,7 +20,11 @@ def failed_material_classification(
         "status": "needs_confirmation",
         "kind": "unknown",
         "reason": message,
-        "error": {"code": code, "message": message},
+        "error": {
+            "code": code,
+            "message": message,
+            **({"requestId": request_id} if request_id else {}),
+        },
     }
 
 

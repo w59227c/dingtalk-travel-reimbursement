@@ -123,6 +123,28 @@ def recover(client, identifier, revision, headers):
     )
 
 
+def test_submission_reads_report_expired_source_without_unlocking_it(enabled_manual_worker_client):
+    client = enabled_manual_worker_client
+    identifier, revision, _, headers = failed_form(client)
+    discovery = f"/api/oa/reimbursements/drafts/{identifier}/submission"
+    submission = client.get(discovery).json()["data"]
+    assert submission["recoveryAvailability"] == "available"
+    progress = f"/api/oa/reimbursements/submissions/{submission['submissionId']}"
+    with client.app.state.database_session_factory() as database:
+        database.get(ReimbursementDraft, identifier).expires_at = utc_now() - timedelta(seconds=1)
+        database.commit()
+    rejected = recover(client, identifier, revision, headers)
+    assert rejected.status_code == 409
+    assert rejected.json()["error"]["code"] == "REIMBURSEMENT_DRAFT_EXPIRED"
+    for path in (discovery, progress):
+        reply = client.get(path)
+        assert reply.status_code == 200
+        assert reply.json()["data"]["recoveryAvailability"] == "expired"
+        assert reply.json()["data"]["statusVersion"] == submission["statusVersion"]
+    draft = client.get(f"/api/reimbursements/drafts/{identifier}").json()["data"]
+    assert draft["status"] == "LOCKED"
+
+
 def test_recovery_preserves_content_and_original_and_is_idempotent(enabled_manual_worker_client):
     client = enabled_manual_worker_client
     identifier, revision, source_files, headers = failed_form(client)
@@ -168,7 +190,10 @@ def test_recovery_preserves_content_and_original_and_is_idempotent(enabled_manua
         value["items"][0]["description"] = "恢复后修改"
         edited.input_json = json.dumps(value)
         edited.revision += 1
+        source.expires_at = utc_now() - timedelta(seconds=1)
         database.commit()
+    original_submission = client.get(f"/api/oa/reimbursements/drafts/{identifier}/submission")
+    assert original_submission.json()["data"]["recoveryAvailability"] == "available"
     repeated = recover(client, identifier, revision, headers)
     assert repeated.status_code == 200, repeated.text
     assert repeated.json()["data"]["id"] == target["id"]
@@ -235,7 +260,7 @@ def test_recovered_form_can_fail_again_and_recover_its_latest_snapshot(
                 "processInstanceId": approval["processInstanceId"],
                 "profileKey": approval["profileKey"],
                 "queryWindow": {
-                    "from": (today - timedelta(days=89)).isoformat(),
+                    "from": (today - timedelta(days=29)).isoformat(),
                     "to": today.isoformat(),
                 },
             }],

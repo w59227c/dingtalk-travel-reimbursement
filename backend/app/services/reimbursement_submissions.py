@@ -13,6 +13,8 @@ from sqlalchemy.orm import Session, aliased
 from sqlalchemy.sql import ColumnElement
 
 from app.core.errors import ApiError
+from app.core.request_diagnostics import EventFields, RequestDiagnostics
+from app.core.request_id import submission_request_id
 from app.integrations.dingtalk.client import (
     MAX_OA_PROCESS_INSTANCE_ID_LENGTH,
     normalize_workflow_identifier,
@@ -98,7 +100,8 @@ class ReimbursementSubmissionConflict(RuntimeError):
 
 
 def request_submission_recheck(
-    database: Session, *, actor: DraftActor, submission_id: str
+    database: Session, *, actor: DraftActor, submission_id: str,
+    diagnostics: RequestDiagnostics | None = None,
 ) -> ReimbursementSubmission:
     """Resume only readback of an already-known OA; never enqueue creation."""
     from app.services.oa_reimbursement_payload import parse_create_command
@@ -144,6 +147,10 @@ def request_submission_recheck(
         database.rollback()
         raise ApiError("OA_RECHECK_CONFLICT", "提交状态已变化，请刷新后重试", 409)
     database.commit()
+    _record_recovered_transition(
+        diagnostics, current, ReimbursementSubmissionStatus.VERIFYING, operation="user_recheck",
+        observed_at=now,
+    )
     database.expire_all()
     return require_owned_submission(database, actor=actor, submission_id=submission_id)
 
@@ -156,6 +163,7 @@ def admin_resume_manual_review_with_instance(
     process_instance_id: str,
     admin_user_id: str,
     verification_note: str,
+    diagnostics: RequestDiagnostics | None = None,
 ) -> ReimbursementSubmission:
     """Attach an OA id verified by an administrator and resume readback only."""
 
@@ -258,6 +266,10 @@ def admin_resume_manual_review_with_instance(
             created_at=changed_at,
         )
         database.commit()
+        _record_recovered_transition(
+            diagnostics, current, ReimbursementSubmissionStatus.VERIFYING,
+            operation="admin_recovery", observed_at=changed_at,
+        )
         database.expire_all()
     except IntegrityError:
         database.rollback()
@@ -276,6 +288,7 @@ def admin_confirm_manual_review_not_created(
     admin_user_id: str,
     verification_note: str,
     confirm_uncertain_uploads_absent: bool = False,
+    diagnostics: RequestDiagnostics | None = None,
 ) -> ReimbursementSubmission:
     """Resume cleanup after an administrator confirms no OA was created.
 
@@ -387,6 +400,10 @@ def admin_confirm_manual_review_not_created(
             created_at=changed_at,
         )
         database.commit()
+        _record_recovered_transition(
+            diagnostics, current, ReimbursementSubmissionStatus.ORPHAN_CLEANUP,
+            operation="admin_recovery", observed_at=changed_at,
+        )
         database.expire_all()
     except ReimbursementSubmissionConflict:
         database.rollback()
@@ -439,6 +456,7 @@ class SubmissionClaim:
     snapshot_version: int
     form_snapshot_json: str
     oa_request_json: str | None
+    operator_user_id: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -833,6 +851,7 @@ def claim_due_submission(
     worker_id: str,
     lease_seconds: int,
     now: datetime | None = None,
+    diagnostics: RequestDiagnostics | None = None,
 ) -> SubmissionClaim | None:
     """Optimistically claim one durable job due for work.
 
@@ -843,7 +862,7 @@ def claim_due_submission(
     normalized_worker = _required_text(worker_id, maximum=128)
     _require_positive_integer(lease_seconds, name="lease_seconds")
     claimed_at = _naive_utc(now) if now is not None else utc_now()
-    recover_expired_submission_leases(database, now=claimed_at)
+    recover_expired_submission_leases(database, now=claimed_at, diagnostics=diagnostics)
 
     for _ in range(32):
         candidate = database.scalar(
@@ -931,6 +950,7 @@ def claim_due_submission(
             snapshot_version=candidate.snapshot_version,
             form_snapshot_json=candidate.form_snapshot_json,
             oa_request_json=candidate.oa_request_json,
+            operator_user_id=candidate.operator_user_id,
         )
     raise ReimbursementSubmissionConflict("could not claim a due submission after contention")
 
@@ -2373,10 +2393,33 @@ def finalize_bundled_source_release(
     database.commit()
 
 
+def _record_recovered_transition(
+    diagnostics: RequestDiagnostics | None,
+    submission: ReimbursementSubmission,
+    phase: ReimbursementSubmissionStatus,
+    error_code: str | None = None,
+    *,
+    operation: str = "worker_transition",
+    observed_at: datetime | None = None,
+) -> None:
+    if diagnostics is not None:
+        fields: EventFields = {"kind": "oa", "operation": operation, "phase": phase.value}
+        if error_code:
+            fields["errorCode"] = error_code
+        if observed_at is not None and observed_at.tzinfo is None:
+            observed_at = observed_at.replace(tzinfo=UTC)
+        diagnostics.enqueue(
+            submission.corp_id, submission_request_id(submission.id), fields,
+            observed_at=observed_at.timestamp() if observed_at else None,
+            employee_id=submission.operator_user_id or submission.originator_user_id,
+        )
+
+
 def recover_expired_submission_leases(
     database: Session,
     *,
     now: datetime | None = None,
+    diagnostics: RequestDiagnostics | None = None,
 ) -> SubmissionRecoveryResult:
     """Fence abandoned non-idempotent calls before any job can be reclaimed.
 
@@ -2417,6 +2460,7 @@ def recover_expired_submission_leases(
             ).all()
             if not committing:
                 continue
+            error_code = "DINGTALK_STORAGE_COMMIT_UNCERTAIN"
             result = database.execute(
                 update(ReimbursementSubmission)
                 .where(
@@ -2438,7 +2482,7 @@ def recover_expired_submission_leases(
                     lease_owner=None,
                     lease_token=None,
                     lease_expires_at=None,
-                    last_error_code="DINGTALK_STORAGE_COMMIT_UNCERTAIN",
+                    last_error_code=error_code,
                     last_error_message="附件提交结果不确定，需要人工核对",
                     updated_at=cutoff,
                 )
@@ -2458,18 +2502,22 @@ def recover_expired_submission_leases(
                 .values(
                     upload_status=ReimbursementUploadStatus.COMMIT_UNCERTAIN.value,
                     status_version=ReimbursementUpload.status_version + 1,
-                    last_error_code="DINGTALK_STORAGE_COMMIT_UNCERTAIN",
+                    last_error_code=error_code,
                     updated_at=cutoff,
                 )
                 .execution_options(synchronize_session=False)
             )
             database.commit()
+            _record_recovered_transition(
+                diagnostics, candidate, ReimbursementSubmissionStatus.MANUAL_REVIEW, error_code,
+            )
             uncertain_uploads += int(upload_result.rowcount or 0)
             manual_reviews += 1
             database.expire_all()
             continue
 
         deadline = candidate.reconciliation_deadline_at or cutoff
+        error_code = "DINGTALK_OA_CREATE_RESULT_UNKNOWN"
         result = database.execute(
             update(ReimbursementSubmission)
             .where(
@@ -2492,7 +2540,7 @@ def recover_expired_submission_leases(
                 lease_token=None,
                 lease_expires_at=None,
                 reconciliation_deadline_at=deadline,
-                last_error_code="DINGTALK_OA_CREATE_RESULT_UNKNOWN",
+                last_error_code=error_code,
                 last_error_message="审批创建结果不确定，正在核对",
                 updated_at=cutoff,
             )
@@ -2503,6 +2551,9 @@ def recover_expired_submission_leases(
             database.expire_all()
             continue
         database.commit()
+        _record_recovered_transition(
+            diagnostics, candidate, ReimbursementSubmissionStatus.RECONCILING, error_code,
+        )
         database.expire_all()
         reconciliations += 1
 

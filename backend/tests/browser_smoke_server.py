@@ -21,6 +21,7 @@ from fastapi.staticfiles import StaticFiles
 import app.core.config as config
 from app.core.config import Settings
 from app.core.errors import ApiError
+from app.core.request_diagnostics import SystemIssue
 from app.core.request_id import current_request_id
 from app.integrations.dingtalk.approval_summary import ApprovalSummaryField
 from app.integrations.dingtalk.workflow import WorkflowInstanceIdPage, WorkflowVisibleTemplate
@@ -125,7 +126,7 @@ def create_smoke_app(root: Path, dist: Path):
                 )
             instance = await super().get_process_instance(instance_id)
             if instance_id == TRAVEL_INSTANCE_ID:
-                # Keep both categories in the browser's default 120-day query.
+                # Keep both categories in the browser's default 30-day query.
                 created = self.approval_time - timedelta(days=7)
                 today = self.approval_time.date()
                 values = {
@@ -147,7 +148,7 @@ def create_smoke_app(root: Path, dist: Path):
             approval_reads["details"] += 1
             if (
                 instance_id == self.ids[42]
-                and current_request_id() == "synthetic-browser-detail-timeout"
+                and current_request_id().startswith("synthetic-browser-detail-timeout")
             ):
                 raise ApiError("DINGTALK_REQUEST_TIMEOUT", "合成审批详情超时", 503)
             summary = await super().get_process_instance_summary(instance_id)
@@ -171,6 +172,23 @@ def create_smoke_app(root: Path, dist: Path):
         dingtalk_transport=httpx.MockTransport(deny_external),
         dingtalk_upload_transport=httpx.MockTransport(deny_external),
     )
+    diagnostics = application.state.request_diagnostics
+    diagnostics.enqueue(settings.dingtalk_corp_id, "preview-ocr-stages-001", {
+        "kind": "http", "method": "POST",
+        "operation": "/api/reimbursements/drafts/{draft_id}/files/{file_id}/ocr",
+        "status": 200, "durationMs": 3267.4, "errorCode": "OCR_TIMEOUT",
+        "ocrStages": [
+            {"stage": "queue", "durationMs": 220.3, "outcome": "completed"},
+            {"stage": "read_file", "durationMs": 24.1, "outcome": "completed"},
+            {"stage": "model", "durationMs": 3000, "outcome": "failed"},
+        ],
+    })
+    for _ in range(2):
+        diagnostics.observe_system(
+            SystemIssue.CALENDAR_FETCH, failed=True, subject=2099, reason="network",
+        )
+    diagnostics.observe_system(SystemIssue.CALENDAR_FETCH, failed=False, subject=2099)
+    diagnostics.observe_system(SystemIssue.OA_WORKER_POLL, failed=True)
     workflow = SmokeWorkflow()
     asyncio.run(configure_profiles(application, workflow))
 

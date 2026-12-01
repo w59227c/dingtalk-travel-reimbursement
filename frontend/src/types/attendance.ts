@@ -51,5 +51,17 @@ export interface AttendanceSyncJob {
   completedAt: string | null
   errorCode: string
   message: string
+  requestId?: string
 }
-export interface AttendanceSyncStatus { enabled: boolean; startMonth: number; intervalDays: number; source: string; items: AttendanceSyncJob[] }
+export type AttendanceSyncAttempt =
+  | { year: number; outcome: 'failed'; errorCode: string; message: string; requestId: string }
+  | { year: number; outcome: 'completed' | 'already_maintained' | 'deferred' }
+
+export interface AttendanceSyncStatus {
+  enabled: boolean
+  startMonth: number
+  intervalDays: number
+  source: string
+  items: AttendanceSyncJob[]
+  attempt?: AttendanceSyncAttempt
+}

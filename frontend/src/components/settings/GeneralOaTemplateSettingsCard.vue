@@ -1,6 +1,7 @@
 <script setup lang="ts">
+import ActionableAlert from '@/components/ActionableAlert.vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, useId } from 'vue'
 import { apiErrorCode, apiErrorMessage } from '@/api/errors'
 import { confirmGeneralOaTemplate, getGeneralOaTemplate, inspectGeneralOaTemplate } from '@/api/oaTemplates'
 import type { GeneralOaTemplate, GeneralOaTemplateInspection } from '@/types/oa'
@@ -14,8 +15,15 @@ const saving = ref(false)
 const confirming = ref(false)
 const loadError = ref('')
 const actionError = ref('')
+const processCodeError = ref('')
+const processCodeErrorId = useId()
+const templateNotFound = '模板未找到，请核对编号及发布状态'
 const needsReload = ref(false)
 const busy = computed(() => loading.value || inspecting.value || saving.value || confirming.value)
+const hasUnsavedChanges = computed(() => processCode.value.trim() !== (confirmed.value?.processCode ?? '')
+  || !!inspected.value && (confirmed.value?.status !== 'COMPATIBLE'
+    || inspected.value.schemaFingerprint !== confirmed.value.schemaFingerprint))
+defineExpose({ hasUnsavedChanges, isSaving: saving })
 const status = computed(() => confirmed.value?.status ?? 'UNCONFIGURED')
 const statuses = {
   UNCONFIGURED: { label: '未配置', type: 'info', detail: '填写模板并完成检查后，即可确认保存。' },
@@ -52,7 +60,7 @@ async function load(preserveOnError = false): Promise<void> {
 
 async function reload(): Promise<void> {
   if (busy.value) return
-  if (processCode.value.trim() !== (confirmed.value?.processCode ?? '') || inspected.value) {
+  if (hasUnsavedChanges.value) {
     confirming.value = true
     try {
       await ElMessageBox.confirm('重新加载会替换本页尚未保存的模板配置，是否继续？', '重新加载目录', {
@@ -67,17 +75,24 @@ async function reload(): Promise<void> {
 
 async function inspect(): Promise<void> {
   if (busy.value || needsReload.value) return
-  if (!/^[A-Za-z0-9_-]{1,128}$/.test(processCode.value.trim())) {
-    actionError.value = '请填写有效的普通费用模板 processCode'
+  const code = processCode.value.trim()
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(code)) {
+    processCodeError.value = code ? '编号仅限英文字母、数字、- 和 _' : '请输入模板编号'
+    actionError.value = ''
     return
   }
+  processCodeError.value = ''
   inspecting.value = true
   actionError.value = ''
   inspected.value = null
   try {
-    inspected.value = await inspectGeneralOaTemplate(processCode.value.trim())
+    inspected.value = await inspectGeneralOaTemplate(code)
   } catch (error) {
-    actionError.value = apiErrorMessage(error, '钉钉模板读取失败，请检查 processCode 和应用权限')
+    if (apiErrorCode(error) === 'OA_TEMPLATE_PROCESS_CODE_INVALID') {
+      processCodeError.value = templateNotFound
+    } else {
+      actionError.value = apiErrorMessage(error, '钉钉模板读取失败，请检查 processCode 和应用权限')
+    }
   } finally {
     inspecting.value = false
   }
@@ -136,22 +151,22 @@ async function save(): Promise<void> {
       </div>
     </template>
 
-    <el-alert
+    <ActionableAlert
       v-if="loadError"
-      :title="loadError"
-      type="error"
-      show-icon
-      :closable="false"
+      :message="loadError"
+      omit-retry-hint
       class="admin-load-error"
     >
-      <el-button
-        link
-        type="primary"
-        @click="load()"
-      >
-        重新加载
-      </el-button>
-    </el-alert>
+      <template #actions>
+        <el-button
+          link
+          type="primary"
+          @click="load()"
+        >
+          重新加载
+        </el-button>
+      </template>
+    </ActionableAlert>
     <template v-else>
       <el-alert
         :title="statusView.detail"
@@ -160,38 +175,58 @@ async function save(): Promise<void> {
         :closable="false"
         class="oa-template-alert"
       />
-      <el-alert
+      <ActionableAlert
         v-if="actionError"
-        :title="actionError"
-        type="error"
-        show-icon
-        :closable="false"
+        :message="actionError"
+        omit-retry-hint
         class="oa-template-alert"
       >
-        <el-button
+        <template
           v-if="needsReload"
-          link
-          type="primary"
-          :disabled="busy"
-          @click="reload"
+          #actions
         >
-          重新加载目录
-        </el-button>
-      </el-alert>
+          <el-button
+            link
+            type="primary"
+            :disabled="busy"
+            @click="reload"
+          >
+            重新加载目录
+          </el-button>
+        </template>
+      </ActionableAlert>
       <el-form
         label-position="top"
         :disabled="busy"
         @submit.prevent="inspect"
       >
         <section class="oa-template-section">
-          <el-form-item label="普通费用 processCode">
+          <el-form-item
+            label="普通费用 processCode"
+            class="oa-template-process-code"
+            :error="processCodeError"
+            :show-message="false"
+          >
             <el-input
               v-model="processCode"
               maxlength="128"
               placeholder="例如 PROC-EXPENSE"
               aria-label="普通费用 processCode"
-              @input="inspected = null"
+              :aria-invalid="Boolean(processCodeError)"
+              :aria-describedby="processCodeError ? processCodeErrorId : undefined"
+              @input="inspected = null; processCodeError = ''"
             />
+            <div
+              :id="processCodeErrorId"
+              class="oa-template-process-code__feedback"
+              aria-live="polite"
+            >
+              <span
+                class="oa-template-process-code__reserve"
+                aria-hidden="true"
+              >{{ templateNotFound }}</span>
+              <span>{{ processCodeError }}</span>
+            </div>
           </el-form-item>
           <div
             v-if="inspected"
@@ -207,28 +242,25 @@ async function save(): Promise<void> {
             <strong>{{ confirmed.templateName }}</strong>
           </div>
         </section>
-        <div class="oa-template-actions">
-          <span
-            v-if="saveDisabledReason"
-            class="field-help oa-template-save-reason"
-            role="status"
-          >{{ saveDisabledReason }}</span>
-          <el-button
-            :loading="inspecting"
-            :disabled="busy || needsReload"
-            @click="inspect"
-          >
-            读取并检查模板
-          </el-button>
-          <el-button
-            type="primary"
-            :loading="saving"
-            :disabled="Boolean(saveDisabledReason) || busy"
-            :title="saveDisabledReason"
-            @click="save"
-          >
-            保存模板
-          </el-button>
+        <div class="settings-card-actions">
+          <div class="settings-card-buttons">
+            <el-button
+              :loading="inspecting"
+              :disabled="busy || needsReload"
+              @click="inspect"
+            >
+              读取并检查模板
+            </el-button>
+            <el-button
+              type="primary"
+              :loading="saving"
+              :disabled="Boolean(saveDisabledReason) || busy"
+              :title="processCodeError || saveDisabledReason"
+              @click="save"
+            >
+              保存模板
+            </el-button>
+          </div>
         </div>
       </el-form>
     </template>
@@ -236,3 +268,17 @@ async function save(): Promise<void> {
 </template>
 
 <style scoped src="./oaTemplateSettings.css"></style>
+
+<style scoped>
+.oa-template-process-code { margin-block-end: 4px; }
+.oa-template-process-code__feedback {
+  display: grid;
+  width: 100%;
+  padding-block-start: 4px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--el-color-danger);
+}
+.oa-template-process-code__feedback > span { grid-area: 1 / 1; }
+.oa-template-process-code__reserve { visibility: hidden; }
+</style>

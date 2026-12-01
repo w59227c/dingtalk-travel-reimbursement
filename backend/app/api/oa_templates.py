@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from functools import partial
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request
@@ -19,9 +20,36 @@ from app.services.oa_template_profiles import (
     current_template_catalog,
     inspect_template_catalog,
 )
-from app.services.sessions import CurrentSession, require_admin, require_admin_csrf
+from app.services.sessions import (
+    CurrentSession,
+    get_current_session,
+    has_admin_access,
+    require_admin,
+    require_admin_csrf,
+)
 
 router = APIRouter(tags=["oa-template-administration"])
+
+
+async def _require_live_template_admin(
+    request: Request, database: Session, session_id: str,
+) -> None:
+    database.expire_all()
+    live = get_current_session(request, database)
+    if live.record.session_id_hash != session_id:
+        raise ApiError("UNAUTHORIZED", "登录状态已失效，请重新进入", 401)
+    if not await has_admin_access(request, database, live, fresh_directory=True):
+        raise ApiError("FORBIDDEN", "仅管理员可以执行此操作", 403)
+
+
+def _general_template_data(profile: OaTemplateProfile) -> dict[str, object]:
+    return {
+        "processCode": profile.process_code,
+        "templateName": profile.template_name,
+        "configVersion": profile.config_version,
+        "status": profile.compatibility_status,
+        "schemaFingerprint": profile.schema_fingerprint,
+    }
 
 
 @router.get("/admin/oa/templates/general")
@@ -30,16 +58,7 @@ def read_general_template(
     _current: Annotated[CurrentSession, Depends(require_admin)],
 ) -> dict[str, object]:
     profile = database.get(OaTemplateProfile, PROFILE_KEY)
-    return success(
-        None
-        if profile is None
-        else {
-            "processCode": profile.process_code,
-            "templateName": profile.template_name,
-            "configVersion": profile.config_version,
-            "status": profile.compatibility_status,
-        }
-    )
+    return success(None if profile is None else _general_template_data(profile))
 
 
 class StrictRequest(BaseModel):
@@ -95,24 +114,19 @@ async def write_general_template(
     current: Annotated[CurrentSession, Depends(require_admin_csrf)],
 ) -> dict[str, object]:
     administrator = current.record.dingtalk_user_id
+    session_id = current.record.session_id_hash
     database.rollback()
     schema = await request.app.state.dingtalk_workflow.get_form_schema(body.process_code)
     if schema.fingerprint != body.schema_fingerprint:
         raise ApiError("OA_GENERAL_TEMPLATE_CHANGED", "模板已更新，请重新读取后确认", 409)
+    await _require_live_template_admin(request, database, session_id)
     profile = confirm_general_catalog(
         database,
         schema=schema,
         expected_version=body.expected_config_version,
         administrator=administrator,
     )
-    return success(
-        {
-            "processCode": profile.process_code,
-            "templateName": profile.template_name,
-            "configVersion": profile.config_version,
-            "status": profile.compatibility_status,
-        }
-    )
+    return success(_general_template_data(profile))
 
 
 class TravelProfileHeader(ProcessCodeValue):
@@ -341,6 +355,7 @@ async def confirm_catalog(
 ) -> dict[str, object]:
     workflow: DingTalkWorkflowClient = request.app.state.dingtalk_workflow
     administrator_user_id = current.record.dingtalk_user_id
+    session_id = current.record.session_id_hash
     # Keep every remote schema read outside the final catalog CAS transaction.
     database.rollback()
     catalog = await confirm_template_catalog(
@@ -352,5 +367,6 @@ async def confirm_catalog(
         reimbursement_mappings=body.reimbursement.mappings.as_mapping(),
         travel_profiles=[item.as_confirmation() for item in body.travel_profiles],
         administrator_user_id=administrator_user_id,
+        authorize_write=partial(_require_live_template_admin, request, database, session_id),
     )
     return success(catalog)

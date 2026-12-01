@@ -2,7 +2,8 @@ import { computed, onScopeDispose, ref, watch, type Ref } from 'vue'
 
 import type { ExpenseItem } from '@/types/expenses'
 import type { ReimbursementDraft, ReimbursementDraftFile } from '@/types/reimbursements'
-import { expenseProofFields, isActiveProof } from '@/utils/expenseProofs'
+import { MAX_EXPENSE_MATERIALS_PER_KIND, expenseProofFields, isActiveProof } from '@/utils/expenseProofs'
+import { attachmentKindLabels } from '@/utils/receiptFiles'
 
 export type ProofKind = 'payment_proof' | 'hotel_bill' | 'waybill'
 export interface ProofUploadTarget {
@@ -18,7 +19,7 @@ interface ItineraryEditor {
   itineraryAutoMatchDisabled: boolean
 }
 
-/** Owns material-selection transactions; uploading never confirms an association. */
+/** Owns proof selection and the baseline used to confirm manual changes. */
 export function useExpenseMaterialPicker(options: {
   draft: () => Pick<ReimbursementDraft, 'id' | 'status'> | null
   editable: () => boolean
@@ -39,10 +40,6 @@ export function useExpenseMaterialPicker(options: {
   const error = ref('')
   const item = computed(() => options.items().find(candidate => candidate.id === itemId.value))
   const candidates = computed(() => options.files().filter(file => isActiveProof(file, kind.value)))
-  const selected = computed(() => selection.value.flatMap(id => {
-    const file = candidates.value.find(candidate => candidate.id === id)
-    return file ? [file] : []
-  }))
   const changed = computed(() => JSON.stringify(selection.value) !== JSON.stringify(baseline))
   const canMutate = () => !disposed && options.editable() && !options.blocked()
 
@@ -75,7 +72,12 @@ export function useExpenseMaterialPicker(options: {
       error.value = '所选材料已删除或用途已变化，请重新选择'
       return
     }
-    expense[field] = [...new Set(selection.value)]
+    const selectedIds = [...new Set(selection.value)]
+    if (selectedIds.length > MAX_EXPENSE_MATERIALS_PER_KIND) {
+      error.value = `每笔费用最多关联 ${MAX_EXPENSE_MATERIALS_PER_KIND} 份${attachmentKindLabels[kind.value]}`
+      return
+    }
+    expense[field] = selectedIds
     closeProof()
   }
   function acceptsUploadTarget(target: ProofUploadTarget): boolean {
@@ -84,6 +86,30 @@ export function useExpenseMaterialPicker(options: {
   }
   function isCurrentProofTarget(target: ProofUploadTarget): boolean {
     return target.pickerGeneration === generation.value && target.kind === kind.value
+  }
+  function paymentProofUploadSlots(target: ProofUploadTarget): number {
+    const expense = options.items().find(candidate => candidate.id === target.itemId)
+    const pending = visible.value && proofDraftId === target.draftId && itemId.value === target.itemId
+      && isCurrentProofTarget(target) ? selection.value.length : 0
+    return Math.max(0, MAX_EXPENSE_MATERIALS_PER_KIND - Math.max(expense?.paymentProofFileIds?.length ?? 0, pending))
+  }
+  function attachUploadedPaymentProofs(target: ProofUploadTarget, uploaded: ReimbursementDraftFile[]): void {
+    if (target.kind !== 'payment_proof' || !acceptsUploadTarget(target) || !options.editable()) return
+    const expense = options.items().find(candidate => candidate.id === target.itemId)!
+    const current = expense.paymentProofFileIds ?? []
+    // Only link active files with the expected purpose from the current draft.
+    const available = new Set(options.files().filter(file => isActiveProof(file, 'payment_proof')).map(file => file.id))
+    const added = [...new Set(uploaded.map(file => file.id))]
+      .filter(id => available.has(id) && !current.includes(id))
+      .slice(0, paymentProofUploadSlots(target))
+    if (!added.length) return
+    const next = [...current, ...added]
+    expense.paymentProofFileIds = next
+    if (visible.value && proofDraftId === target.draftId && itemId.value === target.itemId
+      && kind.value === target.kind && JSON.stringify(current) === JSON.stringify(baseline)) {
+      baseline = next
+      selection.value = [...new Set([...selection.value, ...added])]
+    }
   }
   function armProofUpload(): boolean {
     const expense = item.value, draft = options.draft()
@@ -99,48 +125,37 @@ export function useExpenseMaterialPicker(options: {
   }
   watch(visible, isVisible => { if (!isVisible) pendingProofUpload = null }, { flush: 'sync' })
 
-  const mode = ref<'single' | 'multiple' | 'keep-one'>('single')
-  const query = ref('')
   const itineraryChanged = ref(false)
   const uploadError = ref('')
   let uploadRevision: number | null = null
   const itineraryItem = computed(() => options.editor.pickerOnly.value && options.editor.visible.value
     ? options.items().find(expense => expense.id === options.editor.state.id) : undefined)
   const itineraryCandidates = computed(() => options.files().filter(file => isActiveProof(file, 'itinerary')))
-
   function resetItinerary(): void {
-    mode.value = options.editor.state.itineraryFileIds.length > 1 ? 'multiple' : 'single'
-    query.value = ''
     itineraryChanged.value = false
     uploadError.value = ''
-  }
-  function toggleItineraryMode(): void {
-    query.value = ''
-    mode.value = mode.value === 'multiple'
-      ? options.editor.state.itineraryFileIds.length > 1 ? 'keep-one' : 'single' : 'multiple'
   }
   function chooseItineraries(value: string[] | string | null | undefined): void {
     const editor = options.editor.state
     if (editor.transportType !== 'ride_hailing') return
-    if (mode.value === 'keep-one') {
-      if (typeof value !== 'string' || !editor.itineraryFileIds.includes(value)) return
-      query.value = ''
-      mode.value = 'single'
-    }
     editor.itineraryFileIds = Array.isArray(value) ? [...value] : value ? [value] : []
     editor.itineraryAutoMatchDisabled = true
     if (options.editor.pickerOnly.value) itineraryChanged.value = true
   }
   function confirmItinerary(automatic = false): string | null {
-    if (!canMutate() || mode.value === 'keep-one') return null
+    if (!canMutate()) return null
     const expense = itineraryItem.value
     if (!expense || expense.category !== 'local_transport'
       || (expense.transportType ?? (expense.requiresItinerary ? 'ride_hailing' : 'other')) !== 'ride_hailing') return null
-    if (options.editor.state.itineraryFileIds.some(id => !itineraryCandidates.value.some(file => file.id === id))) {
+    const selectedIds = [...new Set(options.editor.state.itineraryFileIds)]
+    if (selectedIds.length > MAX_EXPENSE_MATERIALS_PER_KIND) {
+      return `每笔费用最多关联 ${MAX_EXPENSE_MATERIALS_PER_KIND} 份行程单`
+    }
+    if (selectedIds.some(id => !itineraryCandidates.value.some(file => file.id === id))) {
       return '所选行程单已删除或用途已变化，请重新选择'
     }
     if (automatic || itineraryChanged.value) {
-      expense.itineraryFileIds = [...options.editor.state.itineraryFileIds]
+      expense.itineraryFileIds = selectedIds
       expense.itineraryAutoMatchDisabled = !automatic
     }
     options.editor.visible.value = false
@@ -162,7 +177,6 @@ export function useExpenseMaterialPicker(options: {
   watch(() => itineraryItem.value?.itineraryFileIds, ids => {
     if (!itineraryItem.value || itineraryChanged.value) return
     options.editor.state.itineraryFileIds = [...(ids ?? [])]
-    if (options.editor.state.itineraryFileIds.length > 1 && mode.value === 'single') mode.value = 'multiple'
   })
   watch(() => [options.draft()?.id, options.draft()?.status, options.editable()] as const,
     ([draftId, status], [previousId]) => {
@@ -174,11 +188,12 @@ export function useExpenseMaterialPicker(options: {
   onScopeDispose(() => { disposed = true; closeProof() })
 
   return {
-    proof: { visible, kind, selection, error, item, candidates, selected, changed,
+    proof: { visible, kind, selection, error, item, candidates, changed,
       open: openProof, close: closeProof, confirm: confirmProof, armUpload: armProofUpload,
-      consumeUpload: consumeProofUpload, acceptsUploadTarget, isCurrentTarget: isCurrentProofTarget },
-    itinerary: { mode, query, changed: itineraryChanged, uploadError, item: itineraryItem,
-      candidates: itineraryCandidates, reset: resetItinerary, toggleMode: toggleItineraryMode,
+      consumeUpload: consumeProofUpload, acceptsUploadTarget, isCurrentTarget: isCurrentProofTarget,
+      paymentProofUploadSlots, attachUploadedPaymentProofs },
+    itinerary: { changed: itineraryChanged, uploadError, item: itineraryItem,
+      candidates: itineraryCandidates, reset: resetItinerary,
       choose: chooseItineraries, confirm: confirmItinerary, armUpload: armItineraryUpload,
       consumeUpload: consumeItineraryUpload, finishUpload: finishItineraryUpload },
   }

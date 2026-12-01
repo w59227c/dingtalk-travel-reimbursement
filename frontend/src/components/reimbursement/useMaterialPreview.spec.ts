@@ -32,7 +32,6 @@ describe.each([false, true])('material preview lifecycle, mobile=%s', (mobile) =
   let scope: EffectScope
   let context: { draftId: string | undefined; submitted: boolean; files: ReimbursementDraftFile[] }
   let preview: ReturnType<typeof useMaterialPreview>
-  let notify: ReturnType<typeof vi.fn<(message: string) => void>>
   let createUrl: ReturnType<typeof vi.fn<(blob: Blob | MediaSource) => string>>
   let revokeUrl: ReturnType<typeof vi.fn<(url: string) => void>>
 
@@ -46,14 +45,12 @@ describe.each([false, true])('material preview lifecycle, mobile=%s', (mobile) =
       static revokeObjectURL = revokeUrl
     })
     context = reactive({ draftId: 'draft-1', submitted: false, files: [file(), file('pdf', 'application/pdf')] })
-    notify = vi.fn()
     scope = effectScope()
     preview = scope.run(() => useMaterialPreview({
       draftId: () => context.draftId,
       files: () => context.files,
       mobile: () => mobile,
       submitted: () => context.submitted,
-      onError: notify,
     }))!
     vi.mocked(getReimbursementFileContent).mockResolvedValue(image)
     vi.mocked(getReimbursementPdfPreviewPage).mockResolvedValue({ blob: image, pageNumber: 1, pageCount: 2 })
@@ -94,7 +91,6 @@ describe.each([false, true])('material preview lifecycle, mobile=%s', (mobile) =
     vi.mocked(getReimbursementFileContent).mockRejectedValueOnce(new Error('材料暂时无法读取'))
     await preview.open(context.files[0])
     expect(preview.state.error).toBe('材料暂时无法读取')
-    expect(notify).toHaveBeenCalledOnce()
     await preview.retry()
     expect(preview.state).toMatchObject({ error: '', url: 'blob:preview-1' })
     preview.close()
@@ -150,7 +146,6 @@ describe.each([false, true])('material preview lifecycle, mobile=%s', (mobile) =
     else pending.reject(new Error('迟到的原件错误'))
     await opening
     expect(preview.state).toMatchObject({ mode: 'compatible', url: compatibleUrl, error: '', loading: false })
-    expect(notify).not.toHaveBeenCalled()
   })
 
   it('does not let an old compatible request clear a newer original loading state', async () => {
@@ -188,7 +183,6 @@ describe.each([false, true])('material preview lifecycle, mobile=%s', (mobile) =
       pending.reject(new Error('旧预览失败'))
       await opening
       expect(preview.state).toMatchObject({ visible: false, loading: false, url: '', blob: null, error: '' })
-      expect(notify).not.toHaveBeenCalled()
       expect(createUrl).not.toHaveBeenCalled()
     },
   )

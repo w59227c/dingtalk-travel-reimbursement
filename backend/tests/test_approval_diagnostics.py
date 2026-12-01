@@ -72,7 +72,7 @@ async def diagnose(workflow, *, user_id="employee-1", identifier=NUMBER, kind="a
         user_id=user_id,
         identifier=identifier,
         identifier_kind=kind,
-        query_window=TravelApprovalQueryWindow.from_dates(date(2026, 8, 1), date(2026, 8, 31)),
+        query_window=TravelApprovalQueryWindow.from_dates(date(2026, 8, 1), date(2026, 8, 30)),
         keyword=keyword,
     )
 
@@ -185,12 +185,21 @@ async def test_details_that_pass_rules_but_are_absent_upstream_are_explained(cat
 
 
 @pytest.mark.asyncio
-async def test_business_number_fallback_includes_unfinished_approvals(catalog):
-    instance = _instance(INSTANCE, business_id=NUMBER, status="RUNNING")
+@pytest.mark.parametrize(
+    ("status", "message"),
+    [
+        ("RUNNING", "审批仍在进行中"),
+        ("TERMINATED", "审批已终止"),
+        ("UNKNOWN", "审批状态未知，无法确认流程是否已完成"),
+    ],
+)
+async def test_business_number_fallback_explains_unfinished_status(catalog, status, message):
+    instance = _instance(INSTANCE, business_id=NUMBER, status=status)
     report = await diagnose(Workflow(instance, listed=False))
     assert report["outcome"] == "excluded"
-    assert report["record"]["status"] == "RUNNING"
+    assert report["record"]["status"] == status
     assert check(report, "status")["status"] == "failed"
+    assert check(report, "status")["message"] == message
 
 
 @pytest.mark.asyncio
@@ -344,7 +353,7 @@ def test_api_returns_noncacheable_private_report_without_logging_inputs(
             "userId": "employee-1",
             "approvalIdentifier": INSTANCE,
             "from": "2026-08-01",
-            "to": "2026-08-31",
+            "to": "2026-08-30",
         },
         headers={"X-CSRF-Token": token},
     )
@@ -361,7 +370,7 @@ def test_api_returns_noncacheable_private_report_without_logging_inputs(
                           headers={"X-CSRF-Token": token})
     assert default.status_code == 200
     window = default.json()["data"]["queryWindow"]
-    assert (date.fromisoformat(window["to"]) - date.fromisoformat(window["from"])).days == 119
+    assert (date.fromisoformat(window["to"]) - date.fromisoformat(window["from"])).days == 29
     assert len(workflow.list_calls) == 1
 
 
@@ -372,6 +381,7 @@ def test_api_returns_noncacheable_private_report_without_logging_inputs(
         {"approvalIdentifier": "a\nb"},
         {"userId": "a" * 129},
         {"from": "2026-08-01"},
+        {"from": "2026-08-01", "to": "2026-08-31"},
         {"from": "2026-01-01", "to": "2026-12-31"},
         {"processCode": "injected-template"},
         {"identifierKind": "invalid"},

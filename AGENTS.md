@@ -6,6 +6,7 @@
 
 - 修改业务行为前先阅读 `README.md` 和 `docs/PRODUCT_CONTRACT.md`；前者是项目入口，后者是当前产品范围和业务契约。
 - 修改草稿、文件、OCR、Excel、OA 提交、异常恢复或清理流程前，先阅读 `docs/DINGTALK_OA_INTEGRATION_DESIGN.md`，它是当前状态机和集成设计。
+- 前端改动和 review 前先阅读界面规范，按其中的布局、交互、文案和验收规则实施与评审。[前端界面规范](docs/FRONTEND_UI_GUIDELINES.md)
 - 不要仅凭截图推断业务规则。截图用于说明界面问题，用户的文字要求和当前业务契约决定实际行为。
 
 ## 架构与不变量
@@ -57,7 +58,7 @@
 
 ## 数据库迁移
 
-- 始终保持唯一 Alembic head。当前记录的 head 为 `20261127_0031`；实际值应执行 `cd backend && uv run --frozen --extra dev alembic heads` 获取，不得只信任本句。
+- 始终保持唯一 Alembic head。当前记录的 head 为 `20261130_0032`；实际值应执行 `cd backend && uv run --frozen --extra dev alembic heads` 获取，不得只信任本句。
 - 数据库结构变更通常需要同步更新 SQLAlchemy model、必要的 model export、Alembic revision、迁移测试、readiness 的 revision/table/column 预期、测试数据库 revision 初始化，以及产品契约和 OA 集成设计中的当前迁移说明。
 - 同时测试受支持旧数据的升级路径和空数据库升级路径。若降级会静默丢失业务记录、审计证据、锁定快照或文件关系，必须拒绝降级。
 - 生产迁移前必须对同一时点的 SQLite 和 staging 一致性备份。

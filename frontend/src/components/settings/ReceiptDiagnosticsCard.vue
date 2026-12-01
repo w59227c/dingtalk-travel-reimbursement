@@ -1,9 +1,12 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
+import CopyableReference from '@/components/CopyableReference.vue'
+import ActionableAlert from '@/components/ActionableAlert.vue'
 import { apiErrorMessage } from '@/api/errors'
 import { diagnoseReceipt, type ReceiptDiagnostic } from '@/api/receiptDiagnostics'
 import { useAuthStore } from '@/stores/auth'
+import { expenseReviewHintForWarning } from '@/utils/expenseReview'
 
 withDefaults(defineProps<{ mobile?: boolean }>(), { mobile: false })
 const auth = useAuthStore()
@@ -34,6 +37,18 @@ const policies: Record<string, string> = {
   no_keyword_match: '没有命中可用的分类关键词，保留为“其他”，需要人工确认。',
 }
 const transportNames: Record<string, string> = { ride_hailing: '网约车', taxi: '出租车', rail: '铁路', hotel: '住宿', other: '其他／未明确' }
+const diagnosticWarningMessages = new Map([
+  ['MISSING_AMOUNT', '未可靠识别金额，请核对原件'],
+  ['MISSING_DATE', '未可靠识别日期，请核对原件'],
+  ['CURRENCY_REQUIRES_REVIEW', '无法确定币种，请核对票面'],
+  ['MISSING_ORIGINAL_AMOUNT', '未识别原币金额，请核对票面'],
+  ['AMBIGUOUS_ORIGINAL_AMOUNT', '票面有多个候选金额，请核对原币合计'],
+  ['AMBIGUOUS_RECEIPT_DATE', '无法确定票面日期，请核对日期格式和日期字段'],
+])
+
+function diagnosticWarningMessage(code: string): string {
+  return diagnosticWarningMessages.get(code) ?? expenseReviewHintForWarning(code)?.[1] ?? '识别结果需核对，请对照原件'
+}
 const materialNames: Record<string, string> = {
   expense: '费用票据',
   itinerary: '行程单',
@@ -41,6 +56,8 @@ const materialNames: Record<string, string> = {
   hotel_bill: '住宿明细',
   unknown: '用途待确认',
 }
+
+const fileError = ref('')
 
 function invalidate(): void {
   generation += 1
@@ -50,6 +67,7 @@ function invalidate(): void {
   report.value = null
   openEvidence.value = []
   error.value = ''
+  fileError.value = ''
 }
 function clear(): void {
   invalidate()
@@ -63,13 +81,13 @@ function choose(event: Event): void {
   clear()
   if (!selected) return
   if (!/\.(jpe?g|png|pdf)$/i.test(selected.name)) {
-    error.value = '请选择 JPG、PNG 或单页 PDF'
+    fileError.value = '请选择 JPG、PNG 或单页 PDF'
     return
   }
   file.value = selected
   if (/\.(jpe?g|png)$/i.test(selected.name)) preview.value = URL.createObjectURL(selected)
 }
-watch(() => [auth.session?.user.userId, auth.isAdmin], clear, { flush: 'sync' })
+watch([() => auth.session?.user.userId, () => auth.isAdmin], clear, { flush: 'sync' })
 onBeforeUnmount(clear)
 
 async function run(): Promise<void> {
@@ -77,7 +95,7 @@ async function run(): Promise<void> {
   invalidate()
   const selected = file.value
   if (!selected) {
-    error.value = '请先选择一张票据'
+    fileError.value = '请先选择一张票据'
     return
   }
   const active = new AbortController()
@@ -104,17 +122,27 @@ async function run(): Promise<void> {
   <el-card
     id="receipt-diagnostics"
     shadow="never"
-    class="content-card receipt-diagnostics-card"
+    class="content-card settings-config-card receipt-diagnostics-card"
     data-testid="receipt-diagnostics-card"
+    role="region"
+    aria-labelledby="receipt-diagnostics-heading"
+    tabindex="-1"
   >
     <template #header>
-      <strong>票据识别诊断</strong>
+      <div class="settings-card-heading">
+        <h2 id="receipt-diagnostics-heading">
+          票据识别诊断
+        </h2>
+      </div>
     </template>
-    <p class="field-help">
+    <p class="field-help settings-card-intro">
       上传一张识别不准确的票据，核对识别文字与分类依据。使用当前关键词和正式识别流程；识别原文仅在本页临时显示，不写入报销单或日志；诊断文件在本次处理结束后清理。
     </p>
     <form @submit.prevent="run">
-      <div class="receipt-diagnostic-upload">
+      <div
+        class="receipt-diagnostic-upload"
+        :class="{ 'receipt-diagnostic-upload--mobile': mobile }"
+      >
         <input
           ref="input"
           type="file"
@@ -133,12 +161,17 @@ async function run(): Promise<void> {
           {{ file ? '更换票据' : '选择票据' }}
         </el-button>
         <span
-          class="receipt-diagnostic-filename"
+          class="receipt-diagnostic-file-status"
+          :class="file ? 'receipt-diagnostic-filename' : 'receipt-diagnostic-upload-help'"
           role="status"
-        >{{ file?.name || '尚未选择票据' }}</span>
+        >{{ file?.name || '支持 JPG、PNG 或单页 PDF，每次一张。' }}</span>
       </div>
-      <p class="receipt-diagnostic-upload-help">
-        支持 JPG、PNG 或单页 PDF，每次选择一张。
+      <p
+        v-if="fileError"
+        class="field-error"
+        role="alert"
+      >
+        {{ fileError }}
       </p>
       <img
         v-if="preview"
@@ -146,15 +179,19 @@ async function run(): Promise<void> {
         alt="本次诊断票据预览"
         class="receipt-diagnostic-preview"
       >
-      <div class="receipt-diagnostic-actions">
+      <div class="settings-card-actions">
+        <el-button
+          native-type="button"
+          @click="clear"
+        >
+          {{ loading ? '取消并清空' : '清空' }}
+        </el-button>
         <el-button
           type="primary"
           native-type="submit"
           :loading="loading"
         >
           开始诊断
-        </el-button><el-button @click="clear">
-          {{ loading ? '取消并清空' : '清空' }}
         </el-button>
       </div>
     </form>
@@ -164,11 +201,10 @@ async function run(): Promise<void> {
     >
       正在排队或识别票据，请稍候；尚未得出诊断结论。
     </p>
-    <el-alert
+    <ActionableAlert
       v-if="error"
-      :title="error"
-      type="error"
-      :closable="false"
+      :message="error"
+      omit-retry-hint
     />
     <div
       v-if="report && trace"
@@ -198,7 +234,7 @@ async function run(): Promise<void> {
         说明：{{ report.recognition.description }}
       </p>
       <p v-if="report.recognition.transportType">
-        交通类型：{{ transportNames[report.recognition.transportType] ?? report.recognition.transportType }}<span v-if="report.recognition.requiresItinerary">；需关联行程单</span>
+        识别细分类型：{{ transportNames[report.recognition.transportType] ?? report.recognition.transportType }}<span v-if="report.recognition.requiresItinerary">；需关联行程单</span>
       </p>
       <p v-if="report.recognition.originalCurrency || report.recognition.originalAmount">
         原币金额：{{ report.recognition.originalAmount ?? '未识别' }} {{ report.recognition.originalCurrency ?? '币种未识别' }}
@@ -207,7 +243,7 @@ async function run(): Promise<void> {
         v-for="warning in report.recognition.warnings ?? []"
         :key="warning"
       >
-        识别警告：{{ warning }}
+        识别警告：{{ diagnosticWarningMessage(warning) }}（{{ warning }}）
       </p>
       <strong>命中的分类关键词</strong>
       <p v-if="!trace.parser">
@@ -281,19 +317,25 @@ async function run(): Promise<void> {
       <p class="field-help">
         原文缺字、错字时先检查图片或 OCR；文字正确但关键词未命中或冲突时，检查“票据分类关键词”。专用规则决定的类别不由普通关键词覆盖。
       </p>
-      <small>诊断编号：{{ report.requestId }}</small>
+      <CopyableReference
+        v-if="report.requestId"
+        label="请求编号"
+        :value="report.requestId"
+      />
     </div>
   </el-card>
 </template>
 
 <style scoped>
 .receipt-diagnostics-card { overflow-wrap: anywhere; }
-.receipt-diagnostic-upload { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 12px; padding: 12px; border: 1px solid var(--el-border-color-light); border-radius: 8px; background: var(--el-fill-color-extra-light); }
-.receipt-diagnostic-upload :deep(.el-button) { flex: 0 0 auto; margin: 0; }
-.receipt-diagnostic-filename { flex: 1 1 140px; min-width: 0; font-size: 13px; color: var(--el-text-color-regular); }
-.receipt-diagnostic-upload-help { margin: 6px 0 0; font-size: 12px; color: var(--el-text-color-secondary); }
+.receipt-diagnostic-upload { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 12px; margin-top: 12px; }
+.receipt-diagnostic-upload :deep(.el-button) { margin: 0; }
+.receipt-diagnostic-upload--mobile :deep(.el-button) { min-height: 44px; }
+.receipt-diagnostic-file-status { min-width: 0; font-size: 13px; line-height: 1.5; }
+.receipt-diagnostic-filename { color: var(--el-text-color-regular); }
+.receipt-diagnostic-upload-help { color: var(--el-text-color-secondary); }
 .receipt-diagnostic-preview { display: block; max-width: 100%; max-height: 240px; object-fit: contain; margin: 12px 0; }
-.receipt-diagnostic-actions { display: flex; flex-wrap: wrap; gap: 12px; margin: 16px 0; }
+.receipt-diagnostics-card :deep(.el-alert) { margin-top: 12px; }
 .diagnostic-evidence { margin: 12px 0; }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 360px; overflow: auto; background: var(--el-fill-color-light); padding: 12px; }
 </style>

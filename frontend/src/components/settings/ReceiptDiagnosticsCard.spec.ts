@@ -44,19 +44,23 @@ describe.each([false, true])('receipt diagnostic card mobile=%s', (mobile) => {
     const picker = wrapper.get<HTMLInputElement>('input[type=file]')
     const open = vi.spyOn(picker.element, 'click')
     const button = wrapper.get('[aria-label="选择诊断票据"]')
+    const upload = wrapper.get('.receipt-diagnostic-upload')
+    const help = '支持 JPG、PNG 或单页 PDF，每次一张。'
     expect(picker.element.hidden).toBe(true)
     expect(button.element.tagName).toBe('BUTTON')
     expect(button.attributes('type')).toBe('button')
     expect(button.text()).toBe('选择票据')
+    expect(upload.get('[role="status"]').text()).toBe(help)
+    expect(upload.classes().includes('receipt-diagnostic-upload--mobile')).toBe(mobile)
     await button.trigger('click')
     expect(open).toHaveBeenCalledOnce()
     expect(diagnoseReceipt).not.toHaveBeenCalled()
     const filename = 'synthetic-receipt-with-a-long-filename.png'
     await choose(wrapper, filename)
-    expect(wrapper.get('.receipt-diagnostic-filename').text()).toBe(filename)
+    expect(upload.get('[role="status"]').text()).toBe(filename)
     expect(button.text()).toBe('更换票据')
     await wrapper.findAll('button').find((item) => item.text() === '清空')!.trigger('click')
-    expect(wrapper.get('.receipt-diagnostic-filename').text()).toBe('尚未选择票据')
+    expect(upload.get('[role="status"]').text()).toBe(help)
     expect(button.text()).toBe('选择票据')
   })
 
@@ -91,10 +95,20 @@ describe.each([false, true])('receipt diagnostic card mobile=%s', (mobile) => {
     expect(wrapper.text()).toContain('请选择 JPG、PNG 或单页 PDF')
     await choose(wrapper)
     expect(diagnoseReceipt).not.toHaveBeenCalled()
-    vi.mocked(diagnoseReceipt).mockRejectedValueOnce(new Error('timeout'))
+    vi.mocked(diagnoseReceipt).mockRejectedValueOnce(Object.assign(new Error('合成诊断超时'), {
+      isAxiosError: true, response: { status: 504, data: {
+        requestId: 'synthetic-diagnostics-timeout',
+        error: { message: '票据诊断读取超时，请重试' },
+      } },
+    }))
     await wrapper.get('form').trigger('submit')
     await flushPromises()
-    expect(wrapper.text()).toContain('timeout')
+    const alert = wrapper.get('[role="alert"]')
+    expect(alert.find('.el-alert__icon').exists()).toBe(true)
+    expect(alert.text()).toContain('票据诊断读取超时')
+    expect(alert.text()).not.toContain('请重试')
+    expect(alert.get('.request-reference').text()).toContain('synthetic-diagnostics-timeout')
+    expect(alert.find('[aria-label="复制请求编号"]').exists()).toBe(true)
     expect(wrapper.find('[aria-label="票据诊断结果"]').exists()).toBe(false)
   })
 
@@ -136,6 +150,28 @@ describe.each([false, true])('receipt diagnostic card mobile=%s', (mobile) => {
     expect(wrapper.text()).toContain('版面推导字段')
     expect(wrapper.text()).toContain('销售方名称：合成商户')
     expect(wrapper.text()).toContain('不是 OCR 原始输出')
+  })
+
+  it('labels accommodation and shows readable warnings with their original codes', async () => {
+    vi.mocked(diagnoseReceipt).mockResolvedValueOnce({
+      ...report,
+      recognition: {
+        ...report.recognition,
+        categoryName: '住宿费',
+        transportType: 'hotel',
+        warnings: ['MISSING_AMOUNT', 'LOW_OCR_CONFIDENCE', 'SYNTHETIC_WARNING'],
+      },
+    })
+    const wrapper = card()
+    await choose(wrapper)
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    const result = wrapper.get('[aria-label="票据诊断结果"]').text()
+    expect(result).toContain('识别细分类型：住宿')
+    expect(result).toContain('未可靠识别金额，请核对原件（MISSING_AMOUNT）')
+    expect(result).toContain('识别置信度较低，请对照原件核对（LOW_OCR_CONFIDENCE）')
+    expect(result).toContain('识别结果需核对，请对照原件（SYNTHETIC_WARNING）')
+    expect(result).toContain('请求编号 test-request')
   })
 
 })

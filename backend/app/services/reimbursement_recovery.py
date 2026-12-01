@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
+from typing import Literal
 
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session, sessionmaker
@@ -55,6 +56,57 @@ class _RecoveryCopy:
     file_id: str
     destination: StagingReservation
     original: SnapshotOriginalFile
+
+
+def _can_copy_failed_submission(
+    source: ReimbursementDraft, task: ReimbursementSubmission | None,
+) -> bool:
+    return (
+        source.status == "LOCKED"
+        and task is not None
+        and task.status == "FAILED_FINAL"
+        and task.process_instance_id is None
+        and (
+            task.oa_create_started_at is None
+            or bool(task.orphan_confirmed_at and task.orphan_confirmation_code)
+        )
+    )
+
+
+def _recovery_target(database: Session, source_id: str) -> ReimbursementDraft | None:
+    return database.scalar(select(ReimbursementDraft).where(
+        ReimbursementDraft.recovery_source_draft_id == source_id,
+    ))
+
+
+def _recovery_materials_expired(
+    source: ReimbursementDraft, target: ReimbursementDraft | None, now: datetime,
+) -> bool:
+    if target is None:
+        return source.expires_at <= now
+    return target.status != "LOCKED" and target.expires_at <= now
+
+
+def failed_recovery_availability(
+    database: Session, task: ReimbursementSubmission,
+) -> Literal["available", "expired", "unavailable"]:
+    source = database.get(ReimbursementDraft, task.draft_id)
+    owner = (task.corp_id, task.originator_user_id, task.operator_user_id)
+    if (
+        source is None
+        or (source.corp_id, source.owner_user_id, source.operator_user_id) != owner
+        or not _can_copy_failed_submission(source, task)
+    ):
+        return "unavailable"
+    target = _recovery_target(database, source.id)
+    if target is None and source.workspace_retired:
+        return "unavailable"
+    if target is not None and (
+        target.workspace_retired
+        or (target.corp_id, target.owner_user_id, target.operator_user_id) != owner
+    ):
+        return "unavailable"
+    return "expired" if _recovery_materials_expired(source, target, utc_now()) else "available"
 
 
 def _require_current_recovery(
@@ -157,40 +209,27 @@ def recover_failed_reimbursement(
                 ReimbursementSubmission.operator_user_id == actor.operator_user_id,
             )
         )
-        if (
-            source.status != "LOCKED"
-            or task is None
-            or task.status != "FAILED_FINAL"
-            or task.process_instance_id is not None
-            or (
-                task.oa_create_started_at is not None
-                and not (task.orphan_confirmed_at and task.orphan_confirmation_code)
-            )
-        ):
+        if task is None or not _can_copy_failed_submission(source, task):
             raise ApiError(
                 "REIMBURSEMENT_RECOVERY_NOT_ALLOWED", "审批结果尚未确认未创建，不能重新处理", 409
             )
         require_resolved_workspace(database, actor, kind=source.kind)
         snapshot = parse_locked_submission_snapshot(source, task)
-        target = database.scalar(
-            select(ReimbursementDraft).where(
-                ReimbursementDraft.recovery_source_draft_id == source.id,
-            )
-        )
+        target = _recovery_target(database, source.id)
         if target is not None:
             if target.workspace_retired:
                 raise ApiError(
                     "REIMBURSEMENT_DRAFT_REPLACED", "已放弃这笔报销，请返回当前报销", 409
                 )
             require_owned_draft(database, draft_id=target.id, actor=actor)
-            if target.expires_at <= now and target.status != "LOCKED":
+            if _recovery_materials_expired(source, target, now):
                 raise ApiError("REIMBURSEMENT_DRAFT_EXPIRED", "保留的材料已过期，请新开报销", 409)
             if not target.recovery_pending or target.updated_at > now - _LEASE:
                 return draft_data(database, target)
             target.revision += 1
             target.updated_at = now
         else:
-            if source.expires_at <= now:
+            if _recovery_materials_expired(source, target, now):
                 raise ApiError(
                     "REIMBURSEMENT_DRAFT_EXPIRED",
                     "保留的材料已过期，请新开报销并重新上传材料",

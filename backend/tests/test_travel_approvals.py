@@ -179,7 +179,7 @@ class FakeWorkflow:
 
 
 def _window() -> TravelApprovalQueryWindow:
-    return TravelApprovalQueryWindow.from_dates(date(2026, 5, 1), date(2026, 8, 28))
+    return TravelApprovalQueryWindow.from_dates(date(2026, 7, 30), date(2026, 8, 28))
 
 
 def test_runtime_options_preserve_exact_oa_values_and_catalog_version() -> None:
@@ -328,51 +328,39 @@ async def test_selection_rejects_different_companies_even_with_same_travel_type(
     assert error.value.code == "TRAVEL_APPROVAL_ACCOUNTING_MISMATCH"
 
 
-def test_query_window_defaults_to_120_calendar_days_and_rejects_a_span_over_180() -> None:
+def test_query_window_defaults_to_and_limits_each_search_to_30_calendar_days() -> None:
     window = requested_query_window(None, None, today=date(2026, 9, 4))
 
-    assert window.from_date == date(2026, 5, 8)
+    assert window.from_date == date(2026, 8, 6)
     assert window.to_date == date(2026, 9, 4)
-    assert window.end_time_ms - window.start_time_ms < 120 * 24 * 60 * 60 * 1000
+    assert window.end_time_ms - window.start_time_ms + 1 == 30 * 86_400_000
+    assert requested_query_window(
+        date(2026, 8, 6), date(2026, 9, 4), today=date(2026, 9, 4),
+    ) == window
 
     with pytest.raises(ApiError) as caught:
-        TravelApprovalQueryWindow.from_dates(date(2026, 3, 8), date(2026, 9, 4))
+        requested_query_window(date(2026, 8, 5), date(2026, 9, 4), today=date(2026, 9, 4))
     assert caught.value.code == "TRAVEL_APPROVAL_QUERY_WINDOW_INVALID"
+    assert "30 天" in caught.value.message
 
     with pytest.raises(ApiError):
         requested_query_window(date(2026, 9, 1), None)
 
 
 @pytest.mark.asyncio
-async def test_listing_splits_a_180_day_window_into_dingtalk_safe_requests() -> None:
-    class WindowWorkflow(FakeWorkflow):
-        async def list_process_instance_ids(self, **kwargs):
-            self.list_calls.append(kwargs)
-            instance_id = "older" if len(self.list_calls) == 1 else "newer"
-            return WorkflowInstanceIdPage((instance_id,), None)
+async def test_listing_rejects_a_legacy_width_window_before_calling_dingtalk() -> None:
+    workflow = FakeWorkflow({}, {})
+    window = TravelApprovalQueryWindow.from_dates(date(2026, 8, 5), date(2026, 9, 4))
 
-    workflow = WindowWorkflow(
-        {},
-        {"older": _instance("older"), "newer": _instance("newer")},
-    )
-    window = TravelApprovalQueryWindow.from_dates(date(2026, 3, 9), date(2026, 9, 4))
-
-    candidates = await list_current_user_travel_approvals(
-        workflow,
-        _catalog(_profile("domestic", "PROC-A")),
-        current_user_id="employee-1",
-        query_window=window,
-    )
-
-    assert {item.instance.instance_id for item in candidates} == {"older", "newer"}
-    assert len(workflow.list_calls) == 2
-    first, second = workflow.list_calls
-    assert [first["next_token"], second["next_token"]] == [0, 0]
-    assert first["end_time"] + 1 == second["start_time"]
-    assert all(
-        call["end_time"] - call["start_time"] < 120 * 24 * 60 * 60 * 1000
-        for call in workflow.list_calls
-    )
+    with pytest.raises(ApiError) as caught:
+        await list_current_user_travel_approvals(
+            workflow,
+            _catalog(_profile("domestic", "PROC-A")),
+            current_user_id="employee-1",
+            query_window=window,
+        )
+    assert caught.value.code == "TRAVEL_APPROVAL_QUERY_WINDOW_INVALID"
+    assert workflow.list_calls == []
 
 
 @pytest.mark.asyncio

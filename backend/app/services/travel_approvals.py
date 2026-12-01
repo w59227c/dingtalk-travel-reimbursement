@@ -8,6 +8,7 @@ from typing import Protocol
 from zoneinfo import ZoneInfo
 
 from app.core.errors import ApiError
+from app.domain.approval_dates import APPROVAL_HISTORY_DAYS, APPROVAL_QUERY_DAYS
 from app.integrations.dingtalk.workflow import (
     DingTalkWorkflowClient,
     FormOption,
@@ -21,9 +22,7 @@ _PAGE_SIZE = 20
 _MAX_LISTED_IDS = 200
 _MAX_PAGES_PER_PROFILE = 50
 _DETAIL_CONCURRENCY = 5
-_MAX_WINDOW_DAYS = 180
-_HISTORY_CALENDAR_DAYS = 365
-_DINGTALK_MAX_QUERY_DAYS = 120
+_LEGACY_MAX_WINDOW_DAYS = 180
 
 
 class ReimbursementTemplateLike(Protocol):
@@ -60,32 +59,29 @@ class TravelApprovalQueryWindow:
 
     @classmethod
     def from_dates(cls, from_date: date, to_date: date) -> TravelApprovalQueryWindow:
+        """Parse a window, including saved selection proofs from older versions."""
         if not isinstance(from_date, date) or not isinstance(to_date, date):
             raise ValueError("query window dates are required")
-        if to_date < from_date or (to_date - from_date).days >= _MAX_WINDOW_DAYS:
+        if to_date < from_date or (to_date - from_date).days >= _LEGACY_MAX_WINDOW_DAYS:
             raise ApiError(
                 "TRAVEL_APPROVAL_QUERY_WINDOW_INVALID",
-                "出差审批查询范围必须为连续且不超过 180 天",
+                f"审批关联的查询范围无效，请在 {APPROVAL_QUERY_DAYS} 天内重新查询并选择审批",
                 422,
             )
         start = datetime.combine(from_date, time.min, tzinfo=_DINGTALK_TIME_ZONE)
-        end_exclusive = datetime.combine(
-            to_date + timedelta(days=1),
-            time.min,
-            tzinfo=_DINGTALK_TIME_ZONE,
-        )
+        end = datetime.combine(to_date, time(23, 59, 59, 999000), tzinfo=_DINGTALK_TIME_ZONE)
         return cls(
             from_date=from_date,
             to_date=to_date,
             start_time_ms=int(start.timestamp() * 1000),
-            end_time_ms=int(end_exclusive.timestamp() * 1000) - 1,
+            end_time_ms=int(end.timestamp() * 1000),
         )
 
     @classmethod
     def latest(cls, *, today: date | None = None) -> TravelApprovalQueryWindow:
         end_date = today or datetime.now(_DINGTALK_TIME_ZONE).date()
         return cls.from_dates(
-            end_date - timedelta(days=_DINGTALK_MAX_QUERY_DAYS - 1),
+            end_date - timedelta(days=APPROVAL_QUERY_DAYS - 1),
             end_date,
         )
 
@@ -183,6 +179,7 @@ def requested_query_window(
             "自定义查询范围必须同时填写开始和结束日期",
             422,
         )
+    _validate_browse_span(from_date, to_date)
     window = TravelApprovalQueryWindow.from_dates(from_date, to_date)
     validate_live_query_window(window, today=today)
     return window
@@ -197,18 +194,31 @@ def validate_live_query_window(
     than the upstream rolling 365-day limit during most of the current day.
     """
     latest = today or datetime.now(_DINGTALK_TIME_ZONE).date()
-    earliest = latest - timedelta(days=_HISTORY_CALENDAR_DAYS - 1)
+    earliest = latest - timedelta(days=APPROVAL_HISTORY_DAYS - 1)
     if window.from_date < earliest:
         raise ApiError(
             "TRAVEL_APPROVAL_QUERY_HISTORY_UNAVAILABLE",
-            f"仅支持查询最近 365 个自然日发起的审批，请选择 {earliest} 至 {latest} 内的日期；"
-            "单次最多 180 天",
+            f"仅支持查询最近 {APPROVAL_HISTORY_DAYS} 个自然日发起的审批，请选择 "
+            f"{earliest} 至 {latest} 内的日期；单次最多 {APPROVAL_QUERY_DAYS} 天",
             422,
         )
     if window.to_date > latest:
         raise ApiError(
             "TRAVEL_APPROVAL_QUERY_FUTURE",
             f"审批查询结束日期不能晚于今天（{latest}，上海时间）",
+            422,
+        )
+
+
+def _validate_browse_span(from_date: date, to_date: date) -> None:
+    if to_date < from_date:
+        raise ApiError(
+            "TRAVEL_APPROVAL_QUERY_WINDOW_INVALID", "开始日期不能晚于结束日期", 422,
+        )
+    if (to_date - from_date).days >= APPROVAL_QUERY_DAYS:
+        raise ApiError(
+            "TRAVEL_APPROVAL_QUERY_WINDOW_INVALID",
+            f"单次查询最多 {APPROVAL_QUERY_DAYS} 天，请缩小日期范围",
             422,
         )
 
@@ -266,6 +276,7 @@ async def list_current_user_travel_approvals(
 ) -> tuple[TravelApprovalCandidate, ...]:
     user_id = _required_text(current_user_id, field="current_user_id")
     _validate_window(query_window)
+    _validate_browse_span(query_window.from_date, query_window.to_date)
     listed = await _list_approval_references(
         workflow,
         catalog.travel_profiles,
@@ -519,7 +530,7 @@ def dingtalk_process_query_ranges(
 
     if start_time_ms < 0 or end_time_ms < start_time_ms:
         raise ValueError("invalid process instance query time range")
-    max_duration_ms = _DINGTALK_MAX_QUERY_DAYS * 24 * 60 * 60 * 1000
+    max_duration_ms = APPROVAL_QUERY_DAYS * 24 * 60 * 60 * 1000
     ranges: list[tuple[int, int]] = []
     start = start_time_ms
     while start <= end_time_ms:

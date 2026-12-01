@@ -10,6 +10,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.errors import ApiError
+from app.core.request_diagnostics import RequestDiagnostics
+from app.core.request_id import submission_request_id
 from app.database.base import Base
 from app.database.session import create_database_engine, create_session_factory
 from app.models.reimbursement import (
@@ -686,9 +688,11 @@ def test_expired_oa_create_lease_moves_to_reconciliation_never_create_retry(
     )
     assert generated.file_id is not None
 
+    diagnostics = RequestDiagnostics(None)
     recovered = recover_expired_submission_leases(
         database,
         now=now + timedelta(seconds=121),
+        diagnostics=diagnostics,
     )
 
     assert recovered.oa_create_reconciliations == 1
@@ -696,6 +700,12 @@ def test_expired_oa_create_lease_moves_to_reconciliation_never_create_retry(
     assert persisted.status == ReimbursementSubmissionStatus.RECONCILING.value
     assert persisted.lease_token is None
     assert persisted.status_version == oa_lease.expected_status_version + 1
+    event = diagnostics.search(
+        _ACTOR.corp_id, "integration-admin", submission_request_id(submission.id), None,
+    )["latest"]
+    assert event["phase"] == "RECONCILING"
+    assert event["errorCode"] == "DINGTALK_OA_CREATE_RESULT_UNKNOWN"
+    diagnostics.close()
     reclaimed = claim_due_submission(
         database,
         worker_id="worker-2",
@@ -725,13 +735,21 @@ def test_expired_commit_checkpoint_stops_in_manual_review(database: Session) -> 
         now=now,
     )
 
+    diagnostics = RequestDiagnostics(None)
     recovered = recover_expired_submission_leases(
         database,
         now=now + timedelta(seconds=121),
+        diagnostics=diagnostics,
     )
 
     assert recovered.uncertain_uploads == 1
     assert recovered.manual_reviews == 1
+    event = diagnostics.search(
+        _ACTOR.corp_id, "integration-admin", submission_request_id(result.submission_id), None,
+    )["latest"]
+    assert event["phase"] == "MANUAL_REVIEW"
+    assert event["errorCode"] == "DINGTALK_STORAGE_COMMIT_UNCERTAIN"
+    diagnostics.close()
     assert (
         database.get(ReimbursementUpload, upload.id).upload_status
         == ReimbursementUploadStatus.COMMIT_UNCERTAIN.value

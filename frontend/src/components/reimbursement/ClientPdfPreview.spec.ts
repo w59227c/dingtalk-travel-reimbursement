@@ -35,7 +35,7 @@ describe('ClientPdfPreview', () => {
       promise: Promise.resolve({ numPages: 2, getPage, destroy: destroyDocument }),
       destroy: destroyLoadingTask,
     })
-    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({} as CanvasRenderingContext2D)
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage: vi.fn() } as unknown as CanvasRenderingContext2D)
     const promiseConstructor = Promise as PromiseConstructor & { withResolvers?: unknown }
     originalWithResolvers = promiseConstructor.withResolvers
   })
@@ -102,6 +102,68 @@ describe('ClientPdfPreview', () => {
     expect(canvas.width).toBe(954)
     expect(canvas.height).toBe(1351)
     wrapper.unmount()
+  })
+
+  it('keeps the rendered page after a page turn fails and retries the requested page', async () => {
+    const wrapper = mount(ClientPdfPreview, {
+      props: { source: new Blob(['pdf'], { type: 'application/pdf' }) },
+      global: { plugins: [ElementPlus] },
+    })
+    try {
+      await flushPromises()
+      await vi.waitFor(() => expect(wrapper.text()).toContain('第 1 / 2 页'))
+      const canvas = wrapper.get('canvas').element
+      const dimensions = [canvas.width, canvas.height]
+      getPage.mockRejectedValueOnce(new Error('page unavailable'))
+      await wrapper.get('[aria-label="下一页"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).toContain('当前页面已保留')
+      expect(wrapper.text()).toContain('第 1 / 2 页')
+      expect([canvas.width, canvas.height]).toEqual(dimensions)
+      expect(wrapper.emitted('failed')).toBeUndefined()
+      await wrapper.get('.actionable-alert button').trigger('click')
+      await flushPromises()
+      expect(getPage).toHaveBeenLastCalledWith(2)
+      expect(wrapper.text()).toContain('第 2 / 2 页')
+    } finally { wrapper.unmount() }
+  })
+
+  it('uses the new width when the target page is still rendering', async () => {
+    let width = 342
+    let resize!: (nextWidth: number) => void
+    let finish!: () => void
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockImplementation(() => width)
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(notify: (entries: { contentRect: { width: number } }[]) => void) {
+        resize = nextWidth => notify([{ contentRect: { width: nextWidth } }])
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    })
+    const wrapper = mount(ClientPdfPreview, {
+      props: { source: new Blob(['pdf'], { type: 'application/pdf' }) },
+      global: { plugins: [ElementPlus] },
+    })
+    try {
+      await vi.waitFor(() => expect(wrapper.text()).toContain('第 1 / 2 页'))
+      render.mockReturnValueOnce({
+        promise: new Promise<void>(resolve => { finish = resolve }),
+        cancel: vi.fn(),
+      })
+      await wrapper.get('[aria-label="下一页"]').trigger('click')
+      await vi.waitFor(() => expect(render).toHaveBeenCalledTimes(2))
+      width = 262
+      resize(width)
+      finish()
+      await flushPromises()
+      expect(wrapper.get('canvas').element.style.width).toBe('238px')
+      expect(wrapper.text()).toContain('第 2 / 2 页')
+      expect(getPage).toHaveBeenLastCalledWith(2)
+    } finally {
+      wrapper.unmount()
+      vi.unstubAllGlobals()
+    }
   })
 
   it('hands unsupported client rendering to the compatible preview exactly once', async () => {

@@ -1077,7 +1077,11 @@ def test_reclaim_continues_after_one_expired_draft_cleanup_fails(
 
     monkeypatch.setattr(staging, "delete", fail_one_draft)
 
-    assert coordinator.reclaim_expired(now=reclaim_time) == 1
+    failures: list[Exception] = []
+    assert coordinator.reclaim_expired(now=reclaim_time, on_failure=failures.append) == 1
+    assert len(failures) == 1
+    assert isinstance(failures[0], ApiError)
+    assert failures[0].code == "REIMBURSEMENT_STORAGE_ERROR"
     assert coordinator.usage().reserved_bytes == 20
     with Session(engine) as database:
         bad = database.get(ReimbursementDraft, bad_draft_id)
@@ -1094,7 +1098,9 @@ def test_reclaim_continues_after_one_expired_draft_cleanup_fails(
         database.commit()
 
     monkeypatch.setattr(staging, "delete", original_delete)
-    assert coordinator.reclaim_expired(now=reclaim_time) == 1
+    failures.clear()
+    assert coordinator.reclaim_expired(now=reclaim_time, on_failure=failures.append) == 1
+    assert failures == []
     assert coordinator.usage().reserved_bytes == 0
     with Session(engine) as database:
         assert database.get(ReimbursementDraft, bad_draft_id) is None

@@ -9,17 +9,19 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from http.cookiejar import DefaultCookiePolicy
-from time import monotonic
+from time import monotonic, perf_counter
 from urllib.parse import quote, urlsplit
 
 import httpx
 
 from app.core.config import Settings
 from app.core.errors import ApiError
+from app.core.request_diagnostics import record_diagnostic
 from app.integrations.dingtalk.client import (
     DINGTALK_ACCESS_CONFIGURATION_ERRORS,
     DingTalkOpenAPIClient,
     DingTalkOpenAPIError,
+    api_call_trigger,
     dingtalk_failure_cause,
     dingtalk_payload_reports_failure,
 )
@@ -209,6 +211,7 @@ class _PreparedUploadLifecycle:
         default=_PreparedUploadStage.PREPARED,
         repr=False,
     )
+    put_attempts: int = 0
 
 
 @dataclass(frozen=True, slots=True, repr=False, eq=False)
@@ -330,7 +333,7 @@ class DingTalkStorageClient:
             ticket = prepared._lifecycle.ticket
             assert ticket is not None
             try:
-                await self._put_signed(ticket, prepared._file.content)
+                await self._put_signed(ticket, prepared._file.content, prepared._lifecycle)
             except _UploadTicketExpired:
                 if ticket_attempt == 0:
                     try:
@@ -531,13 +534,20 @@ class DingTalkStorageClient:
             now=self._clock(),
         )
 
-    async def _put_signed(self, ticket: _UploadTicket, content: bytes) -> None:
+    async def _put_signed(
+        self, ticket: _UploadTicket, content: bytes, lifecycle: _PreparedUploadLifecycle,
+    ) -> None:
         failure_status: int | None = None
         for attempt in range(3):
             if self._clock() >= ticket.expires_at - 2:
                 raise _UploadTicketExpired
             response: httpx.Response | None = None
             local_serialization_failed = False
+            failure_kind = None
+            error_code = None
+            retry = lifecycle.put_attempts > 0
+            lifecycle.put_attempts += 1
+            started_at = perf_counter()
             try:
                 response = await self._upload_http.request(
                     "PUT",
@@ -545,10 +555,28 @@ class DingTalkStorageClient:
                     headers=dict(ticket.headers),
                     content=content,
                 )
-            except (httpx.TimeoutException, httpx.TransportError):
+            except httpx.TimeoutException:
+                failure_kind = "timeout"
+                failure_status = None
+            except httpx.TransportError:
+                failure_kind = "transport"
                 failure_status = None
             except (UnicodeError, ValueError):
                 local_serialization_failed = True
+                error_code = "DINGTALK_STORAGE_UPLOAD_FAILED"
+            except asyncio.CancelledError:
+                error_code = "DINGTALK_STORAGE_PUT_INTERRUPTED"
+                raise
+            finally:
+                if response is not None and not response.is_success:
+                    error_code = "DINGTALK_STORAGE_UPLOAD_FAILED"
+                record_diagnostic(
+                    "dingtalk", operation="storage_file_put", apiFamily="signed_upload",
+                    trigger=api_call_trigger.get(), retry=retry,
+                    durationMs=round((perf_counter() - started_at) * 1000, 2),
+                    transportStatus=response.status_code if response is not None else None,
+                    failureKind=failure_kind, errorCode=error_code,
+                )
 
             if local_serialization_failed:
                 raise DingTalkStorageUploadError(http_status=None)

@@ -84,6 +84,7 @@ export function reimbursementSubmissionFixture(overrides: Partial<ReimbursementS
   return copyFixture({ submissionId: 'submission-1', draftId: 'draft-1', status: 'QUEUED',
     statusVersion: 1, attemptCount: 0, processInstanceId: null, businessId: null, approvalUrl: null,
     error: null, pollAfterMs: 1500, createdAt: '2026-09-04T00:00:00Z', updatedAt: '2026-09-04T00:00:00Z',
+    ...(overrides.status === 'FAILED_FINAL' ? { recoveryAvailability: 'available' as const } : {}),
     submittedAt: null, ...overrides })
 }
 

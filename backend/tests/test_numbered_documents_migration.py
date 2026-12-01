@@ -3,12 +3,13 @@ from pathlib import Path
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import Engine, event
+from sqlalchemy import Engine, MetaData, Table, event
 from sqlalchemy.exc import OperationalError
 from test_subsidy_only_migration import seed_verifying
 
 from app.core.config import get_settings
 from app.database.session import create_database_engine, create_session_factory
+from app.models.reimbursement import new_uuid, utc_now
 from app.services.readiness import _database_ready
 
 
@@ -41,7 +42,7 @@ def test_0030_preserves_old_snapshots_and_protects_numbered_history(
         if populated:
             with factory() as session:
                 seed_verifying(session, version=13)
-            for alias in ("20261125", "head-1", "-1"):
+            for alias in ("20261125", "head-2", "-2"):
                 command.downgrade(config, alias)
                 with engine.connect() as connection:
                     assert (
@@ -49,7 +50,7 @@ def test_0030_preserves_old_snapshots_and_protects_numbered_history(
                         .scalar_one() == "20261125_0030"
                     )
                 command.upgrade(config, "head")
-            for target in ("20261119_0029", "-2", "head-2"):
+            for target in ("20261119_0029", "-3", "head-3"):
                 with pytest.raises(RuntimeError, match="Cannot downgrade numbered"):
                     command.downgrade(config, target)
                 assert _database_ready(engine)
@@ -79,12 +80,12 @@ def test_0031_relative_downgrades_preserve_general_v12_history(
             old_id, old_json = old.id, old.form_snapshot_json
 
         for current, target in (
-            ("head", "-2"),
-            ("head", "head-2"),
-            ("20261125_0030", "head-2"),
+            ("head", "-3"),
+            ("head", "head-3"),
+            ("20261125_0030", "head-3"),
         ):
             command.upgrade(config, current)
-            rejected_target = "-2" if current == "20261125_0030" else "-3"
+            rejected_target = "-2" if current == "20261125_0030" else "-4"
             with pytest.raises(RuntimeError, match="Cannot discard reimbursement data"):
                 command.downgrade(config, rejected_target)
             command.downgrade(config, target)
@@ -141,6 +142,56 @@ def test_0030_trigger_replacement_is_atomic(settings_factory, monkeypatch, tmp_p
             )
         command.upgrade(config, "head")
         assert _database_ready(engine)
+    finally:
+        engine.dispose()
+        get_settings.cache_clear()
+
+
+def test_upload_operation_migration_preserves_existing_material(
+    settings_factory, monkeypatch, tmp_path,
+):
+    settings = settings_factory(database_url=f"sqlite:///{tmp_path / 'materials.db'}")
+    monkeypatch.setenv("DATABASE_URL", settings.database_url)
+    get_settings.cache_clear()
+    config = Config()
+    config.set_main_option("script_location", str(Path(__file__).parents[1] / "migrations"))
+    engine = create_database_engine(settings.database_url)
+    factory = create_session_factory(engine)
+    old_version = "20261127_0031"
+    file_id = new_uuid()
+    try:
+        command.upgrade(config, old_version)
+        with factory() as session:
+            draft_id = seed_verifying(session, version=11).draft_id
+        now = utc_now()
+        with engine.begin() as connection:
+            files = Table("reimbursement_draft_files", MetaData(), autoload_with=connection)
+            connection.execute(files.insert().values(
+                id=file_id, draft_id=draft_id, sort_order=0, processing_role="ATTACHMENT_ONLY",
+                attachment_kind="payment_proof", file_status="ACTIVE", storage_key="synthetic.png",
+                reserved_bytes=30, original_name="synthetic.png", extension=".png",
+                media_type="image/png", size_bytes=30, sha256="e" * 64, ocr_status="NOT_REQUESTED",
+                created_at=now, updated_at=now,
+            ))
+            original = connection.execute(files.select().where(files.c.id == file_id)).one()
+        command.upgrade(config, "head")
+        assert _database_ready(engine)
+        with engine.begin() as connection:
+            saved_operation = connection.exec_driver_sql(
+                "SELECT upload_operation_id FROM reimbursement_draft_files WHERE id=?", (file_id,)
+            ).scalar_one()
+            assert saved_operation is None
+            connection.exec_driver_sql(
+                "UPDATE reimbursement_draft_files SET upload_operation_id=? WHERE id=?",
+                ("f" * 32, file_id),
+            )
+        command.downgrade(config, old_version)
+        with engine.connect() as connection:
+            restored = Table("reimbursement_draft_files", MetaData(), autoload_with=connection)
+            assert "upload_operation_id" not in restored.c
+            row = connection.execute(restored.select().where(restored.c.id == file_id)).one()
+            assert row == original
+            assert connection.exec_driver_sql("PRAGMA foreign_key_check").all() == []
     finally:
         engine.dispose()
         get_settings.cache_clear()

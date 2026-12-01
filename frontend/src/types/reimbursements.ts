@@ -6,7 +6,7 @@ import type {
   ExcelProjectInput,
   TripInput,
 } from '@/types/expenses'
-import { isItineraryOcrResult, type ItineraryOcrResult, type OcrReceiptCandidate } from '@/types/receipts'
+import { isItineraryOcrResult, type ItineraryOcrResult, type OcrReceiptCandidate, type OcrReceiptError } from '@/types/receipts'
 import type { OaFormOption } from '@/types/oa'
 
 export type ReimbursementKind = 'travel' | 'general'
@@ -258,6 +258,7 @@ export type ReimbursementDraftFileOcrStatus =
 
 export interface ReimbursementDraftFile {
   id: string
+  uploadOperationId?: string
   name: string
   role: ReimbursementDraftFileRole
   attachmentKind: ReimbursementAttachmentKind
@@ -267,6 +268,7 @@ export interface ReimbursementDraftFile {
   sizeBytes: number
   ocrStatus: ReimbursementDraftFileOcrStatus
   ocrStale?: boolean
+  ocrInterruptedRequestId?: string
   ocrResult: OcrReceiptCandidate | ItineraryOcrResult | null
   paymentDetails?: {
     amount: string | null
@@ -290,10 +292,7 @@ export interface ReimbursementDraftFile {
     reason: string | null
     pageCount: number | null
     manualAssociation?: boolean
-    error?: {
-      code: string
-      message: string
-    } | null
+    error?: OcrReceiptError | null
   } | null
 }
 
@@ -385,6 +384,7 @@ export interface ReimbursementSubmission {
   businessId: string | null
   approvalUrl: string | null
   error: ReimbursementSubmissionError | null
+  recoveryAvailability?: 'available' | 'expired' | 'unavailable'
   pollAfterMs: number
   createdAt: string
   updatedAt: string

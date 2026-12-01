@@ -60,4 +60,7 @@ async def diagnose_approval(
             keyword=body.keyword,
         )
     response.headers["Cache-Control"] = "no-store"
+    error = report.get("error")
+    if isinstance(error, dict) and isinstance(error.get("code"), str):
+        request.state.diagnostic_error_code = error["code"]
     return success(report | {"requestId": request_id_for(request)})
