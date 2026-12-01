@@ -88,15 +88,18 @@ function uploadPercent(event: AxiosProgressEvent): number {
 }
 
 export async function getOaReimbursementOptions(
-  options: ReimbursementRequestOptions & { reuseRecent?: boolean; storedOnly?: boolean } = {},
+  options: ReimbursementRequestOptions & {
+    reuseRecent?: boolean; storedOnly?: boolean; background?: boolean
+  } = {},
 ): Promise<OaReimbursementOptions> {
   const response = await http.get<ApiEnvelope<OaReimbursementOptions>>(
     '/oa/reimbursements/options',
     { signal: options.signal, headers: reimbursementContextHeaders(options.reimbursementContext),
-      ...(options.kind === 'general' || options.reuseRecent || options.storedOnly ? { params: {
+      ...(options.kind === 'general' || options.reuseRecent || options.storedOnly || options.background ? { params: {
         ...(options.kind === 'general' ? { kind: options.kind } : {}),
         ...(options.reuseRecent ? { reuseRecent: true } : {}),
         ...(options.storedOnly ? { storedOnly: true } : {}),
+        ...(options.background ? { background: true } : {}),
       } } : {}) },
   )
   return response.data.data

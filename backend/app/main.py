@@ -47,6 +47,7 @@ from app.integrations.dingtalk.workflow import DingTalkWorkflowClient
 from app.ocr.engine import FakeOcrEngine
 from app.ocr.types import LocalOcrEngine
 from app.services.attendance_calendar_sync import AttendanceCalendarSync
+from app.services.department_directory import DepartmentDirectory
 from app.services.dingtalk import DingTalkService
 from app.services.excel_preview_tickets import NativeExcelPreviewFailures
 from app.services.file_coordination import SessionFileCoordinator
@@ -108,6 +109,7 @@ def create_app(
     )
     dingtalk_client = DingTalkOpenAPIClient(runtime_settings, transport=dingtalk_transport)
     dingtalk_service = DingTalkService(dingtalk_client)
+    department_directory = DepartmentDirectory(database_session_factory, dingtalk_service)
     dingtalk_workflow = DingTalkWorkflowClient(dingtalk_client)
     dingtalk_storage = DingTalkStorageClient(
         dingtalk_client,
@@ -338,6 +340,7 @@ def create_app(
             resources.push_async_callback(
                 stop_periodic_temp_cleanup, diagnostics_stop, diagnostics_task
             )
+            resources.push_async_callback(department_directory.close)
             if runtime_settings.attendance_calendar_sync_enabled:
                 calendar_stop = asyncio.Event()
                 calendar_task = asyncio.create_task(calendar_sync.run(calendar_stop))
@@ -374,9 +377,11 @@ def create_app(
     application.state.database_session_factory = database_session_factory
     application.state.attendance_calendar_sync = calendar_sync
     application.state.dingtalk_service = dingtalk_service
+    application.state.department_directory = department_directory
     application.state.dingtalk_client = dingtalk_client
     application.state.dingtalk_workflow = dingtalk_workflow
     application.state.general_approval_browser = GeneralApprovalBrowser()
+    application.state.enterprise_approval_directory_lock = asyncio.Lock()
     application.state.reimbursement_options_reader = ReimbursementOptionsReader()
     application.state.native_excel_preview_failures = NativeExcelPreviewFailures()
     application.state.approval_diagnostics_lock = asyncio.Lock()

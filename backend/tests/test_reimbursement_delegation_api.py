@@ -385,12 +385,7 @@ def test_directory_selection_and_admin_department_authorization(delegation_api):
     directory = "/api/admin/directory"
     settings_path = "/api/admin/settings"
     assert member.get(f"{directory}/departments").status_code == 403
-    assert admin.get(f"{directory}/departments").json()["data"]["items"] == [
-        {"id": "11", "name": "合成部门 11"}
-    ]
-    assert admin.get(
-        f"{directory}/departments", params={"parentId": "11"},
-    ).json()["data"]["items"] == []
+    assert admin.get(f"{directory}/departments").json()["data"]["items"] is None
     assert admin.get(
         f"{directory}/employees", params={"q": OPERATOR},
     ).json()["data"]["items"] == [

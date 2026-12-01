@@ -45,6 +45,7 @@ async def get_reimbursement_options(
     kind: ReimbursementKind = ReimbursementKind.TRAVEL,
     reuse_recent: Annotated[bool, Query(alias="reuseRecent")] = False,
     stored_only: Annotated[bool, Query(alias="storedOnly")] = False,
+    background: bool = False,
 ) -> dict[str, object]:
     if kind == "general" and _current.beneficiary is not None:
         raise ApiError("OA_GENERAL_SELF_ONLY", "普通费用暂只支持本人报销", 403)
@@ -60,7 +61,8 @@ async def get_reimbursement_options(
             catalog = read_catalog(database)
     else:
         catalog = await request.app.state.reimbursement_options_reader.load(
-            factory, request.app.state.dingtalk_workflow, kind=kind, reuse_recent=reuse_recent,
+            factory, request.app.state.dingtalk_workflow,
+            kind=kind, reuse_recent=reuse_recent, background=background,
         )
     if catalog.is_general:
         return success(

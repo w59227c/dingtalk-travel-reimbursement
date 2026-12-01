@@ -294,7 +294,7 @@ async function save(section: SettingsSection): Promise<void> {
         >
           <div class="settings-card-row">
             <p class="settings-card-label">
-              配置文件管理员 <span>始终保留</span>
+              配置文件管理员 <span class="settings-card-label-note">由部署配置管理</span>
             </p>
             <DirectoryGrantField
               :model-value="savedSettings?.environmentAdminUserIds ?? []"
@@ -377,9 +377,6 @@ async function save(section: SettingsSection): Promise<void> {
               <span>有效天数</span>
               <strong>市内按所选出勤日期计算；其他类别按补助时段扣除非补助时段</strong>
             </div>
-            <p class="settings-rule-exception">
-              每类均可独立配置，0 元表示不发补助。非补助时段按出发和返回时段扣除，各段不能重叠或重复。
-            </p>
           </section>
         </template>
       </el-form>
@@ -433,7 +430,8 @@ async function save(section: SettingsSection): Promise<void> {
   margin-top: 4px;
   color: var(--el-text-color-regular);
 }
-.settings-card-heading span, .settings-card-label span { color: #667085; font-size: 13px; }
+.settings-card-heading span, .settings-card-label-note { color: #667085; font-size: 13px; }
+.settings-card-label-note { margin-inline-end: auto; font-weight: 400; white-space: nowrap; }
 .settings-rate-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 128px;
@@ -458,21 +456,14 @@ async function save(section: SettingsSection): Promise<void> {
 .settings-rule-summary h3 { margin: 0; color: #344054; font-size: 14px; }
 .settings-rule-row {
   display: grid;
-  grid-template-columns: 4em minmax(0, 1fr);
+  grid-template-columns: minmax(4.5em, max-content) minmax(0, 1fr);
   gap: 8px;
   align-items: baseline;
   font-size: 13px;
   line-height: 1.5;
 }
-.settings-rule-row span, .settings-rule-exception { color: #667085; }
-.settings-rule-row strong { color: #344054; font-weight: 500; }
-.settings-rule-exception {
-  margin: 0;
-  padding-top: 10px;
-  border-top: 1px solid var(--el-border-color-lighter);
-  font-size: 13px;
-  line-height: 1.6;
-}
+.settings-rule-row span { color: #667085; white-space: nowrap; }
+.settings-rule-row strong { color: #344054; font-weight: 500; text-wrap: pretty; }
 .expense-settings-card--mobile .settings-rate-row { grid-template-columns: minmax(0, 1fr) 108px; }
 .expense-settings-card--mobile .settings-rate-row :deep(.el-input__wrapper) { padding-inline: 8px; }
 </style>

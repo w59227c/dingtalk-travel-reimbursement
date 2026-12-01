@@ -168,7 +168,7 @@ def serialize_departments(departments: tuple[DepartmentIdentity, ...]) -> str:
     )
 
 
-def _deserialize_directory_departments(raw: str) -> tuple[DepartmentIdentity, ...]:
+def deserialize_directory_departments(raw: str) -> tuple[DepartmentIdentity, ...]:
     try:
         values = json.loads(raw)
         return tuple(
@@ -181,11 +181,11 @@ def _deserialize_directory_departments(raw: str) -> tuple[DepartmentIdentity, ..
 
 
 def deserialize_departments(raw: str) -> tuple[DepartmentIdentity, ...]:
-    return selectable_departments(_deserialize_directory_departments(raw))
+    return selectable_departments(deserialize_directory_departments(raw))
 
 
 def session_directory_department_ids(record: UserSession) -> tuple[str, ...]:
-    return tuple(item.id for item in _deserialize_directory_departments(record.departments_json))
+    return tuple(item.id for item in deserialize_directory_departments(record.departments_json))
 
 
 def purge_expired_sessions(database: Session) -> None:

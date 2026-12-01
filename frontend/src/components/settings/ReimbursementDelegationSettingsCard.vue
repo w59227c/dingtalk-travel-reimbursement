@@ -148,26 +148,26 @@ onBeforeUnmount(() => activeRequest?.abort())
     <div>
       <div class="settings-card-row">
         <p class="settings-card-label">
-          允许代报的部门
+          按员工授权
         </p>
         <DirectoryGrantField
-          v-model="departmentIds"
-          kind="department"
+          v-model="employeeUserIds"
+          kind="employee"
           :mobile="mobile"
-          label="允许代报的部门"
+          label="按员工授权"
           :disabled="loading || saving || !snapshot"
           inline
         />
       </div>
       <div class="settings-card-row">
         <p class="settings-card-label">
-          允许代报的员工
+          按部门授权
         </p>
         <DirectoryGrantField
-          v-model="employeeUserIds"
-          kind="employee"
+          v-model="departmentIds"
+          kind="department"
           :mobile="mobile"
-          label="允许代报的员工"
+          label="按部门授权"
           :disabled="loading || saving || !snapshot"
           inline
         />

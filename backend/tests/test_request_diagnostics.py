@@ -26,7 +26,7 @@ from app.models.setting import Setting
 from app.services.application_settings import ADMIN_USER_IDS_KEY, _admin_department_key
 from app.services.dingtalk import DepartmentIdentity, DingTalkIdentity
 from app.services.reimbursement_submissions import _record_recovered_transition
-from app.services.sessions import get_current_session
+from app.services.sessions import create_session, get_current_session
 
 SEARCH = "/api/admin/diagnostics/request-logs/search"
 
@@ -480,9 +480,13 @@ def test_request_log_paginates_persisted_events_without_forwarding_raw_messages(
 LIST = "/api/admin/diagnostics/request-logs/list"
 SYSTEM = "/api/admin/diagnostics/request-logs/system-events"
 EMPLOYEES = "/api/admin/diagnostics/request-logs/employees"
+EXPORT = "/api/admin/diagnostics/request-logs/export"
 
 
-@pytest.mark.parametrize("path,body", [(LIST, {}), (SYSTEM, {}), (EMPLOYEES, {"query": "员工"})])
+@pytest.mark.parametrize("path,body", [
+    (LIST, {}), (SYSTEM, {}), (EMPLOYEES, {"query": "员工"}),
+    (EXPORT, {"scope": "requests"}),
+])
 def test_log_lists_require_admin_and_csrf(client_factory, path, body):
     client = client_factory(auth_mock_enabled=True, auth_mock_user_id="employee-fixture")
     assert client.post(path, json=body).status_code == 401
@@ -491,6 +495,116 @@ def test_log_lists_require_admin_and_csrf(client_factory, path, body):
     admin = client_factory(auth_mock_enabled=True, admin_user_ids="mock-user")
     mock_login(admin)
     assert admin.post(path, json=body).status_code == 403
+
+
+def test_exports_filtered_requests_with_all_retained_timeline_pages(client_factory):
+    client = client_factory(auth_mock_enabled=True, admin_user_ids="mock-user")
+    csrf = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
+    state = client.app.state
+    logs = state.request_diagnostics
+    corp = state.settings.dingtalk_corp_id
+    now = time()
+    for index in range(52):
+        logs.enqueue(corp, "fixture-export-ocr", {
+            "kind": "dingtalk", "status": 200, "durationMs": index,
+        }, observed_at=now - 2 * 3600 + index, employee_id="fixture-employee")
+    logs.enqueue(corp, "fixture-export-ocr", {
+        "kind": "ocr", "errorCode": "OCR_TIMEOUT", "sourceRequestId": "fixture-source",
+        "ocrStages": [{"stage": "model", "durationMs": 3000, "outcome": "failed"}],
+    }, employee_id="fixture-employee")
+    logs.enqueue(corp, "fixture-other-employee", {
+        "kind": "ocr", "errorCode": "OCR_TIMEOUT",
+    }, employee_id="fixture-other")
+    logs.enqueue("other-corp", "fixture-export-ocr", {
+        "kind": "http", "errorCode": "FIXTURE_FOREIGN", "status": 500,
+    }, employee_id="fixture-employee")
+    logs.enqueue("other-corp", "fixture-only-foreign", {"kind": "http", "status": 500})
+
+    filters = {
+        "hours": 1, "category": "ocr", "outcome": "failure", "employeeId": "fixture-employee",
+    }
+    response = client.post(EXPORT, headers=csrf, json={"scope": "requests", **filters})
+    assert response.status_code == 200, response.text
+    assert response.headers["cache-control"] == "no-store"
+    report = response.json()["data"]
+    assert report["version"] == 1
+    assert report["filters"] == {
+        "hours": 1, "category": "ocr", "outcome": "failure", "employeeFiltered": True,
+    }
+    record, = report["requests"]
+    assert record["requestId"] == "fixture-export-ocr"
+    assert record["summary"]["category"] == "ocr"
+    assert len(record["events"]) == 53
+    assert [event["durationMs"] for event in record["events"][:-1]] == list(range(52))
+    assert record["events"][-1]["ocrStages"][0]["durationMs"] == 3000
+    assert record["events"][-1]["sourceRequestId"] == "fixture-source"
+    assert "_employeeKey" not in response.text
+    assert "fixture-employee" not in response.text
+    assert "FIXTURE_FOREIGN" not in response.text
+    assert not report["eventLimitReached"] and not report["requestLimitReached"]
+
+    exact = client.post(EXPORT, headers=csrf, json={
+        "scope": "request", "requestId": "fixture-export-ocr",
+    }).json()["data"]
+    assert exact["requests"] == [{
+        "requestId": "fixture-export-ocr", "events": record["events"],
+    }]
+    foreign = client.post(EXPORT, headers=csrf, json={
+        "scope": "request", "requestId": "fixture-only-foreign",
+    }).json()["data"]
+    assert foreign["requests"] == []
+    invalid = client.post(EXPORT, headers=csrf, json={
+        "scope": "request", "requestId": "invalid / request",
+    })
+    assert invalid.status_code == 422
+    paged = client.post(EXPORT, headers=csrf, json={"scope": "requests", "cursor": {}})
+    assert paged.status_code == 422
+
+
+def test_export_marks_limits_and_keeps_system_recovery_and_audit(client_factory, monkeypatch):
+    from app.core import request_diagnostics
+
+    monkeypatch.setattr(request_diagnostics, "_EXPORT_REQUESTS", 2)
+    monkeypatch.setattr(request_diagnostics, "_EXPORT_EVENTS", 3)
+    client = client_factory(auth_mock_enabled=True, admin_user_ids="mock-user")
+    csrf = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
+    state = client.app.state
+    logs = state.request_diagnostics
+    corp = state.settings.dingtalk_corp_id
+    now = time()
+    for group in range(4):
+        for event in range(2):
+            logs.enqueue(corp, f"fixture-export-{group}", {"kind": "http", "status": 500},
+                         observed_at=now - 80 + 2 * group + event)
+    report = client.post(EXPORT, headers=csrf, json={"scope": "requests"}).json()["data"]
+    assert report["requestLimitReached"] and report["eventLimitReached"]
+    assert [item["requestId"] for item in report["requests"]] == [
+        "fixture-export-3", "fixture-export-2",
+    ]
+    assert [len(item["events"]) for item in report["requests"]] == [2, 1]
+
+    logs.observe_system(SystemIssue.OA_WORKER_POLL, failed=True, observed_at=now - 40)
+    for year in range(2097, 2100):
+        logs.observe_system(
+            SystemIssue.CALENDAR_FETCH, subject=year, failed=True, reason="network",
+            observed_at=now - 25,
+        )
+        logs.observe_system(
+            SystemIssue.CALENDAR_FETCH, subject=year, failed=False, observed_at=now - 10,
+        )
+    system = client.post(EXPORT, headers=csrf, json={"scope": "system", "hours": 1})
+    assert system.status_code == 200, system.text
+    report = system.json()["data"]
+    assert report["eventLimitReached"]
+    assert len(report["systemEvents"]) == 3
+    assert report["systemEvents"][0]["reason"] == "network"
+    assert report["systemEvents"][0]["resolvedAt"]
+    with logs._database_lock, logs._database() as database:
+        rows = database.execute(
+            "SELECT view, matches FROM diagnostic_browse_audit WHERE view LIKE 'export_%' "
+            "ORDER BY id",
+        ).fetchall()
+    assert rows == [("export_requests", 3), ("export_system", 3)]
 
 
 def test_lists_latest_request_outcomes_only_for_the_current_company(client_factory):
@@ -581,9 +695,88 @@ def test_employee_lookup_uses_local_sessions_and_escapes_like_metacharacters(cli
     csrf = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
     matched = client.post(EMPLOYEES, headers=csrf, json={"query": "合成员工"})
     assert matched.headers["Cache-Control"] == "no-store"
-    assert matched.json()["data"]["items"] == [{"id": "mock-user", "name": "本地合成员工"}]
+    assert matched.json()["data"]["items"] == [
+        {"id": "mock-user", "name": "本地合成员工", "departmentNames": ["测试部门"]},
+    ]
     absent = client.post(EMPLOYEES, headers=csrf, json={"query": "%_ nonexistent"})
     assert absent.json()["data"]["items"] == []
+
+
+def test_employee_lookup_uses_departments_from_latest_active_session(client_factory):
+    client = client_factory(auth_mock_enabled=True, admin_user_ids="mock-user")
+    csrf = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
+    state = client.app.state
+    user_id = "fixture-multi-session-employee"
+    with state.database_session_factory() as database:
+        for departments in (
+            (DepartmentIdentity("201", "旧部门"),),
+            (
+                DepartmentIdentity("202", "合成项目组"),
+                DepartmentIdentity("203", "合成支持组"),
+                DepartmentIdentity("204", "合成项目组"),
+            ),
+        ):
+            create_session(
+                database, state.settings,
+                DingTalkIdentity(
+                    user_id=user_id, union_id="fixture-union",
+                    name="合成多会话员工", departments=departments,
+                ),
+                None,
+            )
+
+    response = client.post(EMPLOYEES, headers=csrf, json={"query": "多会话员工"})
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["items"] == [{
+        "id": user_id, "name": "合成多会话员工",
+        "departmentNames": ["合成项目组", "合成支持组"],
+    }]
+
+
+def test_employee_lookup_uses_exact_id_for_retained_logs_without_an_active_session(client_factory):
+    client = client_factory(auth_mock_enabled=True, admin_user_ids="mock-user")
+    csrf = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
+    state = client.app.state
+    logs = state.request_diagnostics
+    corp = state.settings.dingtalk_corp_id
+    fields = {"kind": "http", "status": 500}
+    user_id = "fixture-signed-out"
+    logs.enqueue(corp, "fixture-retained-request", fields, employee_id=user_id)
+    logs.enqueue("foreign-corp", "fixture-foreign-request", fields, employee_id="fixture-foreign")
+    logs.enqueue(corp, "fixture-expired-request", fields, employee_id="fixture-expired",
+                 observed_at=time() - 15 * 24 * 3600)
+
+    response = client.post(EMPLOYEES, headers=csrf, json={"query": f" {user_id} "})
+    assert response.status_code == 200, response.text
+    assert response.headers["Cache-Control"] == "no-store"
+    assert response.json()["data"]["items"] == [{
+        "id": user_id, "name": user_id, "departmentNames": [],
+    }]
+    assert "_employeeKey" not in response.text
+
+    for query in ["fixture-signed", "fixture-foreign", "fixture-expired", "啊"]:
+        response = client.post(EMPLOYEES, headers=csrf, json={"query": query})
+        assert response.status_code == 200, response.text
+        assert response.json()["data"]["items"] == []
+    requests = client.post(LIST, headers=csrf, json={"employeeId": user_id}).json()["data"]["items"]
+    assert [request["requestId"] for request in requests] == ["fixture-retained-request"]
+
+
+def test_local_employee_matches_survive_log_index_failure(client_factory, monkeypatch):
+    client = client_factory(
+        auth_mock_enabled=True, admin_user_ids="mock-user", auth_mock_user_name="本地合成员工",
+    )
+    csrf = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
+    logs = client.app.state.request_diagnostics
+    monkeypatch.setattr(logs, "has_employee_logs", Mock(side_effect=sqlite3.OperationalError))
+    found = client.post(EMPLOYEES, headers=csrf, json={"query": "合成员工"})
+    assert found.status_code == 200
+    assert found.json()["data"]["items"] == [
+        {"id": "mock-user", "name": "本地合成员工", "departmentNames": ["测试部门"]},
+    ]
+    unavailable = client.post(EMPLOYEES, headers=csrf, json={"query": "fixture-signed-out"})
+    assert unavailable.status_code == 503
+    assert unavailable.json()["error"]["code"] == "REQUEST_LOG_EMPLOYEES_UNAVAILABLE"
 
 
 def test_list_cursor_keeps_request_summaries_on_the_same_snapshot(client_factory):

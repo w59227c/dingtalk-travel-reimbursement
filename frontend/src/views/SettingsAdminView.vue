@@ -467,4 +467,23 @@ watch(activeSection, async () => {
 .oa-template-catalog :deep(.oa-template-card > .el-card__body) { padding: 0; }
 .oa-template-catalog :deep(.oa-template-heading h2) { font-size: 16px; }
 :global(.settings-dialog--mobile .el-dialog__footer .el-button) { min-height: 44px; }
+:global(.settings-picker-toolbar) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+}
+:global(.settings-picker-toolbar .el-button) { min-width: 108px; }
+:global(.settings-dialog--mobile .settings-picker-toolbar .el-button) { min-height: 44px; }
+:global(.settings-picker-footer) {
+  display: flex;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px 12px;
+}
+:global(.settings-picker-actions) { display: flex; gap: 12px; }
+:global(.settings-picker-actions .el-button + .el-button) { margin-inline-start: 0; }
+:global(.settings-picker-count) { color: var(--el-text-color-secondary); white-space: nowrap; }
 </style>

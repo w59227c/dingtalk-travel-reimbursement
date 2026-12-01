@@ -515,7 +515,8 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     try {
       const result = await getOaReimbursementOptions({
         signal: context.controller.signal,
-        ...(!storedOnly && (background || reuseRecent) ? { reuseRecent: true } : {}),
+        ...(!storedOnly && !background && reuseRecent ? { reuseRecent: true } : {}),
+        ...(!storedOnly && background ? { background: true } : {}),
         ...(storedOnly ? { storedOnly: true } : {}),
         ...(reimbursementKind.value === 'general' ? { kind: reimbursementKind.value } : {}),
       })

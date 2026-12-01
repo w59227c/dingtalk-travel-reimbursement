@@ -2,7 +2,7 @@ import { beforeEach, expect, it, vi } from 'vitest'
 import { http } from './http'
 import { getGeneralApprovalQueryPolicy, getGeneralApprovalQueryTemplates, updateGeneralApprovalQueryPolicy } from './generalApprovalQueryPolicy'
 
-vi.mock('./http', () => ({ http: { get: vi.fn(), put: vi.fn() } }))
+vi.mock('./http', () => ({ http: { get: vi.fn(), post: vi.fn(), put: vi.fn() } }))
 beforeEach(() => vi.resetAllMocks())
 
 it('loads settings without starting a remote directory read and preserves invalid-state recovery metadata', async () => {
@@ -15,9 +15,13 @@ it('loads settings without starting a remote directory read and preserves invali
 it('fetches the enterprise directory with the long read budget and an abort signal', async () => {
   const signal = new AbortController().signal
   const data = { items: [{ processCode: 'PROC-A', name: '合成审批' }], complete: false }
-  vi.mocked(http.get).mockResolvedValue({ data: { data } })
+  vi.mocked(http.post).mockResolvedValue({ data: { data } })
   expect(await getGeneralApprovalQueryTemplates(signal)).toEqual(data)
-  expect(http.get).toHaveBeenCalledWith('/admin/general-approval-query-templates', { signal, timeout: 120_000 })
+  expect(http.post).toHaveBeenCalledWith('/admin/general-approval-query-templates', undefined, { signal, timeout: 120_000 })
+  expect(await getGeneralApprovalQueryTemplates(signal, true)).toEqual(data)
+  expect(http.post).toHaveBeenLastCalledWith('/admin/general-approval-query-templates', undefined, {
+    signal, timeout: 120_000, params: { refresh: true },
+  })
 })
 
 it('sends only excluded codes and the expected settings revision', async () => {

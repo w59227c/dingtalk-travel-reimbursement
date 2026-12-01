@@ -3,7 +3,7 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.orm import Session
 
@@ -26,7 +26,9 @@ from app.services.application_settings import (
 from app.services.general_approval_query_policy import (
     MAX_EXCLUDED_TEMPLATES,
     PROCESS_CODE_PATTERN,
+    cache_enterprise_directory,
     get_general_approval_query_policy,
+    read_cached_enterprise_directory,
     update_general_approval_query_policy,
 )
 from app.services.general_approvals import read_general_approval_directory
@@ -43,6 +45,7 @@ from app.services.sessions import (
     has_admin_access,
     require_admin,
     require_admin_csrf,
+    require_admin_read_csrf,
 )
 
 router = APIRouter(tags=["settings"])
@@ -257,25 +260,50 @@ def read_general_approval_query_policy(
     ).as_dict())
 
 
-@router.get("/admin/general-approval-query-templates")
+@router.post("/admin/general-approval-query-templates")
 async def read_general_approval_query_templates(
     request: Request,
+    response: Response,
     database: Annotated[Session, Depends(get_db)],
-    current: Annotated[CurrentSession, Depends(require_admin)],
+    current: Annotated[CurrentSession, Depends(require_admin_read_csrf)],
+    refresh: bool = False,
 ) -> dict[str, object]:
+    response.headers["Cache-Control"] = "no-store"
+    corp_id, client_id = current.record.corp_id, request.app.state.settings.dingtalk_client_id
     actor = (
         current.record.session_id_hash, current.reimbursement_user_id,
         current.reimbursement_union_id,
     )
-    database.rollback()
-    try:
-        templates, complete = await read_general_approval_directory(
-            request.app.state.dingtalk_workflow,
-        )
-        limit_reached = False
-    except WorkflowTemplateDirectoryInterrupted as exc:
-        templates, complete, limit_reached = exc.templates, False, True
-    await _recheck_policy_admin(request, database, actor)
+    observed, cached = read_cached_enterprise_directory(database, corp_id, client_id)
+    limit_reached = False
+    if cached is not None and not refresh:
+        templates, complete = cached, True
+        await _recheck_policy_admin(request, database, actor)
+    else:
+        database.rollback()
+        async with request.app.state.enterprise_approval_directory_lock:
+            previous, cached = read_cached_enterprise_directory(database, corp_id, client_id)
+            database.rollback()
+            updated_while_waiting = cached is not None and previous != observed
+            if cached is not None and updated_while_waiting:
+                # A concurrent request completed the same directory read while this one waited.
+                templates, complete = cached, True
+            else:
+                try:
+                    templates, complete = await read_general_approval_directory(
+                        request.app.state.dingtalk_workflow,
+                    )
+                except WorkflowTemplateDirectoryInterrupted as exc:
+                    templates, complete, limit_reached = exc.templates, False, True
+            await _recheck_policy_admin(request, database, actor)
+            if complete and not updated_while_waiting:
+                cache_enterprise_directory(
+                    database, corp_id, client_id, previous=previous, templates=templates,
+                )
+    if not complete:
+        request.state.diagnostic_incomplete_reasons = [
+            "directoryLimit" if limit_reached else "directory",
+        ]
     return success({
         "items": [{"processCode": item.process_code, "name": item.name} for item in templates],
         "complete": complete,

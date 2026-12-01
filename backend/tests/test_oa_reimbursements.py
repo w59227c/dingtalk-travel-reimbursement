@@ -159,8 +159,11 @@ def _client(settings_factory, *, catalog=None, workflow=None) -> TestClient:
         assert received_workflow is selected_workflow
         return catalog or _catalog()
 
-    async def display_catalog(received_factory, received_workflow, *, kind, reuse_recent):
+    async def display_catalog(
+        received_factory, received_workflow, *, kind, reuse_recent, background=False,
+    ):
         assert kind == "travel"
+        assert not background
         application.state.reuse_observations.append(reuse_recent)
         return await ready_catalog(received_factory, received_workflow)
 

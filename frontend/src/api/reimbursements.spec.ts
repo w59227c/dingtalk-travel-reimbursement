@@ -81,6 +81,10 @@ describe('persistent reimbursement API', () => {
     expect(http.get).toHaveBeenLastCalledWith('/oa/reimbursements/options', {
       params: { kind: 'general', reuseRecent: true }, signal,
     })
+    await getOaReimbursementOptions({ kind: 'general', background: true, signal })
+    expect(http.get).toHaveBeenLastCalledWith('/oa/reimbursements/options', {
+      params: { kind: 'general', background: true }, signal,
+    })
     await getOaReimbursementOptions({ kind: 'general', storedOnly: true, signal })
     expect(http.get).toHaveBeenLastCalledWith('/oa/reimbursements/options', {
       params: { kind: 'general', storedOnly: true }, signal,

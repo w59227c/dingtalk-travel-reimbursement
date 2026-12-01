@@ -5,17 +5,29 @@ from collections.abc import Mapping, Sequence
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Query, Request, Response
+from pydantic import BaseModel, StrictBool
 from sqlalchemy.orm import Session
 
 from app.core.errors import ApiError
+from app.core.request_id import request_id_for
 from app.database.session import get_db
 from app.integrations.dingtalk.client import DingTalkOpenAPIError
 from app.schemas.common import success
+from app.services.department_directory import DepartmentDirectory
 from app.services.dingtalk import DingTalkService
 from app.services.reimbursement_delegation_policy import normalize_directory_id
-from app.services.sessions import CurrentSession, get_current_session, require_admin
+from app.services.sessions import (
+    CurrentSession,
+    get_current_session,
+    require_admin,
+    require_admin_csrf,
+)
 
 router = APIRouter(prefix="/admin/directory", tags=["admin-directory"])
+
+
+class DepartmentSyncRequest(BaseModel):
+    onlyIfMissing: StrictBool = False
 
 
 async def _directory_response(
@@ -36,16 +48,30 @@ async def list_departments(
     response: Response,
     database: Annotated[Session, Depends(get_db)],
     current: Annotated[CurrentSession, Depends(require_admin)],
-    parent_id: Annotated[int, Query(alias="parentId", ge=1, le=2**63 - 1)] = 1,
 ) -> dict[str, object]:
-    session_id = current.record.session_id_hash
+    response.headers["Cache-Control"] = "no-store"
+    directory: DepartmentDirectory = request.app.state.department_directory
+    return success(directory.status(database, current.record.corp_id))
+
+
+@router.post("/departments/sync")
+async def sync_departments(
+    payload: DepartmentSyncRequest,
+    request: Request,
+    response: Response,
+    database: Annotated[Session, Depends(get_db)],
+    current: Annotated[CurrentSession, Depends(require_admin_csrf)],
+) -> dict[str, object]:
+    corp_id = current.record.corp_id
     database.rollback()
-    directory: DingTalkService = request.app.state.dingtalk_service
-    departments = await directory.list_child_departments(parent_id)
-    return await _directory_response(
-        request, response, database, session_id,
-        [{"id": item.id, "name": item.name} for item in departments],
+    response.headers["Cache-Control"] = "no-store"
+    directory: DepartmentDirectory = request.app.state.department_directory
+    result = directory.start(
+        corp_id, request_id_for(request), only_if_missing=payload.onlyIfMissing,
     )
+    if result["syncing"]:
+        response.status_code = 202
+    return success(result)
 
 
 @router.get("/employees")
@@ -78,6 +104,10 @@ async def lookup_labels(
     kind: Literal["department", "employee"],
     ids: Annotated[list[str], Query(min_length=1, max_length=20)],
 ) -> dict[str, object]:
+    if kind == "department":
+        departments: DepartmentDirectory = request.app.state.department_directory
+        response.headers["Cache-Control"] = "no-store"
+        return success({"items": departments.labels(database, current.record.corp_id, ids)})
     session_id = current.record.session_id_hash
     database.rollback()
     directory: DingTalkService = request.app.state.dingtalk_service
@@ -87,9 +117,6 @@ async def lookup_labels(
         async with sem:
             try:
                 item_id = normalize_directory_id(raw_id)
-                if kind == "department":
-                    item = await directory.get_department_identity(item_id)
-                    return {"id": item.id, "name": item.name}
                 employee = await directory.employee_directory_entry(item_id)
                 return {"id": item_id, "name": employee.name} if employee else None
             except (ApiError, DingTalkOpenAPIError, ValueError):

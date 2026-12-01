@@ -25,6 +25,9 @@ from app.services.oa_template_profiles import (
 
 logger = logging.getLogger(__name__)
 
+_RECENT_CATALOG_MAX_AGE = timedelta(seconds=60)
+_BACKGROUND_CATALOG_MAX_AGE = timedelta(minutes=5)
+
 
 @dataclass(slots=True)
 class _CatalogRead:
@@ -44,14 +47,16 @@ class ReimbursementOptionsReader:
         *,
         kind: ReimbursementKind,
         reuse_recent: bool = False,
+        background: bool = False,
     ) -> OaTemplateCatalogContract:
         # Dependency identity prevents sharing across different application data
         # sources/adapters. These keys are never persisted or logged.
         key = (kind, id(factory), id(workflow))
         read = self._reads.get(key)
         if read is None or read.task.done():
-            if reuse_recent:
-                recent = self._recent_catalog(factory, kind)
+            if reuse_recent or background:
+                max_age = _BACKGROUND_CATALOG_MAX_AGE if background else _RECENT_CATALOG_MAX_AGE
+                recent = self._recent_catalog(factory, kind, max_age=max_age)
                 if recent is not None:
                     return recent
             refresh = (
@@ -89,6 +94,8 @@ class ReimbursementOptionsReader:
     def _recent_catalog(
         factory: sessionmaker[Session],
         kind: ReimbursementKind,
+        *,
+        max_age: timedelta,
     ) -> OaTemplateCatalogContract | None:
         with factory() as database:
             profile = database.get(
@@ -102,7 +109,7 @@ class ReimbursementOptionsReader:
                 profile is None
                 or profile.compatibility_status != "COMPATIBLE"
                 or checked_at is None
-                or not timedelta(0) <= utc_now() - checked_at < timedelta(seconds=60)
+                or not timedelta(0) <= utc_now() - checked_at < max_age
             ):
                 return None
             logger.info(

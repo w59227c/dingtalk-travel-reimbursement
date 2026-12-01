@@ -13,6 +13,7 @@ export const eventKinds = {
   dingtalk: '钉钉调用',
   source: '共享请求',
   cache: '缓存',
+  directory: '部门目录同步',
 } as const
 const phaseOperations: Record<string, string> = {
   worker_attempt: '开始本次处理',
@@ -23,7 +24,10 @@ const phaseOperations: Record<string, string> = {
   user_recheck: '申请重新核对',
   general_approval_browse: '普通费用审批查询',
   reimbursement_options: '读取报销选项',
+  department_directory_sync: '更新部门目录',
 }
+const templateDirectoryPath = '/api/admin/general-approval-query-templates'
+const departmentSyncPath = '/api/admin/directory/departments/sync'
 const cacheLabels: Record<string, string> = {
   hit: '命中缓存', miss: '未命中缓存', list_hit: '复用审批列表', read_hit: '复用审批详情',
 }
@@ -52,7 +56,12 @@ export function operationLabel(event: RequestLogEvent): string {
 export function statusLabel(event: RequestLogEvent): string {
   if (event.cacheOutcome) return cacheLabels[event.cacheOutcome] ?? event.cacheOutcome
   if (event.operation === 'worker_failure') return 'OA 后台处理异常'
-  if (event.incompleteReasons?.length) return event.status ? `审批查询未完成 · HTTP ${event.status}` : '审批查询未完成'
+  if (event.incompleteReasons?.length) {
+    const label = event.operation === templateDirectoryPath ? '模板目录读取未完成' : '审批查询未完成'
+    return event.status ? `${label} · HTTP ${event.status}` : label
+  }
+  if (event.kind === 'directory') return event.errorCode ? '同步失败' : '同步完成'
+  if (event.operation === departmentSyncPath && event.status === 202) return '同步请求已受理 · HTTP 202'
   if (event.errorCode === 'OCR_CANCELLED') return event.status ? `识别已中断 · HTTP ${event.status}` : '识别已中断'
   if (event.errorCode === 'OCR_INTERRUPTED') return '识别因服务中断未完成'
   if (event.kind === 'dingtalk' && event.errorCode) {
@@ -148,6 +157,11 @@ const requestErrorLabels: Record<string, string> = {
   CALENDAR_SYNC_NETWORK: '节假日获取网络异常',
   CALENDAR_SYNC_STORAGE: '保存节假日安排失败',
   CALENDAR_SYNC_TIMEOUT: '节假日获取超时',
+  DIRECTORY_SYNC_TIMEOUT: '部门同步超时',
+  DIRECTORY_SYNC_INTERRUPTED: '部门同步已中断',
+  DIRECTORY_SYNC_STORAGE: '保存部门目录失败',
+  DIRECTORY_TREE_INVALID: '钉钉部门层级异常',
+  DIRECTORY_TREE_LIMIT: '部门目录超过同步上限',
   REQUEST_TOO_LARGE: '上传大小超限',
 }
 
@@ -183,6 +197,9 @@ const requestOperations: Record<string, string> = {
   '/api/admin/oa/travel-approvals/diagnose': '诊断出差审批',
   '/api/admin/oa/templates/catalog/inspect': '检查 OA 模板目录',
   '/api/admin/oa/templates/general/inspect': '检查普通费用模板',
+  [templateDirectoryPath]: '读取审批模板目录',
+  [departmentSyncPath]: '部门同步',
+  department_directory_sync: '部门同步',
 }
 
 export const ocrStageLabels: Record<OcrStageTiming['stage'], string> = {
@@ -221,6 +238,7 @@ function summaryOperation(event: RequestLogSummary): string {
 
 export function requestSummaryLabel(event: RequestLogSummary): string {
   if (event.incompleteReasons?.length) return approvalSummary(event.incompleteReasons)
+  if (event.operation === departmentSyncPath && event.status === 202) return '部门同步已受理'
   if (event.operation === 'worker_failure') return statusLabel(event)
   if (event.phase) return REIMBURSEMENT_SUBMISSION_PROGRESS_LABELS[event.phase]
   const operation = summaryOperation(event)

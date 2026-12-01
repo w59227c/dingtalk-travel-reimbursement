@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -133,18 +134,22 @@ def test_admin_can_attach_known_instance_to_manual_review_submission(client_fact
         headers={"X-CSRF-Token": login["csrfToken"]},
     )
     assert repeated.status_code == 200
+    diagnostic_id = submission_request_id(submission_id)
     timeline = client.post(
         "/api/admin/diagnostics/request-logs/search",
-        json={"requestId": submission_request_id(submission_id)},
+        json={"requestId": diagnostic_id},
         headers={"X-CSRF-Token": login["csrfToken"]},
     )
     assert timeline.status_code == 200, timeline.text
-    events = timeline.json()["data"]["events"]
+    diagnostic_data = timeline.json()["data"]
+    assert diagnostic_data.pop("requestId") == diagnostic_id
+    events = diagnostic_data["events"]
     assert [(event["operation"], event["phase"]) for event in events] == [
         ("admin_recovery", "VERIFYING"),
     ]
-    assert payload["verificationNote"] not in timeline.text
-    assert payload["processInstanceId"] not in timeline.text
+    diagnostics = json.dumps(diagnostic_data, ensure_ascii=False)
+    assert payload["verificationNote"] not in diagnostics
+    assert payload["processInstanceId"] not in diagnostics
     with client.app.state.database_session_factory() as database:
         assert database.query(ReimbursementSubmissionRecoveryAudit).count() == 1
 

@@ -4,9 +4,9 @@ import sqlite3
 from contextlib import contextmanager
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Body, Depends, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -21,20 +21,24 @@ from app.core.security import token_hash
 from app.database.session import get_db
 from app.models.session import UserSession, utc_now
 from app.schemas.common import success
-from app.services.sessions import CurrentSession, require_admin_read_csrf
+from app.services.sessions import (
+    CurrentSession,
+    deserialize_directory_departments,
+    require_admin_read_csrf,
+)
 
 router = APIRouter(tags=["request-diagnostics"])
 Admin = Annotated[CurrentSession, Depends(require_admin_read_csrf)]
 LogId = Annotated[int, Field(gt=0, le=2**63 - 1, strict=True)]
 Hours = Literal[1, 24, 168, 336]
 EmployeeId = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
+_EMPLOYEE_SEARCH_LIMIT = 20
 
 
-class RequestLogSearch(BaseModel):
+class RequestNumber(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     request_id: str = Field(alias="requestId", min_length=1, max_length=64)
-    after_id: LogId | None = Field(default=None, alias="afterId")
 
     @field_validator("request_id")
     @classmethod
@@ -44,13 +48,17 @@ class RequestLogSearch(BaseModel):
         return value
 
 
+class RequestLogSearch(RequestNumber):
+    after_id: LogId | None = Field(default=None, alias="afterId")
+
+
 class RequestCursor(BaseModel):
     model_config = ConfigDict(extra="forbid")
     snapshot_id: LogId = Field(alias="snapshotId")
     before_id: LogId = Field(alias="beforeId")
 
 
-class RequestLogList(BaseModel):
+class RequestLogFilters(BaseModel):
     model_config = ConfigDict(extra="forbid")
     hours: Hours = 24
     category: Literal[
@@ -58,13 +66,31 @@ class RequestLogList(BaseModel):
     ] = "all"
     outcome: Literal["all", "abnormal", "warning", "failure", "success", "processing"] = "abnormal"
     employee_id: EmployeeId | None = Field(default=None, alias="employeeId")
+
+
+class RequestLogList(RequestLogFilters):
     cursor: RequestCursor | None = None
 
 
-class SystemEventList(BaseModel):
+class SystemEventFilters(BaseModel):
     model_config = ConfigDict(extra="forbid")
     hours: Hours = 168
+
+
+class SystemEventList(SystemEventFilters):
     before_id: LogId | None = Field(default=None, alias="beforeId")
+
+
+class RequestsExport(RequestLogFilters):
+    scope: Literal["requests"]
+
+
+class RequestExport(RequestNumber):
+    scope: Literal["request"]
+
+
+class SystemEventsExport(SystemEventFilters):
+    scope: Literal["system"]
 
 
 class RequestLogEmployeeSearch(BaseModel):
@@ -119,36 +145,94 @@ def list_system_events(
         ))
 
 
+@router.post("/admin/diagnostics/request-logs/export")
+def export_diagnostics(
+    body: Annotated[
+        RequestsExport | RequestExport | SystemEventsExport, Body(discriminator="scope"),
+    ],
+    request: Request, response: Response, current: Admin,
+) -> dict[str, object]:
+    with _diagnostics(request, response, current) as (diagnostics, corp_id, actor):
+        if isinstance(body, SystemEventsExport):
+            return success(diagnostics.export_system(corp_id, actor, hours=body.hours))
+        if isinstance(body, RequestExport):
+            return success(diagnostics.export_requests(corp_id, actor, request_id=body.request_id))
+        return success(diagnostics.export_requests(
+            corp_id, actor, hours=body.hours, category=body.category, outcome=body.outcome,
+            employee_id=body.employee_id,
+        ))
+
+
 @router.post("/admin/diagnostics/request-logs/employees")
 def search_request_log_employees(
     body: RequestLogEmployeeSearch,
+    request: Request,
     response: Response,
     current: Admin,
     database: Annotated[Session, Depends(get_db)],
 ) -> dict[str, object]:
+    corp_id = current.record.corp_id
+    sessions = (
+        select(
+            UserSession.dingtalk_user_id.label("user_id"), UserSession.name,
+            UserSession.departments_json,
+            func.row_number().over(
+                partition_by=UserSession.dingtalk_user_id,
+                order_by=(UserSession.created_at.desc(), UserSession.session_id_hash.desc()),
+            ).label("rank"),
+        )
+        .where(
+            UserSession.corp_id == corp_id,
+            UserSession.expires_at > utc_now(),
+            UserSession.dingtalk_union_id.is_not(None),
+            UserSession.dingtalk_union_id != "",
+        )
+        .subquery()
+    )
     try:
         matches = database.execute(
-            select(UserSession.dingtalk_user_id, UserSession.name)
+            select(sessions.c.user_id, sessions.c.name, sessions.c.departments_json)
             .where(
-                UserSession.corp_id == current.record.corp_id,
-                UserSession.expires_at > utc_now(),
-                UserSession.dingtalk_union_id.is_not(None),
-                UserSession.dingtalk_union_id != "",
+                sessions.c.rank == 1,
                 or_(
-                    UserSession.dingtalk_user_id.icontains(body.query, autoescape=True),
-                    UserSession.name.icontains(body.query, autoescape=True),
+                    sessions.c.user_id.icontains(body.query, autoescape=True),
+                    sessions.c.name.icontains(body.query, autoescape=True),
                 ),
             )
-            .distinct()
-            .order_by(UserSession.name, UserSession.dingtalk_user_id)
-            .limit(20)
+            .order_by(
+                (sessions.c.user_id == body.query).desc(),
+                sessions.c.name, sessions.c.user_id,
+            )
+            .limit(_EMPLOYEE_SEARCH_LIMIT)
         ).all()
     except SQLAlchemyError:
         raise ApiError(
             "REQUEST_LOG_EMPLOYEES_UNAVAILABLE", "暂时无法查找本地员工，请重试", 503,
         ) from None
-    employees = {user_id: name for user_id, name in matches}
+    employees = {
+        user_id: {
+            "id": user_id,
+            "name": name,
+            "departmentNames": list(dict.fromkeys(
+                department.name for department in deserialize_directory_departments(departments)
+                if department.name
+            )),
+        }
+        for user_id, name, departments in matches
+    }
+    if body.query not in employees:
+        database.rollback()
+        diagnostics: RequestDiagnostics = request.app.state.request_diagnostics
+        try:
+            if diagnostics.has_employee_logs(corp_id, body.query):
+                employees = {
+                    body.query: {"id": body.query, "name": body.query, "departmentNames": []},
+                    **employees,
+                }
+        except (OSError, sqlite3.Error):
+            if not employees:
+                raise ApiError(
+                    "REQUEST_LOG_EMPLOYEES_UNAVAILABLE", "暂时无法查找历史员工，请重试", 503,
+                ) from None
     response.headers["Cache-Control"] = "no-store"
-    return success({
-        "items": [{"id": user_id, "name": name} for user_id, name in employees.items()],
-    })
+    return success({"items": list(employees.values())[:_EMPLOYEE_SEARCH_LIMIT]})

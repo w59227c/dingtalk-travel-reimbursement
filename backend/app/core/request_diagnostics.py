@@ -25,6 +25,8 @@ _RETENTION_SECONDS = 14 * 24 * 60 * 60
 _MAX_ROWS = 50_000
 _MAX_PENDING = 4096
 _PAGE_SIZE = 50
+_EXPORT_REQUESTS = 500
+_EXPORT_EVENTS = 5_000
 _log = logging.getLogger(__name__)
 _EXCEPTION_NAME = re.compile(r"[A-Za-z_][A-Za-z_0-9]{0,63}\Z")
 _CACHE_OUTCOMES = frozenset({"hit", "miss", "list_hit", "read_hit"})
@@ -104,11 +106,12 @@ WITH events AS (
 ), ranked AS (
     SELECT *, ROW_NUMBER() OVER (
         PARTITION BY request_id ORDER BY
-        CASE WHEN kind IN ('http', 'oa', 'ocr') THEN 0 ELSE 1 END,
+        CASE WHEN kind = 'directory' THEN 0
+             WHEN kind IN ('http', 'oa', 'ocr') THEN 1 ELSE 2 END,
         occurred_at DESC, id DESC
     ) AS rank
     FROM events
-    WHERE kind IN ('http', 'oa', 'ocr', 'dingtalk')
+    WHERE kind IN ('http', 'oa', 'ocr', 'dingtalk', 'directory')
       AND request_id NOT IN (SELECT request_id FROM diagnostic_requests)
 ), summaries AS (
     SELECT *,
@@ -122,7 +125,7 @@ WITH events AS (
             WHEN operation LIKE '%/files%' THEN 'files'
             WHEN operation LIKE '/api/oa/%approvals%'
               OR operation LIKE '/api/admin/oa/%approvals%' THEN 'approvals'
-            WHEN operation LIKE '/api/admin/%' THEN 'settings'
+            WHEN kind = 'directory' OR operation LIKE '/api/admin/%' THEN 'settings'
             WHEN kind = 'dingtalk' THEN 'dingtalk'
             ELSE 'other'
         END AS category,
@@ -377,7 +380,8 @@ class RequestDiagnostics:
                 after = anchor
             latest = database.execute(
                 f"SELECT id, occurred_at, payload FROM request_events WHERE {where} "
-                "ORDER BY occurred_at DESC, id DESC LIMIT 1", scope,
+                "ORDER BY (payload ->> '$.kind' = 'directory') DESC, occurred_at DESC, id DESC "
+                "LIMIT 1", scope,
             ).fetchone()
             stats = database.execute(
                 f"""
@@ -433,22 +437,30 @@ class RequestDiagnostics:
             "nextAfterId": page[-1][0] if len(rows) > _PAGE_SIZE else None,
         }
 
+    def has_employee_logs(self, corp_id: str, employee_id: str) -> bool:
+        employee_key = self._employee_key(corp_id, employee_id)
+        if employee_key is None:
+            return False
+        self.flush()
+        with self._database_lock, self._database() as database:
+            return database.execute(
+                "SELECT 1 FROM request_events WHERE corp_id = ? AND occurred_at >= ? "
+                "AND payload ->> '$._employeeKey' = ? LIMIT 1",
+                (corp_id, time() - _RETENTION_SECONDS, employee_key),
+            ).fetchone() is not None
+
     def list_requests(
         self, corp_id: str, actor_key: str, *, hours: int, category: str, outcome: str,
         cursor: RequestListCursor | None,
         employee_id: str | None = None,
     ) -> dict[str, object]:
-        employee_key = None
-        if employee_id is not None:
-            employee_key = self._employee_key(corp_id, employee_id) or ""
+        employee_key = self._employee_filter(corp_id, employee_id)
         self.flush()
         now = time()
         cutoff = now - hours * 3600
         with self._database_lock, self._database() as database, database:
             if cursor is None:
-                snapshot_id = database.execute(
-                    "SELECT COALESCE(MAX(id), 0) FROM request_events"
-                ).fetchone()[0]
+                snapshot_id = _request_snapshot(database)
                 before = (now + 1, 2**63 - 1)
             else:
                 snapshot_id = cursor.snapshot_id
@@ -460,21 +472,17 @@ class RequestDiagnostics:
                 ).fetchone()
                 if before is None or cursor.before_id > snapshot_id:
                     raise InvalidRequestLogCursor()
-            rows = database.execute(
-                _REQUEST_LIST_ROWS,
-                (corp_id, cutoff, snapshot_id, employee_key, employee_key,
-                 category, category, outcome, outcome, outcome, *before, _PAGE_SIZE + 1),
-            ).fetchall()
+            rows = _request_summaries(
+                database, corp_id, cutoff, snapshot_id, employee_key, category, outcome,
+                before, _PAGE_SIZE + 1,
+            )
             page = rows[:_PAGE_SIZE]
             filters = (hours, category, outcome)
             if employee_key:
                 filters = (*filters, employee_key)
             self._audit_browse(database, corp_id, actor_key, "requests", filters, now, len(page))
         return {
-            "items": [
-                _response_event(row[:3])
-                | {"requestId": row[3], "category": row[4], "outcome": row[5]} for row in page
-            ],
+            "items": [_response_summary(row) for row in page],
             "nextCursor": {"snapshotId": snapshot_id, "beforeId": page[-1][0]}
             if len(rows) > _PAGE_SIZE else None,
         }
@@ -485,23 +493,89 @@ class RequestDiagnostics:
         self.flush()
         now = time()
         with self._database_lock, self._database() as database, database:
-            rows = database.execute(
-                "SELECT id, code, subject, first_at, last_at, resolved_at, occurrences, reason "
-                "FROM system_incidents WHERE COALESCE(resolved_at, last_at) >= ? AND id < ? "
-                "ORDER BY id DESC LIMIT ?",
-                (now - hours * 3600, before_id or 2**63 - 1, _PAGE_SIZE + 1),
-            ).fetchall()
+            rows = _system_rows(database, now - hours * 3600, before_id, _PAGE_SIZE + 1)
             page = rows[:_PAGE_SIZE]
             self._audit_browse(database, corp_id, actor_key, "system", (hours,), now, len(page))
         return {
-            "items": [
-                {"id": row[0], "code": row[1], "year": row[2] or None, "firstAt": _iso(row[3]),
-                 "lastAt": _iso(row[4]), "resolvedAt": _iso(row[5]) if row[5] is not None else None,
-                 "occurrences": row[6], "reason": row[7]}
-                for row in page
-            ],
+            "items": [_response_system_event(row) for row in page],
             "nextBeforeId": page[-1][0] if len(rows) > _PAGE_SIZE else None,
         }
+
+    def export_requests(
+        self, corp_id: str, actor_key: str, *, request_id: str | None = None,
+        hours: int = 24, category: str = "all", outcome: str = "abnormal",
+        employee_id: str | None = None,
+    ) -> dict[str, object]:
+        employee_key = self._employee_filter(corp_id, employee_id)
+        self.flush()
+        now = time()
+        retained_since = now - _RETENTION_SECONDS
+        scope = "request" if request_id is not None else "requests"
+        with self._database_lock, self._database() as database, database:
+            snapshot_id = _request_snapshot(database)
+            groups: dict[str, dict[str, object]] = {}
+            request_limit_reached = False
+            if request_id is None:
+                rows = _request_summaries(
+                    database, corp_id, now - hours * 3600, snapshot_id, employee_key, category,
+                    outcome, (now + 1, 2**63 - 1), _EXPORT_REQUESTS + 1,
+                )
+                request_limit_reached = len(rows) > _EXPORT_REQUESTS
+                for row in rows[:_EXPORT_REQUESTS]:
+                    groups[row[3]] = {"requestId": row[3], "summary": _response_summary(row)}
+                filters = {"hours": hours, "category": category, "outcome": outcome,
+                           "employeeFiltered": employee_id is not None}
+                audit_filters = (hours, category, outcome, employee_key)
+            else:
+                groups[request_id] = {"requestId": request_id}
+                filters = {"requestId": request_id}
+                audit_filters = (request_id,)
+
+            events_by_request: dict[str, list[dict[str, object]]] = {
+                number: [] for number in groups
+            }
+            for number, group in groups.items():
+                group["events"] = events_by_request[number]
+            event_rows = database.execute(
+                "SELECT id, occurred_at, payload, request_id FROM request_events "
+                "WHERE corp_id = ? AND occurred_at >= ? AND id <= ? "
+                "AND request_id IN (SELECT value FROM json_each(?)) "
+                "ORDER BY occurred_at DESC, id DESC LIMIT ?",
+                (corp_id, retained_since, snapshot_id, json.dumps(list(groups)),
+                 _EXPORT_EVENTS + 1),
+            ).fetchall()
+            for row in reversed(event_rows[:_EXPORT_EVENTS]):
+                events_by_request[row[3]].append(_response_event(row[:3]))
+            self._audit_browse(
+                database, corp_id, actor_key, f"export_{scope}", audit_filters, now,
+                min(len(event_rows), _EXPORT_EVENTS),
+            )
+        return {
+            "version": 1, "scope": scope, "generatedAt": _iso(now),
+            "timelineRetainedSince": _iso(retained_since), "filters": filters,
+            "requestLimitReached": request_limit_reached,
+            "eventLimitReached": len(event_rows) > _EXPORT_EVENTS,
+            "requests": list(groups.values()) if event_rows or request_id is None else [],
+        }
+
+    def export_system(self, corp_id: str, actor_key: str, *, hours: int) -> dict[str, object]:
+        self.flush()
+        now = time()
+        with self._database_lock, self._database() as database, database:
+            rows = _system_rows(database, now - hours * 3600, None, _EXPORT_EVENTS + 1)
+            events = [_response_system_event(row) for row in rows[:_EXPORT_EVENTS]]
+            self._audit_browse(
+                database, corp_id, actor_key, "export_system", (hours,), now, len(events),
+            )
+        return {
+            "version": 1, "scope": "system", "generatedAt": _iso(now), "filters": {"hours": hours},
+            "eventLimitReached": len(rows) > _EXPORT_EVENTS, "systemEvents": events,
+        }
+
+    def _employee_filter(self, corp_id: str, employee_id: str | None) -> str | None:
+        if employee_id is None:
+            return None
+        return self._employee_key(corp_id, employee_id) or ""
 
     def _audit_browse(
         self, database: sqlite3.Connection, corp_id: str, actor_key: str, view: str,
@@ -517,6 +591,48 @@ class RequestDiagnostics:
 
 def _iso(timestamp: float) -> str:
     return datetime.fromtimestamp(timestamp, UTC).isoformat()
+
+
+def _request_snapshot(database: sqlite3.Connection) -> int:
+    return database.execute("SELECT COALESCE(MAX(id), 0) FROM request_events").fetchone()[0]
+
+
+def _request_summaries(
+    database: sqlite3.Connection, corp_id: str, cutoff: float, snapshot_id: int,
+    employee_key: str | None, category: str, outcome: str, before: tuple[float, int], limit: int,
+) -> list[tuple[int, float, str, str, str, str]]:
+    return database.execute(
+        _REQUEST_LIST_ROWS,
+        (corp_id, cutoff, snapshot_id, employee_key, employee_key,
+         category, category, outcome, outcome, outcome, *before, limit),
+    ).fetchall()
+
+
+def _system_rows(
+    database: sqlite3.Connection, cutoff: float, before_id: int | None, limit: int,
+) -> list[tuple[int, str, int, float, float, float | None, int, str | None]]:
+    return database.execute(
+        "SELECT id, code, subject, first_at, last_at, resolved_at, occurrences, reason "
+        "FROM system_incidents WHERE COALESCE(resolved_at, last_at) >= ? AND id < ? "
+        "ORDER BY id DESC LIMIT ?",
+        (cutoff, before_id or 2**63 - 1, limit),
+    ).fetchall()
+
+
+def _response_system_event(
+    row: tuple[int, str, int, float, float, float | None, int, str | None],
+) -> dict[str, object]:
+    return {
+        "id": row[0], "code": row[1], "year": row[2] or None, "firstAt": _iso(row[3]),
+        "lastAt": _iso(row[4]), "resolvedAt": _iso(row[5]) if row[5] is not None else None,
+        "occurrences": row[6], "reason": row[7],
+    }
+
+
+def _response_summary(row: tuple[int, float, str, str, str, str]) -> dict[str, object]:
+    return _response_event(row[:3]) | {
+        "requestId": row[3], "category": row[4], "outcome": row[5],
+    }
 
 
 def _response_event(row: tuple[int, float, str]) -> dict[str, object]:

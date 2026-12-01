@@ -6,7 +6,9 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass
+from uuid import uuid4
 
+from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session
 
 from app.core.errors import ApiError
@@ -19,8 +21,55 @@ _EMPTY = '{"excludedTemplates":[]}'
 
 
 def _key(corp_id: str, client_id: str) -> str:
-    scope = hashlib.sha256(json.dumps([corp_id, client_id]).encode()).hexdigest()
-    return f"general_approval_exclusions:{scope}"
+    return f"general_approval_exclusions:{_scope(corp_id, client_id)}"
+
+
+def _scope(corp_id: str, client_id: str) -> str:
+    return hashlib.sha256(json.dumps([corp_id, client_id]).encode()).hexdigest()
+
+
+def read_cached_enterprise_directory(
+    database: Session, corp_id: str, client_id: str,
+) -> tuple[str | None, tuple[WorkflowVisibleTemplate, ...] | None]:
+    key = f"general_approval_directory:{_scope(corp_id, client_id)}"
+    row = database.get(Setting, key, populate_existing=True)
+    if row is None:
+        return None, None
+    try:
+        items = json.loads(row.value)["items"]
+        if not isinstance(items, list):
+            raise ValueError
+        templates = tuple(
+            WorkflowVisibleTemplate(item["processCode"], item["name"]) for item in items
+        )
+        if any(
+            not isinstance(item.process_code, str) or not isinstance(item.name, str)
+            for item in templates
+        ):
+            raise ValueError
+        return row.value, templates
+    except (ValueError, TypeError, KeyError):
+        return row.value, None
+
+
+def cache_enterprise_directory(
+    database: Session, corp_id: str, client_id: str, *,
+    previous: str | None, templates: tuple[WorkflowVisibleTemplate, ...],
+) -> None:
+    key = f"general_approval_directory:{_scope(corp_id, client_id)}"
+    raw = json.dumps({
+        "observation": uuid4().hex,
+        "items": [{"processCode": item.process_code, "name": item.name} for item in templates],
+    }, ensure_ascii=False, separators=(",", ":"))
+    database.rollback()
+    statement = insert(Setting).values(key=key, value=raw)
+    if previous is None:
+        database.execute(statement.on_conflict_do_nothing())
+    else:
+        database.execute(statement.on_conflict_do_update(
+            index_elements=[Setting.key], set_={"value": raw}, where=Setting.value == previous,
+        ))
+    database.commit()
 
 
 @dataclass(frozen=True)

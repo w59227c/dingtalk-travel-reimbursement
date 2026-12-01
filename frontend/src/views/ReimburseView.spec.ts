@@ -2744,6 +2744,9 @@ describe('ReimburseView single-form OA flow', () => {
       document.dispatchEvent(new Event('visibilitychange'))
       await flushPromises()
       expect(getOaReimbursementOptions).toHaveBeenCalledTimes(initialCalls + 1)
+      expect(getOaReimbursementOptions).toHaveBeenLastCalledWith({
+        background: true, signal: expect.any(AbortSignal),
+      })
       expect(drafts.reimbursementOptions).toEqual(latest)
       expect(expense.items).toHaveLength(1)
       wrapper.unmount()

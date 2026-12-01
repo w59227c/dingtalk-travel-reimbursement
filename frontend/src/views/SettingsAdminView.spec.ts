@@ -16,8 +16,9 @@ import {
   updateReceiptKeyword,
 } from '@/api/receiptKeywords'
 import {
-  getAdminExpenseSettings, getReimbursementDelegationSettings, listAdminDepartments,
-  lookupAdminDirectoryLabels, normalizeSubsidyRate, searchAdminEmployees, updateExpenseSettings, updateReimbursementDelegationSettings,
+  getAdminDepartmentDirectory, getAdminExpenseSettings, getReimbursementDelegationSettings,
+  lookupAdminDirectoryLabels, normalizeSubsidyRate, searchAdminEmployees, syncAdminDepartmentDirectory,
+  updateExpenseSettings, updateReimbursementDelegationSettings,
   type AdminExpenseSettings,
 } from '@/api/settings'
 import SettingsAdminView from './SettingsAdminView.vue'
@@ -57,13 +58,24 @@ async function chooseEmployee(field: Pick<DOMWrapper<Element>, 'findAll'>): Prom
   await dialog.get('input[aria-label="员工姓名或 userId"]').setValue('合成员工')
   await dialog.findAll('button').find(button => button.text() === '搜索')!.trigger('click')
   await flushPromises()
-  const results = dialog.findAll('.directory-choices label')
+  const results = dialog.findAll('.employee-picker-options label')
   expect(results).toHaveLength(2)
   expect(results[0]!.text()).toContain('合成采购部')
   expect(results[0]!.text()).toContain('synthetic-same-name')
   expect(results[1]!.text()).toContain('合成人事部、合成项目部')
   expect(results[1]!.text()).toContain('synthetic-user')
+  const firstResult = results[0]!.get('input[type="checkbox"]')
+  const alreadySelected = (firstResult.element as HTMLInputElement).checked
+  await firstResult.setValue(true)
   await results[1]!.get('input[type="checkbox"]').setValue(true)
+  expect(dialog.get('[aria-label="已选员工"]').findAll('.el-tag')).toHaveLength(2)
+  const actions = dialog.get('.settings-picker-actions')
+  expect(actions.get('.settings-picker-count').text()).toBe('已选 2 项')
+  expect(actions.findAll('button').map(button => button.text())).toEqual(['取消', '确定'])
+  if (!alreadySelected) {
+    await dialog.get('[aria-label="已选员工"]').get('.el-tag__close').trigger('click')
+    expect(dialog.get('[aria-label="已选员工"]').findAll('.el-tag')).toHaveLength(1)
+  }
   await dialog.findAll('button').find(button => button.text() === '确定')!.trigger('click')
 }
 
@@ -93,13 +105,22 @@ vi.mock('@/api/settings', async (importOriginal) => {
     ...actual,
     getAdminExpenseSettings: vi.fn(),
     getReimbursementDelegationSettings: vi.fn(),
-    listAdminDepartments: vi.fn(),
+    getAdminDepartmentDirectory: vi.fn(),
+    syncAdminDepartmentDirectory: vi.fn(),
     lookupAdminDirectoryLabels: vi.fn(),
     searchAdminEmployees: vi.fn(),
     updateExpenseSettings: vi.fn(),
     updateReimbursementDelegationSettings: vi.fn(),
   }
 })
+
+const departmentsSnapshot = {
+  items: [
+    { id: '201', name: '合成人事部', parentId: '1' },
+    { id: '302', name: '合成行政组', parentId: '201' },
+  ],
+  version: 'synthetic-departments-v1', syncing: false, error: null, requestId: null,
+}
 
 beforeEach(() => {
   vi.mocked(getGeneralApprovalQueryPolicy).mockReset().mockResolvedValue({
@@ -111,8 +132,8 @@ beforeEach(() => {
   vi.mocked(updateReimbursementDelegationSettings).mockReset().mockImplementation(async (value) => ({
     ...value, revision: 'synthetic-delegation-v2',
   }))
-  vi.mocked(listAdminDepartments).mockReset().mockImplementation(async parentId => parentId === '1'
-    ? [{ id: '201', name: '合成人事部' }] : [{ id: '302', name: '合成行政组' }])
+  vi.mocked(getAdminDepartmentDirectory).mockReset().mockResolvedValue(departmentsSnapshot)
+  vi.mocked(syncAdminDepartmentDirectory).mockReset().mockResolvedValue(departmentsSnapshot)
   vi.mocked(searchAdminEmployees).mockReset().mockResolvedValue([
     { id: 'synthetic-same-name', name: '合成员工', departmentNames: ['合成采购部'] },
     { id: 'synthetic-user', name: '合成员工', departmentNames: ['合成人事部', '合成项目部'] },
@@ -133,7 +154,8 @@ describe('SettingsAdminView receipt keywords', () => {
       expect(wrapper.get('a[href="#reimbursement-delegation"]').text()).toBe('代报权限')
       const card = wrapper.get('#reimbursement-delegation')
       expect(card.get('h2').text()).toBe('代报权限')
-      const departments = card.get('[aria-label="允许代报的部门"]')
+      expect(card.findAll('.settings-card-label').map(label => label.text())).toEqual(['按员工授权', '按部门授权'])
+      const departments = card.get('[aria-label="按部门授权"]')
       await departments.findAll('button').find(button => button.text() === '选择部门')!.trigger('click')
       await flushPromises()
       const dialog = activeDirectoryDialog()
@@ -144,9 +166,13 @@ describe('SettingsAdminView receipt keywords', () => {
       const child = mobile ? dialog.get('input[type="checkbox"]')
         : dialog.get('.el-cascader-menu:nth-child(2) input[type="checkbox"]')
       expect((child.element as HTMLInputElement).checked).toBe(false)
+      expect(dialog.find('button[aria-label="查看合成行政组的下级部门"]').exists()).toBe(false)
+      expect(dialog.find('.el-cascader-menu:nth-child(2) .el-cascader-node__postfix').exists()).toBe(false)
+      expect(getAdminDepartmentDirectory).toHaveBeenCalledOnce()
+      expect(syncAdminDepartmentDirectory).not.toHaveBeenCalled()
       await child.setValue(true)
       await dialog.findAll('button').find(button => button.text() === '确定')!.trigger('click')
-      const employees = card.get('[aria-label="允许代报的员工"]')
+      const employees = card.get('[aria-label="按员工授权"]')
       await chooseEmployee(employees)
       expect(employees.get('.directory-employee-tag').text()).toMatch(/合成员工\s+synthetic-user/)
       await card.findAll('button').find(button => button.text() === '保存代报权限')!.trigger('click')
@@ -167,7 +193,9 @@ describe('SettingsAdminView receipt keywords', () => {
         isAxiosError: true, response: { status: 504, data: { requestId, error: { message } } },
       })
     }
-    vi.mocked(listAdminDepartments).mockRejectedValueOnce(timeout('读取部门超时，请重试', 'synthetic-directory-timeout'))
+    vi.mocked(getAdminDepartmentDirectory).mockResolvedValueOnce({
+      ...departmentsSnapshot, error: '读取部门超时，请重试', requestId: 'synthetic-directory-timeout',
+    })
     vi.mocked(updateReimbursementDelegationSettings).mockRejectedValueOnce(timeout('保存代报权限超时，请重试', 'synthetic-delegation-timeout'))
     const wrapper = mount(SettingsAdminView, {
       props: { mobile }, global: { plugins: [adminPinia(), ElementPlus], stubs: { RouterLink: true } },
@@ -175,7 +203,7 @@ describe('SettingsAdminView receipt keywords', () => {
     try {
       await flushPromises()
       const card = wrapper.get('#reimbursement-delegation')
-      const departments = card.get('[aria-label="允许代报的部门"]')
+      const departments = card.get('[aria-label="按部门授权"]')
       await departments.findAll('button').find(button => button.text() === '选择部门')!.trigger('click')
       await flushPromises()
       const dialog = activeDirectoryDialog()
@@ -183,12 +211,13 @@ describe('SettingsAdminView receipt keywords', () => {
       expect(directoryError.get('.request-reference').text()).toContain('synthetic-directory-timeout')
       expect(directoryError.find('[aria-label="复制请求编号"]').exists()).toBe(true)
       expect(directoryError.text()).not.toContain('请重试')
-      await directoryError.findAll('button').find(button => button.text() === '重试')!.trigger('click')
+      expect(dialog.text()).toContain('合成人事部')
+      await dialog.findAll('button').find(button => button.text() === '同步部门')!.trigger('click')
       await flushPromises()
       expect(dialog.text()).toContain('合成人事部')
       await dialog.findAll('button').find(button => button.text() === '取消')!.trigger('click')
 
-      await chooseEmployee(card.get('[aria-label="允许代报的员工"]'))
+      await chooseEmployee(card.get('[aria-label="按员工授权"]'))
       await card.findAll('button').find(button => button.text() === '保存代报权限')!.trigger('click')
       await flushPromises()
       const saveError = card.get('[role="alert"]')
@@ -198,37 +227,51 @@ describe('SettingsAdminView receipt keywords', () => {
     } finally { wrapper.unmount() }
   })
 
-  it('keeps the latest expanded desktop department when an older response arrives late', async () => {
-    type Entries = Awaited<ReturnType<typeof listAdminDepartments>>
-    let first: ((items: Entries) => void) | undefined
-    let firstSignal: AbortSignal | undefined
-    vi.mocked(listAdminDepartments).mockImplementation(async (id, signal) => {
-      if (id === '1') return [{ id: '201', name: '合成人事部' }, { id: '202', name: '合成财务部' }]
-      if (id === '202') return [{ id: '402', name: '合成财务组' }]
-      firstSignal = signal
-      return await new Promise<Entries>(resolve => { first = resolve })
+  it.each([false, true])('initializes the shared directory and preserves selections during sync, mobile=%s', async (mobile) => {
+    vi.mocked(getAdminDepartmentDirectory).mockResolvedValueOnce({
+      ...departmentsSnapshot, items: null, version: null,
     })
     const wrapper = mount(SettingsAdminView, {
-      global: { plugins: [adminPinia(), ElementPlus], stubs: { RouterLink: true } },
+      props: { mobile }, global: { plugins: [adminPinia(), ElementPlus], stubs: { RouterLink: true } },
     })
     try {
       await flushPromises()
-      const field = wrapper.get('[aria-label="允许代报的部门"]')
+      expect(getAdminDepartmentDirectory).not.toHaveBeenCalled()
+      const field = wrapper.get('#reimbursement-delegation [aria-label="按部门授权"]')
       await field.findAll('button').find(button => button.text() === '选择部门')!.trigger('click')
       await flushPromises()
       const dialog = activeDirectoryDialog()
-      const node = (name: string) => dialog.findAll('.el-cascader-node').find(item => item.text() === name)!
-      await node('合成人事部').get('input[type="checkbox"]').setValue(true)
-      await node('合成人事部').trigger('click')
-      await node('合成财务部').trigger('click')
+      expect(syncAdminDepartmentDirectory).toHaveBeenCalledWith(true, expect.any(AbortSignal))
+      await dialog.get('input[aria-label="搜索部门名称或路径"]').setValue('人事部 / 合成行政组')
+      expect(dialog.findAll('.department-choices li')).toHaveLength(1)
+      await dialog.get('input[type="checkbox"]').setValue(true)
+      const refreshed = {
+        ...departmentsSnapshot, version: 'synthetic-departments-v2',
+        items: departmentsSnapshot.items.map(item => item.id === '302' ? { ...item, name: '合成行政组新名' } : item),
+      }
+      vi.mocked(syncAdminDepartmentDirectory).mockResolvedValueOnce({ ...departmentsSnapshot, syncing: true })
+      vi.mocked(getAdminDepartmentDirectory).mockResolvedValue(refreshed)
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      await dialog.findAll('button').find(button => button.text() === '同步部门')!.trigger('click')
       await flushPromises()
-      expect(firstSignal?.aborted).toBe(true)
-      first?.([{ id: '401', name: '迟到的合成人事组' }])
+      expect(syncAdminDepartmentDirectory).toHaveBeenLastCalledWith(false, expect.any(AbortSignal))
+      expect(dialog.text()).toContain('正在同步部门')
+      expect(dialog.get<HTMLInputElement>('input[type="checkbox"]').element.checked).toBe(true)
+      await vi.advanceTimersByTimeAsync(1500)
+      expect(dialog.get('[aria-label="已选部门"]').text()).toContain('合成行政组新名')
+      await dialog.findAll('button').find(button => button.text() === '确定')!.trigger('click')
+      expect(field.get('.el-tag').text()).toContain('合成行政组新名')
+      vi.useRealTimers()
+
+      const adminDepartments = wrapper.get('#admin-permissions [aria-label="按部门授权"]')
+      await adminDepartments.findAll('button').find(button => button.text() === '选择部门')!.trigger('click')
       await flushPromises()
-      expect(dialog.text()).toContain('合成财务组')
-      expect(dialog.text()).not.toContain('迟到的合成人事组')
-      expect(dialog.get('[aria-label="已选部门"]').text()).toContain('合成人事部')
-    } finally { wrapper.unmount() }
+      const adminDialog = activeDirectoryDialog()
+      await adminDialog.get('input[aria-label="搜索部门名称或路径"]').setValue('新名')
+      expect(adminDialog.get('.department-choices li').text()).toContain('合成行政组新名')
+      expect(adminDialog.get<HTMLInputElement>('input[type="checkbox"]').element.checked).toBe(false)
+      expect(syncAdminDepartmentDirectory).toHaveBeenCalledTimes(2)
+    } finally { vi.useRealTimers(); wrapper.unmount() }
   })
 
   it.each([false, true])('saves each settings card independently, mobile=%s', async (mobile) => {

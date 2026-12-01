@@ -172,15 +172,17 @@ class DingTalkService:
         departments: dict[str, DepartmentIdentity] = {}
         for row in rows:
             if not isinstance(row, dict):
-                continue
+                raise ApiError("DIRECTORY_LOOKUP_FAILED", "钉钉部门列表格式异常，请重试", 502)
             department_id = str(row.get("dept_id", ""))
             name = row.get("name")
-            if (
-                department_id.isascii() and department_id.isdecimal()
-                and department_id != str(parent_id)
+            if not (
+                department_id.isascii() and department_id.isdecimal() and len(department_id) <= 19
+                and not department_id.startswith("0") and int(department_id) <= 2**63 - 1
+                and department_id != str(parent_id) and department_id not in departments
                 and isinstance(name, str) and name.strip()
             ):
-                departments[department_id] = DepartmentIdentity(department_id, name.strip())
+                raise ApiError("DIRECTORY_LOOKUP_FAILED", "钉钉部门列表格式异常，请重试", 502)
+            departments[department_id] = DepartmentIdentity(department_id, name.strip())
         return tuple(departments.values())
 
     async def get_employee_identity(self, user_id: str, *, fresh: bool = False) -> DingTalkIdentity:

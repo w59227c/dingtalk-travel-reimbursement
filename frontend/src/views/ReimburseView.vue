@@ -4310,6 +4310,7 @@ onBeforeUnmount(() => {
       v-model="employeePickerOpen"
       :switching="switchingReimbursement"
       :switch-error="reimbursementSwitchError"
+      :mobile="mobile"
       @choose="chooseReimbursementEmployee"
     />
   </main>

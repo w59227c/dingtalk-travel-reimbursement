@@ -4,6 +4,7 @@ import { computed, nextTick, ref, watch } from 'vue'
 import type { RequestLogEvent, RequestLogPage } from '@/api/requestDiagnostics'
 import ActionableAlert from '@/components/ActionableAlert.vue'
 import CopyableReference from '@/components/CopyableReference.vue'
+import DiagnosticExportButton from './DiagnosticExportButton.vue'
 import {
   dateFormat, eventKinds, eventTechnicalDetails, failureKindLabel, incompleteReasons, ocrStageLabels, ocrStageResult,
   operationLabel, statusLabel, timelineType, type ListRefreshState,
@@ -175,15 +176,20 @@ function copyEventDetails(event: RequestLogEvent): string[] {
       >
         <div class="request-diagnostics__latest-header">
           <strong>{{ summaryStatus }}</strong>
-          <el-button
-            class="request-diagnostics__copy-button"
-            type="primary"
-            link
-            :icon="copied ? Check : CopyDocument"
-            :title="copied ? '已复制排查摘要' : '复制排查摘要'"
-            aria-label="复制排查摘要"
-            @click="copySummary"
-          />
+          <div class="request-diagnostics__summary-actions">
+            <el-button
+              type="primary"
+              link
+              :icon="copied ? Check : CopyDocument"
+              :title="copied ? '已复制排查摘要' : '复制排查摘要'"
+              aria-label="复制排查摘要"
+              @click="copySummary"
+            />
+            <DiagnosticExportButton
+              :selection="{ scope: 'request', requestId: result.requestId }"
+              compact
+            />
+          </div>
         </div>
         <span v-if="refreshNote">{{ refreshNote }}</span>
         <span>{{ operationLabel(result.latest) }}</span>
@@ -375,15 +381,17 @@ function copyEventDetails(event: RequestLogEvent): string[] {
   justify-content: space-between;
   gap: 8px;
 }
-.request-diagnostics__copy-button.el-button {
+.request-diagnostics__summary-actions { display: flex; flex: none; gap: 2px; }
+.request-diagnostics__summary-actions :deep(.el-button) {
   flex: none;
   width: 32px;
   height: 32px;
   padding: 0;
   font-size: 18px;
+  margin-inline-start: 0;
 }
-.request-diagnostics--mobile .request-diagnostics__copy-button.el-button { width: 44px; }
-.request-diagnostics__copy-button:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+.request-diagnostics--mobile .request-diagnostics__summary-actions :deep(.el-button) { width: 44px; }
+.request-diagnostics__summary-actions :deep(.el-button:focus-visible) { outline: 2px solid currentColor; outline-offset: 2px; }
 .request-diagnostics__timeline-heading { font-size: 14px; margin: 12px 0 8px; }
 .request-diagnostics__technical { border-block-start: 1px solid var(--el-border-color-light); margin-block-start: 6px; padding-block-start: 8px; }
 .request-diagnostics__technical > dl { margin: 0; }

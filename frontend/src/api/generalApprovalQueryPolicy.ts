@@ -20,8 +20,10 @@ export async function getGeneralApprovalQueryPolicy(signal?: AbortSignal): Promi
   return response.data.data
 }
 
-export async function getGeneralApprovalQueryTemplates(signal?: AbortSignal): Promise<GeneralApprovalQueryDirectory> {
-  const response = await http.get<ApiEnvelope<GeneralApprovalQueryDirectory>>('/admin/general-approval-query-templates', { signal, timeout: 120_000 })
+export async function getGeneralApprovalQueryTemplates(signal?: AbortSignal, refresh = false): Promise<GeneralApprovalQueryDirectory> {
+  const response = await http.post<ApiEnvelope<GeneralApprovalQueryDirectory>>('/admin/general-approval-query-templates', undefined, {
+    signal, timeout: 120_000, ...(refresh ? { params: { refresh: true } } : {}),
+  })
   return response.data.data
 }
 

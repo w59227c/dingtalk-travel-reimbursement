@@ -1,14 +1,17 @@
 <script setup lang="ts">
 import { ArrowDown, ArrowUp } from '@element-plus/icons-vue'
-import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { apiErrorCode, apiErrorMessage } from '@/api/errors'
 import {
-  listRequestLogs, listSystemEvents, searchRequestLogEmployees, type DiagnosticHours, type RequestListCursor,
+  listRequestLogs, listSystemEvents, type DiagnosticExportSelection,
+  type DiagnosticHours, type RequestListCursor,
   type RequestLogFilters, type RequestLogSummary, type SystemLogEvent,
 } from '@/api/requestDiagnostics'
+import type { DirectoryEntry } from '@/api/settings'
 import ActionableAlert from '@/components/ActionableAlert.vue'
 import { useAuthStore } from '@/stores/auth'
-import DirectoryGrantField from './DirectoryGrantField.vue'
+import DiagnosticExportButton from './DiagnosticExportButton.vue'
+import RequestLogEmployeeFilter from './RequestLogEmployeeFilter.vue'
 import { categoryLabels, compareLogPositions, dateFormat, requestSummaryLabel } from './requestLogPresentation'
 
 const props = defineProps<{
@@ -27,7 +30,14 @@ const auth = useAuthStore()
 const hours = ref<DiagnosticHours>(props.view === 'requests' ? 24 : 168)
 const category = ref<RequestLogFilters['category']>('all')
 const outcome = ref<RequestLogFilters['outcome']>('abnormal')
-const employeeIds = ref<string[]>([])
+const employee = ref<DirectoryEntry | null>(null)
+const requestFilters = computed<RequestLogFilters>(() => ({
+  hours: hours.value, category: category.value, outcome: outcome.value,
+  ...(employee.value ? { employeeId: employee.value.id } : {}),
+}))
+const exportSelection = computed<DiagnosticExportSelection>(() => props.view === 'system'
+  ? { scope: 'system', hours: hours.value }
+  : { scope: 'requests', ...requestFilters.value })
 const requests = ref<RequestLogSummary[]>([])
 const incidents = ref<SystemLogEvent[]>([])
 const requestCursor = ref<RequestListCursor | null>(null)
@@ -95,11 +105,7 @@ async function load(more = false, refresh = false): Promise<void> {
   if (refreshOpenDetails) emit('refreshStart')
   try {
     if (props.view === 'requests') {
-      const employeeId = employeeIds.value[0]
-      const filters = {
-        hours: hours.value, category: category.value, outcome: outcome.value,
-        ...(employeeId ? { employeeId } : {}),
-      }
+      const filters = requestFilters.value
       const previousEnd = replaceSnapshot ? requests.value.at(-1) : undefined
       let page = await listRequestLogs(
         filters,
@@ -228,15 +234,16 @@ function reloadFilteredRecords(): void {
   void load()
 }
 
-function filterEmployee(ids: string[]): void {
-  if (ids[0] === employeeIds.value[0]) return
-  employeeIds.value = ids
+function filterEmployee(entry: DirectoryEntry | null): void {
+  const changed = entry?.id !== employee.value?.id
+  employee.value = entry
+  if (!changed) return
   reloadFilteredRecords()
 }
 
 watch([hours, category, outcome], reloadFilteredRecords)
 watch([() => auth.isAdmin, () => auth.session?.csrfToken], () => {
-  employeeIds.value = []
+  employee.value = null
   reset()
   if (auth.isAdmin) void load()
 }, { immediate: true, flush: 'sync' })
@@ -268,73 +275,75 @@ onBeforeUnmount(() => {
     :style="{ paddingBlockEnd: collapseSpace ? `${collapseSpace}px` : undefined }"
   >
     <div class="diagnostic-browser__filters">
-      <label>
-        <span>时间范围</span>
-        <el-select
-          v-model="hours"
-          aria-label="时间范围"
-        >
-          <el-option
-            v-for="period in periods"
-            :key="period.value"
-            v-bind="period"
-          />
-        </el-select>
-      </label>
-      <template v-if="view === 'requests'">
-        <label>
-          <span>业务</span>
-          <el-select
-            v-model="category"
-            aria-label="业务"
-          >
-            <el-option
-              value="all"
-              label="全部业务"
-            />
-            <el-option
-              v-for="(label, key) in categoryLabels"
-              :key="key"
-              :value="key"
-              :label="label"
-            />
-          </el-select>
-        </label>
-        <label>
-          <span>结果</span>
-          <el-select
-            v-model="outcome"
-            aria-label="结果"
-          >
-            <el-option
-              v-for="(label, key) in outcomes"
-              :key="key"
-              :value="key"
-              :label="label"
-            />
-          </el-select>
-        </label>
-      </template>
-      <el-button
-        plain
-        class="diagnostic-browser__refresh"
-        :loading="loading"
-        @click="load(false, true)"
+      <div
+        class="diagnostic-browser__fields"
+        :class="{ 'diagnostic-browser__fields--requests': view === 'requests' }"
       >
-        刷新列表
-      </el-button>
+        <label>
+          <span>时间范围</span>
+          <el-select
+            v-model="hours"
+            aria-label="时间范围"
+          >
+            <el-option
+              v-for="period in periods"
+              :key="period.value"
+              v-bind="period"
+            />
+          </el-select>
+        </label>
+        <template v-if="view === 'requests'">
+          <label>
+            <span>业务</span>
+            <el-select
+              v-model="category"
+              aria-label="业务"
+            >
+              <el-option
+                value="all"
+                label="全部业务"
+              />
+              <el-option
+                v-for="(label, key) in categoryLabels"
+                :key="key"
+                :value="key"
+                :label="label"
+              />
+            </el-select>
+          </label>
+          <label>
+            <span>结果</span>
+            <el-select
+              v-model="outcome"
+              aria-label="结果"
+            >
+              <el-option
+                v-for="(label, key) in outcomes"
+                :key="key"
+                :value="key"
+                :label="label"
+              />
+            </el-select>
+          </label>
+        </template>
+      </div>
+      <div class="diagnostic-browser__actions">
+        <el-button
+          plain
+          class="diagnostic-browser__refresh"
+          :loading="loading"
+          @click="load(false, true)"
+        >
+          刷新列表
+        </el-button>
+        <DiagnosticExportButton :selection="exportSelection" />
+      </div>
     </div>
-    <DirectoryGrantField
+    <RequestLogEmployeeFilter
       v-if="view === 'requests'"
       class="diagnostic-browser__employee"
-      :model-value="employeeIds"
-      kind="employee"
-      label="员工筛选"
-      empty-label="全部员工"
-      :limit="1"
-      :employee-lookup="searchRequestLogEmployees"
+      :model-value="employee"
       :mobile="mobile"
-      inline
       @update:model-value="filterEmployee"
     />
     <ActionableAlert
@@ -453,10 +462,43 @@ onBeforeUnmount(() => {
   --request-log-action-width: 44px;
   --request-log-column-gap: 16px;
 }
-.diagnostic-browser__filters { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; margin-block-end: 12px; }
-.diagnostic-browser__filters label { flex: 0 1 154px; min-width: 0; display: grid; gap: 4px; }
+.diagnostic-browser__filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px 12px;
+  margin-block-end: 12px;
+  --filter-min-width: 112px;
+  --filter-gap: 8px;
+}
+.diagnostic-browser__fields {
+  display: flex;
+  flex: 1 1 var(--filter-min-width);
+  flex-wrap: wrap;
+  gap: var(--filter-gap);
+  min-inline-size: 0;
+}
+.diagnostic-browser__fields--requests {
+  flex-basis: calc(3 * var(--filter-min-width) + 2 * var(--filter-gap));
+}
+.diagnostic-browser__filters label {
+  flex: 1 0 0;
+  min-inline-size: min(var(--filter-min-width), 100%);
+  max-inline-size: 154px;
+  display: grid;
+  gap: 4px;
+}
 .diagnostic-browser__filters label > span { color: var(--el-text-color-regular); font-size: 13px; }
 .diagnostic-browser__filters .el-select { width: 100%; }
+.diagnostic-browser__actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  max-inline-size: 100%;
+  margin-inline-start: auto;
+}
+.diagnostic-browser__actions :deep(.el-button + .el-button) { margin-inline-start: 0; }
 .diagnostic-browser__refresh { min-inline-size: 110px; }
 .diagnostic-browser__employee { margin-block-end: 12px; }
 .diagnostic-browser__list { margin: 0; padding: 0; list-style: none; }
@@ -493,6 +535,5 @@ onBeforeUnmount(() => {
   .diagnostic-browser__main, .diagnostic-browser__meta { grid-column: 1; }
   .diagnostic-browser__timeline-toggle { grid-column: 2; grid-row: 1 / span 2; }
   .diagnostic-browser__row--system { grid-template-columns: minmax(0, 1fr); }
-  .diagnostic-browser__filters label { flex: 1 0 118px; }
 }
 </style>

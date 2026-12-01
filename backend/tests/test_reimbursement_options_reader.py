@@ -209,12 +209,30 @@ def test_background_options_reuse_recent_verified_catalog_but_explicit_reads_sta
     assert client.get(url).status_code == 200
     assert len(reads) == 2 * expected
 
-    later = utc_now() + timedelta(seconds=61)
-    monkeypatch.setattr(reimbursement_options_reader, "utc_now", lambda: later)
+    verified_at = utc_now()
+    monkeypatch.setattr(
+        reimbursement_options_reader, "utc_now", lambda: verified_at + timedelta(seconds=61),
+    )
     assert client.get(url + "&storedOnly=true").json() == first.json()
+    assert client.get(url + "&background=true").json() == first.json()
     assert len(reads) == 2 * expected
     assert client.get(url + "&reuseRecent=true").status_code == 200
     assert len(reads) == 3 * expected
+
+    verified_at = utc_now()
+    monkeypatch.setattr(
+        reimbursement_options_reader, "utc_now", lambda: verified_at + timedelta(minutes=4),
+    )
+    assert client.get(url + "&background=true").json() == first.json()
+    assert len(reads) == 3 * expected
+    monkeypatch.setattr(
+        reimbursement_options_reader, "utc_now", lambda: verified_at + timedelta(minutes=5),
+    )
+    assert client.get(url + "&background=true").status_code == 200
+    assert len(reads) == 4 * expected
+
+    assert client.get(url).status_code == 200
+    assert len(reads) == 5 * expected
 
 
 @pytest.mark.asyncio
@@ -261,7 +279,8 @@ async def test_concurrent_options_coalesce_and_critical_observations_refresh_sha
 
 
 @pytest.mark.parametrize("kind", ["travel", "general"])
-def test_options_never_reuse_drifted_or_unconfigured_catalog(client_factory, kind):
+@pytest.mark.parametrize("mode", ["reuseRecent", "background"])
+def test_options_never_reuse_drifted_or_unconfigured_catalog(client_factory, kind, mode):
     client = client_factory(auth_mock_enabled=True)
     mock_login(client)
     workflow = GeneralWorkflow()
@@ -272,15 +291,13 @@ def test_options_never_reuse_drifted_or_unconfigured_catalog(client_factory, kin
         profile.compatibility_status = "DRIFTED"
         database.commit()
     # Travel deliberately re-observes drift and can recover. General requires confirmation.
-    response = client.get(f"/api/oa/reimbursements/options?kind={kind}&reuseRecent=true")
+    url = f"/api/oa/reimbursements/options?kind={kind}&{mode}=true"
+    response = client.get(url)
     assert response.status_code == (409 if kind == "general" else 200)
     with client.app.state.database_session_factory() as database:
         database.delete(database.get(OaTemplateProfile, key))
         database.commit()
-    assert (
-        client.get(f"/api/oa/reimbursements/options?kind={kind}&reuseRecent=true").status_code
-        == 409
-    )
+    assert client.get(url).status_code == 409
 
 
 @pytest.mark.asyncio

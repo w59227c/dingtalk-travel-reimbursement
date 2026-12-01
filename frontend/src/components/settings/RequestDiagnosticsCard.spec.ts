@@ -3,17 +3,19 @@ import ElementPlus from 'element-plus'
 import { flushPromises, mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
 import {
-  listRequestLogs, listSystemEvents, searchRequestLogEmployees, searchRequestLogs,
+  exportDiagnosticLogs, listRequestLogs, listSystemEvents, searchRequestLogEmployees, searchRequestLogs,
   type RequestListPage, type RequestLogEvent, type RequestLogPage, type RequestLogSummary, type SystemLogEvent,
 } from '@/api/requestDiagnostics'
+import { downloadBlob } from '@/api/excel'
 import * as directory from '@/api/settings'
 import { useAuthStore } from '@/stores/auth'
 import RequestDiagnosticsCard from './RequestDiagnosticsCard.vue'
 
 vi.mock('@/api/requestDiagnostics', () => ({
   searchRequestLogs: vi.fn(), listRequestLogs: vi.fn(), listSystemEvents: vi.fn(),
-  searchRequestLogEmployees: vi.fn(),
+  searchRequestLogEmployees: vi.fn(), exportDiagnosticLogs: vi.fn(),
 }))
+vi.mock('@/api/excel', () => ({ downloadBlob: vi.fn() }))
 
 const first: RequestLogEvent = {
   id: 1, at: '2026-11-30T01:00:00Z', kind: 'source', operation: 'workflow_instance_read',
@@ -24,12 +26,13 @@ const second: RequestLogEvent = {
   status: 200, errorCode: 'DINGTALK_OPENAPI_FAILED', upstreamErrorCode: 'Fixture.Code',
   upstreamRequestId: 'fixture-upstream',
 }
+const exportMetadata = { version: 1, generatedAt: '2026-11-30T01:23:45+00:00', eventLimitReached: false }
 
 describe.each([false, true])('request diagnostics, mobile=%s', mobile => {
   it('filters by a selected employee and reloads all requests when cleared', async () => {
     const remote = vi.spyOn(directory, 'searchAdminEmployees').mockResolvedValue([])
     const find = vi.mocked(searchRequestLogEmployees).mockReset().mockResolvedValue([
-      { id: 'fixture-employee', name: '合成员工' },
+      { id: 'fixture-employee', name: '合成员工', departmentNames: ['合成项目组', '合成支持组'] },
     ])
     const pinia = createPinia()
     useAuthStore(pinia).session = {
@@ -45,31 +48,149 @@ describe.each([false, true])('request diagnostics, mobile=%s', mobile => {
       await flushPromises()
       expect(find).not.toHaveBeenCalled()
       const group = wrapper.get('[aria-label="员工筛选"]')
-      await group.get('button').trigger('click')
+      const openPicker = async () => {
+        await group.findAll('button').find(button => button.text() === '选择员工')!.trigger('click')
+        await flushPromises()
+      }
+      const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]')!
+      const click = (text: string) => Array.from(dialog().querySelectorAll('button'))
+        .find(button => button.textContent?.trim() === text)!.click()
+      const fill = (label: string, value: string) => {
+        const input = dialog().querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!
+        input.value = value
+        input.dispatchEvent(new Event('input', { bubbles: true }))
+      }
+      await openPicker()
+      expect(Array.from(dialog().querySelectorAll('button')).some(
+        button => button.textContent?.trim() === '确定',
+      )).toBe(false)
+      expect(dialog().textContent).not.toContain('按员工 ID')
+      fill('员工姓名或 userId', '合成员工')
       await flushPromises()
-      const search = document.querySelector<HTMLInputElement>('input[aria-label="员工姓名或 userId"]')!
-      search.value = '合成员工'
-      search.dispatchEvent(new Event('input', { bubbles: true }))
-      await flushPromises()
-      const dialog = document.querySelector('[role="dialog"]')!
-      Array.from(dialog.querySelectorAll('button')).find(button => button.textContent?.trim() === '搜索')!.click()
+      click('搜索')
       await flushPromises()
       expect(find).toHaveBeenCalledWith('合成员工', expect.any(AbortSignal))
-      dialog.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click()
-      await flushPromises()
-      Array.from(dialog.querySelectorAll('button')).find(button => button.textContent?.trim() === '确定')!.click()
+      const matches = dialog().querySelector('[aria-label="匹配的员工"]')!
+      expect(matches.textContent).toContain('合成项目组、合成支持组')
+      expect(matches.textContent).toContain('fixture-employee')
+      expect(listRequestLogs).toHaveBeenLastCalledWith(filters, expect.any(AbortSignal), undefined)
+      matches.querySelector('button')!.click()
       await flushPromises()
       expect(listRequestLogs).toHaveBeenLastCalledWith(
         { ...filters, employeeId: 'fixture-employee' }, expect.any(AbortSignal), undefined,
       )
       expect(group.text()).toContain('合成员工')
-      await group.get('.el-tag__close').trigger('click')
+      const exportLogs = vi.mocked(exportDiagnosticLogs).mockReset().mockResolvedValue({
+        ...exportMetadata, scope: 'requests', filters: { ...filters, employeeFiltered: true },
+        requestLimitReached: false, timelineRetainedSince: first.at,
+        requests: [{ requestId: 'fixture-lookup', events: [first, second] }],
+      })
+      vi.mocked(downloadBlob).mockClear()
+      await wrapper.get('button[aria-label="导出日志"]').trigger('click')
       await flushPromises()
+      expect(exportLogs).toHaveBeenCalledExactlyOnceWith(
+        { scope: 'requests', ...filters, employeeId: 'fixture-employee' }, expect.any(AbortSignal),
+      )
+      expect(downloadBlob).toHaveBeenCalledExactlyOnceWith(
+        expect.any(Blob), '报销排查-请求记录-2026-11-30T01-23-45Z.private.json',
+      )
+      const initialLoads = vi.mocked(listRequestLogs).mock.calls.length
+      await openPicker()
+      fill('员工姓名或 userId', '未提交的搜索词')
+      click('取消')
+      await flushPromises()
+      expect(listRequestLogs).toHaveBeenCalledTimes(initialLoads)
+
+      find.mockResolvedValueOnce([{ id: 'fixture-signed-out', name: 'fixture-signed-out' }])
+      await openPicker()
+      fill('员工姓名或 userId', ' fixture-signed-out ')
+      await flushPromises()
+      click('搜索')
+      await flushPromises()
+      expect(find).toHaveBeenLastCalledWith('fixture-signed-out', expect.any(AbortSignal))
+      expect(listRequestLogs).toHaveBeenCalledTimes(initialLoads)
+      click('fixture-signed-out')
+      await flushPromises()
+      expect(listRequestLogs).toHaveBeenLastCalledWith(
+        { ...filters, employeeId: 'fixture-signed-out' }, expect.any(AbortSignal), undefined,
+      )
+      expect(group.text()).toContain('fixture-signed-out')
+      await group.findAll('button').find(button => button.text() === '清除筛选')!.trigger('click')
+      await flushPromises()
+      expect(group.text()).toContain('全部员工')
       expect(listRequestLogs).toHaveBeenLastCalledWith(filters, expect.any(AbortSignal), undefined)
+      expect(find).toHaveBeenCalledTimes(2)
       expect(remote).not.toHaveBeenCalled()
     } finally {
       wrapper.unmount()
       remote.mockRestore()
+    }
+  })
+
+  it('downloads a single timeline and system events from their own controls', async () => {
+    const pinia = createPinia()
+    const auth = useAuthStore(pinia)
+    auth.session = {
+      user: { userId: 'fixture', name: '合成管理员' }, departments: [], selectedDepartment: null,
+      csrfToken: 'synthetic-csrf', isAdmin: true,
+    }
+    const requestId = 'fixture-exact-export'
+    const incident: SystemLogEvent = {
+      id: 10, code: 'OA_WORKER_POLL', year: null, firstAt: first.at, lastAt: first.at,
+      resolvedAt: second.at, occurrences: 1, reason: null,
+    }
+    vi.mocked(listRequestLogs).mockReset().mockResolvedValue({ items: [], nextCursor: null })
+    vi.mocked(listSystemEvents).mockReset().mockResolvedValue({ items: [incident], nextBeforeId: null })
+    vi.mocked(searchRequestLogs).mockReset().mockResolvedValue({
+      requestId, latest: second, events: [first, second], nextAfterId: null,
+    })
+    const exportLogs = vi.mocked(exportDiagnosticLogs).mockReset()
+      .mockResolvedValueOnce({
+        ...exportMetadata, scope: 'request', filters: { requestId },
+        requestLimitReached: false, timelineRetainedSince: first.at,
+        requests: [{ requestId, events: [first, second] }],
+      })
+      .mockResolvedValueOnce({
+        ...exportMetadata, scope: 'system', filters: { hours: 168 }, systemEvents: [incident],
+      })
+    vi.mocked(downloadBlob).mockClear()
+    const wrapper = mount(RequestDiagnosticsCard, {
+      props: { mobile }, global: { plugins: [pinia, ElementPlus] },
+    })
+    try {
+      await wrapper.get('input[aria-label="请求编号"]').setValue(requestId)
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      await wrapper.get('button[aria-label="导出此请求日志"]').trigger('click')
+      await flushPromises()
+      expect(exportLogs).toHaveBeenNthCalledWith(
+        1, { scope: 'request', requestId }, expect.any(AbortSignal),
+      )
+      expect(downloadBlob).toHaveBeenNthCalledWith(
+        1, expect.any(Blob), '报销排查-请求时间线-2026-11-30T01-23-45Z.private.json',
+      )
+      await wrapper.get('[role="tab"][id$="system"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('[role="tabpanel"][id$="system"] button[aria-label="导出日志"]').trigger('click')
+      await flushPromises()
+      expect(exportLogs).toHaveBeenNthCalledWith(
+        2, { scope: 'system', hours: 168 }, expect.any(AbortSignal),
+      )
+      expect(downloadBlob).toHaveBeenNthCalledWith(
+        2, expect.any(Blob), '报销排查-系统事件-2026-11-30T01-23-45Z.private.json',
+      )
+
+      let complete!: (report: Awaited<ReturnType<typeof exportDiagnosticLogs>>) => void
+      exportLogs.mockReturnValueOnce(new Promise(resolve => { complete = resolve }))
+      await wrapper.get('[role="tabpanel"][id$="system"] button[aria-label="导出日志"]').trigger('click')
+      const signal = exportLogs.mock.lastCall?.[1]
+      auth.session = null
+      expect(signal?.aborted).toBe(true)
+      complete({ ...exportMetadata, scope: 'system', filters: { hours: 168 }, systemEvents: [incident] })
+      await flushPromises()
+      expect(downloadBlob).toHaveBeenCalledTimes(2)
+    } finally {
+      wrapper.unmount()
     }
   })
 
@@ -163,9 +284,12 @@ describe.each([false, true])('request diagnostics, mobile=%s', mobile => {
     } finally { wrapper.unmount() }
   })
 
-  it('shows an incomplete approval query even when its HTTP status is successful', async () => {
+  it.each([
+    ['/api/oa/general-approvals', ['detail', 'timeout'], '审批查询未完成', '审批详情读取失败、等待响应超时'],
+    ['/api/admin/general-approval-query-templates', ['directory'], '模板目录读取未完成', '模板目录读取失败'],
+  ] as const)('shows an incomplete result for %s even when its HTTP status is successful', async (operation, reasons, title, details) => {
     const partial: RequestLogEvent = { ...second, kind: 'http', errorCode: undefined,
-      incompleteReasons: ['detail', 'timeout'] }
+      operation, incompleteReasons: [...reasons] }
     vi.mocked(searchRequestLogs).mockReset()
     vi.mocked(searchRequestLogs).mockResolvedValueOnce({ requestId: 'fixture-partial', latest: partial, events: [partial], nextAfterId: null })
     const wrapper = mount(RequestDiagnosticsCard, { props: { mobile }, global: { plugins: [createPinia(), ElementPlus] } })
@@ -174,8 +298,8 @@ describe.each([false, true])('request diagnostics, mobile=%s', mobile => {
       await wrapper.get('form').trigger('submit')
       await flushPromises()
       for (const selector of ['.request-diagnostics__latest', '.request-diagnostics__event']) {
-        expect(wrapper.get(selector).text()).toContain('审批查询未完成 · HTTP 200')
-        expect(wrapper.get(selector).text()).toContain('审批详情读取失败、等待响应超时')
+        expect(wrapper.get(selector).text()).toContain(`${title} · HTTP 200`)
+        expect(wrapper.get(selector).text()).toContain(details)
       }
     } finally { wrapper.unmount() }
   })

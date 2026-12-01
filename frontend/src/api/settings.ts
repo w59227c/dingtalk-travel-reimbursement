@@ -28,11 +28,30 @@ export interface DirectoryEntry {
   departmentNames?: string[]
 }
 
-export async function listAdminDepartments(parentId: string, signal?: AbortSignal): Promise<DirectoryEntry[]> {
-  const response = await http.get<ApiEnvelope<{ items: DirectoryEntry[] }>>('/admin/directory/departments', {
-    params: { parentId }, signal,
-  })
-  return response.data.data.items
+export interface DepartmentDirectoryEntry extends DirectoryEntry {
+  parentId: string
+}
+
+export interface DepartmentDirectoryStatus {
+  items: DepartmentDirectoryEntry[] | null
+  version: string | null
+  syncing: boolean
+  error: string | null
+  requestId: string | null
+}
+
+export async function getAdminDepartmentDirectory(signal: AbortSignal): Promise<DepartmentDirectoryStatus> {
+  const response = await http.get<ApiEnvelope<DepartmentDirectoryStatus>>('/admin/directory/departments', { signal })
+  return response.data.data
+}
+
+export async function syncAdminDepartmentDirectory(
+  onlyIfMissing: boolean, signal: AbortSignal,
+): Promise<DepartmentDirectoryStatus> {
+  const response = await http.post<ApiEnvelope<DepartmentDirectoryStatus>>('/admin/directory/departments/sync', {
+    onlyIfMissing,
+  }, { signal })
+  return response.data.data
 }
 
 export async function searchAdminEmployees(q: string, signal?: AbortSignal): Promise<DirectoryEntry[]> {

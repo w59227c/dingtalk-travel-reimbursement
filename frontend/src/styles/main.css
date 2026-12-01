@@ -338,7 +338,6 @@ a {
   .subsidy-preview strong { margin-left: 0; }
   .excel-download-action { justify-items: stretch; }
   .excel-download-action .el-button { width: 100%; }
-  .settings-rule-row { grid-template-columns: 64px minmax(0, 1fr); gap: 8px; }
   .settings-keyword-group {
     grid-template-columns: minmax(0, 1fr) auto;
     align-items: start;

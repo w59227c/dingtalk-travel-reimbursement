@@ -64,14 +64,14 @@ async function loadPolicy(): Promise<void> {
   }
 }
 
-async function loadDirectory(): Promise<void> {
+async function loadDirectory(refresh = false): Promise<void> {
   directoryRequest?.abort()
   const controller = new AbortController()
   directoryRequest = controller
   directoryLoading.value = true
   directoryError.value = ''; directoryNotice.value = ''; directoryComplete.value = false
   try {
-    const result = await getGeneralApprovalQueryTemplates(controller.signal)
+    const result = await getGeneralApprovalQueryTemplates(controller.signal, refresh)
     if (!active || !dialogOpen.value || controller.signal.aborted) return
     directoryComplete.value = result.complete
     if (result.complete) {
@@ -85,9 +85,7 @@ async function loadDirectory(): Promise<void> {
         if (!conflict.value) saveError.value = ''
       }
     } else {
-      const picked = new Set(selected.value)
-      const previousPicks = directory.value.filter(item => picked.has(item.processCode))
-      directory.value = [...new Map([...previousPicks, ...result.items]
+      directory.value = [...new Map([...directory.value, ...result.items]
         .map(item => [item.processCode, item])).values()]
       directoryError.value = result.limitReached
         ? '企业模板目录达到读取上限，暂不能新增排除项。仍可取消已有排除项。'
@@ -250,7 +248,7 @@ onBeforeUnmount(() => {
     <el-dialog
       :model-value="dialogOpen"
       title="选择要排除的审批模板"
-      :width="props.mobile ? 'calc(100% - 24px)' : 'min(680px, calc(100% - 32px))'"
+      :width="props.mobile ? 'min(520px, calc(100vw - 32px))' : 'min(680px, calc(100vw - 32px))'"
       :top="props.mobile ? '4vh' : '12vh'"
       :show-close="!saving"
       :close-on-click-modal="false"
@@ -260,48 +258,27 @@ onBeforeUnmount(() => {
       :class="{ 'settings-dialog--mobile': props.mobile }"
       @update:model-value="onDialogChange"
     >
-      <p class="field-help exclusions-dialog-intro">
-        勾选的模板从普通费用的审批类别中移除。取消勾选后，能在钉钉看到该模板的员工可再次查询。
-      </p>
       <el-alert
         v-if="policy?.valid === false"
         title="当前配置无效。清空排除项并保存后，将按员工在钉钉可见的类别查询。"
         type="error"
         :closable="false"
       />
-      <el-input
-        v-model="keyword"
-        placeholder="搜索模板名称或代码"
-        aria-label="搜索审批模板"
-        clearable
-        :disabled="saving"
-      />
-      <div class="exclusions-dialog-toolbar">
-        <span
-          class="exclusions-status"
-          role="status"
+      <div class="settings-picker-toolbar">
+        <el-input
+          v-model="keyword"
+          placeholder="模板名称或代码"
+          aria-label="搜索审批模板"
+          clearable
+          :disabled="saving"
+        />
+        <el-button
+          :loading="directoryLoading"
+          :disabled="saving"
+          @click="loadDirectory(true)"
         >
-          已选 {{ selected.length }} 项
-        </span>
-        <div class="exclusions-dialog-buttons">
-          <el-button
-            link
-            :disabled="saving || (!selected.length && policy?.valid !== false)"
-            data-testid="restore-all-templates"
-            @click="selected = []"
-          >
-            清空选择
-          </el-button>
-          <el-button
-            link
-            type="primary"
-            :loading="directoryLoading"
-            :disabled="saving"
-            @click="loadDirectory"
-          >
-            刷新模板
-          </el-button>
-        </div>
+          刷新模板
+        </el-button>
       </div>
       <ActionableAlert
         v-if="directoryError"
@@ -332,7 +309,7 @@ onBeforeUnmount(() => {
           @change="toggle(item.processCode, Boolean($event))"
         >
           <span class="template-option-text">
-            <strong>{{ item.name || '未命名审批单' }}</strong>
+            <span>{{ item.name || '未命名审批单' }}</span>
             <small>{{ item.processCode }}</small>
             <small v-if="item.unavailable">当前目录未找到，原排除设置仍保留</small>
           </span>
@@ -364,22 +341,36 @@ onBeforeUnmount(() => {
         </template>
       </ActionableAlert>
       <template #footer>
-        <div class="exclusions-dialog-buttons">
+        <div class="settings-picker-footer exclusions-footer">
           <el-button
-            :disabled="saving"
-            @click="close"
+            link
+            :disabled="saving || (!selected.length && policy?.valid !== false)"
+            data-testid="restore-all-templates"
+            @click="selected = []"
           >
-            取消
+            清空选择
           </el-button>
-          <el-button
-            type="primary"
-            :loading="saving"
-            :disabled="!canSave"
-            data-testid="save-template-exclusions"
-            @click="save"
-          >
-            保存排除设置
-          </el-button>
+          <span
+            class="settings-picker-count"
+            role="status"
+          >已选 {{ selected.length }} 项</span>
+          <div class="settings-picker-actions">
+            <el-button
+              :disabled="saving"
+              @click="close"
+            >
+              取消
+            </el-button>
+            <el-button
+              type="primary"
+              :loading="saving"
+              :disabled="!canSave"
+              data-testid="save-template-exclusions"
+              @click="save"
+            >
+              保存排除设置
+            </el-button>
+          </div>
         </div>
       </template>
     </el-dialog>
@@ -387,7 +378,6 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.exclusions-dialog-intro { margin: 0; }
 .exclusions-summary {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
@@ -396,7 +386,7 @@ onBeforeUnmount(() => {
 }
 .settings-card-feedback + .exclusions-summary { margin-top: 12px; }
 .exclusions-status { margin: 0; color: var(--el-text-color-regular); font-size: 13px; line-height: 1.5; }
-.excluded-tags, .exclusions-dialog-toolbar, .exclusions-dialog-buttons {
+.excluded-tags {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -412,30 +402,31 @@ onBeforeUnmount(() => {
   white-space: normal;
   overflow-wrap: anywhere;
 }
-.exclusions-dialog-toolbar { justify-content: space-between; }
-.exclusions-dialog-buttons { justify-content: flex-end; margin-inline-start: auto; }
-.exclusions-dialog-buttons :deep(.el-button) { margin: 0; }
+.exclusions-footer > .el-button { margin-inline-end: auto; }
+@container (max-width: 340px) {
+  .exclusions-footer { display: grid; grid-template-columns: minmax(0, 1fr) auto; row-gap: 0; }
+  .exclusions-footer .settings-picker-actions { grid-column: 1 / -1; justify-self: end; }
+}
 .template-options {
   max-height: 46dvh;
   overflow-y: auto;
   overscroll-behavior-y: contain;
-  border: 1px solid var(--el-border-color-lighter);
-  border-radius: 6px;
+  border: 1px solid var(--el-border-color);
+  border-radius: var(--el-border-radius-base);
 }
 .template-options[aria-busy="true"] { min-height: 56px; }
 .template-option {
   width: 100%;
   height: auto;
-  min-height: 48px;
-  padding: 9px 10px;
+  min-height: 44px;
+  padding: 7px 12px;
   margin: 0;
-  align-items: flex-start;
+  align-items: center;
   white-space: normal;
 }
 .template-option + .template-option { border-top: 1px solid var(--el-border-color-lighter); }
 .template-option:not(.is-disabled):hover { background: var(--el-fill-color-light); }
 .template-option.is-checked { background: var(--el-color-primary-light-9); }
-.template-option :deep(.el-checkbox__input) { margin-top: 4px; }
 .template-option :deep(.el-checkbox__label) { min-width: 0; }
 .template-option-text { min-width: 0; display: flex; flex-direction: column; gap: 2px; line-height: 1.35; overflow-wrap: anywhere; }
 .template-option-text small { color: var(--el-text-color-secondary); }
@@ -450,6 +441,7 @@ onBeforeUnmount(() => {
 }
 .approval-exclusions-dialog > .el-dialog__header,
 .approval-exclusions-dialog > .el-dialog__footer { flex-shrink: 0; }
+.approval-exclusions-dialog > .el-dialog__footer { container-type: inline-size; }
 .approval-exclusions-dialog > .el-dialog__body {
   display: flex;
   flex-direction: column;
@@ -458,5 +450,4 @@ onBeforeUnmount(() => {
   overflow-y: auto;
 }
 .approval-exclusions-dialog > .el-dialog__body > :not(.template-options) { flex-shrink: 0; }
-.approval-exclusions-dialog.settings-dialog--mobile .exclusions-dialog-toolbar .el-button { min-height: 44px; }
 </style>

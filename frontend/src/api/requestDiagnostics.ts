@@ -12,7 +12,7 @@ export interface OcrStageTiming {
 export interface RequestLogEvent {
   id: number
   at: string
-  kind: 'http' | 'oa' | 'ocr' | 'dingtalk' | 'source' | 'cache'
+  kind: 'http' | 'oa' | 'ocr' | 'dingtalk' | 'source' | 'cache' | 'directory'
   operation?: string
   phase?: ReimbursementSubmissionStatus
   method?: string
@@ -88,6 +88,37 @@ export interface SystemLogEvent {
 export interface SystemLogPage {
   items: SystemLogEvent[]
   nextBeforeId: number | null
+}
+
+export type DiagnosticExportSelection =
+  | ({ scope: 'requests' } & RequestLogFilters)
+  | { scope: 'request'; requestId: string }
+  | { scope: 'system'; hours: DiagnosticHours }
+
+interface DiagnosticExportMetadata {
+  version: number
+  generatedAt: string
+  eventLimitReached: boolean
+}
+
+type DiagnosticExportFile = DiagnosticExportMetadata & (
+  | {
+    scope: 'requests' | 'request'
+    filters: object
+    requestLimitReached: boolean
+    timelineRetainedSince: string
+    requests: { requestId: string; summary?: RequestLogSummary; events: RequestLogEvent[] }[]
+  }
+  | { scope: 'system'; filters: { hours: DiagnosticHours }; systemEvents: SystemLogEvent[] }
+)
+
+export async function exportDiagnosticLogs(
+  selection: DiagnosticExportSelection, signal: AbortSignal,
+): Promise<DiagnosticExportFile> {
+  const response = await http.post<ApiEnvelope<DiagnosticExportFile>>(
+    '/admin/diagnostics/request-logs/export', selection, { signal },
+  )
+  return response.data.data
 }
 
 export async function searchRequestLogs(

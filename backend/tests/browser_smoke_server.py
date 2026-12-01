@@ -25,6 +25,7 @@ from app.core.request_diagnostics import SystemIssue
 from app.core.request_id import current_request_id
 from app.integrations.dingtalk.approval_summary import ApprovalSummaryField
 from app.integrations.dingtalk.workflow import WorkflowInstanceIdPage, WorkflowVisibleTemplate
+from app.services.dingtalk import DepartmentIdentity
 
 
 class SmokeSettings(Settings):
@@ -172,6 +173,20 @@ def create_smoke_app(root: Path, dist: Path):
         dingtalk_transport=httpx.MockTransport(deny_external),
         dingtalk_upload_transport=httpx.MockTransport(deny_external),
     )
+
+    async def list_synthetic_departments(parent_id: int) -> tuple[DepartmentIdentity, ...]:
+        await asyncio.sleep(0.15)
+        return {
+            1: (
+                DepartmentIdentity("100", "合成验收部门"),
+                DepartmentIdentity("200", "合成运营中心"),
+            ),
+            100: (DepartmentIdentity("110", "合成人事部"), DepartmentIdentity("120", "合成采购部")),
+            110: (DepartmentIdentity("111", "合成行政组"),),
+            200: (DepartmentIdentity("210", "合成采购部"),),
+        }.get(parent_id, ())
+
+    application.state.dingtalk_service.list_child_departments = list_synthetic_departments
     diagnostics = application.state.request_diagnostics
     diagnostics.enqueue(settings.dingtalk_corp_id, "preview-ocr-stages-001", {
         "kind": "http", "method": "POST",

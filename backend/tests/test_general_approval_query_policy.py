@@ -57,7 +57,11 @@ def test_admin_reads_entire_directory_without_employee_instance_scans(admin):
     assert policy["excludedTemplates"] == []
     workflow = admin.app.state.dingtalk_workflow
     assert workflow.directory_reads == 0
-    response = admin.get("/api/admin/general-approval-query-templates")
+    path = "/api/admin/general-approval-query-templates"
+    invalid = admin.post(path, headers={"X-CSRF-Token": "synthetic-invalid"})
+    assert invalid.status_code == 403
+    assert workflow.directory_reads == 0
+    response = admin.post(path)
     assert response.status_code == 200
     assert len(response.json()["data"]["items"]) == 47
     assert response.json()["data"]["complete"] is True
@@ -66,14 +70,59 @@ def test_admin_reads_entire_directory_without_employee_instance_scans(admin):
     assert workflow.detail_reads == 0
 
 
-@pytest.mark.parametrize("path", [
-    "/api/admin/general-approval-query-policy", "/api/admin/general-approval-query-templates",
+def test_admin_reopens_cached_directory_and_refreshes_without_weakening_save_validation(admin):
+    path = "/api/admin/general-approval-query-templates"
+    workflow = admin.app.state.dingtalk_workflow
+    first = admin.post(path)
+    assert first.status_code == 200
+    assert first.headers["cache-control"] == "no-store"
+    original = first.json()["data"]
+    assert workflow.directory_reads == 1
+
+    templates = workflow.templates
+    workflow.templates = (*templates[1:], WorkflowVisibleTemplate("PROC-NEW", "合成新模板"))
+    admin.headers["X-CSRF-Token"] = mock_login(admin)["csrfToken"]
+    assert admin.post(path).json()["data"] == original
+    assert workflow.directory_reads == 1
+
+    admin.headers["X-CSRF-Token"] = mock_login(admin)["csrfToken"]
+    rejected = save_policy(admin, ["PROC-00"])
+    assert rejected.status_code == 422
+    assert rejected.json()["error"]["code"] == "GENERAL_APPROVAL_QUERY_TEMPLATE_UNAVAILABLE"
+    assert workflow.directory_reads == 2
+    assert admin.post(path).json()["data"] == original
+
+    refreshed = admin.post(path, params={"refresh": "true"}).json()["data"]
+    assert refreshed["complete"] is True
+    assert refreshed["items"][-1] == {"processCode": "PROC-NEW", "name": "合成新模板"}
+    assert workflow.directory_reads == 3
+
+    async def partial():
+        return templates[:1], False
+
+    workflow.list_enterprise_templates = partial
+    failure = admin.post(path, params={"refresh": "true"}).json()["data"]
+    assert failure["complete"] is False
+    logs = admin.post("/api/admin/diagnostics/request-logs/list", json={
+        "category": "settings", "outcome": "abnormal",
+    }).json()["data"]["items"]
+    record, = [entry for entry in logs if entry["requestId"] == failure["requestId"]]
+    assert record["status"] == 200
+    assert record["outcome"] == "warning"
+    assert record["incompleteReasons"] == ["directory"]
+    assert admin.post(path).json()["data"] == refreshed
+
+
+@pytest.mark.parametrize("method,path", [
+    ("GET", "/api/admin/general-approval-query-policy"),
+    ("POST", "/api/admin/general-approval-query-templates"),
 ])
-def test_settings_require_admin_and_authenticated_session(client_factory, path):
+def test_settings_require_admin_and_authenticated_session(client_factory, method, path):
     client = client_factory(auth_mock_enabled=True)
-    assert client.get(path).status_code == 401
+    assert client.request(method, path).status_code == 401
     login = mock_login(client)
-    assert client.get(path).status_code == 403
+    client.headers["X-CSRF-Token"] = login["csrfToken"]
+    assert client.request(method, path).status_code == 403
     response = client.put("/api/admin/general-approval-query-policy", json={
         "excludedProcessCodes": [], "expectedRevision": "a" * 64,
     }, headers={"X-CSRF-Token": login["csrfToken"]})
@@ -153,7 +202,7 @@ def test_removing_exclusions_works_when_directory_is_incomplete_and_retains_miss
     workflow = admin.app.state.dingtalk_workflow
     saved = save_policy(admin, ["PROC-00", "PROC-01"]).json()["data"]
     workflow.templates = workflow.templates[2:]
-    response = admin.get("/api/admin/general-approval-query-templates")
+    response = admin.post("/api/admin/general-approval-query-templates")
     assert response.status_code == 200
     assert len(read_policy(admin)["excludedTemplates"]) == 2
     before = workflow.directory_reads
@@ -238,7 +287,7 @@ def test_admin_access_is_rechecked_after_remote_directory_read(admin, write):
         return workflow.templates, True
 
     workflow.list_enterprise_templates = revoke
-    response = save_policy(admin, ["PROC-00"], revision) if write else admin.get(
+    response = save_policy(admin, ["PROC-00"], revision) if write else admin.post(
         "/api/admin/general-approval-query-templates",
     )
     assert response.status_code == 403
@@ -284,7 +333,7 @@ def test_remote_directory_read_rechecks_fresh_department_admin_membership(
     original = read_policy(client)
     directory_reads.clear()
 
-    response = save_policy(client, ["PROC-00"], original["revision"]) if write else client.get(
+    response = save_policy(client, ["PROC-00"], original["revision"]) if write else client.post(
         "/api/admin/general-approval-query-templates",
     )
 
@@ -321,7 +370,7 @@ def test_capped_admin_directory_reports_limit_and_allows_removing_existing_exclu
         )
 
     workflow.list_enterprise_templates = capped
-    response = admin.get("/api/admin/general-approval-query-templates")
+    response = admin.post("/api/admin/general-approval-query-templates")
     assert response.status_code == 200
     data = response.json()["data"]
     assert data["limitReached"] is True
