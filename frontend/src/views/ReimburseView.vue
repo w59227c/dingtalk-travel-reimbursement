@@ -2576,7 +2576,7 @@ onBeforeUnmount(() => {
       aria-labelledby="page-title"
       data-testid="reimbursement-workspace-start"
     >
-      <div class="hero-intro">
+      <div>
         <div class="hero-meta">
           <p class="eyebrow">
             <span>钉钉工作台应用</span>
@@ -2722,7 +2722,7 @@ onBeforeUnmount(() => {
       </div>
       <div
         v-if="health.available !== true"
-        class="hero-actions"
+        class="hero-service-status"
       >
         <el-tag
           :type="health.available === false ? 'danger' : 'info'"
@@ -4292,8 +4292,7 @@ onBeforeUnmount(() => {
 }
 .reimbursement-kind-buttons .el-button:disabled { color: var(--el-text-color-placeholder); }
 .general-accounting-form { margin-top: 20px; }
-.hero-actions { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
-.hero-intro { flex: 1; min-width: 0; }
+.hero-service-status { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin-top: 12px; }
 .hero-meta { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .hero-links { display: flex; justify-content: flex-end; align-items: center; flex-wrap: wrap; gap: 4px 12px; }
 .hero-links .el-button { margin: 0; }
@@ -4355,6 +4354,7 @@ p.reimbursement-switch-note {
 }
 .reimbursement-page > .hero,
 .reimbursement-page :is(.reimbursement-card, .summary-card) { margin-block: 0; }
+.reimbursement-page > .hero { display: block; }
 .reimbursement-page :deep(.el-alert) { border-radius: 10px; }
 .save-recovery-detail { margin: 4px 0; }
 .save-error-detail { display: block; margin-top: 4px; font-size: var(--el-alert-description-font-size, 14px); }
@@ -4632,9 +4632,6 @@ p.reimbursement-switch-note {
   width: min(100%, 560px);
   padding: 16px 12px var(--mobile-footer-height, 116px);
 }
-.hero--mobile {
-  align-items: stretch;
-}
 .page-shell--mobile :is(.submitted-receipt, .submission-feedback-panel) { padding: var(--workspace-card-padding); }
 .page-shell--mobile .hero-meta { gap: 8px; }
 .page-shell--mobile .hero-links { flex: none; flex-wrap: nowrap; gap: 10px; }
@@ -4658,7 +4655,6 @@ p.reimbursement-switch-note {
 .hero--mobile h1 { font-size: 22px; }
 .hero--mobile .eyebrow { font-size: 12px; letter-spacing: .04em; }
 .hero--mobile .summary { font-size: 13px; line-height: 1.5; }
-.hero--mobile .hero-actions { flex-shrink: 0; }
 .mobile-step-nav {
   position: sticky;
   top: 0;

@@ -932,6 +932,48 @@ async function unknownRoute(page, mobile) {
   console.log(`PASS ${currentCase}`)
 }
 
+async function stableReimbursementHeader(page, mobile) {
+  currentCase = `reimbursement-header-stability-${page.viewportSize().width}`
+  const readiness = '**/api/ready'
+  let releaseCheck
+  const holdCheck = new Promise(resolve => { releaseCheck = resolve })
+  let checks = 0
+  const readinessRoute = localRoute(new URL(page.url()).origin, async route => {
+    if (++checks > 1) return route.continue()
+    await holdCheck
+    return route.fulfill({ status: 503, json: {
+      success: false, error: { code: 'SERVICE_UNAVAILABLE', message: '合成服务未就绪' },
+    } })
+  })
+  await page.route(readiness, readinessRoute)
+  try {
+    await page.goto(mobile ? '/m' : '/')
+    await page.getByText('正在连接服务…', { exact: true }).waitFor()
+    const actions = page.locator('.hero-links').filter({ hasText: '系统设置' })
+    await actions.getByRole('button', { name: '报销记录', exact: true }).waitFor()
+    const loading = await actions.boundingBox()
+    assert(loading)
+    const assertStable = async state => {
+      const position = await actions.boundingBox()
+      assert(position && Math.abs(position.x - loading.x) <= 1 && Math.abs(position.y - loading.y) <= 1,
+        `Reimbursement header shifted in ${state}: ${JSON.stringify({ loading, position })}`)
+    }
+    releaseCheck()
+    await page.getByText('服务暂不可用', { exact: true }).waitFor()
+    await assertStable('unavailable')
+    const retry = page.getByRole('button', { name: '重新检查服务', exact: true })
+    await retry.click()
+    await retry.waitFor({ state: 'hidden' })
+    assert.equal(checks, 2)
+    await assertStable('ready')
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
+  } finally {
+    releaseCheck()
+    await page.unroute(readiness, readinessRoute)
+  }
+  console.log(`PASS ${currentCase}`)
+}
+
 async function settingsNavigation(page, mobile) {
   currentCase = `${mobile ? 'mobile' : 'desktop'}-settings-navigation`
   const origin = new URL(page.url()).origin
@@ -2419,6 +2461,7 @@ async function run() {
     try {
       const session = await data(await context.request.post('/api/auth/mock'))
       await unknownRoute(page, mobile)
+      await stableReimbursementHeader(page, mobile)
       for (const kind of ['travel', 'general']) await previewMaterials(page, mobile, kind, fixture.png)
       await reviewSourceReceipt(page, mobile)
       await approvalSelection(page, mobile)
@@ -2447,6 +2490,7 @@ async function run() {
         try {
           await narrow.setViewportSize({ width: 320, height: 844 })
           await unknownRoute(narrow, true)
+          await stableReimbursementHeader(narrow, true)
           await settingsReloadPosition(narrow, true)
           await loadVisibleRequestRecords(narrow, true)
           await settingsErrors(narrow, true)
