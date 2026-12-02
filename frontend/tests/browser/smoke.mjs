@@ -769,6 +769,37 @@ async function approvalSelection(page, mobile) {
   console.log(`PASS ${currentCase}`)
 }
 
+async function travelApprovalClickKeepsScroll(page) {
+  currentCase = 'desktop-partially-visible-travel-approval'
+  await openKind(page, 'travel', false)
+  const row = page.getByTestId('travel-approval-section').locator('.travel-approval-row').first()
+  const checkbox = row.getByRole('checkbox')
+  await row.locator('input:not(:disabled)').waitFor({ state: 'attached' })
+  const original = await checkbox.isChecked()
+  for (const checked of [!original, original]) {
+    const point = await row.evaluate(element => {
+      const control = element.querySelector('label')
+      // Let only the bottom edge of the hit area show at the top of the viewport.
+      window.scrollBy(0, control.getBoundingClientRect().bottom - 8)
+      const bounds = control.getBoundingClientRect()
+      const x = bounds.left + bounds.width / 2
+      const y = bounds.bottom - 4
+      return { x, y, position: window.scrollY, partiallyVisible: bounds.top < 0
+        && control.contains(document.elementFromPoint(x, y)) }
+    })
+    assert(point.partiallyVisible && point.position > 0)
+    const saved = page.waitForResponse(response => response.request().method() === 'PUT'
+      && new URL(response.url()).pathname.endsWith('/related-approvals'))
+    await page.mouse.click(point.x, point.y)
+    assert((await saved).ok())
+    await row.locator('input:not(:disabled)').waitFor({ state: 'attached' })
+    assert.equal(await checkbox.isChecked(), checked)
+    const after = await page.evaluate(() => window.scrollY)
+    assert(Math.abs(after - point.position) <= 2, `Approval selection moved the page from ${point.position} to ${after}`)
+  }
+  console.log(`PASS ${currentCase}`)
+}
+
 async function travelApprovalFiltering(page, mobile) {
   currentCase = `${mobile ? 'mobile' : 'desktop'}-travel-approval-filtering`
   await openKind(page, 'travel', false)
@@ -1924,6 +1955,70 @@ async function submissionNotices(page, mobile, draft) {
   console.log(`PASS ${currentCase}`)
 }
 
+async function departmentPickerLayout(page, mobile) {
+  currentCase = `${mobile ? 'mobile' : 'desktop'}-department-picker-${page.viewportSize().width}`
+  const viewport = page.viewportSize()
+  const path = '/api/admin/directory/departments'
+  const names = [
+    '合成精密设备智能制造数字化技术研究有限公司区域分公司',
+    '合成工业物联研发技术中心系统集成事业部',
+    '合成工业物联项目交付部门',
+    '合成项目交付支持小组',
+  ]
+  const items = names.map((name, index) => ({
+    id: String(101 + index), name, parentId: index === 0 ? '1' : String(100 + index),
+  }))
+  await page.goto(mobile ? '/m/settings' : '/admin/settings')
+  const mock = localRoute(new URL(page.url()).origin, route => route.fulfill({
+    json: { success: true, data: { items, version: 'synthetic-department-layout', syncing: false, error: null } },
+  }))
+  await page.route(path, mock)
+  try {
+    for (const section of ['admin-permissions', 'reimbursement-delegation']) {
+      if (!mobile) await page.setViewportSize({ ...viewport, width: 744 })
+      const field = page.locator(`#${section}`).getByRole('group', { name: '按部门授权', exact: true })
+      await field.getByRole('button', { name: '选择部门', exact: true }).click()
+      const dialog = page.getByRole('dialog', { name: '选择部门', exact: true })
+      for (const name of names.slice(0, -1)) {
+        if (mobile) await dialog.getByRole('button', { name: `查看${name}的下级部门` }).click()
+        else await dialog.getByText(name, { exact: true }).click()
+      }
+      const leafName = names.at(-1)
+      const leaf = dialog.getByRole('checkbox', { name: mobile ? leafName : `选择${leafName}`, exact: true })
+      const assertInside = async () => {
+        const bounds = await dialog.locator('.el-dialog__body').evaluate(body => {
+          const padding = parseFloat(getComputedStyle(body.closest('.el-dialog')).paddingInlineEnd)
+          const right = body.closest('.el-dialog').getBoundingClientRect().right - padding
+          const contained = [...body.querySelectorAll('.settings-picker-toolbar, .department-cascader, .department-choices')]
+          return { right, controls: contained.map(control => ({
+            classes: control.className, right: control.getBoundingClientRect().right,
+          })) }
+        })
+        assert.equal(bounds.controls.length, 2)
+        for (const control of bounds.controls) {
+          assert(control.right <= bounds.right + 1, `${section}: ${control.classes} extends to ${control.right} past ${bounds.right}`)
+        }
+      }
+      await assertInside()
+      if (mobile) await leaf.check()
+      else await leaf.locator('xpath=ancestor::label').click()
+      assert(await leaf.isChecked())
+      if (!mobile) {
+        await page.setViewportSize(viewport)
+        await assertInside()
+        assert(await leaf.isChecked())
+      }
+      await dialog.getByRole('button', { name: '取消', exact: true }).click()
+      await dialog.waitFor({ state: 'hidden' })
+    }
+  } finally {
+    await page.unroute(path, mock)
+    await page.setViewportSize(viewport)
+  }
+  await page.goto(mobile ? '/m' : '/')
+  console.log(`PASS ${currentCase}`)
+}
+
 async function templateExclusions(page, context, mobile, fixture, csrfToken) {
   currentCase = `${mobile ? 'mobile' : 'desktop'}-template-exclusions`
   const headers = { 'X-CSRF-Token': csrfToken }
@@ -2311,6 +2406,7 @@ async function run() {
       for (const kind of ['travel', 'general']) await previewMaterials(page, mobile, kind, fixture.png)
       await reviewSourceReceipt(page, mobile)
       await approvalSelection(page, mobile)
+      if (!mobile) await travelApprovalClickKeepsScroll(page)
       await travelApprovalFiltering(page, mobile)
       await settingsNavigation(page, mobile)
       await settingsReloadPosition(page, mobile)
@@ -2320,6 +2416,7 @@ async function run() {
       await switchFromLongTimeline(page, mobile)
       await openTimelineNeighborWhileLoading(page, mobile)
       await attendanceSyncControls(page, mobile)
+      await departmentPickerLayout(page, mobile)
       await templateExclusions(page, context, mobile, fixture, session.csrfToken)
       for (const kind of ['travel', 'general']) {
         await associatePaymentProof(page, context, mobile, kind, fixture.drafts[kind], session.csrfToken)
@@ -2340,6 +2437,7 @@ async function run() {
           await requestDiagnostics(narrow, context, true, session.csrfToken)
           await switchFromLongTimeline(narrow, true)
           await openTimelineNeighborWhileLoading(narrow, true)
+          await departmentPickerLayout(narrow, true)
           await associatePaymentProof(narrow, context, true, 'travel', fixture.drafts.travel, session.csrfToken)
           await focusUploadIssue(narrow, true, fixture.png)
           await longApprovalSummary(narrow, true)

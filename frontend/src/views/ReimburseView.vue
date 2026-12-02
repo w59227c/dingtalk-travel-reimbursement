@@ -3776,18 +3776,15 @@ onBeforeUnmount(() => {
                   data-testid="derived-accounting-summary"
                   aria-labelledby="derived-accounting-heading"
                 >
-                  <div class="derived-accounting-heading">
-                    <div>
-                      <h2 id="derived-accounting-heading">
-                        已自动带入
-                      </h2>
-                      <p>以所选出差审批为准，无需重复填写。</p>
-                    </div>
-                  </div>
+                  <header class="derived-accounting-heading">
+                    <h2 id="derived-accounting-heading">
+                      已自动带入
+                    </h2>
+                    <p>以所选出差审批为准，无需重复填写。</p>
+                  </header>
                   <dl
-                    :class="{ 'derived-accounting-list--compact': !props.mobile }"
+                    :class="{ 'derived-accounting-list--desktop': !props.mobile }"
                     class="derived-accounting-list"
-                    data-testid="derived-accounting-mobile-list"
                   >
                     <div class="derived-accounting-list__row">
                       <dt>所属公司</dt>
@@ -3802,17 +3799,19 @@ onBeforeUnmount(() => {
                       <dd>{{ selectedTravelTypeLabel || '选择出差审批后自动填入' }}</dd>
                     </div>
                     <div class="derived-accounting-list__row">
-                      <dt>出差日期</dt>
+                      <dt>
+                        出差日期
+                        <span
+                          v-if="selectedTravelPeriods.length > 1"
+                          class="travel-periods__count"
+                        >共 {{ selectedTravelPeriods.length }} 个时间段</span>
+                      </dt>
                       <dd>
                         <div
                           v-if="selectedTravelPeriods.length"
-                          class="travel-periods travel-periods--mobile"
+                          class="travel-periods"
                           data-testid="travel-periods"
                         >
-                          <span
-                            v-if="selectedTravelPeriods.length > 1"
-                            class="travel-periods__count"
-                          >共 {{ selectedTravelPeriods.length }} 个时间段</span>
                           <span
                             v-for="period in selectedTravelPeriods"
                             :key="`${period.startDate}-${period.endDate}`"
@@ -3836,53 +3835,6 @@ onBeforeUnmount(() => {
                       </dd>
                     </div>
                   </dl>
-                  <el-descriptions
-                    v-if="!props.mobile"
-                    :column="2"
-                    border
-                    class="derived-accounting-grid"
-                  >
-                    <el-descriptions-item label="所属公司">
-                      {{ displayedCompanyLabel || '选择出差审批后自动填入' }}
-                    </el-descriptions-item>
-                    <el-descriptions-item label="预算代码 / 项目">
-                      {{ displayedBudgetLabel || '选择出差审批后自动填入' }}
-                    </el-descriptions-item>
-                    <el-descriptions-item label="出差类别">
-                      {{ selectedTravelTypeLabel || '选择出差审批后自动填入' }}
-                    </el-descriptions-item>
-                    <el-descriptions-item label="出差日期">
-                      <div
-                        v-if="selectedTravelPeriods.length"
-                        class="travel-periods"
-                        data-testid="travel-periods"
-                      >
-                        <span
-                          v-if="selectedTravelPeriods.length > 1"
-                          class="travel-periods__count"
-                        >共 {{ selectedTravelPeriods.length }} 个时间段</span>
-                        <span
-                          v-for="period in selectedTravelPeriods"
-                          :key="`${period.startDate}-${period.endDate}`"
-                          class="travel-periods__item"
-                          :aria-label="period.startDate === period.endDate
-                            ? period.startDate
-                            : `${period.startDate} 至 ${period.endDate}`"
-                        >
-                          <time :datetime="period.startDate">{{ period.startDate }}</time>
-                          <template v-if="period.startDate !== period.endDate">
-                            <span class="travel-periods__end">
-                              <span aria-hidden="true">—</span>
-                              <time :datetime="period.endDate">{{ period.endDate }}</time>
-                            </span>
-                          </template>
-                        </span>
-                      </div>
-                      <template v-else>
-                        选择出差审批后自动填入
-                      </template>
-                    </el-descriptions-item>
-                  </el-descriptions>
                 </section>
                 <el-alert
                   v-if="formReadOnlyReason"
@@ -4537,22 +4489,15 @@ p.reimbursement-switch-note {
 .derived-accounting-section { container: derived-accounting / inline-size; margin-top: 22px; padding-top: 22px; border-top: 1px solid var(--el-border-color-lighter); }
 .derived-accounting-heading h2 { margin: 0; color: var(--el-text-color-primary); font-size: 16px; }
 .derived-accounting-heading p { margin: 6px 0 14px; color: var(--el-text-color-secondary); font-size: 13px; }
-.derived-accounting-grid { margin-bottom: 12px; }
-.derived-accounting-grid :deep(.el-descriptions__table) { table-layout: fixed; }
-.derived-accounting-grid :deep(.el-descriptions__content) { overflow-wrap: anywhere; }
 .derived-accounting-list {
-  overflow: hidden;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
   margin: 0 0 12px;
   border: 1px solid var(--el-border-color-lighter);
   border-radius: 10px;
   background: var(--el-fill-color-blank);
 }
-.derived-accounting-list.derived-accounting-list--compact { display: none; }
-@container derived-accounting (max-width: 640px) {
-  .derived-accounting-section .derived-accounting-grid { display: none; }
-  .derived-accounting-list.derived-accounting-list--compact { display: block; }
-}
-.derived-accounting-list__row { padding: 11px 12px; border-bottom: 1px solid var(--el-border-color-lighter); }
+.derived-accounting-list__row { min-width: 0; padding: 11px 12px; border-bottom: 1px solid var(--el-border-color-lighter); }
 .derived-accounting-list__row:last-child { border-bottom: 0; }
 .derived-accounting-list dt {
   margin: 0 0 5px;
@@ -4568,30 +4513,59 @@ p.reimbursement-switch-note {
   line-height: 1.55;
   overflow-wrap: anywhere;
 }
-.travel-periods { display: grid; justify-items: start; gap: 5px; }
-.travel-periods__count { color: var(--el-text-color-secondary); font-size: 12px; }
+.travel-periods { display: grid; grid-template-columns: minmax(0, 1fr); justify-items: start; gap: 4px; }
+.travel-periods__count { margin-inline-start: 8px; font-weight: 400; }
 .travel-periods__item {
-  flex-wrap: wrap;
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   max-width: 100%;
   color: var(--el-text-color-primary);
-  white-space: normal;
+  font-variant-numeric: tabular-nums;
 }
 .travel-periods__item::before {
+  flex: none;
   width: 5px;
   height: 5px;
-  flex: none;
   border-radius: 50%;
   background: var(--el-color-primary-light-3);
   content: '';
 }
 .travel-periods__item time { white-space: nowrap; }
 .travel-periods__end { display: inline-flex; align-items: baseline; gap: inherit; }
-.travel-periods--mobile { width: 100%; gap: 7px; }
-.travel-periods--mobile .travel-periods__item { gap: 4px; }
-.travel-periods--mobile .travel-periods__item time { white-space: nowrap; }
+.travel-periods__end > span { color: var(--expense-supporting-text-color); }
+@container derived-accounting (min-width: 768px) {
+  .derived-accounting-list--desktop {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    overflow: clip;
+  }
+  .derived-accounting-list--desktop .derived-accounting-list__row {
+    display: grid;
+    grid-template-columns: 128px minmax(0, 1fr);
+    padding: 0;
+  }
+  .derived-accounting-list--desktop .derived-accounting-list__row:nth-child(even) dt {
+    border-inline-start: 1px solid var(--el-border-color-lighter);
+  }
+  .derived-accounting-list--desktop .derived-accounting-list__row:nth-last-child(-n+2) { border-bottom: 0; }
+  .derived-accounting-list--desktop :is(dt, dd) { padding: 10px 12px; }
+  .derived-accounting-list--desktop dt {
+    margin: 0;
+    border-inline-end: 1px solid var(--el-border-color-lighter);
+    background: var(--el-fill-color-light);
+    color: var(--el-text-color-regular);
+    font-size: 13px;
+    line-height: 1.8;
+  }
+  .derived-accounting-list--desktop .travel-periods__count {
+    display: block;
+    margin: 2px 0 0;
+    color: var(--expense-supporting-text-color);
+    font-size: 12px;
+    line-height: 1.4;
+  }
+}
 .submission-actions { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
 .submission-actions { align-items: flex-end; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--el-border-color-lighter); }
 .submission-attachments { color: var(--el-text-color-regular); font-size: 13px; line-height: 1.6; }

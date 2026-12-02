@@ -4208,18 +4208,21 @@ describe('ReimburseView single-form OA flow', () => {
       ]
       await nextTick()
 
-      const layouts = wrapper.findAll('[data-testid="travel-periods"]')
-      expect(layouts).toHaveLength(mobile ? 1 : 2)
-      for (const periods of layouts) {
-        const separator = periods.classes().includes('travel-periods--mobile') ? '至' : '—'
-        expect(periods.text()).toContain('共 2 个时间段')
-        const rows = periods.findAll('.travel-periods__item')
-        expect(rows.map(row => row.text())).toEqual([
-          `2026-06-30${separator}2026-07-03`,
-          `2026-07-04${separator}2026-07-07`,
-        ])
-        expect(rows[1]?.attributes('aria-label')).toBe('2026-07-04 至 2026-07-07')
-      }
+      const summary = wrapper.get('[data-testid="derived-accounting-summary"]')
+      expect(summary.findAll('dl')).toHaveLength(1)
+      expect(summary.get('dl').classes().includes('derived-accounting-list--desktop')).toBe(!mobile)
+      expect(summary.get('.travel-periods__count').text()).toBe('共 2 个时间段')
+      const rows = summary.get('[data-testid="travel-periods"]').findAll('.travel-periods__item')
+      expect(rows.map(row => row.text())).toEqual([
+        '2026-06-30至2026-07-03',
+        '2026-07-04至2026-07-07',
+      ])
+      expect(rows[1]?.attributes('aria-label')).toBe('2026-07-04 至 2026-07-07')
+
+      expense.subsidyTrips = [{ ...expense.subsidyTrips[0]!, endDate: '2026-06-30' }]
+      await nextTick()
+      expect(summary.find('.travel-periods__count').exists()).toBe(false)
+      expect(summary.get('[data-testid="travel-periods"]').findAll('time')).toHaveLength(1)
       wrapper.unmount()
     },
   )

@@ -224,7 +224,7 @@ onBeforeUnmount(() => { clearTimeout(poll); controller?.abort() })
 </template>
 
 <style scoped>
-.department-picker { display: grid; min-width: 0; gap: 10px; }
+.department-picker { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: 10px; }
 .department-picker-status { margin: 0; color: var(--el-text-color-secondary); }
 .department-cascader { max-width: 100%; overflow-x: auto; }
 .department-cascade-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; padding-inline: 6px; }
