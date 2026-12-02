@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { Close, Refresh } from '@element-plus/icons-vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
-import { computed, h, onBeforeUnmount, reactive, ref, useId, watch } from 'vue'
+import { ElMessage, ElMessageBox, type ButtonInstance } from 'element-plus'
+import { computed, h, nextTick, onBeforeUnmount, reactive, ref, useId, watch } from 'vue'
 import ActionableAlert from '@/components/ActionableAlert.vue'
 import RequestErrorMessage from '@/components/RequestErrorMessage.vue'
 import MaterialStatusRow from './MaterialStatusRow.vue'
@@ -170,6 +170,7 @@ const hasOpenMaterialEditor = computed(() => editorVisible.value || proofPickerV
 const editorRevision = ref(0)
 const itineraryBatchEditorRevision = ref<number | null>(null)
 const itineraryPickerOnly = ref(false)
+const editorConfirmButton = ref<ButtonInstance>()
 const paymentExpenseContext = ref<{ fileId: string; draftId: string } | null>(null)
 const editor = reactive({
   id: '',
@@ -213,11 +214,20 @@ const materialPicker = useExpenseMaterialPicker({
 const { visible: proofPickerVisible, kind: proofPickerKind, selection: proofPickerSelection,
   error: proofPickerError, item: proofPickerItem, candidates: currentProofOptions,
   changed: proofPickerChanged } = materialPicker.proof
-const { changed: itineraryPickerChanged,
+const { changed: itineraryPickerChanged, matchMessage: itineraryMatchMessage,
   uploadError: itineraryPickerUploadError, item: itineraryPickerItem, candidates: itineraryOptions,
 } = materialPicker.itinerary
 const openProofPicker = materialPicker.proof.open
 const saveProofSelection = materialPicker.proof.confirm
+
+function unlinkItinerary(itemId: string, fileId: string): void {
+  if (durableActionDisabledReason.value) return
+  const item = expense.items.find(entry => entry.id === itemId)
+  if (!item?.itineraryFileIds?.includes(fileId) || item.category !== 'local_transport'
+    || (item.transportType ?? (item.requiresItinerary ? 'ride_hailing' : 'other')) !== 'ride_hailing') return
+  item.itineraryAutoMatchDisabled = true
+  item.itineraryFileIds = item.itineraryFileIds.filter(id => id !== fileId)
+}
 
 function unlinkPaymentProof(itemId: string, fileId: string): void {
   if (durableActionDisabledReason.value) return
@@ -1804,19 +1814,27 @@ async function ignoreDurableRecognition(file: ReimbursementDraftFile): Promise<v
   }
 }
 
-function saveItineraryPicker(automatic = false): void {
-  const message = materialPicker.itinerary.confirm(automatic)
+function saveItineraryPicker(): void {
+  const message = materialPicker.itinerary.confirm()
   if (message) ElMessage.warning(message)
 }
 
-function retryEditorItineraryMatching(): void {
-  if (props.readonly || !isDurableDraftEditable() || editor.itineraryFileIds.length
-    || editor.transportType !== 'ride_hailing') return
-  if (itineraryPickerOnly.value) saveItineraryPicker(true)
-  else {
-    editor.itineraryAutoMatchDisabled = false
-    saveItem()
+async function previewItineraryMatch(event: MouseEvent): Promise<void> {
+  const button = event.currentTarget as HTMLButtonElement
+  const restoreFocus = document.activeElement === button
+  materialPicker.itinerary.previewMatch()
+  if (!restoreFocus) return
+  await nextTick()
+  if (!button.isConnected && editorVisible.value && itineraryPickerOnly.value && document.activeElement === document.body) {
+    editorConfirmButton.value?.ref?.focus({ preventScroll: true })
   }
+}
+
+function retryEditorItineraryMatching(): void {
+  if (itineraryPickerOnly.value || props.readonly || !isDurableDraftEditable() || editor.itineraryFileIds.length
+    || editor.transportType !== 'ride_hailing') return
+  editor.itineraryAutoMatchDisabled = false
+  saveItem()
 }
 
 function saveItem(): void {
@@ -2570,6 +2588,7 @@ async function retryItemRecognition(id: string): Promise<void> {
             @preview="openMaterialPreview"
             @purpose="openMaterialEditor"
             @manage="openProofPicker(scope.row, $event)"
+            @unlink-itinerary="unlinkItinerary(scope.row.id, $event)"
             @unlink-payment-proof="unlinkPaymentProof(scope.row.id, $event)"
             @itinerary="openItineraryPicker(scope.row)"
           />
@@ -2719,6 +2738,7 @@ async function retryItemRecognition(id: string): Promise<void> {
           @preview="openMaterialPreview"
           @purpose="openMaterialEditor"
           @manage="openProofPicker(item, $event)"
+          @unlink-itinerary="unlinkItinerary(item.id, $event)"
           @unlink-payment-proof="unlinkPaymentProof(item.id, $event)"
           @itinerary="openItineraryPicker(item)"
         />
@@ -3221,6 +3241,7 @@ async function retryItemRecognition(id: string): Promise<void> {
           <el-form-item
             :label="itineraryPickerOnly ? '对应行程单' : '对应行程单（必填）'"
             class="expense-material-field"
+            :class="{ 'itinerary-picker-field': itineraryPickerOnly }"
           >
             <ExpenseFileSelect
               v-if="!itineraryPickerOnly || itineraryOptions.length || editor.itineraryFileIds.length"
@@ -3242,6 +3263,24 @@ async function retryItemRecognition(id: string): Promise<void> {
               class="field-help"
             >
               暂无可关联的行程单
+            </p>
+            <el-button
+              v-if="itineraryPickerOnly && editorSourceInvoice && editor.itineraryAutoMatchDisabled && !editor.itineraryFileIds.length"
+              class="itinerary-match-action"
+              link
+              type="primary"
+              aria-label="自动匹配行程单"
+              :disabled="Boolean(durableActionDisabledReason) || batchActive"
+              @click="previewItineraryMatch"
+            >
+              自动匹配
+            </el-button>
+            <p
+              v-if="itineraryPickerOnly"
+              class="field-help itinerary-match-feedback"
+              role="status"
+            >
+              {{ itineraryMatchMessage }}
             </p>
             <p
               v-if="itineraryUploadReason"
@@ -3340,11 +3379,9 @@ async function retryItemRecognition(id: string): Promise<void> {
                 inline
               />。可在费用材料中处理。
             </p>
-            <template v-if="editor.itineraryAutoMatchDisabled && editorSourceInvoice">
+            <template v-if="!itineraryPickerOnly && editor.itineraryAutoMatchDisabled && editorSourceInvoice">
               <p class="field-help">
-                {{ itineraryPickerOnly
-                  ? '手动选择后系统不会自动替换。清空选择后，可重新自动匹配。'
-                  : '已保留你的手动选择，刷新后也不会自动改变。需要重新匹配时，请先清空选择；重新匹配将保存当前编辑。' }}
+                已保留你的手动选择，刷新后也不会自动改变。需要重新匹配时，请先清空选择；重新匹配将保存当前编辑。
               </p>
               <el-button
                 v-if="!editor.itineraryFileIds.length"
@@ -3464,6 +3501,7 @@ async function retryItemRecognition(id: string): Promise<void> {
         取消
       </el-button>
       <el-button
+        ref="editorConfirmButton"
         type="primary"
         :disabled="props.readonly || batchActive || (itineraryPickerOnly && (Boolean(durableActionDisabledReason)
           || (!itineraryPickerChanged && !editor.itineraryFileIds.length)))"
@@ -3908,7 +3946,7 @@ async function retryItemRecognition(id: string): Promise<void> {
   display: contents;
 }
 .expense-material-field:has(:is(.receipt-field-upload, .itinerary-field-upload, .proof-field-upload))
-  > :deep(.el-form-item__content > :not(.receipt-field-upload, .itinerary-field-upload, .proof-field-upload)) {
+  > :deep(.el-form-item__content > :not(.receipt-field-upload, .itinerary-field-upload, .proof-field-upload, .itinerary-match-action)) {
   grid-column: 1 / -1;
   min-width: 0;
 }
@@ -3921,6 +3959,8 @@ async function retryItemRecognition(id: string): Promise<void> {
   justify-self: end;
 }
 .expense-material-field .field-help { margin: 0; }
+.expense-material-field .itinerary-match-action { grid-column: 1 / -1; justify-self: start; margin: 0; }
+.itinerary-match-feedback:empty { position: absolute; }
 .field-upload-trigger { display: inline-flex; }
 .field-upload-trigger[tabindex='0'] :deep(.el-button:disabled) { pointer-events: none; }
 .field-upload-trigger:focus-visible {
@@ -3928,14 +3968,26 @@ async function retryItemRecognition(id: string): Promise<void> {
   outline-offset: 2px;
   border-radius: var(--el-border-radius-base);
 }
+.expense-editor-form--mobile .itinerary-match-action,
 .expense-editor-form--mobile .field-upload-trigger :deep(.el-button) { min-height: 44px; }
 @container expense-editor (width < 228px) {
-  .expense-material-field:has(:is(.receipt-field-upload, .itinerary-field-upload, .proof-field-upload)) {
+  .expense-material-field:not(.itinerary-picker-field):has(:is(.receipt-field-upload, .itinerary-field-upload, .proof-field-upload)) {
     grid-template-columns: minmax(0, 1fr);
   }
-  .expense-material-field .receipt-field-upload,
-  .expense-material-field .itinerary-field-upload,
-  .expense-material-field .proof-field-upload { grid-area: 2 / 1; }
+  .expense-material-field:not(.itinerary-picker-field) :is(.receipt-field-upload, .itinerary-field-upload, .proof-field-upload) {
+    grid-area: 2 / 1;
+  }
+}
+@container expense-editor (width < 192px) {
+  .expense-material-field.itinerary-picker-field { grid-template-columns: minmax(0, 1fr); }
+  .itinerary-picker-field .itinerary-field-upload { grid-area: 2 / 1; }
+}
+@container expense-editor (width >= 260px) {
+  .expense-material-field.itinerary-picker-field:has(.itinerary-match-action) {
+    grid-template-columns: minmax(0, 1fr) auto auto;
+  }
+  .itinerary-picker-field:has(.itinerary-match-action) .itinerary-field-upload { grid-area: 1 / 3; }
+  .expense-material-field.itinerary-picker-field .itinerary-match-action { grid-area: 1 / 2; justify-self: end; }
 }
 
 .itinerary-upload-error { margin: 4px 0 8px; }

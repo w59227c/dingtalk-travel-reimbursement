@@ -148,6 +148,7 @@ describe('expense material selection transactions', () => {
   function openItinerary(ids: string[] = []) {
     items.value[0]!.itineraryFileIds = [...ids]
     editor.state.itineraryFileIds = [...ids]
+    editor.state.itineraryAutoMatchDisabled = items.value[0]!.itineraryAutoMatchDisabled ?? false
     editor.visible.value = true; editor.pickerOnly.value = true
     picker.itinerary.reset()
   }
@@ -181,17 +182,20 @@ describe('expense material selection transactions', () => {
     expect(items.value[0]!.itineraryFileIds).toEqual(['synthetic-itinerary-1'])
     expect(picker.itinerary.changed.value).toBe(false)
   })
-  it('allows an explicit empty selection and an explicit retry of automatic matching', () => {
+  it('keeps automatic matching paused when the employee clears a link and no match is found', () => {
     openItinerary(['synthetic-itinerary-1'])
     picker.itinerary.choose(null)
     picker.itinerary.confirm()
     expect(items.value[0]!.itineraryFileIds).toEqual([])
     expect(items.value[0]!.itineraryAutoMatchDisabled).toBe(true)
     openItinerary()
-    picker.itinerary.confirm(true)
-    expect(items.value[0]!.itineraryAutoMatchDisabled).toBe(false)
+    picker.itinerary.previewMatch()
+    expect(picker.itinerary.matchMessage.value).toBe('未找到可自动匹配的行程单，请手动选择或上传。')
+    expect(picker.itinerary.changed.value).toBe(false)
+    expect(editor.visible.value).toBe(true)
+    expect(items.value[0]!.itineraryAutoMatchDisabled).toBe(true)
   })
-  it('adopts new automatic suggestions until an employee edits the selection', async () => {
+  it('adopts new automatic suggestions until an employee edits the selection and rejects a stale confirmation', async () => {
     openItinerary()
     items.value[0]!.itineraryFileIds = ['synthetic-itinerary-1']
     await nextTick()
@@ -200,6 +204,20 @@ describe('expense material selection transactions', () => {
     items.value[0]!.itineraryFileIds = ['synthetic-itinerary-1', 'synthetic-itinerary-2']
     await nextTick()
     expect(editor.state.itineraryFileIds).toEqual(['synthetic-itinerary-2'])
+    expect(picker.itinerary.confirm()).toContain('本笔费用的行程单关联已变化')
+    expect(items.value[0]!.itineraryFileIds).toEqual(['synthetic-itinerary-1', 'synthetic-itinerary-2'])
+    expect(editor.visible.value).toBe(true)
+  })
+  it('rejects a stale confirmation even when only the automatic matching setting changed', async () => {
+    openItinerary(['synthetic-itinerary-1'])
+    items.value[0]!.itineraryAutoMatchDisabled = true
+    await nextTick()
+    expect(editor.state.itineraryAutoMatchDisabled).toBe(true)
+    picker.itinerary.choose('synthetic-itinerary-2')
+    items.value[0]!.itineraryAutoMatchDisabled = false
+    expect(picker.itinerary.confirm()).toContain('本笔费用的行程单关联已变化')
+    expect(items.value[0]!.itineraryFileIds).toEqual(['synthetic-itinerary-1'])
+    expect(items.value[0]!.itineraryAutoMatchDisabled).toBe(false)
   })
   it('blocks confirmation if an itinerary was removed or the expense category changed', () => {
     openItinerary()

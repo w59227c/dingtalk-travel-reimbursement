@@ -1920,6 +1920,42 @@ describe('ExpenseItemsCard durable files', () => {
     } finally { wrapper.unmount() }
   })
 
+  it.each([false, true])('unlinks a reusable itinerary from just one expense, mobile=%s', async (mobile) => {
+    const expense = useExpenseStore()
+    const drafts = useReimbursementDraftStore()
+    drafts.currentDraft = draft()
+    const source = taxiInvoice()
+    const itinerary = recognizedItinerary()
+    drafts.files = [source, itinerary]
+    expense.categories = [{ id: 'local_transport', name: '市内交通', order: 1, manualSelectable: true }]
+    expense.upsertDraftOcrItem(source)
+    expense.items[0]!.itineraryFileIds = [itinerary.id]
+    expense.upsertManualItem({
+      category: 'local_transport', transportType: 'ride_hailing', description: '另一笔合成网约车费用',
+      date: '2026-09-01', displayDate: '2026-09-01', amount: '60.00', receiptCount: 1,
+      itineraryFileIds: [itinerary.id],
+    })
+    const wrapper = mount(ExpenseItemsCard, { props: { mobile }, global: { plugins: [pinia, ElementPlus] } })
+    try {
+      await flushPromises()
+      const rows = wrapper.findAll(mobile ? '.expense-mobile-card' : '.el-table__row')
+      const unlink = rows[0]!.get(`button[aria-label="解除关联 ${itinerary.name}"]`)
+      expect(unlink.classes()).toContain('is-plain')
+      expect(unlink.classes()).not.toContain('el-button--danger')
+      await unlink.trigger('click')
+      await flushPromises()
+      expect(expense.buildDraftExpenseItems()[0]).toMatchObject({
+        itineraryFileIds: [], itineraryAutoMatchDisabled: true,
+      })
+      expect(expense.items[1]?.itineraryFileIds).toEqual([itinerary.id])
+      expect(rows[0]!.text()).toContain('待补行程单')
+      expect(rows[1]!.find(`button[aria-label="解除关联 ${itinerary.name}"]`).exists()).toBe(true)
+      expect(drafts.files).toEqual([source, itinerary])
+      expect(deleteReimbursementDraftFile).not.toHaveBeenCalled()
+      expect(updateReimbursementDraftFile).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
+  })
+
   it('retains an old payment proof if replacement upload fails and never deletes the file', async () => {
     const expense = useExpenseStore()
     expense.categories = [{ id: 'hotel', name: '住宿费', order: 1, manualSelectable: true }]
@@ -2307,7 +2343,11 @@ describe('ExpenseItemsCard durable files', () => {
     const drafts = useReimbursementDraftStore()
     drafts.currentDraft = draft()
     const invoice = taxiInvoice()
-    drafts.files = [invoice, recognizedItinerary(), recognizedItinerary('proof-2')]
+    const itineraries = Array.from({ length: 6 }, (_, index) => ({
+      ...recognizedItinerary(`proof-${index + 1}`),
+      name: index === 0 ? '行程.pdf' : `合成长文件名-市内往返与客户现场项目核对行程单-${index + 1}.pdf`,
+    }))
+    drafts.files = [invoice, ...itineraries]
     expense.upsertDraftOcrItem(invoice)
     const item = expense.items[0]!
     item.itineraryAutoMatchDisabled = true
@@ -2337,12 +2377,20 @@ describe('ExpenseItemsCard durable files', () => {
     await flushPromises()
     expect(field().get('.expense-file-selection-tag').text()).toBe('行程.pdf')
 
+    choose(itineraries.map(file => file.id))
+    await flushPromises()
+    expect(field().get('.expense-file-selection-tag').text()).toBe('已选 6 份')
+    expect(field().find('.expense-file-select__remove').exists()).toBe(false)
+
+    choose(itineraries.slice(0, 5).map(file => file.id))
+    await flushPromises()
+    expect(field().findAll('.expense-file-selection-tag').map(tag => tag.text()))
+      .toEqual(itineraries.slice(0, 5).map(file => file.name))
+
     choose(['proof-2', 'proof-1'])
     await flushPromises()
-    expect(field().get('.expense-file-selection-tag').text()).toBe('已选 2 份')
-    expect(selector().props('modelValue')).toEqual(['proof-2', 'proof-1'])
-    choose(['proof-2'])
-    await flushPromises()
+    await field().get('button[aria-label="取消选择 行程.pdf"]').trigger('click')
+    expect(selector().props('modelValue')).toEqual(['proof-2'])
     expect(item.itineraryFileIds).toEqual([])
     await button('确认关联').trigger('click')
     await flushPromises()
@@ -2351,7 +2399,8 @@ describe('ExpenseItemsCard durable files', () => {
     await clickRow('关联行程单')
     expect(dialog().props('title')).toBe('关联行程单')
     expect(selector().props('modelValue')).toEqual(['proof-2'])
-    choose(['proof-1'])
+    await field().get(`button[aria-label="取消选择 ${itineraries[1]!.name}"]`).trigger('click')
+    expect(selector().props('modelValue')).toEqual([])
     await button('取消').trigger('click')
     expect(item.itineraryFileIds).toEqual(['proof-2'])
     await clickRow('关联行程单')
@@ -2369,6 +2418,66 @@ describe('ExpenseItemsCard durable files', () => {
     expect(dialog().findAllComponents({ name: 'ElFormItem' }).map((entry) => entry.props('label')))
       .toEqual(expect.arrayContaining(['费用类别', editorItineraryLabel]))
     expect(wrapper.find('[data-testid="itinerary-picker-summary"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it.each([false, true])('previews an automatic itinerary match and saves it only after confirmation (mobile=%s)', async (mobile) => {
+    const expense = useExpenseStore()
+    expense.categories = [{ id: 'local_transport', name: '市内交通', order: 1, manualSelectable: true }]
+    const drafts = useReimbursementDraftStore()
+    drafts.currentDraft = draft()
+    const invoice = taxiInvoice()
+    const itinerary = recognizedItinerary()
+    drafts.files = [invoice]
+    expense.upsertDraftOcrItem(invoice)
+    const item = expense.items[0]!
+    item.itineraryAutoMatchDisabled = true
+    const wrapper = mount(ExpenseItemsCard, { props: { mobile }, attachTo: document.body, global: { plugins: [pinia, ElementPlus] } })
+    const open = () => wrapper.get(mobile ? '.expense-mobile-card' : '.el-table__row')
+      .findAll('button').find(button => button.text() === '关联行程单')!.trigger('click')
+    const dialog = () => wrapper.findAllComponents({ name: 'ElDialog' }).find(entry => entry.props('modelValue'))!
+    const button = (label: string) => dialog().findAll('button').find(button => button.text() === label)!
+    const click = (label: string) => button(label).trigger('click')
+    const matchButton = () => dialog().get<HTMLButtonElement>('button[aria-label="自动匹配行程单"]')
+    const match = () => matchButton().trigger('click')
+    const selector = () => dialog().findComponent({ name: 'ExpenseFileSelect' })
+    const feedback = () => dialog().get('.itinerary-match-feedback[role="status"]').text()
+    await flushPromises()
+    await open()
+    matchButton().element.focus()
+    await match()
+    expect(feedback()).toBe('未找到可自动匹配的行程单，请手动选择或上传。')
+    expect(document.activeElement).toBe(matchButton().element)
+    expect(item.itineraryFileIds).toEqual([])
+    expect(item.itineraryAutoMatchDisabled).toBe(true)
+
+    drafts.files = [invoice, itinerary]
+    await flushPromises()
+    await match()
+    await flushPromises()
+    expect(feedback()).toContain('已选中匹配的行程单')
+    expect(document.activeElement).toBe(button('确认关联').element)
+    expect(selector().props('modelValue')).toEqual([itinerary.id])
+    expect(item.itineraryFileIds).toEqual([])
+    expect(item.itineraryAutoMatchDisabled).toBe(true)
+    drafts.files = [invoice, itinerary, recognizedItinerary('proof-duplicate')]
+    await flushPromises()
+    await click('确认关联')
+    expect(dialog().props('title')).toBe('关联行程单')
+    expect(item.itineraryFileIds).toEqual([])
+
+    await click('取消')
+    drafts.files = [invoice, itinerary]
+    await flushPromises()
+    await open()
+    expect(selector().props('modelValue')).toEqual([])
+    expect(feedback()).toBe('')
+    await match()
+    await click('确认关联')
+    expect(dialog()).toBeUndefined()
+    expect(item.itineraryFileIds).toEqual([itinerary.id])
+    expect(item.itineraryAutoMatchDisabled).toBe(false)
+    expect(recognizeReimbursementDraftFile).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 
@@ -5190,8 +5299,8 @@ describe('ExpenseItemsCard durable files', () => {
     expect(itineraryGroup.findAll('.expense-material-file')).toHaveLength(2)
     expect(item.findAll('summary')).toHaveLength(0)
     const purposeButtons = item.findAll('button').filter(button => button.text() === '修改用途')
-    expect(purposeButtons).toHaveLength(3)
-    expect(purposeButtons.every(button => button.isVisible())).toBe(true)
+    expect(purposeButtons).toHaveLength(1)
+    expect(itineraryGroup.findAll('button[aria-label^="解除关联 "]')).toHaveLength(2)
     wrapper.unmount()
   })
 

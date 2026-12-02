@@ -279,6 +279,22 @@ async function reviewSourceReceipt(page, mobile) {
     assert.equal(await materialPicker.getAttribute('aria-expanded'), 'true')
     assert.equal(await search.inputValue(), '合成凭据')
     assert(await selectedReceipt.isChecked())
+    if (mobile) {
+      const checkboxLabel = name => dialog.locator('.expense-file-select__list label').filter({ hasText: name })
+      await dialog.getByRole('button', { name: '清空', exact: true }).click()
+      const emptyHeight = (await materialPicker.boundingBox()).height
+      await checkboxLabel('合成凭据.png').click()
+      assert(await selectedReceipt.isChecked())
+      assert((await materialPicker.boundingBox()).height > emptyHeight)
+      await page.waitForFunction(trigger => {
+        const anchor = trigger.parentElement.getBoundingClientRect()
+        const panel = document.getElementById(trigger.getAttribute('aria-controls'))
+        const popup = panel?.closest('[data-popper-placement]')?.getBoundingClientRect()
+        return popup && (popup.top >= anchor.bottom - 1 || popup.bottom <= anchor.top + 1)
+      }, await materialPicker.elementHandle())
+      await search.fill('')
+      await checkboxLabel('合成票据.pdf').click()
+    }
     await search.press('Escape')
     await search.waitFor({ state: 'hidden' })
   } finally {

@@ -37,10 +37,13 @@ defineEmits<{
   preview: [file: ReimbursementDraftFile]
   purpose: [file: ReimbursementDraftFile]
   manage: [kind: 'payment_proof' | 'hotel_bill' | 'waybill']
+  'unlink-itinerary': [fileId: string]
   'unlink-payment-proof': [fileId: string]
 }>()
 
 const itineraries = computed(() => props.files.filter(file => props.item.itineraryFileIds?.includes(file.id)))
+const canManageItineraries = computed(() => !props.submitted && props.item.category === 'local_transport'
+  && (props.item.transportType ?? (props.item.requiresItinerary ? 'ride_hailing' : 'other')) === 'ride_hailing')
 const hasMaterials = computed(() => {
   const item = props.item
   return Boolean(
@@ -77,6 +80,8 @@ function fileName(file: ReimbursementDraftFile): string {
         :preview-available="sourceActionsAvailable"
         :preview-loading="previewLoading"
         :preview-label="`预览票据 ${source.file.name}`"
+        :inline-actions="cardLayout && sourceActionsAvailable"
+        :mobile="mobile"
         @preview="$emit('preview-source')"
       >
         <template
@@ -110,7 +115,7 @@ function fileName(file: ReimbursementDraftFile): string {
       :count="itineraries.length"
     >
       <template
-        v-if="!submitted && item.transportType === 'ride_hailing'"
+        v-if="canManageItineraries"
         #actions
       >
         <el-button
@@ -134,10 +139,14 @@ function fileName(file: ReimbursementDraftFile): string {
         :preview-available="!submitted && file.status !== 'PURGED'"
         :preview-loading="previewLoading"
         :summary="durableOcrSummary(file)"
+        :unlinkable="canManageItineraries"
+        :unlink-disabled="disabled"
+        :mobile="mobile"
         @preview="$emit('preview', file)"
+        @unlink="$emit('unlink-itinerary', file.id)"
       >
         <template
-          v-if="!submitted"
+          v-if="!submitted && !canManageItineraries"
           #actions
         >
           <el-button

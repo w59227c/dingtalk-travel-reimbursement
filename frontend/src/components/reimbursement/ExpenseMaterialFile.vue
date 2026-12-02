@@ -1,16 +1,40 @@
 <script setup lang="ts">
+import { nextTick } from 'vue'
+
 withDefaults(defineProps<{
   name: string
   previewAvailable: boolean
   previewLoading: boolean
   previewLabel?: string
   summary?: string
+  inlineActions?: boolean
+  unlinkable?: boolean
+  unlinkDisabled?: boolean
+  mobile?: boolean
 }>(), { summary: '', previewLabel: undefined })
-defineEmits<{ preview: [] }>()
+const emit = defineEmits<{ preview: []; unlink: [] }>()
+
+async function unlink(event: MouseEvent): Promise<void> {
+  const button = event.currentTarget as HTMLButtonElement
+  const fallback = document.activeElement === button
+    ? button.closest('.el-table__row, .expense-mobile-card')?.querySelector<HTMLElement>('.expense-item-card__description')
+    : null
+  emit('unlink')
+  await nextTick()
+  if (fallback?.isConnected && !button.isConnected && document.activeElement === document.body) {
+    fallback.focus({ preventScroll: true })
+  }
+}
 </script>
 
 <template>
-  <div class="expense-material-file">
+  <div
+    class="expense-material-file"
+    :class="{
+      'expense-material-file--inline-actions': inlineActions || unlinkable,
+      'expense-material-file--mobile': mobile,
+    }"
+  >
     <button
       v-if="previewAvailable"
       type="button"
@@ -32,10 +56,23 @@ defineEmits<{ preview: [] }>()
       {{ summary }}
     </p>
     <div
-      v-if="$slots.actions"
+      v-if="unlinkable || $slots.actions"
       class="material-actions"
     >
-      <slot name="actions" />
+      <el-button
+        v-if="unlinkable"
+        plain
+        size="small"
+        :disabled="unlinkDisabled"
+        :aria-label="`解除关联 ${name}`"
+        @click="unlink"
+      >
+        解除关联
+      </el-button>
+      <slot
+        v-else
+        name="actions"
+      />
     </div>
   </div>
 </template>
@@ -48,4 +85,9 @@ defineEmits<{ preview: [] }>()
 .linked-proof-summary { margin: 0; color: #98a2b3; overflow-wrap: anywhere; }
 .material-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; }
 .material-actions :deep(.el-button) { margin-left: 0; }
+.expense-material-file--inline-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.expense-material-file--inline-actions :is(.material-preview, .expense-material-file__name) { flex: 1 1 5.5em; min-width: 0; }
+.expense-material-file--inline-actions .linked-proof-summary { flex-basis: 100%; order: 1; }
+.expense-material-file--inline-actions .material-actions { flex: none; margin-inline-start: auto; }
+.expense-material-file--inline-actions.expense-material-file--mobile :deep(.material-actions .el-button) { min-height: 44px; }
 </style>

@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { ArrowDown } from '@element-plus/icons-vue'
-import { computed, ref, shallowRef, useId, watch } from 'vue'
+import { ArrowDown, Close } from '@element-plus/icons-vue'
+import type { PopoverInstance } from 'element-plus'
+import { computed, nextTick, ref, shallowRef, useId, watch } from 'vue'
 import type { ReimbursementDraftFile } from '@/types/reimbursements'
 import MaterialSelectionRow from './MaterialSelectionRow.vue'
 
@@ -26,17 +27,22 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ preview: [file: ReimbursementDraftFile] }>()
 const selection = defineModel<string[]>({ required: true })
+const visibleSelectionLimit = 5
 const expanded = ref(false)
 const search = ref('')
 const panelId = useId()
 const trigger = ref<HTMLButtonElement>()
+const control = ref<HTMLDivElement>()
+const popover = ref<PopoverInstance>()
 const panel = ref<HTMLDivElement>()
 const searchInput = ref<{ input?: HTMLInputElement }>()
 const popupHost = shallowRef<HTMLElement>()
 const popupWidth = ref(320)
 let focusOnOpen = false
-const singleFile = computed(() => selection.value.length === 1
-  ? props.options.find(({ file }) => file.id === selection.value[0])?.file.name : undefined)
+const selectedFiles = computed(() => selection.value.length > visibleSelectionLimit ? []
+  : selection.value.map(id => ({
+    id, name: props.options.find(({ file }) => file.id === id)?.file.name ?? '文件不可用',
+  })))
 const visibleOptions = computed(() => {
   const query = search.value.trim().toLowerCase()
   return props.options.filter(option => !query || (option.searchText ?? option.file.name).toLowerCase().includes(query))
@@ -52,23 +58,32 @@ function togglePicker(event: MouseEvent): void {
   expanded.value = !expanded.value
 }
 
-watch(trigger, (button, _, onCleanup) => {
-  if (!button) return
-  popupHost.value = button.closest<HTMLElement>('.el-dialog') ?? undefined
-  const updateWidth = () => {
-    const width = button.getBoundingClientRect().width
+async function removeSelection(event: MouseEvent, id: string): Promise<void> {
+  const focused = document.activeElement === event.currentTarget
+  selection.value = selection.value.filter(selected => selected !== id)
+  if (!focused) return
+  await nextTick()
+  if (document.activeElement === document.body) trigger.value?.focus({ preventScroll: true })
+}
+
+watch(control, (element, _, onCleanup) => {
+  if (!element) return
+  popupHost.value = element.closest<HTMLElement>('.el-dialog') ?? undefined
+  const updatePopup = () => {
+    const width = element.getBoundingClientRect().width
     if (width) popupWidth.value = width
+    if (expanded.value) void popover.value?.popperRef?.popperInstanceRef?.update()
   }
-  updateWidth()
+  updatePopup()
   if (typeof ResizeObserver === 'undefined') return
-  const observer = new ResizeObserver(updateWidth)
-  observer.observe(button)
+  const observer = new ResizeObserver(updatePopup)
+  observer.observe(element)
   onCleanup(() => observer.disconnect())
 }, { flush: 'post' })
 
 function closeOnOutsideClick(event: MouseEvent): void {
   if (props.previewOpen || !(event.target instanceof Node)) return
-  if (trigger.value?.contains(event.target) || panel.value?.contains(event.target)) return
+  if (control.value?.contains(event.target) || panel.value?.contains(event.target)) return
   expanded.value = false
 }
 
@@ -96,40 +111,74 @@ watch(() => props.disabled, disabled => {
 </script>
 
 <template>
-  <div class="expense-file-select">
-    <button
-      ref="trigger"
-      type="button"
-      class="expense-file-select__trigger"
-      :aria-label="label"
-      :aria-expanded="expanded"
-      :aria-controls="panelId"
-      :disabled="disabled"
-      @click="togglePicker"
+  <div
+    class="expense-file-select"
+    :class="{ 'expense-file-select--mobile': mobile }"
+  >
+    <div
+      ref="control"
+      class="expense-file-select__control"
       @keydown.esc="closeFromList"
     >
-      <span
-        v-if="selection.length"
-        class="expense-file-selection-tag"
-        :title="singleFile"
+      <button
+        ref="trigger"
+        type="button"
+        class="expense-file-select__trigger"
+        :aria-label="label"
+        :aria-expanded="expanded"
+        :aria-controls="panelId"
+        :disabled="disabled"
+        @click="togglePicker"
       >
-        {{ singleFile || `已选 ${selection.length} 份` }}
-      </span>
-      <span
-        v-else
-        class="expense-file-select__placeholder"
-      >{{ placeholder }}</span>
-      <ArrowDown
-        class="expense-file-select__arrow"
-        aria-hidden="true"
-        focusable="false"
-      />
-    </button>
+        <template v-if="!selectedFiles.length">
+          <span
+            v-if="selection.length"
+            class="expense-file-selection-tag"
+          >已选 {{ selection.length }} 份</span>
+          <span
+            v-else
+            class="expense-file-select__placeholder"
+          >{{ placeholder }}</span>
+        </template>
+        <ArrowDown
+          class="expense-file-select__arrow"
+          aria-hidden="true"
+          focusable="false"
+        />
+      </button>
+      <ul
+        v-if="selectedFiles.length"
+        class="expense-file-select__selected"
+        aria-label="已选文件"
+      >
+        <li
+          v-for="file in selectedFiles"
+          :key="file.id"
+          class="expense-file-selection-tag"
+        >
+          <span>{{ file.name }}</span>
+          <button
+            type="button"
+            class="expense-file-select__remove"
+            :aria-label="`取消选择 ${file.name}`"
+            :disabled="disabled"
+            title="取消选择"
+            @click="removeSelection($event, file.id)"
+          >
+            <Close
+              aria-hidden="true"
+              focusable="false"
+            />
+          </button>
+        </li>
+      </ul>
+    </div>
     <el-popover
+      ref="popover"
       :visible="expanded"
       role="group"
       virtual-triggering
-      :virtual-ref="trigger"
+      :virtual-ref="control"
       placement="bottom-start"
       :append-to="popupHost"
       :width="popupWidth"
@@ -226,33 +275,80 @@ watch(() => props.disabled, disabled => {
 <style scoped>
 .expense-file-select__limit { margin: 0; padding: 6px 10px; }
 .expense-file-select { width: 100%; min-width: 0; }
-.expense-file-select__trigger {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  width: 100%;
+.expense-file-select__control {
+  position: relative;
   min-height: 32px;
-  padding: 4px 11px;
   border: 1px solid var(--el-border-color);
   border-radius: var(--el-border-radius-base);
   background: var(--el-fill-color-blank);
+}
+.expense-file-select__control:hover { border-color: var(--el-border-color-hover); }
+.expense-file-select__control:has(.expense-file-select__trigger[aria-expanded='true']) { border-color: var(--el-color-primary); }
+.expense-file-select__control:has(.expense-file-select__trigger:disabled) { background: var(--el-fill-color-light); }
+.expense-file-select__trigger {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 11px;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
   color: var(--el-text-color-regular);
   font: inherit;
   line-height: 1.5;
   text-align: start;
   cursor: pointer;
 }
-.expense-file-select__trigger:hover { border-color: var(--el-border-color-hover); }
-.expense-file-select__trigger[aria-expanded='true'] { border-color: var(--el-color-primary); }
 .expense-file-select__trigger:focus-visible { outline: 2px solid var(--el-color-primary); outline-offset: 2px; }
-.expense-file-select__trigger:disabled { background: var(--el-fill-color-light); cursor: not-allowed; }
-.expense-file-selection-tag,
+.expense-file-select__trigger:disabled { cursor: not-allowed; }
 .expense-file-select__placeholder { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.expense-file-selection-tag { padding: 1px 7px; border-radius: 4px; background: var(--el-fill-color-light); color: var(--el-text-color-secondary); font-size: 12px; }
+.expense-file-select__selected {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 3px 34px 3px 7px;
+  margin: 0;
+  list-style: none;
+  pointer-events: none;
+}
+.expense-file-selection-tag {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 1px 7px;
+  border-radius: 4px;
+  background: var(--el-fill-color-light);
+  color: var(--el-text-color-regular);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.expense-file-select__selected .expense-file-selection-tag { min-width: 0; padding-inline-end: 0; }
+.expense-file-selection-tag > span { min-width: 0; overflow-wrap: anywhere; }
+.expense-file-select__remove {
+  display: grid;
+  flex: none;
+  width: 24px;
+  min-height: 22px;
+  padding: 0;
+  place-items: center;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--el-text-color-secondary);
+  cursor: pointer;
+  pointer-events: auto;
+}
+.expense-file-select__remove:enabled:hover { background: var(--el-fill-color); color: var(--el-text-color-primary); }
+.expense-file-select__remove:focus-visible { outline-offset: -2px; }
+.expense-file-select__remove:disabled { cursor: not-allowed; }
+.expense-file-select__remove svg { width: 14px; height: 14px; }
+.expense-file-select--mobile .expense-file-select__remove { width: 44px; min-height: 44px; }
 .expense-file-select__placeholder,
 .expense-file-select__arrow { color: var(--el-text-color-placeholder); }
-.expense-file-select__arrow { width: 14px; height: 14px; flex: none; }
+.expense-file-select__arrow { width: 14px; height: 14px; flex: none; margin-inline-start: auto; }
 .expense-file-select__trigger[aria-expanded='true'] .expense-file-select__arrow { transform: rotate(180deg); }
 .expense-file-select__panel { min-width: 0; }
 .expense-file-select__search { display: flex; align-items: center; gap: 8px; padding: 8px; }

@@ -3,6 +3,7 @@ import { computed, onScopeDispose, ref, watch, type Ref } from 'vue'
 import type { ExpenseItem } from '@/types/expenses'
 import type { ReimbursementDraft, ReimbursementDraftFile } from '@/types/reimbursements'
 import { MAX_EXPENSE_MATERIALS_PER_KIND, expenseProofFields, isActiveProof } from '@/utils/expenseProofs'
+import { matchItineraries } from '@/utils/itineraryMatching'
 import { attachmentKindLabels } from '@/utils/receiptFiles'
 
 export type ProofKind = 'payment_proof' | 'hotel_bill' | 'waybill'
@@ -125,28 +126,61 @@ export function useExpenseMaterialPicker(options: {
   }
   watch(visible, isVisible => { if (!isVisible) pendingProofUpload = null }, { flush: 'sync' })
 
-  const itineraryChanged = ref(false)
+  const itineraryBaseline = ref<Pick<ItineraryEditor, 'itineraryFileIds' | 'itineraryAutoMatchDisabled'> | null>(null)
+  const itineraryChanged = computed(() => itineraryBaseline.value !== null)
+  const matchMessage = ref('')
   const uploadError = ref('')
   let uploadRevision: number | null = null
   const itineraryItem = computed(() => options.editor.pickerOnly.value && options.editor.visible.value
     ? options.items().find(expense => expense.id === options.editor.state.id) : undefined)
   const itineraryCandidates = computed(() => options.files().filter(file => isActiveProof(file, 'itinerary')))
   function resetItinerary(): void {
-    itineraryChanged.value = false
+    itineraryBaseline.value = null
+    matchMessage.value = ''
     uploadError.value = ''
   }
   function chooseItineraries(value: string[] | string | null | undefined): void {
     const editor = options.editor.state
     if (editor.transportType !== 'ride_hailing') return
+    if (options.editor.pickerOnly.value && !itineraryBaseline.value) {
+      itineraryBaseline.value = {
+        itineraryFileIds: [...editor.itineraryFileIds],
+        itineraryAutoMatchDisabled: editor.itineraryAutoMatchDisabled,
+      }
+    }
+    matchMessage.value = ''
     editor.itineraryFileIds = Array.isArray(value) ? [...value] : value ? [value] : []
     editor.itineraryAutoMatchDisabled = true
-    if (options.editor.pickerOnly.value) itineraryChanged.value = true
   }
-  function confirmItinerary(automatic = false): string | null {
+  function currentItineraryMatch(expense: ExpenseItem) {
+    const items = options.items().map(row => row.id === expense.id
+      ? { ...row, itineraryFileIds: [], itineraryAutoMatchDisabled: false }
+      : row)
+    return matchItineraries(items, options.files()).find(entry => entry.sourceFileId === expense.sourceFileId)
+  }
+  function previewItineraryMatch(): void {
+    const expense = itineraryItem.value
+    const editor = options.editor.state
+    if (!canMutate() || !expense || editor.itineraryFileIds.length || editor.transportType !== 'ride_hailing') return
+    const match = currentItineraryMatch(expense)
+    if (!match) {
+      matchMessage.value = '未找到可自动匹配的行程单，请手动选择或上传。'
+      return
+    }
+    chooseItineraries([match.itineraryFileId])
+    editor.itineraryAutoMatchDisabled = false
+    matchMessage.value = '已选中匹配的行程单，点「确认关联」保存。'
+  }
+  function confirmItinerary(): string | null {
     if (!canMutate()) return null
     const expense = itineraryItem.value
     if (!expense || expense.category !== 'local_transport'
       || (expense.transportType ?? (expense.requiresItinerary ? 'ride_hailing' : 'other')) !== 'ride_hailing') return null
+    const baseline = itineraryBaseline.value
+    if (baseline && (JSON.stringify(expense.itineraryFileIds ?? []) !== JSON.stringify(baseline.itineraryFileIds)
+      || (expense.itineraryAutoMatchDisabled ?? false) !== baseline.itineraryAutoMatchDisabled)) {
+      return '本笔费用的行程单关联已变化，请关闭后重新打开核对'
+    }
     const selectedIds = [...new Set(options.editor.state.itineraryFileIds)]
     if (selectedIds.length > MAX_EXPENSE_MATERIALS_PER_KIND) {
       return `每笔费用最多关联 ${MAX_EXPENSE_MATERIALS_PER_KIND} 份行程单`
@@ -154,9 +188,13 @@ export function useExpenseMaterialPicker(options: {
     if (selectedIds.some(id => !itineraryCandidates.value.some(file => file.id === id))) {
       return '所选行程单已删除或用途已变化，请重新选择'
     }
-    if (automatic || itineraryChanged.value) {
+    if (baseline) {
+      if (!options.editor.state.itineraryAutoMatchDisabled
+        && selectedIds[0] !== currentItineraryMatch(expense)?.itineraryFileId) {
+        return '匹配依据已变化，请取消该选择后重新匹配'
+      }
       expense.itineraryFileIds = selectedIds
-      expense.itineraryAutoMatchDisabled = !automatic
+      expense.itineraryAutoMatchDisabled = options.editor.state.itineraryAutoMatchDisabled
     }
     options.editor.visible.value = false
     return null
@@ -174,10 +212,13 @@ export function useExpenseMaterialPicker(options: {
     if (!disposed && options.editor.pickerOnly.value && options.editor.visible.value
       && options.editor.revision.value === revision) uploadError.value = message
   }
-  watch(() => itineraryItem.value?.itineraryFileIds, ids => {
-    if (!itineraryItem.value || itineraryChanged.value) return
-    options.editor.state.itineraryFileIds = [...(ids ?? [])]
-  })
+  watch(() => [itineraryItem.value?.itineraryFileIds, itineraryItem.value?.itineraryAutoMatchDisabled] as const,
+    ([ids, autoMatchDisabled]) => {
+      if (!itineraryItem.value || itineraryChanged.value) return
+      options.editor.state.itineraryFileIds = [...(ids ?? [])]
+      options.editor.state.itineraryAutoMatchDisabled = autoMatchDisabled ?? false
+      if (ids?.length) matchMessage.value = ''
+    })
   watch(() => [options.draft()?.id, options.draft()?.status, options.editable()] as const,
     ([draftId, status], [previousId]) => {
       if (draftId !== previousId || !options.editable()) closeProof()
@@ -192,9 +233,9 @@ export function useExpenseMaterialPicker(options: {
       open: openProof, close: closeProof, confirm: confirmProof, armUpload: armProofUpload,
       consumeUpload: consumeProofUpload, acceptsUploadTarget, isCurrentTarget: isCurrentProofTarget,
       paymentProofUploadSlots, attachUploadedPaymentProofs },
-    itinerary: { changed: itineraryChanged, uploadError, item: itineraryItem,
+    itinerary: { changed: itineraryChanged, matchMessage, uploadError, item: itineraryItem,
       candidates: itineraryCandidates, reset: resetItinerary,
-      choose: chooseItineraries, confirm: confirmItinerary, armUpload: armItineraryUpload,
+      choose: chooseItineraries, previewMatch: previewItineraryMatch, confirm: confirmItinerary, armUpload: armItineraryUpload,
       consumeUpload: consumeItineraryUpload, finishUpload: finishItineraryUpload },
   }
 }
