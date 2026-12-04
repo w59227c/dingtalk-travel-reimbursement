@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable, Iterator, Sequence
+from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal, InvalidOperation
+from unicodedata import normalize
 
 from app.domain.categories import ExpenseCategory
 from app.domain.money import MAX_REIMBURSEMENT_AMOUNT, quantize_money
@@ -24,9 +27,50 @@ _SHORT_DATE = re.compile(
     r"(?<!\d)(?P<month>0?[1-9]|1[0-2])\s*月\s*(?P<day>0?[1-9]|[12]\d|3[01])\s*日(?!\d)"
 )
 _TRAIN_DEPARTURE_TIME = re.compile(r"(?<!\d)(?:[01]\d|2[0-3])\s*[:：]\s*[0-5]\d\s*开")
-_MONEY = re.compile(r"(?:[¥￥]\s*)?(?<!\d)(\d{1,9}(?:,\d{3})*(?:\.\d{1,2})?)(?!\d)")
-_CURRENCY_MONEY = re.compile(r"[¥￥]\s*(\d{1,9}(?:,\d{3})*(?:\.\d{1,2})?)")
-_CHINESE_MONEY = re.compile(r"[零〇壹贰叁肆伍陆柒捌玖拾佰仟万亿元圆角分整正]+")
+_MONEY_UNIT = (
+    r"(?:(?-i:(?!(?:QTY|TAX|VAT)(?![A-Za-z]))[A-Z]{3})"
+    r"|人民币|[港美欧日澳新加台]元|[港台澳]币|[元圆円])"
+)
+_MONEY_SYMBOL = r"[¥￥$€£₩₫฿₹₱₽₺]"
+_AMOUNT_PREFIX = rf"(?:{_MONEY_UNIT}[ \t]*)?{_MONEY_SYMBOL}?[ \t]*"
+_AMOUNT_START = re.compile(rf"[+−-]?{_AMOUNT_PREFIX}[+−-]?[ \t]*\d")
+_FIELD_UNIT_NAME = rf"(?:单位\s*[:：]\s*)?(?:人民币\s*元|{_MONEY_UNIT})"
+_AMOUNT_FIELD_UNIT = rf"(?:\(\s*{_FIELD_UNIT_NAME}\s*\)|\[\s*{_FIELD_UNIT_NAME}\s*\])"
+_AMOUNT_CONTINUATION = re.compile(
+    rf"^[/、|+~～][ \t]*(?:{_AMOUNT_START.pattern}|[负零壹贰叁肆伍陆柒捌玖拾])"
+)
+_COUNT_FIELD = re.compile(
+    r"(?:共[ \t]*)?\d+[ \t]*(?:(?:rooms?|nights?|guests?|items?|persons?|people)\b|[笔项次件单])",
+    re.I,
+)
+_AMOUNT_INTEGER = r"\d{1,3}(?:,\d{3})+|\d{1,3}(?: \d{3})+|\d{1,12}"
+_AMOUNT_FRACTION = r"[ ]*\.[ ]*\d{1,2}"
+_AMOUNT_SUFFIX = rf"[ \t]*{_MONEY_SYMBOL}?(?:[ \t]*{_MONEY_UNIT})?"
+_DEDUCTED_AMOUNT_NOTE = r"不含(?:附加费|保险费)|已减免优惠金额|优惠已扣减"
+_AMOUNT_NOTE_SUFFIX = re.compile(
+    rf"(?:[ \t]*\((?:人民币(?:元)?|含税|{_DEDUCTED_AMOUNT_NOTE})"
+    rf"(?:[、,][ \t]*(?:{_DEDUCTED_AMOUNT_NOTE}))*\)|(?<=[元圆])整)$"
+)
+PRINTED_AMOUNT = rf"{_AMOUNT_PREFIX}({_AMOUNT_INTEGER})({_AMOUNT_FRACTION})?{_AMOUNT_SUFFIX}"
+_SPACED_DIGITS = re.compile(
+    rf"{_AMOUNT_PREFIX}(\d(?: \d)+)({_AMOUNT_FRACTION}){_AMOUNT_SUFFIX}",
+)
+_SIGNED_AMOUNT = (
+    rf"[+−-]?{_AMOUNT_PREFIX}[+−-]?[ \t]*(?:{_AMOUNT_INTEGER})"
+    rf"(?:{_AMOUNT_FRACTION})?{_AMOUNT_SUFFIX}"
+)
+_UNLABELED_AMOUNT_LINE = re.compile(rf"{_SIGNED_AMOUNT}(?:[ \t]*[/、|+~～][ \t]*{_SIGNED_AMOUNT})*")
+_EXPLICIT_TOTAL = re.compile(
+    r"^(?P<total>(?:grand|invoice)[ \t]+total|total[ \t]+(?:amount|payable)|領収金額"
+    rf"|total(?=[ \t]*(?:[:：]|$|{_AMOUNT_FIELD_UNIT}|{_AMOUNT_PREFIX}\d)))(?![A-Za-z])"
+    rf"[ \t]*(?:{_AMOUNT_FIELD_UNIT})?", re.I
+)
+_PAYMENT_TOTAL = r"^amount[ \t]+(?:due|paid)"
+_CHINESE_DIGITS = r"[零〇壹贰叁肆伍陆柒捌玖]"
+_CHINESE_MONEY = re.compile(
+    rf"[零〇壹贰叁肆伍陆柒捌玖拾佰仟万亿]+[元圆]"
+    rf"(?:{_CHINESE_DIGITS}角)?(?:[零〇]?{_CHINESE_DIGITS}分)?[整正]?"
+)
 _ROUTE = re.compile(
     r"([\u4e00-\u9fff]{2,12}(?:站|南|北|东|西)?)\s*(?:[-—–→至])\s*"
     r"([\u4e00-\u9fff]{2,12}(?:站|南|北|东|西)?)"
@@ -260,7 +304,7 @@ def uses_invoice_date_as_occurrence(
 
 def _decimal(raw: str) -> Decimal | None:
     try:
-        value = Decimal(raw.replace(",", ""))
+        value = Decimal(raw.replace(",", "").replace(" ", ""))
         if not value.is_finite() or value < 0 or value > MAX_REIMBURSEMENT_AMOUNT:
             return None
         return quantize_money(value)
@@ -268,85 +312,179 @@ def _decimal(raw: str) -> Decimal | None:
         return None
 
 
-def _money_candidates(text: str, *, require_currency: bool) -> list[Decimal]:
-    pattern = _CURRENCY_MONEY if require_currency else _MONEY
-    candidates: list[Decimal] = []
-    for match in pattern.finditer(text):
-        raw = match.group(1)
-        # Bare long integers are usually invoice/phone/tax identifiers, not money.
-        if not require_currency and "." not in raw and len(raw.replace(",", "")) > 6:
-            continue
-        value = _decimal(raw)
-        if value is not None:
-            candidates.append(value)
-    return candidates
+def parse_printed_amount(value: str) -> Decimal | None:
+    text = _AMOUNT_NOTE_SUFFIX.sub("", normalize("NFKC", value).strip())
+    match = re.fullmatch(PRINTED_AMOUNT, text) or _SPACED_DIGITS.fullmatch(text)
+    return _decimal(match[1] + (match[2] or "")) if match else None
+
+
+@dataclass(frozen=True, slots=True)
+class AmountEvidence:
+    """Distinguish missing evidence from conflicting or unreadable values."""
+
+    amount: Decimal | None
+    has_candidates: bool
+
+    @classmethod
+    def from_candidates(cls, values: Iterable[Decimal | None]) -> AmountEvidence:
+        amounts = set(values)
+        return cls(next(iter(amounts)) if len(amounts) == 1 else None, bool(amounts))
+
+    @classmethod
+    def from_printed(cls, values: Iterable[str]) -> AmountEvidence:
+        return cls.from_candidates(parse_printed_amount(value) for value in values)
+
+    @classmethod
+    def combine(cls, fields: Iterable[AmountEvidence]) -> AmountEvidence:
+        return cls.from_candidates(field.amount for field in fields if field.has_candidates)
+
+
+def _amount_field_regions(
+    text: str, pattern: re.Pattern[str], *,
+    allow_bare_integer_continuation: bool = True,
+    include_additional_values: bool = True,
+) -> Iterator[tuple[str, str]]:
+    lines = [line.strip() for line in normalize("NFKC", text).splitlines() if line.strip()]
+    for index, line in enumerate(lines):
+        matches = list(pattern.finditer(line))
+        for position, match in enumerate(matches):
+            if match.lastgroup is None:
+                continue
+            last = position == len(matches) - 1
+            end = len(line) if last else matches[position + 1].start()
+            raw = line[match.end():end].strip(" \t:：")
+            if not last:
+                yield match.lastgroup, raw.rstrip(",，、;； \t")
+                continue
+            next_index = index + 1
+            if not raw and next_index < len(lines):
+                next_line = lines[next_index].strip(" \t:：")
+                next_field = pattern.search(next_line)
+                if next_field is None:
+                    raw = next_line
+                    next_index += 1
+                elif next_field.start() > 0:
+                    yield match.lastgroup, next_line[:next_field.start()].rstrip(" ,，、;；\t")
+                    continue
+            # Adjacent value-only lines may be two OCR cells from the same
+            # printed field. Keep each until a new field or unrelated line.
+            parts = [raw]
+            while raw and not _COUNT_FIELD.match(raw) and next_index < len(lines):
+                continuation = lines[next_index]
+                if not allow_bare_integer_continuation and continuation.isdecimal():
+                    break
+                if _AMOUNT_CONTINUATION.match(continuation):
+                    parts.append(continuation)
+                elif (
+                    _UNLABELED_AMOUNT_LINE.fullmatch(continuation)
+                    or _SPACED_DIGITS.fullmatch(continuation)
+                    or _CHINESE_MONEY.fullmatch(
+                        "".join(continuation.split()).removeprefix("人民币").lstrip("¥￥负-−")
+                    )
+                ):
+                    if not include_additional_values:
+                        break
+                    yield match.lastgroup, " ".join(parts)
+                    raw = continuation
+                    parts = [raw]
+                else:
+                    break
+                next_index += 1
+            yield match.lastgroup, " ".join(parts)
+
+
+def printed_amount_field(
+    text: str, labels: str, *, end_labels: str = "", label_is_evidence: bool = False,
+    allow_bare_integer_continuation: bool = True,
+) -> AmountEvidence:
+    """Resolve the amount within the boundaries of its original labeled field."""
+    label = rf"(?<![A-Za-z])(?P<amount>{labels})(?![A-Za-z])[ \t]*(?:{_AMOUNT_FIELD_UNIT})?"
+    if end_labels:
+        label += rf"|(?:{end_labels})"
+    pattern = re.compile(label, re.I)
+    values = (
+        raw for _, raw in _amount_field_regions(
+            text, pattern, allow_bare_integer_continuation=allow_bare_integer_continuation,
+        )
+        if not _COUNT_FIELD.match(raw) and (label_is_evidence or _AMOUNT_START.match(raw))
+    )
+    return AmountEvidence.from_printed(values)
 
 
 def extract_amount(
     lines: list[OcrLine],
     preferred_labels: tuple[str, ...],
     *,
-    allow_currency_fallback: bool = True,
+    end_labels: str = "",
+    amount_layers: tuple[tuple[OcrLine, ...], ...] = (),
 ) -> Decimal | None:
-    for label in preferred_labels:
-        for line in lines:
-            if label in line.text:
-                values = _money_candidates(line.text, require_currency=False)
-                if values:
-                    return values[-1]
-    if allow_currency_fallback:
-        values: list[Decimal] = []
-        for line in lines:
-            values.extend(_money_candidates(line.text, require_currency=True))
-        if values:
-            return max(values)
-    return None
-
-
-def _labeled_amount(
-    lines: list[OcrLine],
-    labels: tuple[str, ...],
-    *,
-    stop_labels: tuple[str, ...] = (),
-    excluded_text: tuple[str, ...] = (),
-) -> Decimal | None:
-    """Read the first monetary value following a label, bounded by later labels."""
-
-    values = _labeled_amount_candidates(
-        lines,
-        labels,
-        stop_labels=stop_labels,
-        excluded_text=excluded_text,
+    labels = "|".join(
+        (r"(?<![\u4e00-\u9fff])" if label == "金额" else "") + re.sub(
+            r"(?<=[\u4e00-\u9fff])(?=[\u4e00-\u9fff])",
+            lambda _: r"[ \t]*",
+            re.escape(normalize("NFKC", label)),
+        )
+        for label in preferred_labels
     )
-    return values[0] if values else None
+    sources = amount_layers or (lines,)
+    evidence = AmountEvidence.combine(
+        printed_amount_field(
+            "\n".join(line.text for line in source), labels, end_labels=end_labels,
+            allow_bare_integer_continuation=False,
+        )
+        for source in sources
+    )
+    return evidence.amount
 
 
-def _labeled_amount_candidates(
-    lines: list[OcrLine],
-    labels: tuple[str, ...],
-    *,
-    stop_labels: tuple[str, ...] = (),
-    excluded_text: tuple[str, ...] = (),
-) -> list[Decimal]:
-    """Read monetary values after a label, tolerating PDF glyph spacing."""
+_PRICE_TAX_LABEL = r"价\s*税\s*合\s*计"
+_SMALL_PRINT = (
+    rf"(?:\(\s*小\s*写(?:\s*[,、]\s*{_FIELD_UNIT_NAME})?\s*\)|小[ \t]*写(?=[ \t]*[:¥\d]))"
+)
+_LARGE_PRINT = r"(?:\(\s*大\s*写\s*\)|大[ \t]*写(?=[ \t:]*[人民币零〇壹贰叁肆伍陆柒捌玖拾]))"
+_OPTIONAL_FIELD_UNIT = rf"[ \t]*(?:{_AMOUNT_FIELD_UNIT})?"
+_INVOICE_TAX_COLUMNS = (
+    r"(?<![总合计])金[ \t]*额[ \t]*"
+    r"(?:税[ \t]*率(?:[ \t]*/[ \t]*征[ \t]*收[ \t]*率)?[ \t]*)?税[ \t]*额"
+)
+_INVOICE_AMOUNT_FIELDS = re.compile(
+    rf"(?P<columns>{_INVOICE_TAX_COLUMNS})"
+    r"|(?:未税|不含税)[ \t]*(?:发票金额|开票金额)"
+    rf"|(?P<upper>{_PRICE_TAX_LABEL}[ \t]*{_LARGE_PRINT}|{_LARGE_PRINT})"
+    rf"|(?P<total>{_PRICE_TAX_LABEL}(?:[ \t]*{_SMALL_PRINT})?|{_SMALL_PRINT}"
+    rf"|(?<![\u4e00-\u9fff])(?:总金额|发票金额|开票金额|实收金额|总计)"
+    rf"(?![\u4e00-\u9fff])(?:[ \t]*{_SMALL_PRINT})?){_OPTIONAL_FIELD_UNIT}"
+    rf"|(?P<subtotal>合[ \t]*计(?:[ \t]*金[ \t]*额)?){_OPTIONAL_FIELD_UNIT}"
+    rf"|(?P<tax>税[ \t]*额){_OPTIONAL_FIELD_UNIT}"
+    r"|开票日期|打印日期|发票号码|发票代码|开票人|购买方|销售方|旅客运输服务|(?:项目|商品|服务)名称"
+    r"|备注|复核|收款人"
+)
+_INVOICE_ALIGNED_TOTALS = re.compile(
+    r"(?P<subtotal>(?:[¥￥][ \t]*\d[\d,.]*|\d[\d,.]*[ \t]*[¥￥]))[ \t]+"
+    r"(?P<tax>(?:[¥￥][ \t]*\d[\d,.]*|\d[\d,.]*[ \t]*[¥￥]))"
+)
+_UPPERCASE_CELL = r"[负−-]?(?:[\u3400-\u9fff][ \t]*){1,25}[元圆](?:[ \t]*[\u3400-\u9fff]){0,12}"
+_INVOICE_TOTAL_PAIRS = (
+    re.compile(rf"(?P<digits>{PRINTED_AMOUNT})[ \t]*(?P<upper>{_UPPERCASE_CELL})"),
+    re.compile(rf"(?P<upper>{_UPPERCASE_CELL})[ \t]*(?P<digits>{PRINTED_AMOUNT})"),
+)
 
-    for label in labels:
-        for line in lines:
-            compact_text = "".join(line.text.split())
-            compact_label = "".join(label.split())
-            if compact_label not in compact_text or any(
-                "".join(value.split()) in compact_text for value in excluded_text
+
+def _invoice_amount_regions(
+    sources: Iterable[Sequence[OcrLine]], *, include_additional_values: bool = True,
+) -> dict[str, list[str]]:
+    regions: dict[str, list[str]] = {}
+    for source in sources:
+        for field, value in _amount_field_regions(
+            "\n".join(line.text for line in source), _INVOICE_AMOUNT_FIELDS,
+            include_additional_values=include_additional_values,
+        ):
+            raw = re.sub(r"(?<=\d)[ \t]*\.[ \t]*(?=\d)", ".", value)
+            if field in {"columns", "upper", "total"} or (
+                _AMOUNT_START.match(raw) and not _COUNT_FIELD.match(raw)
             ):
-                continue
-            suffix = compact_text.split(compact_label, 1)[1]
-            compact_stops = ["".join(stop.split()) for stop in stop_labels]
-            positions = [suffix.find(stop) for stop in compact_stops if stop in suffix]
-            if positions:
-                suffix = suffix[: min(positions)]
-            values = _money_candidates(suffix, require_currency=False)
-            if values:
-                return values
-    return []
+                regions.setdefault(field, []).append(raw)
+    return regions
 
 
 _UPPER_DIGITS = {
@@ -368,11 +506,20 @@ _UPPER_SMALL_UNITS = {"拾": 10, "佰": 100, "仟": 1000}
 def _uppercase_section(value: str) -> int | None:
     section = 0
     digit: int | None = None
+    previous_unit = 10_000
     for character in value:
         if character in _UPPER_DIGITS:
+            if digit not in (None, 0):
+                return None
             digit = _UPPER_DIGITS[character]
         elif character in _UPPER_SMALL_UNITS:
-            section += (1 if digit is None else digit) * _UPPER_SMALL_UNITS[character]
+            unit = _UPPER_SMALL_UNITS[character]
+            if unit >= previous_unit or digit == 0:
+                return None
+            if digit is None and (section != 0 or unit != 10):
+                return None
+            section += (1 if digit is None else digit) * unit
+            previous_unit = unit
             digit = None
         else:
             return None
@@ -385,13 +532,13 @@ def _uppercase_integer(value: str) -> int | None:
     if "亿" in remainder:
         billions, remainder = remainder.split("亿", 1)
         parsed = _uppercase_section(billions)
-        if parsed is None:
+        if not parsed:
             return None
         total += parsed * 100_000_000
     if "万" in remainder:
         ten_thousands, remainder = remainder.split("万", 1)
         parsed = _uppercase_section(ten_thousands)
-        if parsed is None:
+        if not parsed:
             return None
         total += parsed * 10_000
     parsed_remainder = _uppercase_section(remainder)
@@ -413,80 +560,136 @@ def _uppercase_money(value: str) -> Decimal | None:
         fraction += Decimal(_UPPER_DIGITS[angle.group(1)]) / Decimal("10")
     if cent:
         fraction += Decimal(_UPPER_DIGITS[cent.group(1)]) / Decimal("100")
-    try:
-        return quantize_money(Decimal(integer) + fraction)
-    except ValueError:
+    return Decimal(integer) + fraction
+
+
+def _uppercase_amount_candidates(raw: str) -> Iterator[Decimal | None]:
+    value = "".join(raw.split()).removeprefix("人民币").lstrip("¥￥")
+    if _CHINESE_MONEY.fullmatch(value):
+        amount = _uppercase_money(value)
+        if amount is not None:
+            yield _decimal(str(amount))
+    elif _CHINESE_MONEY.search(value) and (
+        value.startswith(("负", "-", "−")) or re.search(r"[/、|+~～]", value)
+    ):
+        yield None
+
+
+def _invoice_total_candidates(regions: dict[str, list[str]]) -> Iterator[Decimal | None]:
+    for field in ("total", "upper"):
+        for raw in regions.get(field, ()):
+            pair = next(
+                (match for pattern in _INVOICE_TOTAL_PAIRS if (match := pattern.fullmatch(raw))),
+                None,
+            )
+            if pair is not None:
+                # Text extraction can join the two printed total cells.
+                yield parse_printed_amount(pair["digits"])
+                yield from _uppercase_amount_candidates(pair["upper"])
+            elif field == "total" and (_AMOUNT_START.match(raw) or raw == "未识别"):
+                yield parse_printed_amount(raw)
+            else:
+                yield from _uppercase_amount_candidates(raw)
+
+
+def _gross_amount_with_adjacent_subtotal(
+    sources: Iterable[Sequence[OcrLine]], regions: dict[str, list[str]],
+    candidates: set[Decimal | None], tax: Decimal | None,
+) -> Decimal | None:
+    if tax is None or tax <= 0 or None in candidates or len(candidates) != 2:
         return None
-
-
-def _labeled_uppercase_amount(lines: list[OcrLine]) -> Decimal | None:
-    for line in lines:
-        if "价税合计" not in line.text or "大写" not in line.text:
-            continue
-        match = _CHINESE_MONEY.search(line.text.split("大写", 1)[1])
-        if match:
-            parsed = _uppercase_money(match.group())
-            if parsed is not None:
-                return parsed
-    return None
+    labeled = _invoice_amount_regions(sources, include_additional_values=False)
+    gross = AmountEvidence.from_candidates(_invoice_total_candidates(labeled)).amount
+    if gross is None or gross - tax not in candidates:
+        return None
+    subtotal = gross - tax
+    # OCR can place a bare tax-exclusive amount beside the gross total.
+    # Reconcile it only when the printed subtotal and tax account for the
+    # entire difference and no separate total label claims that amount.
+    if not any(re.search(_MONEY_SYMBOL, value) for value in labeled.get("total", ())):
+        return None
+    adjacent = [
+        value for value in regions.get("total", ()) if parse_printed_amount(value) == subtotal
+    ]
+    number_only = rf"(?:{_AMOUNT_INTEGER})(?:{_AMOUNT_FRACTION})?"
+    if not adjacent or not all(re.fullmatch(number_only, value) for value in adjacent):
+        return None
+    return gross
 
 
 def extract_invoice_amount(
     lines: list[OcrLine],
     qr_amount: Decimal | None = None,
+    *,
+    amount_layers: tuple[tuple[OcrLine, ...], ...] = (),
 ) -> tuple[Decimal | None, tuple[str, ...]]:
     """Choose a reimbursement total and reconcile supplemental QR evidence.
 
     A legacy invoice QR amount may be tax-exclusive. Visible ``价税合计`` is
     therefore authoritative; QR evidence may confirm it or help distinguish a
     weak ``合计`` from tax and untaxed amounts, but never silently overwrites a
-    conflicting visible total.
+    conflicting visible total. An amount without a printed label is not a candidate.
     """
 
-    strong_total = _labeled_amount(
-        lines,
-        ("价税合计（小写）", "价税合计(小写)", "价税合计"),
-        stop_labels=("税额",),
-        excluded_text=("大写",),
+    sources = amount_layers or (lines,)
+    regions = _invoice_amount_regions(sources)
+    tax_regions = regions.get("tax", [])
+    tax = AmountEvidence.from_printed(tax_regions).amount
+    strong_candidates = set(_invoice_total_candidates(regions))
+    strong_evidence = AmountEvidence.from_candidates(strong_candidates)
+    strong_total = strong_evidence.amount
+    if strong_evidence.has_candidates and strong_total is None:
+        strong_total = _gross_amount_with_adjacent_subtotal(
+            sources, regions, strong_candidates, tax,
+        )
+        if strong_total is None:
+            return None, ()
+    explicit_totals = AmountEvidence.from_printed(
+        raw for source in sources
+        for _, raw in _amount_field_regions(
+            "\n".join(line.text for line in source), _EXPLICIT_TOTAL,
+        )
+        if raw and not _COUNT_FIELD.match(raw)
     )
-    if strong_total is None:
-        strong_total = _labeled_uppercase_amount(lines)
-    weak_values = _labeled_amount_candidates(
-        lines,
-        ("合计",),
-        stop_labels=("税额",),
-        excluded_text=("价税合计",),
-    )
-    weak_total = weak_values[0] if weak_values else None
-    tax = _labeled_amount(lines, ("税额",))
-    # Some electronic invoices place the untaxed amount and tax on one data
-    # row below separate table headers, for example ``合 计 6.89¥ 0.21¥``.
-    # The two bounded values are still explicit invoice evidence: first the
-    # untaxed subtotal, then tax. A single weak ``合计`` remains insufficient.
-    if tax is None and len(weak_values) == 2:
-        tax = weak_values[1]
-    derived_total = None
-    if strong_total is None and weak_total is not None and tax is not None:
-        try:
-            derived_total = quantize_money(weak_total + tax)
-        except ValueError:
-            derived_total = None
-    visible = strong_total if strong_total is not None else derived_total
-    if visible is None and weak_total is None and tax is None:
-        visible = extract_amount(lines, (), allow_currency_fallback=True)
+    if explicit_totals.has_candidates and (
+        explicit_totals.amount is None
+        or (strong_total is not None and explicit_totals.amount != strong_total)
+    ):
+        return None, ()
+    visible = strong_total if strong_total is not None else explicit_totals.amount
+    if visible is None and not ({"total", "upper"} & regions.keys()):
+        weak_regions = regions.get("subtotal", [])
+        weak_total = AmountEvidence.from_printed(weak_regions).amount
+        if weak_regions and weak_total is None:
+            # On the e-invoice subtotal row, two separately currency-marked
+            # columns are the amount before tax and tax, in that order.
+            row = _INVOICE_ALIGNED_TOTALS.fullmatch(weak_regions[0])
+            if "columns" in regions and not tax_regions and len(set(weak_regions)) == 1 and row:
+                weak_total, tax = map(parse_printed_amount, row.groups())
+            if weak_total is None or tax is None:
+                return None, ()
+        if weak_total is not None and tax_regions and tax is None:
+            return None, ()
+        if weak_total is not None and tax is not None:
+            try:
+                visible = quantize_money(weak_total + tax)
+            except ValueError:
+                return None, ()
+        elif not weak_regions and not tax_regions:
+            visible = AmountEvidence.combine(
+                printed_amount_field(
+                    "\n".join(line.text for line in source), _PAYMENT_TOTAL,
+                )
+                for source in sources
+            ).amount
 
-    if qr_amount is None:
+    if qr_amount is None or visible is None:
         return visible, ()
-    if visible is None:
-        return qr_amount, ("QR_AMOUNT_REQUIRES_REVIEW",)
     if visible == qr_amount:
         return visible, ()
-    if tax is not None:
-        if qr_amount + tax == visible:
-            return visible, ()
-        if visible + tax == qr_amount and strong_total is None:
-            return qr_amount, ()
-    return visible, ("QR_AMOUNT_MISMATCH",)
+    if tax is not None and qr_amount + tax == visible:
+        return visible, ()
+    return None, ("QR_AMOUNT_MISMATCH",)
 
 
 def extract_passenger_service_keywords(lines: list[OcrLine], keywords: tuple[str, ...]) -> set[str]:

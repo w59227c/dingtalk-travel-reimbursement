@@ -306,17 +306,9 @@ class PaddleLocalOcrEngine:
             for result in results:
                 payload = self._payload(result)
                 normalized.extend(self._lines(payload))
-                seller = invoice_seller_name(self._itinerary_layout(payload))
-                if seller:
-                    normalized.append(OcrLine(f"{SELLER_NAME_PREFIX}{seller}", 1.0))
-                try:
-                    route = self._recover_passenger_route(result, payload)
-                except OcrRuntimeError:
-                    # Cell OCR is a best-effort repair. Preserve the primary OCR
-                    # result so the user can still edit the route manually.
-                    route = None
-                if route is not None:
-                    normalized.append(route)
+                normalized.extend(
+                    self._receipt_fields(result, payload, self._itinerary_layout(payload))
+                )
             logging.getLogger(__name__).info(
                 "OCR image inference completed",
                 extra={
@@ -328,6 +320,22 @@ class PaddleLocalOcrEngine:
             raise
         except Exception as exc:
             raise OcrRuntimeError("本地 OCR 识别失败") from exc
+
+    def _receipt_fields(
+        self, result: Any, payload: dict[str, Any], layout: str,
+    ) -> list[OcrLine]:
+        lines = []
+        seller = invoice_seller_name(layout)
+        if seller:
+            lines.append(OcrLine(f"{SELLER_NAME_PREFIX}{seller}", 1.0))
+        try:
+            route = self._recover_passenger_route(result, payload)
+        except OcrRuntimeError:
+            # Keep the primary OCR result when an optional crop cannot be read.
+            route = None
+        if route is not None:
+            lines.append(route)
+        return lines
 
     @classmethod
     def _itinerary_layout(cls, payload: dict[str, Any]) -> str:
@@ -361,7 +369,9 @@ class PaddleLocalOcrEngine:
             output.append(line)
         return "\n".join(output)
 
-    def recognize_itinerary(self, image: object) -> tuple[list[OcrLine], str]:
+    def recognize_itinerary(
+        self, image: object, *, include_receipt_fields: bool = False,
+    ) -> tuple[list[OcrLine], str]:
         """Keep table geometry from the same prediction, without a second OCR pass."""
         self.ensure_ready()
         assert self._pipeline is not None
@@ -372,7 +382,10 @@ class PaddleLocalOcrEngine:
             for result in self._pipeline.predict(image):
                 payload = self._payload(result)
                 lines.extend(self._lines(payload))
-                layouts.append(self._itinerary_layout(payload))
+                layout = self._itinerary_layout(payload)
+                layouts.append(layout)
+                if include_receipt_fields:
+                    lines.extend(self._receipt_fields(result, payload, layout))
             logging.getLogger(__name__).info(
                 "OCR itinerary inference completed",
                 extra={

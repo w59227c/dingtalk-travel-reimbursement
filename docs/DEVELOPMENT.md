@@ -1,29 +1,21 @@
 # 本地开发与联调
 
-本文面向从源码开发和本地联调。命令均在仓库根目录执行；生产服务器使用发布镜像时见 [服务器部署](deployment/README.md)。
+本文面向源码开发和本地联调，命令均在仓库根目录执行。前端布局和人工验收按界面规范执行，生产服务器使用发布镜像的步骤见部署说明。[前端界面规范](FRONTEND_UI_GUIDELINES.md) · [服务器部署](deployment/README.md)
 
-## 项目结构
+## 本地文件与清理
 
-- `backend/app/`：FastAPI 接口、领域规则、OCR 和 OA 提交服务。
-- `backend/migrations/`：SQLite/Alembic 数据库迁移；生产启动时自动升级。
-- `backend/tests/`：后端单元、集成、迁移和安全回归测试。
-- `frontend/src/`：Vue 页面、组件、状态管理和 API 客户端。
-- `nginx/`：生产静态页面与同源 `/api` 反向代理配置，由 Compose 实际挂载。
-- `docs/`：业务契约、集成设计、开发部署与必要调研依据。
-- `scripts/`：开发启动、Nginx 策略检查和 OCR 制品校验工具。
-
-本机 `.env`、SQLite 数据、上传材料、OCR 模型和依赖目录均已忽略。`make clean` 只删除
-Python/前端缓存和可重新生成的构建产物，不会删除这些运行数据，也不会删除虚拟环境或已安装依赖。
+本机 `.env`、SQLite 数据、上传材料、OCR 模型和依赖目录均已忽略。`make clean` 清理 Python
+缓存、`frontend/dist` 及仓库根目录的 `node_modules`。业务数据、模型、`backend/.venv` 和
+`frontend/node_modules` 留在原路径。
 临时导出的企业模板或诊断数据必须使用 `*.private.json` 或 `production-oa-*.json` 文件名，
 这两类文件会在全仓库范围内被 Git 忽略。
 
 ## 依赖与版本
 
-- 前端提交 npm v3 `package-lock.json`，本地安装与容器构建统一使用 `npm ci`，不允许在构建阶段改写锁文件；当前锁已通过全新 `npm ci`、测试、类型检查、Lint 和构建验证。
+- 前端提交 npm v3 `package-lock.json`，本地安装与容器构建统一使用 `npm ci`，构建阶段禁止改写锁文件。
 - 前端使用 TypeScript 官方的 7/6 并行过渡方案：`@typescript/native` 提供 TypeScript 7 原生 `tsc`，`typescript` 别名指向 TypeScript 6 API，供尚未兼容原生编译器 API 的 `vue-tsc` 和 `typescript-eslint` 使用。`npm run typecheck` 会同时运行两条检查链，不能删除其中任一依赖后只验证另一条。
-- 容器构建使用 Node 24 LTS，后端运行时使用 Python 3.13.15；uv 固定为 0.12.9，入口使用 Nginx 1.30.4 stable。运行时和依赖锁按 Python 3.13 验证。
-- 本地 Python 由 `backend/.python-version` 固定为 3.13.15 并交给 uv 管理，不要求通过 Homebrew 安装 Python；macOS 自带 Python 不参与后端运行。
-- 后端业务调用钉钉继续使用 `httpx` 0.28.1；测试环境另外锁定 `httpx2` 2.12.0，专供新版 Starlette `TestClient` 使用，不混用两套客户端处理业务请求。
+- 容器运行时版本以[前端 Dockerfile](../frontend/Dockerfile)和[后端 Dockerfile](../backend/Dockerfile)为准。本地 Python 按 [.python-version](../backend/.python-version) 由 uv 安装和管理。
+- 后端业务请求使用 `httpx`，Starlette `TestClient` 使用测试依赖 `httpx2`。锁定版本见 [uv.lock](../backend/uv.lock)。
 - 当前 npm 11 标准生成结果并未为全部依赖条目写入 `resolved`/`integrity`。这里不手工拼接 URL 或哈希，也不宣称具备完整的锁文件校验和覆盖；若上线环境把完整哈希作为供应链硬性要求，应在干净 npm 环境中重新生成并单独复核后再发布。
 - 后端已使用 uv 生成并提交 `uv.lock`；本地安装、检查与容器构建统一使用 `--frozen`，确保声明与锁文件不一致时立即失败。
 - OCR 锁定 PaddleOCR 3.7.0、PaddleX 3.7.2 和 `opencv-contrib-python==4.10.0.84`。ONNX Runtime 不取消这条依赖链的版本约束，依据见 [PaddleOCR 打包配置](https://github.com/PaddlePaddle/PaddleOCR/blob/v3.7.0/pyproject.toml)和 [PaddleX 打包配置](https://github.com/PaddlePaddle/PaddleX/blob/v3.7.2/setup.py)。不要单独升级 OpenCV 或绕过约束；升级须成套更新兼容依赖和锁文件，并重跑二维码测试、支持平台的 OCR 运行时检查及镜像离线冒烟。
@@ -36,6 +28,8 @@ Python/前端缓存和可重新生成的构建产物，不会删除这些运行�
 make backend-install
 make frontend-install
 ```
+
+首次运行先准备本地 ONNX 模型，并运行 `make ocr-models-check`。[下载和目录说明](../backend/models/README.md)
 
 然后在仓库根目录运行：
 
@@ -62,10 +56,9 @@ PP-OCRv6 small 模型与 ONNX Runtime CPU；依赖或模型缺失时直接拒绝
 
 ### 组合浏览器回归
 
-首次安装后，在仓库根目录执行：
+首次运行先用 `make browser-smoke-install` 安装 Chromium。之后在仓库根目录运行：
 
 ```bash
-make browser-smoke-install
 make browser-smoke
 ```
 
@@ -80,19 +73,11 @@ make browser-smoke
 OA worker 和审批创建。合成后端仍需加载行程单 PDF 解析，因此使用锁定的 `dev` 和 `ocr` 依赖。
 现有预览、开发数据库和上传材料不会被复用或修改。
 
-覆盖范围：
-
-- 差旅与普通费用的图片／PDF 预览；桌面内嵌 PDF、手机 PDF.js 翻页、兼容预览、失败重试、
-  关闭重开及临时 URL 释放。原件通过本地真实文件接口读取，兼容页及故障通过浏览器路由注入。
-- 普通审批的签名自动续查、各状态展示、类别和说明本地搜索、筛选外已选项保留，以及关联保存后刷新恢复。
-- 两种报销修改金额后等待保存再进入设置，按原展示模式返回、恢复已保存金额，并验证取消编辑不写入。
-- 两种报销选择付款凭证后取消、确认后刷新、移除选择后取消及确认解除关联；通过真实本地草稿与文件接口核对保存结果，保留原票据引用和上传文件。
-- 设置读取与保存冲突、异常提交恢复、日志与排查（请求筛选、时间线、系统事件）、节假日获取、审批查询范围，以及失败后的定位和重试。
-- 上传失败、材料编辑、付款凭证上限和 OA 提示。检查编号在白底、选中底色和提示条内的对比度、窄屏长编号换行及复制结果。
+实际运行场景以[浏览器回归脚本](../frontend/tests/browser/smoke.mjs)为准。按本次改动补充人工检查时使用[界面验收清单](FRONTEND_UI_GUIDELINES.md#桌面手机与评审)。
 
 检查结束后自动关闭浏览器和临时服务，超时强停覆盖服务子进程；成功时删除临时目录。
 失败时打印保留目录，内含 `server.private.log`；页面可用时另存失败场景的 `*.private.png`。
-场景执行总超时为 240 秒，随后执行有界退出清理，失败返回非零退出码。
+场景执行总超时为 300 秒，随后执行有界退出清理，失败返回非零退出码。
 此命令不验证真实 OCR 模型、服务端 PDF 渲染或真实钉钉／OA；这些能力仍使用对应专题检查。
 
 ### macOS arm64 本地 OCR 联调
@@ -116,7 +101,7 @@ OA worker 和审批创建。合成后端仍需加载行程单 PDF 解析，因�
    make dev
    ```
 
-4. 访问 `http://127.0.0.1:8000/api/ready`；`ocr` 应为 `configured`。随后只用脱敏、独立单票据
+4. 访问 `http://127.0.0.1:8000/api/ready`，确认 HTTP 200 且响应的 `data.checks.ocr` 为 `configured`。随后只用脱敏、独立单票据
    JPG/PNG/单页 PDF 做 smoke test，核对日期、金额、类型和路线，而不是只看是否返回文字。
 
 `dev-backend` 固定使用合成管理员身份、本地 CPU、显式模型目录以及
@@ -143,21 +128,7 @@ HTTP 或 HTTPS 地址按钉钉开放平台要求配置到应用中。首次部�
 `SESSION_COOKIE_SECURE=false`；只有确保所有用户入口都是 HTTPS 时才设为 `true`。生产环境仍需配置至少 32 字符的随机
 `SESSION_SECRET`。
 
-当前免登 API：
-
-- `GET /api/config/public`：返回页面标题、CorpId、Client ID、开发 Mock 开关、上传/费用条数限制及布尔值 `oaSubmissionEnabled`；后者直接对应 OA worker 配置，不返回应用 Secret 或 AgentId。
-- `POST /api/auth/dingtalk`：接收一次性 `authCode` 并建立服务端 Session。
-- `GET /api/me`：读取当前身份并返回仅保存在前端内存中的 CSRF token；同一登录 Session 内保持稳定。
-- `POST /api/me/department/from-travel-approval`：核验出差审批并按当前有效部门规则确定本次报销部门；历史发起部门无法匹配且存在多个当前部门时，返回过滤、去重后的部门候选供员工确认。
-- `POST /api/me/department/for-general-reimbursement`：普通费用首次填写时选择当前有效部门；已有当前单的部门更正使用原单接口。
-- `PUT /api/reimbursements/drafts/{id}/department`：更正当前报销部门，携带原单 revision；差旅重新核验审批，普通费用核验有效部门，均保留原单及材料。
-- `POST /api/auth/logout`：校验 CSRF 后注销服务端 Session。
-
-Session 所选部门是办理信息提示；已有报销的部门以原单保存值为准。两种报销类型各有一笔跨部门当前记录，部门未选、撤销或改名不阻止原单恢复、保存、材料处理或任务查询。新建时采用经服务端核验的本页明确选择，不能用其他标签页后来修改的 Session 部门覆盖。
-
-预算选项、设置读取和全部管理接口都要求 Session；写接口还要求
-`X-CSRF-Token`。开发环境用 Vite `/api` 同源代理，生产环境由 Nginx 同源反向代理，不启用
-携带凭据的通配 CORS。
+联调按公开配置、免登码换取 Session、读取当前身份的顺序检查。当前身份还提供同一 Session 内稳定的 CSRF token，前端保存在内存中，认证后的写操作通过 `X-CSRF-Token` 发送。开发环境用 Vite 同源代理 `/api`，生产环境由 Nginx 代理。免登、代报、部门和已有报销的接口见[身份接口](DINGTALK_OA_INTEGRATION_DESIGN.md#111-身份) · [草稿接口](DINGTALK_OA_INTEGRATION_DESIGN.md#113-自动保存和持久文件)。
 
 ### 从钉钉测试真实 dev 免登
 
@@ -175,13 +146,19 @@ cp .env.dingtalk-dev.example .env.dingtalk-dev
 开发配置中的 `SESSION_SECRET` 可留空，脚本会为本次进程生成随机值；重启后已有开发 Session
 失效是预期行为。生产环境仍必须显式提供至少 32 字符的持久随机值。
 
-一个命令同时启动后端和前端：
+#### 测试组织
+
+同时启动前后端：
 
 ```bash
 make dev-dingtalk
 ```
 
-使用正式公司配置在本机联调（无需 Docker）：
+也可以分开运行 `make dev-dingtalk-backend` 和 `make dev-dingtalk-frontend`。数据库为
+`backend/data/dev-dingtalk.db`，上传临时目录为 `/tmp/dingtalk-travel-reimbursement-dingtalk-dev`。
+持久材料默认放在 `backend/data/reimbursement-staging`，可在测试配置中指定 `REIMBURSEMENT_STAGING_DIR`。
+
+#### 使用正式公司配置在本机联调
 
 ```bash
 make dev-dingtalk-prod
@@ -195,15 +172,15 @@ OA 开关沿用 `.env`，开启后提交会创建正式公司的审批。
 新数据库仍需管理员确认模板目录；此命令不会自动导入待确认 JSON 或绕过关联验收。
 将来 Docker 部署仍使用其自身数据卷，不会自动迁移本地联调的配置和记录。
 
-需要把日志分开时，仍可在两个终端分别执行 `make dev-dingtalk-backend` 和
-`make dev-dingtalk-frontend`。
+也可以分开运行 `make dev-dingtalk-prod-backend` 和 `make dev-dingtalk-prod-frontend`。
 
-新模式固定关闭 `AUTH_MOCK_ENABLED`，使用独立的 `backend/data/dev-dingtalk.db` 和
-`/tmp/dingtalk-travel-reimbursement-dingtalk-dev`。前端仍通过 Vite 将同源 `/api` 代理到本机后端。
-`dev-dingtalk-frontend` 会显式设置 `VITE_DINGTALK_REMOTE_DEBUG=true`，按需动态加载锁定的
+#### 调试入口
+
+两种真实免登模式都关闭 `AUTH_MOCK_ENABLED`，前端通过 Vite 将同源 `/api` 代理到本机后端。
+联调前端显式设置 `VITE_DINGTALK_REMOTE_DEBUG=true`，按需动态加载锁定的
 `dingtalk-h5-remote-debug@0.1.3`；只有钉钉调试平台生成的调试链接才会继续加载远程调试 SDK。
 真实钉钉联调后端不启用 Uvicorn 热重载，以免 macOS 的重载子进程与图片/OCR 隔离子进程冲突；
-修改后端代码后手动重启 `make dev-dingtalk` 即可。
+修改后端代码后手动重启原来的联调命令。
 普通 `dev-frontend`、测试和生产构建默认不初始化该工具。
 PC 钉钉本机调试时，不配置 `DINGTALK_DEV_PUBLIC_HOST`，保持
 `DINGTALK_DEV_COOKIE_SECURE=false`，在官方四端调试工具中填写

@@ -4,17 +4,33 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import date
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from typing import Literal
 
-from app.domain.money import MAX_REIMBURSEMENT_AMOUNT
 from app.ocr.document_evidence import extract_document_numbers
+from app.ocr.extractors import (
+    PRINTED_AMOUNT,
+    AmountEvidence,
+    parse_printed_amount,
+    printed_amount_field,
+)
 from app.ocr.types import ItinerarySummary, ItineraryTrip, OcrLine, ParsedItinerary
 
 _DATE = re.compile(r"(?<!\d)(20\d{2})[年./-](\d{1,2})[月./-](\d{1,2})日?(?:(?!\d)|(?=\d{2}:\d{2}))")
+_CLOCK = re.compile(r"(?<![\d:])(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?(?![\d:])")
+_TOTAL_LABELS = (
+    r"行程金额合计|金额合计|合计金额|总金额|总计(?:可开票金额)?|合计|total(?:[ \t]+amount)?"
+)
+# A title or sentence can mention a total. An unreadable value is evidence
+# only when the label is presented as a field.
+_PRINTED_TOTAL_LABELS = (
+    rf"(?:{_TOTAL_LABELS})(?=[ \t]*(?:[:：]|[\[(]|$|[+−-]?[ \t]*{PRINTED_AMOUNT}))"
+)
+_TOTAL_NOTE_FIELD = r"(?:备注|说明|注|notes?|remarks?)[ \t]*[:：].*$"
+_ITINERARY_TITLE = re.compile(r"行程单|行程明细|出行记录|\bitinerary\b|\btrip\s+details\b", re.I)
 _TOTAL = re.compile(
-    r"(?:行程金额合计|金额合计|合计金额|总金额|总计(?:可开票金额)?|合计|total(?:\s+amount)?)"
-    r"\s*[:：]?\s*[¥￥]?\s*([0-9][0-9,]*(?:\.\d{1,2})?)(?![\d.]|\s*[笔项次])",
+    rf"(?:{_TOTAL_LABELS})"
+    rf"[ \t]*[:：]?[ \t]*({PRINTED_AMOUNT})(?![\d.]|\s*[笔项次])",
     re.I,
 )
 _SKIP_DATES = ("申请时间", "申请日期", "开票日期", "打印日期", "created", "issued")
@@ -24,71 +40,17 @@ _TABLE_LABEL = re.compile(
 )
 
 
-def _currency(text: str) -> tuple[str | None, str | None]:
-    codes = set(re.findall(r"\b(?:CNY|USD|EUR|GBP|JPY|VND|KRW|HKD|SGD|AUD|CAD|THB)\b", text, re.I))
-    codes = {code.upper() for code in codes}
-    yuan_text = text
-    for name, code in {
-        "美元": "USD",
-        "日元": "JPY",
-        "港元": "HKD",
-        "欧元": "EUR",
-        "加元": "CAD",
-        "澳元": "AUD",
-        "韩元": "KRW",
-        "新加坡元": "SGD",
-    }.items():
-        if name in text:
-            codes.add(code)
-            yuan_text = yuan_text.replace(name, "")
-    if re.search(r"人民币|\bRMB\b|元", yuan_text, re.I):
-        codes.add("CNY")
-    if len(codes) > 1:
-        return None, "ITINERARY_CURRENCY_CONFLICT"
-    if codes:
-        return codes.pop(), None
-    # This identified mainland ride-hailing template prints only the currency
-    # symbol. Explicit foreign currency above always takes precedence; a title
-    # or yen sign alone is not enough to infer CNY.
-    if (
-        all(
-            label in text
-            for label in (
-                "百度地图打车行程单",
-                "BAIDU MAP ITINERARY",
-                "用车时间",
-                "服务方",
-                "车型",
-                "城市",
-                "起点",
-                "终点",
-                "实付金额",
-            )
-        )
-        and re.search(r"哈啰出行|曹操出行", text)
-        and re.search(r"[¥￥]\s*\d", text)
-    ):
-        return "CNY", None
-    # The yen sign alone also occurs on Japanese documents.
-    return None, "ITINERARY_CURRENCY_UNKNOWN"
-
-
 @dataclass(frozen=True, slots=True)
 class ItineraryPage:
     number: int
     lines: tuple[OcrLine, ...]
     layout_text: str
-    source: Literal["pdf_text", "paddle"]
+    source: Literal["pdf_text", "paddle", "mixed"]
+    amount_sources: tuple[tuple[OcrLine, ...], ...] = ()
 
 
-def _money(raw: str) -> Decimal | None:
-    try:
-        value = Decimal(raw.replace(",", ""))
-        if value.is_finite() and Decimal(0) <= value <= MAX_REIMBURSEMENT_AMOUNT:
-            return value.quantize(Decimal("0.01"))
-    except InvalidOperation:
-        pass
-    return None
+def has_itinerary_title(text: str) -> bool:
+    return _ITINERARY_TITLE.search(text) is not None
 
 
 def _dates(text: str) -> list[date]:
@@ -278,10 +240,7 @@ def _table_trips(
             and partial_date.group() in mapped[columns["date"]]
         ):
             dates = [resolved_partial_date]
-        amount_text = mapped[columns["amount"]].strip().strip("¥￥元 ")
-        amount = (
-            _money(amount_text) if re.fullmatch(r"\d[\d,]*(?:\.\d{1,2})?", amount_text) else None
-        )
+        amount = parse_printed_amount(mapped[columns["amount"]])
         if len(dates) != 1 or amount is None:
             incomplete = True
             continue
@@ -314,9 +273,20 @@ def _table_trips(
             if field in columns:
                 number_lines.append(OcrLine(f"{label}：{mapped[columns[field]]}", 1))
         invoices, orders = extract_document_numbers(number_lines)
+        clock = _CLOCK.search(_DATE.sub(" ", mapped[columns["date"]], count=1))
         trips.append(
             ItineraryTrip(
-                page.number, len(trips) + 1, dates[0], amount, origin, destination, invoices, orders
+                page.number,
+                len(trips) + 1,
+                dates[0],
+                amount,
+                origin,
+                destination,
+                invoices,
+                orders,
+                time=clock.group().zfill(5 if clock.group().count(":") == 1 else 8)
+                if clock
+                else None,
             )
         )
     return trips, incomplete
@@ -334,10 +304,7 @@ def parse_itinerary_pages(
     all_lines = [line for page in pages for line in page.lines]
     text = "\n".join(line.text for line in all_lines)
     problems = list(warnings)
-    recognized = bool(
-        re.search(r"行程单|行程明细|出行记录|\bitinerary\b|\btrip\s+details\b", text, re.I)
-    )
-    if not recognized:
+    if not has_itinerary_title(text):
         problems.append("ITINERARY_NOT_RECOGNIZED")
     # Only inherit an explicit, unambiguous travel range from this document,
     # never the current year or an application/issue date.
@@ -372,14 +339,22 @@ def parse_itinerary_pages(
             incomplete = True
         if incomplete:
             problems.append("ITINERARY_ROWS_INCOMPLETE")
-    amounts = {_money(match.group(1)) for match in _TOTAL.finditer(text)} - {None}
-    amount = next(iter(amounts)) if len(amounts) == 1 else None
-    if len(amounts) > 1:
+    total_field = AmountEvidence.combine(
+        printed_amount_field(
+            "\n".join(line.text for line in source), _PRINTED_TOTAL_LABELS,
+            end_labels=_TOTAL_NOTE_FIELD, label_is_evidence=True,
+        )
+        for page in pages
+        for source in page.amount_sources or (page.lines,)
+    )
+    amount = total_field.amount
+    if total_field.has_candidates and amount is None:
         problems.append("ITINERARY_TOTAL_CONFLICT")
     row_total = sum((trip.amount for trip in trips if trip.amount is not None), Decimal(0))
     if amount is not None and trips and amount != row_total:
         problems.append("ITINERARY_TOTAL_CONFLICT")
-    if not amounts and trips and not problems and len(pages) == page_count:
+        amount = None
+    if not total_field.has_candidates and trips and not problems and len(pages) == page_count:
         amount = row_total
     if amount is None:
         problems.append("MISSING_AMOUNT")
@@ -391,9 +366,6 @@ def parse_itinerary_pages(
         if len(range_dates) == 2 and re.search(r"至|到|\bto\b|~|～", line.text, re.I):
             if range_dates[0] > range_dates[1]:
                 problems.append("ITINERARY_DATE_CONFLICT")
-    currency, currency_warning = _currency(text)
-    if currency_warning:
-        problems.append(currency_warning)
     invoices, orders = extract_document_numbers(all_lines)
     invoices = tuple(
         dict.fromkeys((*invoices, *(value for trip in trips for value in trip.invoice_numbers)))
@@ -402,7 +374,7 @@ def parse_itinerary_pages(
         dict.fromkeys((*orders, *(value for trip in trips for value in trip.order_numbers)))
     )[:100]
     summary = ItinerarySummary(
-        currency,
+        "CNY",
         amount,
         min(dates) if dates else None,
         max(dates) if dates else None,

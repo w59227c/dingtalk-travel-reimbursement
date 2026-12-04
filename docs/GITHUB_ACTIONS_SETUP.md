@@ -10,9 +10,15 @@
 | `main` push | 完成相同门禁后，向 GHCR 推送两份带本次发布标签的镜像。两份均校验通过后更新 `main` |
 | 受保护的 `v*` tag | 校验本次发布的两份镜像后更新同名版本标签。未受保护的版本标签会失败 |
 
-仅修改 `docs/**` 或 Markdown 文件的分支推送或 PR 不触发该工作流。两个本地镜像都通过冒烟验证后，工作流以 `sha-<完整 commit SHA>-<run ID>-<attempt>` 推送已验证的镜像并逐一核对远端镜像配置。同一 commit 的另一轮发布或重跑会使用不同标签。两份镜像校验通过后，按各自的 digest 更新 `main` 或版本标签，再确认两个标签分别指向对应 digest。发布 `main` 前，工作流会检查较新推送的各次执行。只要较新任务已进入标签更新阶段，较早任务的重跑便会在推送前停止，即使标签只更新了一部分，或更新后上传 `release.json` 失败。仅在测试、构建或发布镜像校验阶段失败的较新任务允许旧任务继续。
+仅修改 Markdown 文件的分支推送或 PR 跳过该工作流。生产 Compose 及低内存覆盖文件也参与 CI，使用样例变量运行 `make compose-config-release` 执行纯配置检查。
 
 PR 使用 `pull_request` 事件，不使用 `pull_request_target`；第三方 Actions 固定到完整 commit SHA，前后端构建使用独立缓存范围。
+
+## 发布标签和清单
+
+两份本地镜像通过冒烟验证后，工作流以 `sha-<完整 commit SHA>-<run ID>-<attempt>` 推送，并逐一核对远端镜像配置。同一 commit 重新发布或重跑会使用新的发布标签。两份镜像校验通过后，按各自的 digest 更新 `main` 或版本标签，再核对标签所指向的 digest。
+
+发布 `main` 前，工作流检查较新的发布是否已经进入标签更新阶段。较新任务已开始更新标签时，较早任务的重跑在推送前停止，即使较新任务只更新了一个标签，或之后上传 `release.json` 失败。较新任务在测试、构建或发布镜像校验阶段失败时，旧任务仍可继续。
 
 镜像名直接根据 GitHub 的 `<owner>/<repository>` 自动生成并转为小写，不需要人工维护：
 
@@ -23,7 +29,7 @@ ghcr.io/<owner>/<repository>-web
 
 推送任务使用 GitHub 自动提供的临时 `GITHUB_TOKEN`。仓库检出使用 `contents: read`，查询本工作流的发布记录使用 `actions: read`，推送镜像使用 `packages: write`。首次发布后应在 GitHub Packages 中确认镜像与仓库的关联及所需可见性。[GitHub 镜像发布指南](https://docs.github.com/en/actions/tutorials/publish-packages/publish-docker-images) · [GHCR 文档](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)
 
-全部成功后，工作流上传 `release.json`，记录源码 commit、模型清单 hash、供两份镜像共用的 `image_tag` 和前后端镜像 digest。工作流不连接服务器。服务器继续用原有 Compose 配置手动升级。升级命令从成功的发布清单取得固定标签，拉取成功后启动。部署备份应保存所用标签与两份 digest，或保留清单副本。Actions 上的清单保留 90 天。
+全部成功后，工作流上传 `release.json`，记录源码 commit、模型清单 hash、两份镜像共用的 `image_tag` 和前后端镜像 digest。Actions 上的清单保留 90 天。[服务器更新与备份](deployment/README.md#更新)
 
 ## OCR 模型
 
@@ -39,18 +45,8 @@ ghcr.io/<owner>/<repository>-web
 
 ## 镜像验证
 
-工作流先加载最终的 `linux/amd64` 镜像，再执行 `scripts/smoke-images.sh`。检查包括：
-
-- 镜像以非 root 用户运行，且不包含 `.env` 或测试凭据标记；
-- 后端在断网、只读根文件系统下分别使用标准和低内存 ONNX Runtime CPU 模式识别合成出租车票和扫描行程单，检查金额、日期、类型和路线；
-- 低内存模式在 700 MiB 硬限额下交替识别两种大小的合成图片，检查内存回归；
-- 后端完成迁移并通过 production readiness；
-- 在相同只读根与局部 tmpfs 下，额外从带较大材料元数据及部分 0029 列的合成旧库启动，验证迁移前已准备私有临时目录、材料记录完整保留并通过 production readiness；
-- Web 镜像通过 Nginx 配置检查，并能代理 `/api/ready`；
-- 推送后的 registry digest 对应刚刚通过测试的本地镜像。
-
-容器冒烟检查全部通过后才登录 GHCR 并推送镜像，远端 digest 校验在推送后执行。
-桌面、手机和 320 px 的 Chromium 交互回归在本地执行 `make browser-smoke`。改动材料预览、审批关联或保存及离页流程时运行该检查。前端 CI 执行单测、Lint、生产构建和 Nginx 策略检查。操作见[本地开发与联调](DEVELOPMENT.md#组合浏览器回归)。
+工作流加载最终的 `linux/amd64` 镜像，运行[镜像冒烟脚本](../scripts/smoke-images.sh)验证镜像权限、凭据隔离、空库和旧库迁移、离线 OCR、内存及 Web 代理。标准和低内存 OCR 的核对步骤见[运行与运维](OPERATIONS.md#本地-ocr-制品上架步骤)。冒烟通过后才登录 GHCR 并推送镜像，再核对远端 digest。
+前端 CI 执行单测、Lint、生产构建和 Nginx 策略检查。Chromium 交互回归由本机按改动范围执行。[验证要求](../AGENTS.md#验证要求) · [组合浏览器回归](DEVELOPMENT.md#组合浏览器回归)
 
 ## 本地复现
 
@@ -61,7 +57,7 @@ make images-build
 make images-check
 ```
 
-也可以单独检查模型下载器，输出目录必须尚不存在：
+也可以单独检查模型下载器。不存在的目标目录用于下载两套模型，已有目录完全符合清单时会复用，不符合时会退出并保留原目录。
 
 ```bash
 python3 backend/scripts/download-ocr-models.py --output /tmp/expense-ocr-models

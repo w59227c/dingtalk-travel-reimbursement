@@ -6,6 +6,7 @@ import type {
   ExcelProjectInput,
   TripInput,
 } from '@/types/expenses'
+import type { HotelBillDetails, MaterialEdits, PaymentDetails, WaybillDetails } from '@/types/materialDetails'
 import { isItineraryOcrResult, type ItineraryOcrResult, type OcrReceiptCandidate, type OcrReceiptError } from '@/types/receipts'
 import type { OaFormOption } from '@/types/oa'
 
@@ -263,25 +264,13 @@ export interface ReimbursementDraftFile {
   ocrStale?: boolean
   ocrInterruptedRequestId?: string
   ocrResult: OcrReceiptCandidate | ItineraryOcrResult | null
-  paymentDetails?: {
-    amount: string | null
-    date: string | null
-    description: string | null
-    categoryId: string | null
-  } | null
-  hotelBillDetails?: {
-    guest?: string | null
-    checkIn?: string | null
-    checkOut?: string | null
-    nights?: number | null
-    nightlyRate?: string | null
-    total?: string | null
-    currency?: string | null
-    warnings: string[]
-  } | null
+  paymentDetails?: PaymentDetails | null
+  hotelBillDetails?: HotelBillDetails | null
+  waybillDetails?: WaybillDetails | null
+  materialEdits?: MaterialEdits | null
   materialClassification?: {
     status: 'pending' | 'classified' | 'needs_confirmation' | 'confirmed'
-    kind: 'expense' | 'itinerary' | 'payment_proof' | 'hotel_bill' | 'other' | 'unknown'
+    kind: 'expense' | ReimbursementAttachmentKind | 'unknown'
     reason: string | null
     pageCount: number | null
     manualAssociation?: boolean
@@ -328,6 +317,7 @@ export interface ReimbursementDraftFileUpdate {
   role?: ReimbursementDraftFileRole
   attachmentKind?: ReimbursementAttachmentKind
   name?: string
+  materialEdits?: MaterialEdits
 }
 
 export interface ReimbursementDraftOcrInput {

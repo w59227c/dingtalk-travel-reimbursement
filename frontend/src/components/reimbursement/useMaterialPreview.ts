@@ -9,7 +9,6 @@ type PreviewMode = 'direct' | 'compatible'
 interface MaterialPreviewOptions {
   draftId: () => string | undefined
   files: () => readonly ReimbursementDraftFile[]
-  mobile: () => boolean
   submitted: () => boolean
 }
 
@@ -108,7 +107,7 @@ export function useMaterialPreview(options: MaterialPreviewOptions) {
     try {
       const blob = await getReimbursementFileContent(draftId, file.id, { signal: controller.signal })
       if (!isCurrent(controller, 'direct')) return
-      if (state.kind === 'pdf' && options.mobile()) state.blob = blob
+      if (state.kind === 'pdf') state.blob = blob
       else replaceUrl(blob)
     } catch (error) {
       if (isCurrent(controller, 'direct')) showError(error, '材料预览失败，请重试')

@@ -12,7 +12,7 @@ defineProps<{
   readonly: boolean
   loading: boolean
   disabled: boolean
-  recognition: { label: string; type: 'info' | 'warning' } | null
+  recognition: string | null
   hints: readonly ExpenseReviewHint[]
   cardLayout?: boolean
 }>()
@@ -54,9 +54,9 @@ defineEmits<{ change: [value: unknown] }>()
       v-if="recognition"
       class="recognition-status-tag"
       size="small"
-      :type="recognition.type"
+      type="warning"
     >
-      {{ recognition.label }}
+      {{ recognition }}
     </el-tag>
     <slot name="attention" />
     <ExpenseReviewHints

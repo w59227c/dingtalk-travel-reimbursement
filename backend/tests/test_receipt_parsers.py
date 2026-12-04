@@ -18,6 +18,7 @@ from app.ocr.extractors import (
 )
 from app.ocr.keyword_defaults import DEFAULT_RECEIPT_KEYWORD_RULES
 from app.ocr.parsers import GenericInvoiceParser, ReceiptParserRegistry, TrainTicketParser
+from app.ocr.special_receipts import PhysicalTaxiReceiptParser
 from app.ocr.types import InvoiceQrEvidence, OcrLine, ParseContext, ReceiptKeywordRule
 
 
@@ -297,8 +298,25 @@ def test_unknown_passenger_transport_type_does_not_classify_from_route_name() ->
     [
         (("合计 ￥100.00", "税额 ￥6.00"), Decimal("106.00")),
         (("合计 ￥100.00 税额 ￥6.00",), Decimal("106.00")),
-        (("合 计 6.89¥ 0.21¥",), Decimal("7.10")),
+        (("金额 税率 税额", "合 计 6.89¥ 0.21¥"), Decimal("7.10")),
+        (("价税合计（小写）", "¥650.00", "合计 ¥20.00", "税额 ¥1.00"), Decimal("650.00")),
+        (("价税合计（单位：元）：¥650.00", "合计 ¥20.00", "税额 ¥1.00"), Decimal("650.00")),
+        (("价税合计（小写，元）：650.00",), Decimal("650.00")),
+        (("合计 21.00 税额 6.00 合计 21.00",), Decimal("27.00")),
         (("价税合计（大写） 壹佰零陆元整",), Decimal("106.00")),
+        (("价税合计（大写） 壹亿零贰万叁仟零肆元伍角陆分",), Decimal("100023004.56")),
+        (("价税合计（大写） 拾元整",), Decimal("10.00")),
+        (("价税合计（大写） 壹佰贰叁元整",), None),
+        (("价税合计（大写） 壹拾贰拾元整",), None),
+        (("价税合计（大写） 万元整",), None),
+        (("价税合计（大写） 壹佰贰叁元整", "（小写）¥106.00"), Decimal("106.00")),
+        (("价税合计（小写）", "¥106.00 开票人：合成"), Decimal("106.00")),
+        (("价税合计 大写 壹佰零陆圆整 小写 ￥106.00",), Decimal("106.00")),
+        (("价 税 合 计 ( 大 写 ) ( 小 写 ) 106.00¥壹佰零陆圆整",), Decimal("106.00")),
+        (("价税合计（大写）", "此前未读到中文金额", "(小写)¥106.00"), Decimal("106.00")),
+        (("价税合计（大写）壹佰零捌圆伍角整", "(小写)¥108.50"), Decimal("108.50")),
+        (("价税合计（小写） ¥106.00", "100.00", "税额 ¥6.00"), Decimal("106.00")),
+        (("金额 税率/征收率 税额", "合计 ¥100.00 ¥6.00"), Decimal("106.00")),
         (("合计 ￥100.00",), None),
     ],
 )
@@ -311,6 +329,74 @@ def test_invoice_total_uses_price_tax_semantics(
     )
 
     assert parsed.amount == expected
+
+
+@pytest.mark.parametrize(
+    "amount_lines",
+    [
+        ("价税合计：¥21.00 / ¥650.00",),
+        ("价 税 合 计（小 写）¥21.00 ¥650.00",),
+        ("价税合计：¥21.00", "价税合计（小写）：¥650.00"),
+        ("价税合计：¥21.00", "价税合计（大写） 陆佰伍拾元整"),
+        ("合计：¥21.00 / ¥650.00",),
+        ("价税合计（小写）", "¥12.30 / 650.00"),
+        ("价税合计 21 税额 6 价税合计650",),
+        ("合 计 100.00¥ 720.00¥",),
+        ("价税合计（单位：元） ¥21.00 / 650.00",),
+        ("价税合计（大写）：贰拾壹元整 / 陆佰伍拾元整",),
+        ("价税合计（大写）", "负陆佰伍拾元整", "（小写）￥-650.00"),
+        ("价税合计（小写）", "¥650.00", "/ ¥21.00"),
+        ("价税合计（小写）", "¥21.00", "¥650.00"),
+        ("价税合计（小写）：¥21.00", "¥650.00"),
+        ("价税合计（小写）：¥21.00", "¥21.0", "", "650.00元"),
+        ("价税合计（小写）：¥21.00", "¥650.00 / ¥1060.00"),
+        ("价税合计（小写）：¥21.00", "¥650"),
+        ("价税合计（小写）：¥21.00", "100.00", "税额 ¥6.00"),
+        ("价税合计（小写）：¥106.00", "¥100.00", "税额 ¥6.00"),
+        ("价税合计（小写）：¥106.00", "价税合计（小写）100.00", "税额 ¥6.00"),
+        ("价税合计（大写）（小写）21.00¥陆佰伍拾圆整",),
+        ("价税合计：未识别", "合计 ¥20.00", "税额 ¥1.00"),
+    ],
+)
+def test_ambiguous_invoice_total_stays_blank_even_with_one_qr_candidate(amount_lines):
+    parsed = GenericInvoiceParser().parse(
+        lines("电子发票", "开票日期 2026-11-26", "*住宿服务*住宿费", *amount_lines),
+        ParseContext(2026, invoice_qr=InvoiceQrEvidence(amount=Decimal("21.00"))),
+    )
+    assert parsed.amount is None
+    assert "MISSING_AMOUNT" in parsed.warnings
+
+
+def test_duplicate_invoice_total_evidence_agrees():
+    parsed = GenericInvoiceParser().parse(
+        lines("电子发票", "价 税 合 计（小 写）", "¥21.00", "¥21.0", "发票号码", "12345678"),
+        ParseContext(2026),
+    )
+    assert parsed.amount == Decimal("21.00")
+
+
+@pytest.mark.parametrize(
+    ("amount_lines", "expected"),
+    [
+        (("票价 ¥650.00 / ¥21.00", "金额 ¥21.00"), None),
+        (("票价 ¥650.00 检票口 21",), Decimal("650.00")),
+        (("票价 ¥650.00 票价 ¥21.00",), None),
+        (("票价", "¥650.00"), Decimal("650.00")),
+        (("票价 ¥650.00", "3", "电子客票号：0000000000000"), Decimal("650.00")),
+        (("票价 ¥650.00 电子客票号：0000000000000",), Decimal("650.00")),
+        (("¥650.00", "¥21.00"), None),
+    ],
+)
+def test_train_uses_only_a_reliable_fare(amount_lines, expected):
+    parsed = ReceiptParserRegistry().parse(
+        lines(
+            "铁路火车票", "车次 K123", "乘车日期：2026-11-13", "测试甲站→示例乙站", *amount_lines,
+        ),
+        ParseContext(2026),
+    )
+    assert parsed.receipt_type == "train"
+    assert parsed.amount == expected
+    assert ("MISSING_AMOUNT" in parsed.warnings) is (expected is None)
 
 
 def test_taxi_invoice_uses_unlabeled_occurrence_date_before_invoice_date() -> None:
@@ -475,7 +561,7 @@ def test_registry_fallback_missing_fields_never_invents_values() -> None:
     }
 
 
-def test_visible_price_tax_total_remains_authoritative_over_qr_amount() -> None:
+def test_conflicting_qr_and_printed_total_stays_blank() -> None:
     parsed = GenericInvoiceParser().parse(
         lines(
             "电子发票",
@@ -492,7 +578,7 @@ def test_visible_price_tax_total_remains_authoritative_over_qr_amount() -> None:
         ),
     )
 
-    assert parsed.amount == Decimal("500.00")
+    assert parsed.amount is None
     assert "QR_AMOUNT_MISMATCH" in parsed.warnings
 
 
@@ -511,7 +597,7 @@ def test_tax_exclusive_qr_amount_can_confirm_visible_price_tax_total() -> None:
     assert "QR_AMOUNT_MISMATCH" not in parsed.warnings
 
 
-def test_qr_only_fields_are_editable_candidates_with_warning() -> None:
+def test_qr_only_amount_cannot_replace_missing_printed_label() -> None:
     parsed = GenericInvoiceParser().parse(
         lines("电子发票 发票号码 12345678"),
         ParseContext(
@@ -523,10 +609,10 @@ def test_qr_only_fields_are_editable_candidates_with_warning() -> None:
         ),
     )
 
-    assert parsed.amount == Decimal("139.00")
+    assert parsed.amount is None
     assert parsed.date == date(2020, 12, 9)
     assert set(parsed.warnings) >= {
-        "QR_AMOUNT_REQUIRES_REVIEW",
+        "MISSING_AMOUNT",
         "QR_ISSUE_DATE_USED",
         "MANUAL_REVIEW_REQUIRED",
     }
@@ -593,7 +679,11 @@ def test_builtin_category_keywords_can_be_removed_from_the_active_rules() -> Non
     assert removed_result.category is ExpenseCategory.OTHER
 
 
-@pytest.mark.parametrize("amount_lines", [("金额 115.10元",), ("金额", "115.10元")])
+@pytest.mark.parametrize("amount_lines", [
+    ("金额 115.10元",), ("金额", "115.10元"),
+    ("附加费金额：¥3.00 金额：¥115.10",),
+    ("燃油费金额：¥3.00", "金额：¥115.10"),
+])
 def test_physical_taxi_meter_ticket_reads_total_not_unit_price(
     amount_lines: tuple[str, ...],
 ) -> None:
@@ -618,7 +708,23 @@ def test_physical_taxi_meter_ticket_reads_total_not_unit_price(
     assert not parsed.requires_itinerary
 
 
-@pytest.mark.parametrize("amount_lines", [(), ("金额", "单价 3.00元"), ("金额", "里程 115.10km")])
+@pytest.mark.parametrize(
+    "amount_lines",
+    [
+        (),
+        ("金额", "单价 3.00元"),
+        ("金额", "里程 115.10km"),
+        ("等候", "00:00.00", "金额", "00元"),
+        ("附加费金额：¥3.00",),
+        ("余额金额", "3.00元"),
+        ("3.00元", "附加费金额"),
+        ("实收金额 ¥650.00 / ¥21.00", "合计金额 ¥21.00"),
+        ("实收金额", "¥650.00 / ¥21.00", "合计金额 ¥21.00"),
+        ("实收金额", "¥21.00", "¥650.00"),
+        ("实收金额 ¥21.00", "¥650.00"),
+        ("实收金额", "¥21.00", "/ ¥650.00"),
+    ],
+)
 def test_physical_taxi_missing_total_never_uses_meter_or_unit_price(
     amount_lines: tuple[str, ...],
 ) -> None:
@@ -849,158 +955,52 @@ def test_taxi_total_label_can_follow_value_but_never_uses_unrelated_or_ambiguous
 
 
 @pytest.mark.parametrize(
-    ("currency", "printed", "expected"),
-    [
-        ("VND", "97,600,000", "97600000.00"),
-        ("VND", "97.600.000", "97600000.00"),
-        ("VND", "97 600 000", "97600000.00"),
-        ("EUR", "1.234,56", "1234.56"),
-        ("EUR", "1 234,56", "1234.56"),
-        ("USD", "1,234.56", "1234.56"),
-        ("CHF", "1'234.56", "1234.56"),
-        ("CHF", "1’234.56", "1234.56"),
-        ("VND", "97\u202f600\u202f000", "97600000.00"),
-        ("EUR", "1234,56", "1234.56"),
-        ("USD", "1234.50", "1234.50"),
-        ("JPY", "1,234", "1234.00"),
-        ("USD", "1234", "1234.00"),
-    ],
+    "total", ["Total 97,600,000 VND", "Total USD 97,600,000", "Total 97,600,000"]
 )
-def test_foreign_totals_keep_original_currency_separate_from_rmb(
-    currency: str,
-    printed: str,
-    expected: str,
-) -> None:
+def test_hotel_invoice_classification_ignores_printed_amount_unit(total: str) -> None:
     parsed = ReceiptParserRegistry().parse(
-        lines("Guest invoice Hotel", "2026-06-18", f"Total {printed} {currency}"),
-        ParseContext(2026),
+        lines("Hotel Example", "Guest Invoice", "2026-06-18", total), ParseContext(2026)
     )
-    assert parsed.receipt_type == "foreign_receipt"
-    assert parsed.original_currency == currency
-    assert parsed.original_amount == Decimal(expected)
-    assert parsed.amount is None
-    assert parsed.date == date(2026, 6, 18)
     assert parsed.category is ExpenseCategory.LODGING
-    assert "FOREIGN_CURRENCY_REQUIRES_CNY_AMOUNT" in parsed.warnings
-
-
-@pytest.mark.parametrize(
-    "printed",
-    [
-        "1,234,56",
-        "12,34,567",
-        "1.234,567",
-        "-100.00",
-        "(100.00)",
-        "8%",
-        "1234567890123",
-        "-US$100.00",
-        "-USD100.00",
-        "2026-07-13",
-    ],
-)
-def test_foreign_invalid_or_ambiguous_number_never_becomes_partial_amount(printed: str) -> None:
-    parsed = ReceiptParserRegistry().parse(
-        lines("Invoice USD", f"Total {printed}"),
-        ParseContext(2026),
-    )
-    assert parsed.original_amount is None
-    assert parsed.amount is None
-
-
-def test_vietnamese_hotel_total_and_multiple_stay_dates_remain_editable() -> None:
-    parsed = ReceiptParserRegistry().parse(
-        lines(
-            "KHÁCH SẠN",
-            "GUEST INVOICE",
-            "18/4/2026",
-            "18/6/2026",
-            "Số Tiền (Amount)",
-            "97,600,000",
-            "VND",
-            "Thuế VAT (8%)",
-            "VND",
-            "Phí quẹt thẻ (3,5%)",
-            "VND",
-            "Tổng tiền (Total)",
-            "97,600,000",
-            "VND",
-        ),
-        ParseContext(2026),
-    )
-    assert parsed.original_amount == Decimal("97600000.00")
-    assert parsed.original_currency == "VND"
-    assert parsed.amount is None
-    assert parsed.date is None
-    assert "MULTIPLE_RECEIPT_DATES" in parsed.warnings
     assert parsed.transport_type == "hotel"
+    assert parsed.amount == Decimal("97600000.00")
+    assert parsed.date == date(2026, 6, 18)
 
 
-@pytest.mark.parametrize(
-    ("values", "amount"),
-    [
-        (("Subtotal USD 100.00", "Tax total USD 8.00", "Total USD 108.00"), Decimal("108.00")),
-        (("Sub total USD 100.00", "VAT total USD 8.00"), None),
-        (("Total tax USD 8.00", "Subtotal USD 100.00"), None),
-        (("Total USD 100.00", "Grand total USD 108.00"), Decimal("108.00")),
-        (("Total", "VAT 8.00", "USD 108.00"), None),
-        (("Total", "USD", "108.00"), Decimal("108.00")),
-        (("Total USD 108.00", "Total USD 109.00"), None),
-    ],
-)
-def test_foreign_total_does_not_choose_subtotal_tax_or_arbitrary_later_number(
-    values: tuple[str, ...],
-    amount: Decimal | None,
-) -> None:
-    parsed = ReceiptParserRegistry().parse(lines("Invoice USD", *values), ParseContext(2026))
-    assert parsed.original_amount == amount
-    assert parsed.amount is None
-
-
-@pytest.mark.parametrize(
-    ("values", "currency"),
-    [
-        (("Total $108.00",), None),
-        (("Total US$108.00",), "USD"),
-        (("Total HK$108.00",), "HKD"),
-        (("Total €108,00",), "EUR"),
-        (("Total USD108.00",), "USD"),
-        (("Total 108.00VND",), "VND"),
-        (("Total USD 108.00", "CNY 760.00"), None),
-        (("Total 108.00",), None),
-    ],
-)
-def test_foreign_currency_symbols_and_missing_currency_do_not_guess_rmb(
-    values: tuple[str, ...],
-    currency: str | None,
-) -> None:
-    parsed = ReceiptParserRegistry().parse(lines("Invoice", *values), ParseContext(2026))
-    assert parsed.original_currency == currency
-    assert parsed.amount is None
-    assert "CURRENCY_REQUIRES_REVIEW" in parsed.warnings if currency is None else True
-
-
-@pytest.mark.parametrize(
-    ("printed", "expected"),
-    [
-        ("18/6/2026", date(2026, 6, 18)),
-        ("6/18/2026", date(2026, 6, 18)),
-        ("2026-6-1", date(2026, 6, 1)),
-        ("6/7/2026", None),
-        ("7/7/2026", date(2026, 7, 7)),
-        ("18/6/26", None),
-        ("31/2/2026", None),
-    ],
-)
-def test_foreign_numeric_dates_are_not_silently_swapped(
-    printed: str,
-    expected: date | None,
-) -> None:
+@pytest.mark.parametrize("total", ["Total 12.34", "Total 12.34 KWD", "Total €12.34"])
+def test_labeled_total_ignores_currency_without_guessing_subtotals(total: str) -> None:
     parsed = ReceiptParserRegistry().parse(
-        lines("Receipt EUR", f"Invoice date {printed}", "Total 10.00"),
-        ParseContext(2026),
+        lines("Invoice", "Subtotal 8.00", total), ParseContext(2026)
     )
-    assert parsed.date == expected
+    assert parsed.amount == Decimal("12.34")
+
+
+@pytest.mark.parametrize(
+    ("amount_lines", "expected"),
+    [
+        (("Total Rooms 2", "Amount paid: ¥650.00"), Decimal("650.00")),
+        (("Total Rooms 2", "Total: ¥650.00"), Decimal("650.00")),
+        (("Total QTY 2", "Total: ¥650.00"), Decimal("650.00")),
+        (("Total 2 rooms", "Amount paid: ¥650.00"), Decimal("650.00")),
+        (("Total Rooms 2",), None),
+        (("Total 2 rooms",), None),
+        (("Total: 12.34 / 65.00", "Amount paid: ¥65.00"), None),
+        (("Grand Total: ¥650.00", "/ ¥21.00"), None),
+        (("Amount paid: ¥650.00", "+ ¥21.00"), None),
+        (("Grand Total", "¥21.00", "650.00"), None),
+        (("Total", "¥21.00", "¥650.00"), None),
+        (("Amount paid", "650.00", "650.0", "Invoice number", "12345678"), Decimal("650.00")),
+        (("Total", "650.00", "Payment date", "2026-11-26"), Decimal("650.00")),
+        (("Total (元)", "650.00", "2026.11.26"), Decimal("650.00")),
+    ],
+)
+def test_invoice_total_ignores_counts_and_leaves_ambiguous_amounts_blank(
+    amount_lines, expected,
+):
+    parsed = ReceiptParserRegistry().parse(
+        lines("Guest Invoice", "Hotel Example", "2026-11-26", *amount_lines), ParseContext(2026)
+    )
+    assert parsed.amount == expected
 
 
 def test_domestic_english_heading_and_rmb_do_not_trigger_foreign_conversion() -> None:
@@ -1009,4 +1009,109 @@ def test_domestic_english_heading_and_rmb_do_not_trigger_foreign_conversion() ->
         ParseContext(2026),
     )
     assert parsed.amount == Decimal("108.00")
-    assert parsed.original_currency is None
+
+
+@pytest.mark.parametrize(
+    ("amount_lines", "expected"),
+    [
+        (("价税合计（小写）￥1 284 . 50",), Decimal("1284.50")),
+        (("价税合计 ￥1 284.50", "Grand Total: ￥1284.50"), Decimal("1284.50")),
+        (("价税合计 ￥1 284.50", "Grand Total: ￥1200.00"), None),
+        (("价税合计 ￥1 284.50", "￥1200.00"), None),
+        (("价税合计 ￥2  8.00",), None),
+        (("￥1284.50",), None),
+        (("合计金额：50.00元", "税额：3.00元"), Decimal("53.00")),
+        (("合计金额：50.00元",), None),
+        (("合计金额：50.00元", "税额：3.00元", "税额：5.00元"), None),
+    ],
+)
+def test_invoice_only_fills_a_labeled_unambiguous_total(amount_lines, expected):
+    parsed = GenericInvoiceParser().parse(
+        lines("电子发票", "开票日期 2026-07-01", *amount_lines), ParseContext(2026),
+    )
+    assert parsed.amount == expected
+
+
+@pytest.mark.parametrize(
+    ("total_label", "expected"),
+    [
+        ("金额 2 8.00", Decimal("28.00")),
+        ("¥28.00", None),
+        ("附加费\n金额：¥3.00", None),
+        ("附加费总金额：¥3.00", None),
+        ("附加费\n金额：¥3.00\n金额：¥28.00", Decimal("28.00")),
+        ("附加费：¥3.00\n金额：¥28.00", Decimal("28.00")),
+        ("单价\n金额：¥28.00", Decimal("28.00")),
+    ],
+)
+def test_taxi_requires_amount_label_but_accepts_spaced_digits(total_label, expected):
+    parsed = ReceiptParserRegistry().parse(
+        lines("出租车发票", "车号 A12345", "工号 123456", "里程 40.6Km", *total_label.splitlines()),
+        ParseContext(2026),
+    )
+    assert parsed.amount == expected
+
+
+def test_train_does_not_use_an_unlabeled_amount():
+    parsed = TrainTicketParser().parse(
+        lines("铁路电子客票 G1234 二等座", "2026-07-01", "¥128.50"), ParseContext(2026),
+    )
+    assert parsed.amount is None
+
+
+@pytest.mark.parametrize(
+    ("printed", "expected"),
+    [
+        ("价税合计（小写）￥1284.50 备注：运输服务", Decimal("1284.50")),
+        ("价税合计（小写）￥1284.50 复核：测试员", Decimal("1284.50")),
+        ("价税合计（小写）￥1284.50（人民币）", Decimal("1284.50")),
+        ("价税合计（小写）￥1284.50元整", Decimal("1284.50")),
+        ("发票金额 ¥1284.50", Decimal("1284.50")),
+        ("总金额 ¥1284.50", Decimal("1284.50")),
+        ("Invoice Total: ¥1284.50", Decimal("1284.50")),
+        ("价税合计 ¥1284.50\n总金额 ¥1234.50", None),
+        ("¥1284.50 备注：运输服务", None),
+    ],
+)
+def test_invoice_recognizes_labeled_totals_with_adjacent_fields(printed, expected):
+    parsed = GenericInvoiceParser().parse(
+        lines("电子发票", "开票日期 2026-07-01", *printed.splitlines()), ParseContext(2026),
+    )
+    assert parsed.amount == expected
+
+
+@pytest.mark.parametrize(
+    ("printed", "expected"),
+    [
+        ("票 价：¥280.00", Decimal("280.00")),
+        ("含税票价 ¥280.00", Decimal("280.00")),
+        ("电子客票票价 ¥280.00", Decimal("280.00")),
+        ("票价 ¥280.00\n保险金额 ¥20.00", Decimal("280.00")),
+        ("票价 ¥280.00 保险金额 ¥20.00", Decimal("280.00")),
+        ("保险金额 ¥20.00", None),
+        ("票价 ¥280.00\n票面金额 ¥290.00\n保险金额 ¥20.00", None),
+    ],
+)
+def test_train_compares_fares_without_treating_insurance_as_fare(printed, expected):
+    parsed = TrainTicketParser().parse(
+        lines("铁路电子客票", "2026-07-01", *printed.splitlines()), ParseContext(2026),
+    )
+    assert parsed.amount == expected
+
+
+@pytest.mark.parametrize(
+    ("scan", "expected"),
+    [
+        ("金额 ¥32.00", None),
+        ("金额 ¥28.00", Decimal("28.00")),
+        ("¥32.00", Decimal("28.00")),
+        ("金额 ¥28.00 / ¥32.00", None),
+    ],
+)
+def test_taxi_compares_the_best_labeled_total_from_each_pdf_layer(scan, expected):
+    native = tuple(lines("出租车发票", "实收金额 ¥28.00", "应付金额 ¥32.00"))
+    scanned = tuple(lines(scan))
+    parsed = PhysicalTaxiReceiptParser().parse(
+        list(native + scanned), ParseContext(2026, amount_layers=(native, scanned)),
+    )
+    assert parsed.amount == expected

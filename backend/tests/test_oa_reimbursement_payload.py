@@ -387,21 +387,23 @@ def test_snapshot_parser_rejects_noncanonical_unknown_version_and_wrong_hash() -
         parse_snapshot(serialized, expected_sha256="0" * 64)
 
 
-def test_snapshot_rejects_missing_proof_and_unconfirmed_foreign_amount() -> None:
+def test_snapshot_rejects_missing_proof():
     source = _source()
-    for changes in (
-        {"requires_itinerary": True},
-        {"original_currency": "VND", "original_amount": Decimal("97600000.00")},
-        {"original_currency": None, "requires_cny_confirmation": True},
-    ):
-        items = [
-            source.draft_input.items[0].model_copy(update=changes),
-            source.draft_input.items[1],
-        ]
-        with pytest.raises(ApiError):
-            build_snapshot(
-                replace(source, draft_input=source.draft_input.model_copy(update={"items": items}))
-            )
+    source.draft_input.items[0].requires_itinerary = True
+    with pytest.raises(ApiError):
+        build_snapshot(source)
+
+
+def test_new_snapshot_uses_the_saved_amount_without_legacy_currency_flags():
+    source = _source()
+    original = build_snapshot(source)
+    item = source.draft_input.items[0]
+    item.original_currency = "VND"
+    item.original_amount = Decimal("97600000.00")
+    item.requires_cny_confirmation = True
+    updated = build_snapshot(source)
+    assert updated.input.items[0].amount == item.amount
+    assert snapshot_sha256(updated) == snapshot_sha256(original)
 
 
 def test_new_snapshot_rejects_multiple_receipts_for_one_source_file():
@@ -432,17 +434,11 @@ def test_snapshot_rejects_a_terminal_ocr_file_without_a_disposition() -> None:
         build_snapshot(unlinked)
 
 
-def test_unknown_foreign_currency_confirmation_survives_snapshot_and_worker_readback() -> None:
-    source = _source()
-    items = [
-        source.draft_input.items[0].model_copy(
-            update={"requires_cny_confirmation": True, "cny_amount_confirmed": True}
-        ),
-        source.draft_input.items[1],
-    ]
-    snapshot = build_snapshot(
-        replace(source, draft_input=source.draft_input.model_copy(update={"items": items}))
-    )
+def test_legacy_confirmation_survives_snapshot_and_worker_readback() -> None:
+    base = build_snapshot(_source())
+    legacy = base.model_dump(mode="json", by_alias=True)
+    legacy["input"]["items"][0].update(requiresCnyConfirmation=True, cnyAmountConfirmed=True)
+    snapshot = type(base).model_validate(legacy)
     serialized = serialize_snapshot(snapshot)
     recovered = parse_snapshot(serialized, expected_sha256=snapshot_sha256(snapshot))
     assert recovered.input.items[0].original_currency is None
@@ -460,7 +456,7 @@ def test_unknown_foreign_currency_confirmation_survives_snapshot_and_worker_read
             )
         }
     )
-    with pytest.raises(ValidationError, match="confirmed CNY amount"):
+    with pytest.raises(ValidationError, match="expense amount confirmation is required"):
         build_create_command(tampered, _attachments(snapshot))
 
 

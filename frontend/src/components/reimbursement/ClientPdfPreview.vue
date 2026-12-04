@@ -21,6 +21,7 @@ const pageCount = ref(0)
 const zoom = ref(100)
 const loading = ref(false)
 const rendering = ref(false)
+const hasRenderedPage = ref(false)
 const failedRender = ref<{ page: number; zoom: number } | null>(null)
 
 type LoadingTask = { promise: Promise<PdfDocument>; destroy: () => Promise<void> }
@@ -47,7 +48,6 @@ let resizeObserver: ResizeObserver | null = null
 let loadGeneration = 0
 let renderGeneration = 0
 let failedGeneration = -1
-let hasRenderedPage = false
 
 function isCancelledRender(error: unknown): boolean {
   return error instanceof Error && error.name === 'RenderingCancelledException'
@@ -87,6 +87,9 @@ async function renderPage(nextPage = pageNumber.value, nextZoom = zoom.value): P
   const currentCanvas = canvas.value
   const currentSurface = surface.value
   if (!pdf || !currentCanvas || !currentSurface) return
+  const surfaceWidth = currentSurface.clientWidth
+  // A hidden receipt tab can be mounted before it has a usable drawing width.
+  if (!surfaceWidth && typeof ResizeObserver !== 'undefined') return
 
   const generation = ++renderGeneration
   const currentLoadGeneration = loadGeneration
@@ -98,7 +101,6 @@ async function renderPage(nextPage = pageNumber.value, nextZoom = zoom.value): P
     const page = await pdf.getPage(nextPage)
     if (generation !== renderGeneration) return
     const baseViewport = page.getViewport({ scale: 1 })
-    const surfaceWidth = currentSurface.clientWidth
     const availableWidth = Math.max(surfaceWidth - 24, 1)
     const cssScale = availableWidth * nextZoom / (100 * baseViewport.width)
     const renderScale = boundedScale(baseViewport, cssScale)
@@ -127,11 +129,11 @@ async function renderPage(nextPage = pageNumber.value, nextZoom = zoom.value): P
     visibleContext.drawImage(nextCanvas, 0, 0)
     pageNumber.value = nextPage
     zoom.value = nextZoom
-    hasRenderedPage = true
+    hasRenderedPage.value = true
   } catch (error) {
     if (generation === renderGeneration && !isCancelledRender(error)) {
-      if (hasRenderedPage) failedRender.value = { page: nextPage, zoom: nextZoom }
-      else fail(currentLoadGeneration, '手机端 PDF 页面渲染失败')
+      if (hasRenderedPage.value) failedRender.value = { page: nextPage, zoom: nextZoom }
+      else fail(currentLoadGeneration, 'PDF 页面渲染失败')
     }
   } finally {
     if (generation === renderGeneration) {
@@ -144,7 +146,7 @@ async function renderPage(nextPage = pageNumber.value, nextZoom = zoom.value): P
 async function loadDocument(): Promise<void> {
   const generation = ++loadGeneration
   failedGeneration = -1
-  hasRenderedPage = false
+  hasRenderedPage.value = false
   failedRender.value = null
   loading.value = true
   pageNumber.value = 1
@@ -172,7 +174,7 @@ async function loadDocument(): Promise<void> {
     await nextTick()
     await renderPage()
   } catch {
-    fail(generation, '手机端 PDF 加载失败')
+    fail(generation, 'PDF 加载失败')
   } finally {
     if (generation === loadGeneration) loading.value = false
   }
@@ -232,7 +234,7 @@ onBeforeUnmount(() => {
       </template>
     </ActionableAlert>
     <MaterialPreviewToolbar
-      v-if="pageCount && !loading"
+      v-if="hasRenderedPage && !loading"
       :zoom="zoom"
       :page="pageCount > 1 ? pageNumber : undefined"
       :page-count="pageCount"
@@ -244,10 +246,10 @@ onBeforeUnmount(() => {
       ref="surface"
       class="client-pdf-preview__surface"
       :class="{ 'client-pdf-preview__surface--zoomed': zoom > 100 }"
-      :aria-busy="loading || rendering"
+      :aria-busy="!hasRenderedPage || loading || rendering"
     >
       <div
-        v-if="loading"
+        v-if="!hasRenderedPage"
         class="client-pdf-preview__state"
       >
         正在加载 PDF…
@@ -255,7 +257,7 @@ onBeforeUnmount(() => {
       <canvas
         ref="canvas"
         class="client-pdf-preview__canvas"
-        :class="{ 'client-pdf-preview__canvas--hidden': loading }"
+        :class="{ 'client-pdf-preview__canvas--hidden': !hasRenderedPage }"
         aria-label="PDF 页面"
       />
     </div>

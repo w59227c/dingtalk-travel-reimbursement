@@ -10,9 +10,11 @@ from app.core.request_diagnostics import RequestDiagnostics
 from app.core.request_id import is_request_id
 from app.domain.material_classification import (
     MATERIAL_CLASSIFICATION_KEY,
+    MATERIAL_EDITS_KEY,
     PENDING_CLASSIFICATION_STATUSES,
     failed_material_classification,
     material_classification,
+    material_edits,
 )
 from app.models.reimbursement import (
     ReimbursementAttachmentKind,
@@ -108,7 +110,7 @@ def recover_stale_running_ocr(
     for file, corp_id, owner_id, operator_id in stale_files:
         marker = file.ocr_result_json
         request_id = running_ocr_request_id(marker)
-        payload = failed_ocr_payload(
+        payload = interrupted_ocr_payload(
             file,
             marker=marker,
             code="OCR_INTERRUPTED",
@@ -147,7 +149,31 @@ def recover_stale_running_ocr(
     return recovered
 
 
-def failed_ocr_payload(
+def failed_ocr_result(
+    file_id: str, attachment_kind: str, code: str, message: str,
+) -> dict[str, object]:
+    if attachment_kind == ReimbursementAttachmentKind.ITINERARY.value:
+        return failed_itinerary_payload(file_id, code, message)
+    if attachment_kind == ReimbursementAttachmentKind.HOTEL_BILL.value:
+        return {
+            "status": "failed",
+            "kind": "hotel_bill",
+            "warnings": ["HOTEL_BILL_INCOMPLETE", "HOTEL_BILL_REVIEW_REQUIRED"],
+            "error": {"code": code, "message": message},
+            "hotelBillDetails": {
+                "warnings": ["HOTEL_BILL_INCOMPLETE", "HOTEL_BILL_REVIEW_REQUIRED"]
+            },
+        }
+    if attachment_kind == ReimbursementAttachmentKind.WAYBILL.value:
+        return {
+            "status": "failed",
+            "kind": "waybill",
+            "error": {"code": code, "message": message},
+        }
+    return failed_expense_payload(file_id, code, message)
+
+
+def interrupted_ocr_payload(
     file: ReimbursementDraftFile,
     *,
     marker: str | None,
@@ -158,6 +184,7 @@ def failed_ocr_payload(
     """Build one consistent terminal payload for interrupted durable OCR."""
 
     classification = material_classification(marker)
+    edits = material_edits(marker)
     if classification and classification.get("status") in PENDING_CLASSIFICATION_STATUSES:
         return {
             MATERIAL_CLASSIFICATION_KEY: failed_material_classification(
@@ -172,25 +199,15 @@ def failed_ocr_payload(
         "itinerary",
         "payment_proof",
         "hotel_bill",
+        "waybill",
     }:
         kind = str(classification["kind"])
-    if kind == ReimbursementAttachmentKind.ITINERARY.value:
-        payload = failed_itinerary_payload(file.id, code, message)
-    elif kind == ReimbursementAttachmentKind.HOTEL_BILL.value:
-        payload = {
-            "status": "failed",
-            "kind": "hotel_bill",
-            "warnings": ["HOTEL_BILL_INCOMPLETE", "HOTEL_BILL_REVIEW_REQUIRED"],
-            "error": {"code": code, "message": message},
-            "hotelBillDetails": {
-                "warnings": ["HOTEL_BILL_INCOMPLETE", "HOTEL_BILL_REVIEW_REQUIRED"]
-            },
-        }
-    else:
-        payload = failed_expense_payload(file.id, code, message)
+    payload = failed_ocr_result(file.id, kind, code, message)
     error = payload.get("error")
     if request_id and isinstance(error, dict):
         error["requestId"] = request_id
     if classification:
         payload[MATERIAL_CLASSIFICATION_KEY] = classification
+    if edits is not None:
+        payload[MATERIAL_EDITS_KEY] = edits
     return payload

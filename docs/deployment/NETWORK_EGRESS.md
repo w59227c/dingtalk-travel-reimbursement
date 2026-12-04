@@ -1,6 +1,6 @@
 # 生产服务器出口放行清单
 
-适用于本项目预构建镜像及 `docker compose pull && docker compose up -d --wait --wait-timeout 300` 部署方式。
+适用于使用预构建镜像的服务器。运行期容器出口和更新时的镜像拉取分别配置。[服务器部署](README.md)
 
 ## 应用运行时
 
@@ -70,5 +70,3 @@ print({"year": parsed.year, "format": parsed.source_format, "valid": parsed.can_
 assert parsed.year == year and parsed.source_format == "holiday_cn" and parsed.can_save
 PY
 ```
-
-2026-10-29 的 ali 后端容器实测中，DNS 解析正常，raw 通道连续三次连接失败／超时，GitHub API 连续三次 HTTP 200。这说明当时主要受 raw 节点链路影响；改用 API 优先并保留短重试能降低偶发失败，但不能代替生产防火墙放行。

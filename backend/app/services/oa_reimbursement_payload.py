@@ -1554,10 +1554,6 @@ def _snapshot_expense_item(
         receipt_attachment_file_ids=tuple(item.receipt_attachment_file_ids),
         rail_type=item.rail_type,
         transport_type=item.transport_type,
-        original_currency=item.original_currency,
-        original_amount=item.original_amount,
-        cny_amount_confirmed=item.cny_amount_confirmed,
-        requires_cny_confirmation=item.requires_cny_confirmation,
     )
 
 
@@ -2081,7 +2077,7 @@ def _validate_business_snapshot(snapshot: ReimbursementSnapshot) -> None:
             item.requires_cny_confirmation
             or (item.original_currency and item.original_currency != "CNY")
         ) and not item.cny_amount_confirmed:
-            raise ValueError("foreign receipts require a confirmed CNY amount")
+            raise ValueError("expense amount confirmation is required")
         if item.source_file_id is not None and item.receipt_count != 1:
             raise ValueError("one source receipt must have receipt count one")
         for proof_ids, kind in (

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { inputSignature } from '@/utils/reimbursementInput'
 import axios from 'axios'
-import { ArrowLeft, InfoFilled } from '@element-plus/icons-vue'
+import { ArrowLeft, InfoFilled, User } from '@element-plus/icons-vue'
 import { ElDialog, ElDrawer, ElMessage, ElMessageBox } from 'element-plus'
 import 'element-plus/theme-chalk/el-drawer.css'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
@@ -39,7 +39,7 @@ import { useHealthStore } from '@/stores/health'
 import { useReimbursementDraftStore } from '@/stores/reimbursementDraft'
 import type { ExpenseMaterialFocus } from '@/utils/expenseReview'
 import { REIMBURSEMENT_SUBMISSION_PROGRESS_LABELS, useReimbursementSubmissionStore } from '@/stores/reimbursementSubmission'
-import { isForeignExpense, type TripType } from '@/types/expenses'
+import type { TripType } from '@/types/expenses'
 import type { AuthSession, ReimbursementEmployee } from '@/types/auth'
 import type {
   ReimbursementDraft,
@@ -227,10 +227,11 @@ let initializationScope = ''
 let initializedScope = ''
 let disposed = false
 let mobileFooterResizeObserver: ResizeObserver | undefined
+const saveBlockedByMaterials = computed(() => drafts.busy || drafts.runningOcrFiles.length > 0)
 const saveCoordinator = useReimbursementSaveCoordinator({
   target: () => ({ scope: sessionScope(), draftId: drafts.currentDraft?.id }),
   canAutosave: () => Boolean(sessionScope()) && !changingDepartment.value
-    && !initializingWorkspace.value && !formReadOnly.value && !drafts.busy
+    && !initializingWorkspace.value && !formReadOnly.value && !saveBlockedByMaterials.value
     && !confirmingDraftReload.value && !verifyingRelatedApprovals.value
     && !bindingApprovalDepartment.value && !pendingDepartmentApproval.value && formDirty.value,
   autosave: () => flushAutosave(),
@@ -503,8 +504,7 @@ const localUploadFailureReason = computed(() => expenseItemsCard.value?.hasUnper
 const workspaceAvailability = computed(() => reimbursementWorkspaceAvailability(operationState.value, editingAvailability.value, {
   departmentUnconfirmed: generalDepartmentUnconfirmed.value || (changingDepartment.value && changingDepartmentUnconfirmed.value),
   failedUploadReason: localUploadFailureReason.value,
-  awaitingMaterials: awaitingMaterialUpload.value || drafts.files.some(file => file.status === 'ACTIVE'
-    && file.ocrStatus === 'RUNNING' && file.ocrStale !== true),
+  awaitingMaterials: awaitingMaterialUpload.value || drafts.runningOcrFiles.length > 0,
   hasUnsavedChanges: hasUnsavedUserChanges.value,
 }))
 const reimbursementOperationBlock = computed(() => workspaceAvailability.value.operationReason)
@@ -1499,25 +1499,27 @@ async function openCurrentWorkspace(): Promise<void> {
     || draftId !== drafts.currentDraft?.id || drafts.busy || saving.value) return
   await initializeWorkspace(true)
 }
+const fileOperationPause = new Error('请等待材料处理完成后重试')
+
 async function flushAutosave(options: { includeRelated?: boolean } = {}): Promise<void> {
   const includeRelated = options.includeRelated !== false
   await saveCoordinator.run(async () => {
     // Never enqueue a snapshot behind a file mutation: its references can already
     // be deleted by the time the queued save runs. The idle watcher retries using
     // the latest form; explicit preview/submit must not treat a skipped save as success.
-    if (drafts.busy) throw new Error('请等待材料处理完成后重试')
+    if (drafts.busy) throw fileOperationPause
     if (saveRequiresReload.value) throw new Error('请先核对最新报销内容')
     if (!drafts.currentDraft || (!inputDirty.value && !(includeRelated && relatedDirty.value))) return
+    if (saveBlockedByMaterials.value) throw fileOperationPause
     const draftId = drafts.currentDraft.id
     const scope = sessionScope()
-    const fileOperationPause = new Error('请等待材料处理完成后重试')
     saving.value = true
     saveError.value = ''
     try {
       // Keep typing enabled, save snapshots, and never hydrate an older response over live edits.
       while ((inputDirty.value || (includeRelated && relatedDirty.value))
         && drafts.currentDraft?.id === draftId && sessionScope() === scope) {
-        if (drafts.busy) throw fileOperationPause
+        if (saveBlockedByMaterials.value) throw fileOperationPause
         // Verify the selected approvals first. Their company/budget values are
         // server-owned and should not wait behind unrelated form autosaves.
         if (includeRelated && relatedDirty.value) {
@@ -1527,6 +1529,7 @@ async function flushAutosave(options: { includeRelated?: boolean } = {}): Promis
           if (!acceptApprovalReadback(drafts.currentDraft)) throw new Error('请先核对最新报销内容')
         }
         if (inputDirty.value) {
+          if (saveBlockedByMaterials.value) throw fileOperationPause
           const snapshot = JSON.parse(JSON.stringify(currentFormInput.value)) as ReimbursementDraftInput
           await drafts.saveDraft(snapshot)
           if (drafts.currentDraft?.id !== draftId || sessionScope() !== scope) return
@@ -1599,6 +1602,10 @@ onBeforeRouteLeave(async (to) => {
     }
     return true
   } catch (error) {
+    if (error === fileOperationPause) {
+      ElMessage.warning(fileOperationPause.message)
+      return false
+    }
     saveError.value = error instanceof Error ? error.message : '保存失败，请重试后再离开'
     showRequestError(saveError.value)
     return false
@@ -1635,9 +1642,6 @@ function validateSubmission(): SubmissionValidationIssue | null {
     if (item.transportType !== 'taxi' && (item.requiresItinerary || item.transportType === 'ride_hailing') && !item.itineraryFileIds?.some((id) =>
       drafts.files.some((file) => file.id === id && isActiveProof(file, 'itinerary')),
     )) return issue(`“${item.description || '网约车费用'}”缺少对应行程单，请点击编辑补齐`, materialStep.value, item.id)
-    if (isForeignExpense(item) && !item.cnyAmountConfirmed) {
-      return issue(`请确认“${item.description || '国外票据'}”的人民币报销金额`, materialStep.value, item.id)
-    }
     if (requiresPaymentProof(item) && !item.paymentProofFileIds?.some((id) =>
       drafts.files.some((file) => file.id === id && isActiveProof(file, 'payment_proof')),
     )) return issue(`“${item.description || '本行费用'}”超过 500 元，请补充付款凭证`, materialStep.value, item.id)
@@ -2466,7 +2470,7 @@ watch(historyVisible, (visible) => {
 watch(() => drafts.revisionConflict, (conflict) => {
   if (conflict && drafts.currentDraft && !trackedSubmission.value) saveRequiresReload.value = true
 }, { flush: 'sync' })
-watch(() => drafts.busy, () => {
+watch(saveBlockedByMaterials, () => {
   // A file operation becoming idle should resume saving. Our own failed save
   // must keep the existing explicit-retry behavior, not retry every 600 ms.
   if (!saving.value && !saveError.value) scheduleAutosave()
@@ -2682,27 +2686,39 @@ onBeforeUnmount(() => {
           class="reimbursement-subject"
           aria-label="为谁报销"
         >
-          <strong data-testid="reimbursement-subject-name">{{ auth.session?.operator
-            ? `正在为${auth.session.user.name}报销` : '为本人报销' }}</strong>
-          <el-button
-            v-if="auth.session?.canDelegateReimbursements"
-            type="primary"
-            link
-            :disabled="Boolean(reimbursementSwitchBlock || reimbursementSwitchRecheck) || delegationRevoked"
-            data-testid="select-reimbursement-employee"
-            @click="openReimbursementEmployeePicker"
-          >
-            {{ auth.session.operator ? '更换报销人' : '帮同事报销' }}
-          </el-button>
-          <el-button
-            v-if="auth.session?.operator"
-            link
-            :disabled="Boolean(reimbursementSwitchBlock)"
-            data-testid="return-to-personal-reimbursement"
-            @click="switchReimbursementEmployee(null)"
-          >
-            返回本人报销
-          </el-button>
+          <div class="reimbursement-subject__panel">
+            <div class="reimbursement-subject__identity">
+              <el-icon
+                class="reimbursement-subject__icon"
+                aria-hidden="true"
+              >
+                <User />
+              </el-icon>
+              <strong data-testid="reimbursement-subject-name">{{ auth.session?.operator
+                ? `正在为${auth.session.user.name}报销` : '为本人报销' }}</strong>
+            </div>
+            <div class="reimbursement-subject__actions">
+              <el-button
+                v-if="auth.session?.canDelegateReimbursements"
+                type="primary"
+                plain
+                :disabled="Boolean(reimbursementSwitchBlock || reimbursementSwitchRecheck) || delegationRevoked"
+                data-testid="select-reimbursement-employee"
+                @click="openReimbursementEmployeePicker"
+              >
+                {{ auth.session.operator ? '更换报销人' : '帮同事报销' }}
+              </el-button>
+              <el-button
+                v-if="auth.session?.operator"
+                link
+                :disabled="Boolean(reimbursementSwitchBlock)"
+                data-testid="return-to-personal-reimbursement"
+                @click="switchReimbursementEmployee(null)"
+              >
+                返回本人报销
+              </el-button>
+            </div>
+          </div>
           <small
             v-if="reimbursementSwitchBlock || (!delegationRevoked && reimbursementSwitchRecheck)"
             class="reimbursement-switch-note"
@@ -4296,8 +4312,30 @@ onBeforeUnmount(() => {
 .hero-meta { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .hero-links { display: flex; justify-content: flex-end; align-items: center; flex-wrap: wrap; gap: 4px 12px; }
 .hero-links .el-button { margin: 0; }
-.reimbursement-subject { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; margin-top: 9px; }
-.reimbursement-subject > .el-button { margin: 0; }
+.reimbursement-subject { display: grid; justify-items: start; gap: 6px; margin-top: 16px; }
+.reimbursement-subject__panel {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  max-width: 100%;
+  padding: 6px 8px;
+  border: 1px solid var(--el-border-color-light);
+  border-radius: 10px;
+  background: var(--el-bg-color);
+}
+.reimbursement-subject__identity { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 14px; }
+.reimbursement-subject__identity strong { overflow-wrap: anywhere; }
+.reimbursement-subject__icon {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  color: var(--el-color-primary);
+  background: var(--el-color-primary-light-9);
+}
+.reimbursement-subject__actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+.reimbursement-subject__actions > .el-button { margin: 0; }
 .reimbursement-switch-note { color: var(--el-text-color-secondary); margin: 0; }
 p.reimbursement-switch-note {
   --expense-reference-color: var(--expense-reference-on-tint);

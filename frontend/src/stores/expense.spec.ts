@@ -688,7 +688,7 @@ describe('expense store', () => {
     expect(store.hasEmployeeEditsForOcrFile(newer)).toBe(true)
   })
 
-  it('keeps CNY confirmation stable across a foreign re-recognition and hydration without requiring original currency', () => {
+  it('preserves legacy receipt edits without requiring another amount confirmation', () => {
     const store = useExpenseStore()
     const source = durableFile('review-foreign')
     store.upsertDraftOcrItem(source)
@@ -698,7 +698,7 @@ describe('expense store', () => {
     const newer = structuredClone(source)
     Object.assign(newer.ocrResult, { type: 'foreign_receipt', originalCurrency: 'USD', warnings: ['FOREIGN_CURRENCY_REQUIRES_CNY_AMOUNT'] })
     const before = expenseReviewWarnings(store.items[0]!, [newer])
-    expect(before).toContain('FOREIGN_CURRENCY_REQUIRES_CNY_AMOUNT')
+    expect(before).not.toContain('FOREIGN_CURRENCY_REQUIRES_CNY_AMOUNT')
     store.hydrateFromDraft(saved, [newer])
     expect(expenseReviewWarnings(store.items[0]!, [newer])).toEqual(before)
     store.items[0]!.originalCurrency = undefined
@@ -832,7 +832,7 @@ describe('expense store', () => {
       warnings: ['FOREIGN_CURRENCY_REQUIRES_CNY_AMOUNT'],
     }
     store.upsertDraftOcrItem(source)
-    expect(store.items[0]).toMatchObject({ amount: '', originalAmount: '97600000.00', originalCurrency: 'VND', cnyAmountConfirmed: false, requiresCnyConfirmation: true })
+    expect(store.items[0]).toMatchObject({ amount: '97600000.00', originalAmount: '97600000.00', originalCurrency: 'VND', cnyAmountConfirmed: false })
     store.items[0]!.amount = '27800.00'
     store.items[0]!.originalCurrency = 'USD'
     store.items[0]!.originalAmount = undefined
@@ -874,14 +874,14 @@ describe('expense store', () => {
     expect(store.buildDraftExpenseItems()[0]?.originalDetailsEdited).toBe(true)
   })
 
-  it('keeps an unknown foreign currency pending and does not adopt its total as RMB', () => {
+  it('uses the stored OCR amount without relying on its currency metadata', () => {
     const store = useExpenseStore()
     store.categories = MANUAL_CATEGORIES
     const source = durableFile('unknown-currency')
     source.ocrResult = { ...source.ocrResult!, type: 'foreign_receipt', originalCurrency: null, amount: '100.00' }
     store.upsertDraftOcrItem(source)
-    expect(store.items[0]).toMatchObject({ amount: '', requiresCnyConfirmation: true, cnyAmountConfirmed: false })
-    expect(store.items[0]?.warnings).toContain('FOREIGN_CURRENCY_REQUIRES_CNY_AMOUNT')
+    expect(store.items[0]).toMatchObject({ amount: '100.00', cnyAmountConfirmed: false })
+    expect(store.items[0]?.warnings).not.toContain('FOREIGN_CURRENCY_REQUIRES_CNY_AMOUNT')
   })
 
   it('uses the category name as a valid description when OCR has no description', () => {

@@ -1,15 +1,22 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 
-const props = defineProps<{ enabled: boolean; mobile: boolean }>()
+const props = withDefaults(defineProps<{
+  enabled: boolean
+  mobile: boolean
+  receiptLabel?: string
+  formLabel?: string
+}>(), { receiptLabel: '原票', formLabel: '费用明细' })
 const minimumSplitWidth = 700
 const layout = ref<HTMLElement>()
 const narrow = ref(true)
 const tab = ref('expense')
+defineExpose({ showForm: () => { tab.value = 'expense' } })
 const showTabs = computed(() => props.mobile || narrow.value)
-const receiptTab = { name: 'receipt', label: '原票' }
-const expenseTab = { name: 'expense', label: '费用明细' }
-const tabs = [expenseTab, receiptTab]
+const tabs = computed(() => [
+  { name: 'expense', label: props.formLabel },
+  { name: 'receipt', label: props.receiptLabel },
+])
 
 watch(() => props.enabled, enabled => { if (enabled) tab.value = 'expense' })
 watch(layout, (element, _, onCleanup) => {
@@ -33,7 +40,7 @@ watch(layout, (element, _, onCleanup) => {
     <el-tabs
       v-if="showTabs"
       v-model="tab"
-      aria-label="原票及费用明细"
+      :aria-label="`${receiptLabel}及${formLabel}`"
     >
       <el-tab-pane
         v-for="pane in tabs"
@@ -51,7 +58,7 @@ watch(layout, (element, _, onCleanup) => {
     <el-splitter
       v-else
       class="expense-review-splitter"
-      aria-label="并排核对票据和费用明细"
+      :aria-label="`并排核对${receiptLabel === '原票' ? '票据' : receiptLabel}和${formLabel}`"
     >
       <el-splitter-panel
         size="54%"
@@ -59,18 +66,17 @@ watch(layout, (element, _, onCleanup) => {
       >
         <section
           class="expense-review-pane"
-          aria-label="原票"
+          :aria-label="receiptLabel"
         >
-          <h3>原票</h3>
           <slot name="receipt" />
         </section>
       </el-splitter-panel>
       <el-splitter-panel :min="200">
         <section
           class="expense-review-pane"
-          aria-label="费用明细"
+          :aria-label="formLabel"
         >
-          <h3>费用明细</h3>
+          <h3>{{ formLabel }}</h3>
           <slot />
         </section>
       </el-splitter-panel>
@@ -84,7 +90,7 @@ watch(layout, (element, _, onCleanup) => {
 .expense-review-layout :deep(.el-tabs__content .welfare-type-options) {
   padding-inline: 3px;
 }
-.expense-review-splitter { height: min(65dvh, 680px); }
+.expense-review-splitter { height: var(--expense-review-splitter-height, min(65dvh, 680px)); }
 .expense-review-pane { height: 100%; overflow: auto; padding-inline: 8px; }
 .expense-review-pane h3 { margin: 0 0 10px; }
 .expense-review-pane :deep(.receipt-preview-surface) { height: 44dvh; min-height: 240px; }

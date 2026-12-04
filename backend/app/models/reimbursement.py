@@ -879,6 +879,32 @@ _SQLITE_REIMBURSEMENT_SAFETY_TRIGGERS = (
     BEFORE UPDATE OF process_instance_id ON reimbursement_submissions
     WHEN OLD.process_instance_id IS NOT NULL
          AND NEW.process_instance_id IS NOT OLD.process_instance_id
+         AND NOT (
+             OLD.status = 'MANUAL_REVIEW' AND NEW.status = 'VERIFYING'
+             AND NEW.status_version = OLD.status_version + 1
+             AND OLD.lease_token IS NULL AND NEW.lease_token IS NULL
+             AND OLD.business_id IS NULL AND NEW.business_id IS NULL
+             AND NEW.process_instance_id IS NOT NULL
+             AND EXISTS (
+                 SELECT 1 FROM reimbursement_submission_recovery_audits AS prior
+                 WHERE prior.submission_id = OLD.id AND prior.corp_id = OLD.corp_id
+                   AND prior.action = 'ATTACH_INSTANCE'
+                   AND prior.process_instance_id = OLD.process_instance_id
+                   AND prior.status_version_before < OLD.status_version
+             )
+             AND EXISTS (
+                 SELECT 1 FROM reimbursement_submission_recovery_audits AS correction
+                 WHERE correction.submission_id = OLD.id AND correction.corp_id = OLD.corp_id
+                   AND correction.action = 'ATTACH_INSTANCE'
+                   AND correction.process_instance_id = NEW.process_instance_id
+                   AND correction.status_version_before = OLD.status_version
+             )
+             AND NOT EXISTS (
+                 SELECT 1 FROM reimbursement_uploads AS upload
+                 WHERE upload.submission_id = OLD.id
+                   AND upload.upload_status IN ('LINKED', 'CLEANUP_PENDING', 'CLEANED')
+             )
+         )
     BEGIN
         SELECT RAISE(ABORT, 'process_instance_id is immutable once set');
     END

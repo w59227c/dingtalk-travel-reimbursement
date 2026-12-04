@@ -41,7 +41,7 @@ def test_hotel_table_is_auxiliary_even_when_its_heading_has_no_bill_title():
     )
 
 
-def test_table_summary_recovers_stay_and_warns_when_currency_is_missing():
+def test_table_summary_recovers_stay_and_amounts():
     details = hotel_bill_details(_pages(HOTEL))
     assert details == {
         "guest": "测试客人",
@@ -50,17 +50,46 @@ def test_table_summary_recovers_stay_and_warns_when_currency_is_missing():
         "nights": 2,
         "nightlyRate": "100.00",
         "total": "200.00",
-        "currency": None,
-        "warnings": ["HOTEL_BILL_REVIEW_REQUIRED", "HOTEL_BILL_INCOMPLETE"],
+        "warnings": ["HOTEL_BILL_REVIEW_REQUIRED"],
     }
     assert "HOTEL_BILL_INCOMPLETE" in hotel_bill_details(_pages("住宿明细"))["warnings"]
 
 
-def test_advisory_summary_does_not_guess_yen_currency_or_fail_on_huge_total():
-    details = hotel_bill_details(_pages("Hotel bill\nTotal ¥999999999999999"))
-    assert details["currency"] is None
-    assert details["total"] is None
+def test_hotel_summary_uses_labeled_amount_and_clears_reversed_dates():
+    details = hotel_bill_details(_pages(
+        "Hotel bill\n入住日期 2026-11-12\n离店日期 2026-11-10\nTotal $123.00"
+    ))
+    assert details["total"] == "123.00"
+    assert details["checkIn"] is None and details["checkOut"] is None
     assert "HOTEL_BILL_INCOMPLETE" in details["warnings"]
+
+
+def test_hotel_summary_leaves_amounts_above_the_limit_blank():
+    details = hotel_bill_details(_pages("Hotel bill\nTotal ¥999999999999999"))
+    assert details["total"] is None
+
+
+@pytest.mark.parametrize(
+    ("amount_fields", "expected"),
+    [
+        ("账单合计 280.00\n已支付 280.00\n需支付 0.00", "280.00"),
+        ("账单合计 280.00 已支付 180.00 待付余额 100.00", "280.00"),
+        ("已支付 180.00\n需支付 100.00", None),
+        ("账单合计 280.00\n总金额 300.00\n需支付 0.00", None),
+    ],
+)
+def test_hotel_total_does_not_include_payment_or_balance(amount_fields, expected):
+    assert hotel_bill_details(_pages(f"酒店水单\n{amount_fields}"))["total"] == expected
+
+
+@pytest.mark.parametrize(
+    "ambiguous_total",
+    ["账单合计：100.00 / 720.00", "账单合计：100.00\n账单合计：720.00"],
+)
+def test_hotel_ambiguous_summary_total_is_not_replaced_by_a_table_value(ambiguous_total):
+    details = hotel_bill_details(_pages(HOTEL.replace("总合计需支付200", ambiguous_total)))
+    assert details["total"] is None
+    assert details["nightlyRate"] == "100.00"
 
 
 @pytest.mark.parametrize("amount", ["0.00", "20.00", "500.00"])

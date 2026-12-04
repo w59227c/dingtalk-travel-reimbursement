@@ -1,34 +1,34 @@
 # 文档索引
 
-## 当前业务与技术契约
+## 项目入口
 
-- 仓库根目录 [`README.md`](../README.md)：项目概览、本地启动、部署和检查入口。
-- [`PRODUCT_CONTRACT.md`](PRODUCT_CONTRACT.md)：当前业务范围、补助规则、Excel 契约、自动保存与材料限制。
-- [`DINGTALK_OA_INTEGRATION_DESIGN.md`](DINGTALK_OA_INTEGRATION_DESIGN.md)：草稿、材料、OCR、Excel、OA 提交、状态机、恢复和清理设计。
+| 要做什么 | 从这里开始 |
+| --- | --- |
+| 了解工具用途、启动本地服务 | [项目 README](../README.md) |
+| 修改功能或评审代码 | [项目协作说明](../AGENTS.md) |
 
-产品契约和 OA 集成设计是当前实现的权威说明。业务、迁移和状态机变化时同步维护对应章节，README 保持精简。
+## 开发与验证
 
-## 前端开发与评审
+| 要核对什么 | 文档 |
+| --- | --- |
+| 当前业务规则、补助、Excel 输出和材料限制 | [产品与业务契约](PRODUCT_CONTRACT.md) |
+| API、草稿与提交状态机、迁移、恢复和清理 | [OA 集成设计](DINGTALK_OA_INTEGRATION_DESIGN.md) |
+| 布局、交互、文案、桌面／手机和窄屏验收 | [前端界面规范](FRONTEND_UI_GUIDELINES.md) |
+| 依赖安装、本地服务、浏览器回归和真实钉钉联调 | [本地开发与联调](DEVELOPMENT.md) |
+| OCR 模型目录、下载及来源 | [本地模型说明](../backend/models/README.md) · [模型出处及许可](../backend/licenses/OCR-MODELS.md) |
+| 历史兼容测试样本 | [提交快照](../backend/tests/fixtures/reimbursement_snapshots/README.md) · [年度 JSON](../backend/tests/fixtures/holiday_json/README.md) · [年度放假通知](../backend/tests/fixtures/holiday_notices/README.md) |
 
-- 报销、系统设置和弹窗的布局、交互、文案与桌面／手机验收规则。[前端界面规范](FRONTEND_UI_GUIDELINES.md)
+## 发布与运维
 
-## 部署、构建与发布
+| 要做什么 | 文档 |
+| --- | --- |
+| 在服务器拉取镜像、更新或回滚 | [服务器部署](deployment/README.md) |
+| 排查服务就绪和诊断日志、备份恢复或用源码部署 | [运行与运维](OPERATIONS.md) |
+| 配置钉钉、节假日和镜像拉取的网络出口 | [出口放行清单](deployment/NETWORK_EGRESS.md) |
+| 核对 CI 门禁、镜像标签、digest 和发布清单 | [GitHub Actions 镜像构建与发布](GITHUB_ACTIONS_SETUP.md) |
 
-- [`DEVELOPMENT.md`](DEVELOPMENT.md)：依赖、本地启动、模型准备和真实钉钉联调。
-- [`OPERATIONS.md`](OPERATIONS.md)：就绪检查、隐私、备份、模型挂载与源码部署。
-- [`deployment/README.md`](deployment/README.md)：服务器部署、升级、回滚和运行检查；同目录保存部署用 `compose.yaml`。
-- [`GITHUB_ACTIONS_SETUP.md`](GITHUB_ACTIONS_SETUP.md)：镜像自动构建、验证与 GHCR 发布操作。
+## 外部接口与票据依据
 
-## 项目概览
-
-- [`智能差旅费报销项目汇报.md`](智能差旅费报销项目汇报.md)：面向非开发人员的项目能力概览，不作为细节业务契约。
-
-## 调研依据
-
-`research/` 保留附件生命周期、权限、审批关联和票据判断的专题依据；其中调研日期、PoC 结果及当时建议按历史记录保留，当前产品范围和实现以产品契约、集成设计为准。依赖与构建依据直接放在对应开发、集成和发布文档中。
-
-- [`research/DINGTALK_APPROVAL_ATTACHMENT_STORAGE_LIFECYCLE.md`](research/DINGTALK_APPROVAL_ATTACHMENT_STORAGE_LIFECYCLE.md)：审批附件归属、引用和清理边界。
-- [`research/DINGTALK_PERMISSION_CODES.md`](research/DINGTALK_PERMISSION_CODES.md)：生产所需钉钉权限编码。
-- [`research/DINGTALK_RELATED_APPROVAL_RESEARCH.md`](research/DINGTALK_RELATED_APPROVAL_RESEARCH.md)：查询并关联出差审批的接口依据。
-- [钉钉标准版 API 调用分析](research/DINGTALK_API_USAGE_ANALYSIS.md)汇总改动前后的实测调用量、历史计量和标准版接口口径。
-- [`research/PASSENGER_INVOICE_FIELDS_AND_MULTI_TRIP_RESEARCH.md`](research/PASSENGER_INVOICE_FIELDS_AND_MULTI_TRIP_RESEARCH.md)：旅客运输字段与多行程材料判断依据。
+- 钉钉 API、日志计量及授权配置。[接口调用清单](DINGTALK_OA_INTEGRATION_DESIGN.md#10-钉钉接口调用清单) · [权限和应用配置](DINGTALK_OA_INTEGRATION_DESIGN.md#15-权限和应用配置)
+- 审批附件的归属、引用和清理边界。[文件保留和清理规则](DINGTALK_OA_INTEGRATION_DESIGN.md#13-文件保留和清理规则)
+- 旅客运输票面字段和分类判断依据。[旅客运输发票字段与多行程关系](research/PASSENGER_INVOICE_FIELDS_AND_MULTI_TRIP_RESEARCH.md)

@@ -41,6 +41,23 @@ describe('itinerary option presentation', () => {
     expect(itineraryOptionPresentation(file).summary).toBe('行程信息待识别')
   })
 
+  it('shows and indexes a manually entered material total at full precision', () => {
+    const file = proof()
+    const amount = '999999999999999.91'
+    file.materialEdits = { kind: 'itinerary', amount }
+    const result = itineraryOptionPresentation(file)
+    expect(result.label).toContain(`¥${amount}`)
+    expect(result.summary).toContain(`合计 ¥${amount}`)
+    expect(result.searchText).toContain(amount)
+  })
+
+  it('formats a previously saved total with one decimal place without changing its value', () => {
+    const file = proof()
+    const result = file.ocrResult as ItineraryOcrResult
+    result.summary.amount = '9.2'
+    expect(itineraryOptionPresentation(file).summary).toContain('合计 ¥9.20')
+  })
+
   it('clearly distinguishes the whole-file total and recommended trip in a multi-trip document', () => {
     const file = proof()
     const result = file.ocrResult as ItineraryOcrResult
@@ -64,6 +81,7 @@ describe('itinerary option presentation', () => {
     result.summary.amount = null
     result.summary.currency = null
     result.summary.startDate = null
+    result.summary.endDate = null
     result.complete = false
     const linked: ExpenseItem = {
       id: 'item', source: 'ocr', category: 'local_transport', description: '打车',

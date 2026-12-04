@@ -3,7 +3,24 @@ from __future__ import annotations
 import json
 
 MATERIAL_CLASSIFICATION_KEY = "_materialClassification"
+MATERIAL_EDITS_KEY = "_materialEdits"
 PENDING_CLASSIFICATION_STATUSES = frozenset({"pending", "needs_confirmation"})
+HOTEL_DATE_FIELDS = ("checkIn", "checkOut")
+ITINERARY_DATE_FIELDS = ("startDate", "endDate")
+
+
+def material_dates_reversed(details: dict[str, object], fields: tuple[str, str]) -> bool:
+    start, end = (details.get(field) for field in fields)
+    return isinstance(start, str) and isinstance(end, str) and end < start
+
+
+def omit_conflicting_ocr_dates(
+    recognized: dict[str, object], edits: dict[str, object], fields: tuple[str, str],
+) -> dict[str, object]:
+    if not material_dates_reversed({**recognized, **edits}, fields):
+        return recognized
+    # Preserve manual edits and suppress the conflicting hints in the readback.
+    return {**recognized, **{field: None for field in fields if field not in edits}}
 
 
 def failed_material_classification(
@@ -28,14 +45,24 @@ def failed_material_classification(
     }
 
 
-def material_classification(raw_json: str | None) -> dict[str, object] | None:
+def _metadata(raw_json: str | None) -> dict[str, object]:
     if not raw_json:
-        return None
+        return {}
     try:
         payload = json.loads(raw_json)
     except (TypeError, ValueError):
-        return None
-    if not isinstance(payload, dict) or MATERIAL_CLASSIFICATION_KEY not in payload:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def material_edits(raw_json: str | None) -> dict[str, object] | None:
+    value = _metadata(raw_json).get(MATERIAL_EDITS_KEY)
+    return value if isinstance(value, dict) else None
+
+
+def material_classification(raw_json: str | None) -> dict[str, object] | None:
+    payload = _metadata(raw_json)
+    if MATERIAL_CLASSIFICATION_KEY not in payload:
         return None
     value = payload[MATERIAL_CLASSIFICATION_KEY]
     return (

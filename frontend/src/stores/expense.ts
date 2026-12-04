@@ -484,11 +484,9 @@ export const useExpenseStore = defineStore('expense', () => {
     )
     const validDate = isCalendarDate(candidate.date) ? candidate.date : undefined
     if (!validDate) warnings.add('MISSING_DATE')
-    const foreign = Boolean(candidate.originalCurrency && candidate.originalCurrency !== 'CNY')
-      || candidate.type === 'foreign_receipt'
-      || candidate.warnings.includes('FOREIGN_CURRENCY_REQUIRES_CNY_AMOUNT')
-    if (foreign) warnings.add('FOREIGN_CURRENCY_REQUIRES_CNY_AMOUNT')
-    const amountCents = foreign || candidate.amount === null ? null : moneyToCents(candidate.amount)
+    warnings.delete('FOREIGN_CURRENCY_REQUIRES_CNY_AMOUNT')
+    warnings.delete('FOREIGN_CURRENCY_REQUIRES_CONFIRMATION')
+    const amountCents = candidate.amount === null ? null : moneyToCents(candidate.amount)
     if (amountCents === null) warnings.add('MISSING_AMOUNT')
     const description = candidate.description?.trim()
       || (candidate.status === 'failed' || generalMode.value ? file.name : candidate.categoryName.trim())
@@ -512,7 +510,10 @@ export const useExpenseStore = defineStore('expense', () => {
       originalAmount: candidate.originalAmount ?? undefined,
       originalDetailsEdited: false,
       cnyAmountConfirmed: false,
-      requiresCnyConfirmation: foreign,
+      // Keep the old input shape stable on readback. These flags do not gate a new claim.
+      requiresCnyConfirmation: candidate.type === 'foreign_receipt'
+        || Boolean(candidate.originalCurrency && candidate.originalCurrency !== 'CNY')
+        || candidate.warnings.includes('FOREIGN_CURRENCY_REQUIRES_CNY_AMOUNT'),
       category: categoryId,
       welfareType: !generalMode.value && categoryId === 'employee_welfare'
         ? candidate.welfareType ?? (warnings.has('WELFARE_TYPE_NEEDS_CONFIRMATION') ? 'express' : undefined)

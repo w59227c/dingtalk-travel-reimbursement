@@ -1,5 +1,5 @@
 /* eslint-disable vue/one-component-per-file */
-import ElementPlus, { ElMessageBox } from 'element-plus'
+import ElementPlus, { ElMessage, ElMessageBox } from 'element-plus'
 import { createPinia, setActivePinia } from 'pinia'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -381,6 +381,16 @@ function visibleButton(wrapper: VueWrapper, label: string) {
   const button = wrapper.findAll('button').find((candidate) => candidate.text().trim() === label)
   if (!button) throw new Error(`Missing button: ${label}`)
   return button
+}
+
+async function selectPaymentProofs(wrapper: VueWrapper, ids: string[]): Promise<void> {
+  await visibleButton(wrapper, '关联付款凭证').trigger('click')
+  await flushPromises()
+  const picker = wrapper.findAllComponents({ name: 'ElDialog' }).find(dialog => dialog.props('title') === '关联付款凭证')!
+  picker.findComponent({ name: 'ElCheckboxGroup' }).vm.$emit('update:modelValue', ids)
+  await nextTick()
+  await picker.findAll('button').find(button => button.text() === '确认关联')!.trigger('click')
+  await flushPromises()
 }
 
 async function openReviewStep(wrapper: VueWrapper, mobile: boolean): Promise<void> {
@@ -916,6 +926,8 @@ describe('ReimburseView single-form OA flow', () => {
         await flushPromises()
         expect(card().hasUnpersistedFailedUploads).toBe(false)
         expect(drafts.files.map(f => f.id)).toContain(retryFile.id)
+        expect(expense.items[0]?.paymentProofFileIds).toEqual([proof.id])
+        await selectPaymentProofs(wrapper, [proof.id, retryFile.id])
         expect(expense.items[0]?.paymentProofFileIds).toEqual([proof.id, retryFile.id])
         expect(createReimbursementDraft).not.toHaveBeenCalled()
       } finally { wrapper.unmount() }
@@ -1005,6 +1017,8 @@ describe('ReimburseView single-form OA flow', () => {
         expect(state().hasUnpersistedFailedUploads).toBe(false)
         expect(expense.items[0]).toMatchObject({ description: '合成手工费用', amount: '600.00' })
         expect(drafts.files.some(file => file.id === 'retry-proof')).toBe(true)
+        expect(expense.items[0]?.paymentProofFileIds ?? []).toEqual([])
+        await selectPaymentProofs(wrapper, ['retry-proof'])
         expect(expense.items[0]?.paymentProofFileIds).toEqual(['retry-proof'])
         expect(createReimbursementDraft).not.toHaveBeenCalled()
       } finally { wrapper.unmount() }
@@ -2449,6 +2463,8 @@ describe('ReimburseView single-form OA flow', () => {
             return { draftId: id, revision: revision + 1, file }
           })
           await row.findAll('button').find(button => button.text() === '重试上传')!.trigger('click'); await flushPromises()
+          expect(serverDraft.input.items[0]?.paymentProofFileIds).toEqual([proof.id])
+          await selectPaymentProofs(wrapper, [proof.id, 'retried-payment'])
           await vi.waitFor(() => expect(serverDraft.input.items[0]?.paymentProofFileIds).toEqual([proof.id, 'retried-payment']))
         }
         await openReviewStep(wrapper, mobile)
@@ -2857,10 +2873,12 @@ describe('ReimburseView single-form OA flow', () => {
       expect(uploadReimbursementDraftFile).toHaveBeenCalledOnce()
       expect(drafts.files.some((file) => file.name === selectedFile.name)).toBe(true)
       if (kind === 'payment_proof') {
-        expect(expense.items[0]!.paymentProofFileIds).toEqual(['native-selected'])
+        expect(expense.items[0]!.paymentProofFileIds ?? []).toEqual([])
         const picker = wrapper.findAllComponents({ name: 'ElDialog' }).find(dialog => dialog.props('title') === '关联付款凭证')!
         expect(picker.props('modelValue')).toBe(true)
         expect(picker.findComponent({ name: 'ElCheckboxGroup' }).props('modelValue')).toEqual(['native-selected'])
+        await picker.findAll('button').find(button => button.text() === '确认关联')!.trigger('click')
+        expect(expense.items[0]!.paymentProofFileIds).toEqual(['native-selected'])
       }
     } finally {
       pendingOptions.resolve(options)
@@ -3644,6 +3662,7 @@ describe('ReimburseView single-form OA flow', () => {
 
   it.each([false, true])('retains edits on the form when saving before navigation fails or materials are busy, mobile=%s', async (mobile) => {
     vi.useFakeTimers()
+    const warning = vi.spyOn(ElMessage, 'warning')
     const { wrapper, expense, drafts, router } = await mountView(undefined, false, mobile)
     expense.trip.excludedPeriods.push({ startDate: '', startTime: '09:00', endDate: '', endTime: '18:00' })
     await nextTick()
@@ -3658,12 +3677,49 @@ describe('ReimburseView single-form OA flow', () => {
     drafts.processingFiles = true
     await router.push(settings)
     expect(router.currentRoute.value.path).toBe(home)
-    expect(wrapper.text()).toContain('请等待材料处理完成后重试')
+    expect(warning).toHaveBeenCalledWith('请等待材料处理完成后重试')
+    expect(wrapper.get('[data-testid="autosave-error"]').text()).toContain('连接暂时中断')
     expect(updateReimbursementDraft).not.toHaveBeenCalled()
     drafts.processingFiles = false
     await router.push(settings)
     expect(router.currentRoute.value.path).toBe(settings)
     wrapper.unmount()
+  })
+
+  it.each([false, true])('resumes autosave after waiting to leave during a local upload, mobile=%s', async (mobile) => {
+    vi.useFakeTimers()
+    const { request, readback } = savedExpenseReadbackFixture()
+    serverDraft.input = canonicalNoSubsidyInput()
+    vi.mocked(updateReimbursementDraft).mockImplementationOnce(async (_id, revision) => {
+      serverDraft = { ...serverDraft, revision: revision + 1, input: readback }
+      return serverDraft
+    })
+    const { wrapper, expense, drafts, router } = await mountView(undefined, false, mobile)
+    const settings = mobile ? '/m/settings' : '/admin/settings'
+    try {
+      expense.items[0]!.amount = request.items[0]!.amount!
+      expense.items[0]!.description = request.items[0]!.description
+      drafts.processingFiles = true
+      await nextTick()
+      await router.push(settings)
+      expect(router.currentRoute.value.path).toBe(mobile ? '/m' : '/')
+      expect(wrapper.find('[data-testid="autosave-error"]').exists()).toBe(false)
+      expect(wrapper.get('[data-testid="autosave-status"]').text()).toContain('等待保存')
+      await vi.advanceTimersByTimeAsync(650)
+      expect(updateReimbursementDraft).not.toHaveBeenCalled()
+
+      serverFiles.push(reimbursementFileFixture({
+        id: 'proof-1', role: 'ATTACHMENT_ONLY', attachmentKind: 'payment_proof', ocrStatus: 'COMPLETE',
+      }))
+      await drafts.refreshCurrentFiles()
+      drafts.processingFiles = false
+      await vi.advanceTimersByTimeAsync(650)
+      expect(updateReimbursementDraft).toHaveBeenCalledOnce()
+      expect(vi.mocked(updateReimbursementDraft).mock.calls[0]?.[2].items[0]?.description).toBe(request.items[0]!.description)
+      expect(wrapper.get('[data-testid="autosave-status"]').text()).toBe('已保存')
+      await router.push(settings)
+      expect(router.currentRoute.value.path).toBe(settings)
+    } finally { wrapper.unmount() }
   })
 
   it.each([false, true])('opens settings from a locked draft without attempting to rewrite it, mobile=%s', async (mobile) => {
@@ -4371,6 +4427,55 @@ describe('ReimburseView single-form OA flow', () => {
     })
     wrapper.unmount()
   })
+
+  it.each([false, true].flatMap(mobile => [false, true].map(hydrated => ({ mobile, hydrated }))))(
+    'waits for all persisted OCR before saving after reopening, mobile=$mobile hydrated=$hydrated', async ({ mobile, hydrated }) => {
+      vi.useFakeTimers()
+      const input = canonicalNoSubsidyInput()
+      const originalItem = input.items[0]!
+      serverDraft.input = { ...input, items: [] }
+      const complete = ['file-1', 'file-2'].map((id, sortOrder) => reimbursementFileFixture({
+        id, sortOrder, ocrStatus: 'COMPLETE',
+        ocrResult: {
+          fileId: id, type: 'invoice', categoryId: originalItem.category, categoryName: '其他',
+          date: originalItem.date, description: originalItem.description, amount: originalItem.amount,
+          receiptCount: 1, source: 'ocr', confidence: '0.95', warnings: [], status: 'recognized', error: null,
+        },
+      }))
+      const running = complete.map(file => reimbursementFileFixture({
+        id: file.id, sortOrder: file.sortOrder, role: 'ATTACHMENT_ONLY', ocrStatus: 'RUNNING',
+        materialClassification: { status: 'pending', kind: 'unknown', reason: null, pageCount: 1 },
+      }))
+      serverFiles = [hydrated ? complete[0]! : running[0]!, running[1]!]
+      const savedFiles = hydrated ? complete.slice(0, 1) : complete
+      vi.mocked(updateReimbursementDraft).mockImplementationOnce(async (_id, revision) => {
+        serverDraft = {
+          ...serverDraft, revision: revision + 1,
+          input: { ...serverDraft.input, items: savedFiles.map(file => ({ ...originalItem, sourceFileId: file.id })) },
+        }
+        return serverDraft
+      })
+      const { wrapper, expense, router } = await mountView(undefined, true, mobile)
+      try {
+        serverFiles = [complete[0]!, running[1]!]
+        await vi.advanceTimersByTimeAsync(3200)
+        expect(expense.items.map(item => item.sourceFileId)).toEqual(hydrated ? ['file-1'] : [])
+        expect(updateReimbursementDraft).not.toHaveBeenCalled()
+        if (hydrated) {
+          await router.push(mobile ? '/m/settings' : '/admin/settings')
+          expect(router.currentRoute.value.path).toBe(mobile ? '/m' : '/')
+          expect(wrapper.find('[data-testid="autosave-error"]').exists()).toBe(false)
+          expect(wrapper.get('[data-testid="autosave-status"]').text()).toContain('等待保存')
+        }
+
+        serverFiles = hydrated ? [complete[0]!, { ...running[1]!, ocrStale: true }] : complete
+        await vi.advanceTimersByTimeAsync(3200)
+        expect(updateReimbursementDraft).toHaveBeenCalledOnce()
+        const savedInput = vi.mocked(updateReimbursementDraft).mock.calls[0]?.[2]
+        expect(savedInput?.items.map(item => item.sourceFileId)).toEqual(savedFiles.map(file => file.id))
+      } finally { wrapper.unmount() }
+    },
+  )
 
   it.each([false, true])('autosaves receipt-only edits and restores manual attachments (mobile=%s)', async (mobile) => {
     vi.useFakeTimers()

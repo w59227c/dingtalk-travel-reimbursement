@@ -166,7 +166,7 @@ def test_material_worker_recovers_native_seller_without_scanning(
     )
     result = run_itinerary_in_process(
         str(path), "pdf", {}, settings.pdf_limits, settings.ocr_worker_limits, 2026,
-        NoScan(), classify=True, keyword_rules=rules,
+        NoScan(), mode="auto", keyword_rules=rules,
     )
     assert result["ok"]
     assert result["materialKind"] == "expense"

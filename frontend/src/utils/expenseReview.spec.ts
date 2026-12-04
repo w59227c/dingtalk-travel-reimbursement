@@ -29,7 +29,7 @@ function itinerary(id: string, changes: Partial<ItineraryOcrResult> = {}): Reimb
     id, name: `${id}.pdf`, role: 'ATTACHMENT_ONLY', attachmentKind: 'itinerary', status: 'ACTIVE',
     sortOrder: 1, mediaType: 'application/pdf', sizeBytes: 10, ocrStatus: 'COMPLETE',
     ocrResult: {
-      fileId: id, version: 1, kind: 'itinerary', status: 'recognized', source: 'pdf_text', pageCount: 1,
+      fileId: id, version: 2, kind: 'itinerary', status: 'recognized', source: 'pdf_text', pageCount: 1,
       processedPageCount: 1, complete: true, warnings: [], error: null,
       summary: { currency: 'CNY', amount: '60.00', startDate: '2026-09-01', endDate: '2026-09-01', invoiceNumbers: ['INV-001'], orderNumbers: [] },
       trips: [{ page: 1, row: 1, date: '2026-09-01', amount: '60.00', origin: '合肥机场', destination: '滨湖酒店', invoiceNumbers: [], orderNumbers: [] }],
@@ -173,16 +173,16 @@ describe('current expense review evidence', () => {
     expect(expenseReviewWarnings(expense, [source, proof])).toContain('INVOICE_DATE_USED_AS_OCCURRENCE')
   })
 
-  it('keeps the CNY confirmation for foreign evidence even when optional currency details are corrected or cleared', () => {
+  it('ignores old currency warnings after restoring a draft', () => {
     const source = invoice('invoice', { type: 'foreign_receipt', originalCurrency: 'USD', warnings: ['FOREIGN_CURRENCY_REQUIRES_CNY_AMOUNT'] })
     const expense = item('invoice', { originalDetailsEdited: true, originalCurrency: 'CNY', requiresCnyConfirmation: false,
       warnings: ['FOREIGN_CURRENCY_REQUIRES_CNY_AMOUNT'] })
-    expect(expenseReviewWarnings(expense, [source])).toContain('FOREIGN_CURRENCY_REQUIRES_CNY_AMOUNT')
+    expect(expenseReviewWarnings(expense, [source])).not.toContain('FOREIGN_CURRENCY_REQUIRES_CNY_AMOUNT')
     delete expense.originalCurrency
-    expect(expenseReviewWarnings(expense, [source])).toContain('FOREIGN_CURRENCY_REQUIRES_CNY_AMOUNT')
+    expect(expenseReviewWarnings(expense, [source])).not.toContain('FOREIGN_CURRENCY_REQUIRES_CNY_AMOUNT')
     expense.originalCurrency = 'USD'
     expense.requiresCnyConfirmation = true
-    expect(expenseReviewWarnings(expense, [source])).toContain('FOREIGN_CURRENCY_REQUIRES_CNY_AMOUNT')
+    expect(expenseReviewWarnings(expense, [source])).not.toContain('FOREIGN_CURRENCY_REQUIRES_CNY_AMOUNT')
     expense.cnyAmountConfirmed = true
     expect(expenseReviewWarnings(expense, [source])).not.toContain('FOREIGN_CURRENCY_REQUIRES_CNY_AMOUNT')
   })

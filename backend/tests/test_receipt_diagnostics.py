@@ -229,7 +229,7 @@ def test_regular_recognition_never_returns_diagnostic_text(
         settings.ocr_worker_limits,
         2026,
         FakeOcrEngine({"*": [OcrLine(line, 1) for line in TEXT.splitlines()]}),
-        True,
+        "auto",
     )
     normal = run_itinerary_in_process(*args)
     diagnostic = run_itinerary_in_process(*args, diagnostics=True)

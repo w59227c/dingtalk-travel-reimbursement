@@ -10,7 +10,7 @@ import pytest
 from conftest import mock_login
 from sqlalchemy import delete, update
 from sqlalchemy.orm import Session, sessionmaker
-from test_material_classification import INVOICE, _auto_upload
+from test_material_classification import INVOICE, ITINERARY, _auto_upload
 from test_reimbursement_files import _insert_draft
 
 from app.core.errors import ApiError
@@ -42,6 +42,44 @@ def _setup(client_factory):
     draft_id = _insert_draft(client)
     first = _auto_upload(client, csrf, draft_id, name="first.png")
     return client, csrf, draft_id, first
+
+
+@pytest.mark.parametrize(
+    "text,kind,expected",
+    [
+        (ITINERARY + "\n说明：合计金额仅供报销核对。", "itinerary", "12.30"),
+        (
+            "电子发票\n开票日期：2026-09-03\n办公用品\n合计金额：50.00元\n税额：3.00元",
+            "expense", "53.00",
+        ),
+        (INVOICE + "\n价税合计：62.30", "expense", None),
+    ],
+)
+def test_initial_upload_and_retry_keep_the_same_amount_evidence(
+    client_factory, text, kind, expected,
+):
+    client = client_factory(
+        auth_mock_enabled=True,
+        ocr_enabled=True,
+        ocr_engine=FakeOcrEngine({"*": [OcrLine(line, 1) for line in text.splitlines()]}),
+    )
+    csrf = str(mock_login(client)["csrfToken"])
+    draft_id = _insert_draft(client)
+    uploaded = _auto_upload(client, csrf, draft_id)
+    file_id = uploaded["file"]["id"]
+    revision = uploaded["revision"]
+    for overlap in (True, False):
+        response = _ocr(client, csrf, draft_id, file_id, revision, overlap=overlap)
+        assert response.status_code == 200, response.text
+        data = response.json()["data"]
+        file = data["file"]
+        assert file["materialClassification"]["kind"] == kind
+        ocr = file["ocrResult"]
+        if kind == "itinerary":
+            assert ocr["complete"]
+            ocr = ocr["summary"]
+        assert ocr["amount"] == expected
+        revision = data["revision"]
 
 
 @pytest.mark.parametrize("overlap", [False, True])
@@ -372,7 +410,7 @@ def test_late_failure_cleanup_cannot_overwrite_a_new_marker_after_its_read(clien
     racing_factory = sessionmaker(
         bind=client.app.state.database_engine, class_=ReplacedAfterReadSession
     )
-    reimbursement_files._set_ocr_failed_without_revision(
+    reimbursement_files._settle_interrupted_ocr_without_revision(
         racing_factory,
         DraftActor("corp-fixed", "mock-user", "100", "测试部门"),
         draft_id,

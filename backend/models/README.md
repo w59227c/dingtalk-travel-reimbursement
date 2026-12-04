@@ -4,6 +4,8 @@
 [GitHub Actions 镜像构建说明](../../docs/GITHUB_ACTIONS_SETUP.md)。下面的目录布局仍用于本机
 开发和 `docker-compose.yml` 的显式模型挂载。
 
+本机准备或切换模型后，按开发文档核对实际推理和就绪状态。[本地 OCR 联调](../../docs/DEVELOPMENT.md#macos-arm64-本地-ocr-联调)
+
 此目录不提交模型二进制。macOS arm64 本地测试和 Linux 源码部署使用宿主目录时，先在受控流程中取得并
 校验 `PP-OCRv6_small_det`、`PP-OCRv6_small_rec` ONNX 制品的来源和 SHA-256。
 

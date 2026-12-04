@@ -289,7 +289,7 @@ def test_proof_must_be_active_support_from_same_application(
             )
 
 
-def test_foreign_ocr_cannot_be_submitted_as_unconfirmed_cny(client_factory, monkeypatch):
+def test_legacy_receipt_metadata_does_not_require_extra_confirmation(client_factory, monkeypatch):
     client, _, draft_id, source, _ = _proof_setup(client_factory, monkeypatch)
     with client.app.state.database_session_factory() as database:
         database.get(ReimbursementDraftFile, source).ocr_result_json = json.dumps(
@@ -311,11 +311,9 @@ def test_foreign_ocr_cannot_be_submitted_as_unconfirmed_cny(client_factory, monk
                 ],
             }
         )
-        with pytest.raises(ApiError, match="人民币报销金额"):
-            validate_draft_file_references(
-                database, draft_id=draft_id, draft_input=value, require_submission_proofs=True
-            )
-        value.items[0].cny_amount_confirmed = True
+        validate_draft_file_references(
+            database, draft_id=draft_id, draft_input=value, require_submission_proofs=True
+        )
         normalized = apply_ocr_evidence(database, draft_id=draft_id, draft_input=value)
         assert normalized.items[0].original_currency == "VND"
         assert str(normalized.items[0].original_amount) == "97600000.00"
@@ -400,7 +398,7 @@ def test_legacy_corrected_foreign_details_are_not_replaced_by_ocr(client_factory
         {"warnings": ["FOREIGN_CURRENCY_REQUIRES_CNY_AMOUNT"], "originalCurrency": None},
     ],
 )
-def test_foreign_currency_unknown_still_requires_cny_confirmation(
+def test_legacy_confirmation_flags_do_not_block_a_complete_amount(
     client_factory, monkeypatch, ocr_evidence
 ):
     client, _, draft_id, source, _ = _proof_setup(client_factory, monkeypatch)
@@ -413,16 +411,12 @@ def test_foreign_currency_unknown_still_requires_cny_confirmation(
                 "items": [{**_input()["items"][0], "sourceFileId": source}],
             }
         )
-        with pytest.raises(ApiError, match="人民币报销金额"):
-            validate_draft_file_references(
-                database, draft_id=draft_id, draft_input=value, require_submission_proofs=True
-            )
+        validate_draft_file_references(
+            database, draft_id=draft_id, draft_input=value, require_submission_proofs=True
+        )
         normalized = apply_ocr_evidence(database, draft_id=draft_id, draft_input=value)
         assert normalized.items[0].original_currency is None
         assert normalized.items[0].requires_cny_confirmation is True
-        with pytest.raises(ApiError, match="人民币报销金额"):
-            require_complete_draft_input(normalized)
-        normalized.items[0].cny_amount_confirmed = True
         require_complete_draft_input(normalized)
         validate_draft_file_references(
             database, draft_id=draft_id, draft_input=normalized, require_submission_proofs=True

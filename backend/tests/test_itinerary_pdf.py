@@ -99,9 +99,9 @@ def test_positioned_extraction_respects_character_budget(tmp_path):
     assert positioned_itinerary_layout(str(path), 0, max_characters=10) is None
 
 
-@pytest.mark.parametrize("classify", [False, True])
+@pytest.mark.parametrize("mode", ["itinerary", "auto"])
 def test_worker_uses_positioned_native_table_before_loading_ocr(
-    settings_factory, tmp_path, classify, run_itinerary_in_process
+    settings_factory, tmp_path, mode, run_itinerary_in_process
 ):
     class NoScan(FakeOcrEngine):
         def recognize(self, path):
@@ -117,7 +117,7 @@ def test_worker_uses_positioned_native_table_before_loading_ocr(
         settings.ocr_worker_limits,
         2026,
         NoScan(),
-        classify=classify,
+        mode=mode,
     )
     assert result["parsed"].complete
     assert result["parsed"].source == "pdf_text"

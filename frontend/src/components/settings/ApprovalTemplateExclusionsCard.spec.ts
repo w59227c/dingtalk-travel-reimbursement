@@ -96,6 +96,31 @@ describe.each([false, true])('approval template exclusions, mobile=%s', mobile =
     expect(checkbox('PROC-A').element.checked).toBe(false)
   })
 
+  it('shows the last complete directory on reopen and allows deselection during a pending refresh', async () => {
+    vi.mocked(getGeneralApprovalQueryPolicy).mockResolvedValue(saved)
+    let finish!: (value: { items: typeof templates; complete: boolean }) => void
+    vi.mocked(getGeneralApprovalQueryTemplates)
+      .mockResolvedValueOnce({ items: templates, complete: true })
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const wrapper = await open(mobile)
+    const cancel = Array.from(document.querySelectorAll<HTMLButtonElement>('.approval-exclusions-dialog button'))
+      .find(button => button.textContent?.trim() === '取消')!
+    await new DOMWrapper(cancel).trigger('click')
+    await wrapper.get('[data-testid="choose-excluded-templates"]').trigger('click')
+    await flushPromises()
+    const list = document.querySelector('.template-options')!
+    expect(list.getAttribute('aria-busy')).toBe('true')
+    expect(checkbox('PROC-B').element.disabled).toBe(true)
+    expect(list.querySelector('.el-loading-mask')).toBeNull()
+    expect(checkbox('PROC-A').element.checked).toBe(true)
+    await checkbox('PROC-A').setValue(false)
+    expect(checkbox('PROC-A').element.checked).toBe(false)
+    finish({ items: templates, complete: true })
+    await flushPromises()
+    expect(checkbox('PROC-A').element.checked).toBe(false)
+    expect(checkbox('PROC-B').element.disabled).toBe(false)
+  })
+
   it('retains missing templates and can restore exclusions despite a directory failure', async () => {
     vi.mocked(getGeneralApprovalQueryPolicy).mockResolvedValue(saved)
     vi.mocked(getGeneralApprovalQueryTemplates).mockRejectedValue(new Error('合成目录读取失败'))

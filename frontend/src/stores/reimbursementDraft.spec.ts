@@ -27,6 +27,7 @@ import {
   reimbursementFileFixture, savedExpenseReadbackFixture,
 } from '@/tests/fixtures/reimbursements'
 import { downloadAndOpenDingTalkDocument } from '@/utils/dingtalk'
+import type { ItineraryOcrResult } from '@/types/receipts'
 import type {
   ReimbursementDraft,
   ReimbursementDraftFile,
@@ -283,6 +284,10 @@ describe('persistent reimbursement draft store', () => {
     input = manualExpenseInputFixture()
     setActivePinia(createPinia())
     vi.clearAllMocks()
+    vi.mocked(listReimbursementDraftFiles).mockImplementation(async draftId => {
+      const store = useReimbursementDraftStore()
+      return { draftId, revision: store.currentDraft?.revision ?? 0, items: [...store.files] }
+    })
   })
 
   it('aborts superseded OA option loads and discards their late responses', async () => {
@@ -1333,13 +1338,21 @@ describe('persistent reimbursement draft store', () => {
     { matching: true, staleRevision: true, departmentChanged: false, recovered: true },
     { matching: false, staleRevision: false, departmentChanged: false, recovered: false },
     { matching: true, staleRevision: false, departmentChanged: true, recovered: false },
+    { matching: true, staleRevision: false, departmentChanged: false, recovered: false, renamed: true },
+    { matching: true, staleRevision: false, departmentChanged: false, recovered: false, wrongAssociationMode: true },
+    { matching: true, staleRevision: false, departmentChanged: false, recovered: true,
+      pickedName: '合成"对账".png', persistedName: '合成%22对账%22.png' },
+    { matching: true, staleRevision: false, departmentChanged: false, recovered: true,
+      pickedName: '合成\r\n对账.png', persistedName: '合成%0D%0A对账.png' },
+    { matching: true, staleRevision: false, departmentChanged: false, recovered: false,
+      pickedName: '合成"对账".png', persistedName: '合成改名%22对账%22.png' },
   ])('recovers only a matching upload on an unchanged draft %j', async ({
-    matching, staleRevision, departmentChanged, recovered,
+    matching, staleRevision, departmentChanged, recovered, renamed, wrongAssociationMode, pickedName, persistedName,
   }) => {
     const operation = 'a'.repeat(32)
-    const file = new File(['bytes'], '凭证.png')
-    const stored = { ...serverFile('stored-proof'), name: file.name, sizeBytes: file.size,
-      role: 'ATTACHMENT_ONLY' as const, attachmentKind: 'payment_proof' as const,
+    const file = new File(['bytes'], pickedName ?? '凭证.png')
+    const stored = { ...serverFile('stored-proof'), name: persistedName ?? (renamed ? '合成改名.png' : file.name), sizeBytes: file.size,
+      role: 'ATTACHMENT_ONLY' as const, attachmentKind: wrongAssociationMode ? 'itinerary' as const : 'payment_proof' as const,
       uploadOperationId: matching ? operation : 'b'.repeat(32) }
     vi.mocked(createReimbursementDraft).mockResolvedValue(draft())
     const failure = staleRevision
@@ -1353,12 +1366,84 @@ describe('persistent reimbursement draft store', () => {
     const store = useReimbursementDraftStore()
     await store.createDraft(input)
 
-    const result = store.uploadFile(file, 'ATTACHMENT_ONLY', 'payment_proof', false, undefined, false, operation)
+    const result = store.uploadFile(file, 'ATTACHMENT_ONLY', stored.attachmentKind, false, undefined, Boolean(wrongAssociationMode), operation)
     if (recovered) {
       await expect(result).resolves.toEqual({ draftId: 'draft-1', revision: 2, file: stored })
       expect(store.mutationError).toBe('')
     } else await expect(result).rejects.toBe(failure)
     expect(uploadReimbursementDraftFile).toHaveBeenCalledOnce()
+  })
+
+  it.each(['saved', 'other-file-value', 'concurrent-expense'] as const)(
+    'reconciles material edits only when the normalized readback matches (%s)', async (outcome) => {
+      const store = useReimbursementDraftStore()
+      const original = { ...serverFile(), role: 'ATTACHMENT_ONLY' as const, attachmentKind: 'payment_proof' as const }
+      store.currentDraft = draft()
+      store.files = [original]
+      const failure = new Error('response lost')
+      vi.mocked(updateReimbursementDraftFile).mockRejectedValueOnce(failure)
+      const readback = structuredClone(draft('draft-1', 2))
+      if (outcome === 'concurrent-expense') readback.input.items[0]!.description = '另一处编辑的合成费用'
+      const saved = { ...original, materialEdits: { kind: 'payment_proof' as const,
+        amount: outcome === 'other-file-value' ? '43.00' : '41.50', date: null } }
+      vi.mocked(getReimbursementDraft).mockResolvedValueOnce(readback)
+      vi.mocked(listReimbursementDraftFiles)
+        .mockResolvedValueOnce({ draftId: readback.id, revision: 1, items: [original] })
+        .mockResolvedValueOnce({ draftId: readback.id, revision: 2, items: [saved] })
+      const promise = store.updateFile(original.id, { materialEdits: { kind: 'payment_proof', amount: '41.5', date: null } })
+      if (outcome === 'saved') {
+        await expect(promise).resolves.toEqual({ draftId: readback.id, revision: 2, file: saved })
+        expect(store.mutationError).toBe('')
+      } else await expect(promise).rejects.toBe(failure)
+      expect(store.revisionConflict).toBe(outcome === 'concurrent-expense')
+      expect(store.files).toEqual([saved])
+      expect(updateReimbursementDraftFile).toHaveBeenCalledOnce()
+    },
+  )
+
+  it('accepts the expected detachment after a lost material purpose response', async () => {
+    const store = useReimbursementDraftStore()
+    const original = { ...serverFile(), role: 'ATTACHMENT_ONLY' as const, attachmentKind: 'payment_proof' as const }
+    const before = structuredClone(draft())
+    before.input.items[0]!.paymentProofFileIds = [original.id]
+    store.currentDraft = before
+    store.files = [original]
+    const readback = structuredClone(before)
+    readback.revision = 2
+    delete readback.input.items[0]!.paymentProofFileIds
+    const saved = { ...original, attachmentKind: 'other' as const, materialClassification: {
+      status: 'confirmed' as const, kind: 'other' as const, pageCount: 1, reason: null,
+    } }
+    vi.mocked(updateReimbursementDraftFile).mockRejectedValueOnce(new Error('response lost'))
+    vi.mocked(getReimbursementDraft).mockResolvedValueOnce(readback)
+    vi.mocked(listReimbursementDraftFiles)
+      .mockResolvedValueOnce({ draftId: readback.id, revision: 1, items: [original] })
+      .mockResolvedValueOnce({ draftId: readback.id, revision: 2, items: [saved] })
+    await expect(store.updateFile(original.id, { attachmentKind: 'other' }))
+      .resolves.toEqual({ draftId: readback.id, revision: 2, file: saved })
+    expect(store.revisionConflict).toBe(false)
+    expect(store.currentDraft?.input.items[0]?.paymentProofFileIds).toBeUndefined()
+  })
+
+  it('rejects a stale material edit even when a lost autosave readback advances the revision', async () => {
+    const store = useReimbursementDraftStore()
+    const before = structuredClone(draft())
+    const proof = { ...serverFile(), role: 'ATTACHMENT_ONLY' as const, attachmentKind: 'payment_proof' as const }
+    store.currentDraft = before
+    store.files = [proof]
+    const sent = structuredClone(before.input)
+    sent.items[0]!.description = '本页试图保存的费用说明'
+    vi.mocked(updateReimbursementDraft).mockRejectedValueOnce(new Error('Synthetic response lost'))
+    vi.mocked(getReimbursementDraft).mockRejectedValueOnce(new Error('Synthetic readback lost'))
+    await expect(store.saveDraft(sent)).rejects.toThrow('Synthetic response lost')
+    const newer = { ...before, revision: 3, input: sent }
+    const updated = { ...proof, materialEdits: { kind: 'payment_proof' as const, amount: '43.00' } }
+    vi.mocked(getReimbursementDraft).mockResolvedValue(newer)
+    vi.mocked(listReimbursementDraftFiles).mockResolvedValue({ draftId: newer.id, revision: 3, items: [updated] })
+    await expect(store.updateFile(proof.id, { materialEdits: { kind: 'payment_proof', amount: '41.50' } }))
+      .rejects.toThrow('材料信息已变化')
+    expect(updateReimbursementDraftFile).not.toHaveBeenCalled()
+    expect(store.files).toEqual([updated])
   })
 
   it('reloads authoritative state after an OCR failure without replaying OCR', async () => {
@@ -1419,6 +1504,80 @@ describe('persistent reimbursement draft store', () => {
     expect(store.files[0]?.ocrStatus).toBe('COMPLETE')
     expect(store.revisionConflict).toBe(false)
     expect(store.mutationError).toBe('')
+  })
+
+  it.each(['existing result', 'explicit rejection', 'intervening revision'] as const)(
+    'does not adopt an OCR readback after %s', async scenario => {
+      const store = useReimbursementDraftStore()
+      store.currentDraft = draft()
+      const complete: ReimbursementDraftFile = { ...serverFile(), ocrStatus: 'COMPLETE' }
+      store.files = [scenario === 'existing result' ? complete : serverFile()]
+      const failure = scenario === 'explicit rejection'
+        ? responseError('REIMBURSEMENT_FILE_OCR_NOT_ALLOWED', '当前用途不支持重新识别', 409)
+        : new Error('识别响应丢失')
+      const revision = scenario === 'intervening revision' ? 3 : 2
+      vi.mocked(recognizeReimbursementDraftFile).mockRejectedValueOnce(failure)
+      vi.mocked(getReimbursementDraft).mockResolvedValueOnce(draft('draft-1', revision))
+      vi.mocked(listReimbursementDraftFiles).mockResolvedValueOnce({ draftId: 'draft-1', revision, items: [complete] })
+
+      await expect(store.recognizeFile(complete.id)).rejects.toBe(failure)
+
+      expect(store.files).toEqual([complete])
+      expect(recognizeReimbursementDraftFile).toHaveBeenCalledOnce()
+    },
+  )
+
+  it('keeps a lost OCR request unconfirmed if a manual itinerary edit revealed an older OCR date', async () => {
+    const store = useReimbursementDraftStore()
+    store.currentDraft = draft()
+    const ocrResult: ItineraryOcrResult = {
+      fileId: 'file-1', kind: 'itinerary', version: 2, status: 'recognized', source: 'pdf_text',
+      pageCount: 1, processedPageCount: 1, complete: false, warnings: ['ITINERARY_AMOUNT_NEEDS_REVIEW'], error: null,
+      summary: { currency: 'CNY', amount: null, startDate: '2026-11-22', endDate: null, invoiceNumbers: [], orderNumbers: [] },
+      trips: [],
+    }
+    const previous: ReimbursementDraftFile = {
+      ...serverFile(), role: 'ATTACHMENT_ONLY', attachmentKind: 'itinerary', ocrStatus: 'COMPLETE', ocrResult,
+      materialEdits: { kind: 'itinerary', startDate: '2026-11-25' },
+    }
+    // On readback the corrected manual start date lets the older OCR end date appear again.
+    const edited: ReimbursementDraftFile = {
+      ...previous, materialEdits: { kind: 'itinerary', startDate: '2026-11-22' },
+      ocrResult: { ...ocrResult, summary: { ...ocrResult.summary, endDate: '2026-11-23' } },
+    }
+    store.files = [previous]
+    const failure = new Error('识别响应丢失')
+    vi.mocked(recognizeReimbursementDraftFile).mockRejectedValueOnce(failure)
+    vi.mocked(getReimbursementDraft).mockResolvedValueOnce(draft('draft-1', 2))
+    vi.mocked(listReimbursementDraftFiles).mockResolvedValueOnce({ draftId: 'draft-1', revision: 2, items: [edited] })
+
+    await expect(store.recognizeFile(edited.id)).rejects.toBe(failure)
+    expect(store.files).toEqual([edited])
+    expect(recognizeReimbursementDraftFile).toHaveBeenCalledOnce()
+  })
+
+  it.each([false, true])('distinguishes a new classification failure from manual confirmation, confirmed=%s', async confirmed => {
+    const store = useReimbursementDraftStore()
+    store.currentDraft = draft()
+    const previous: ReimbursementDraftFile = {
+      ...serverFile(), role: 'ATTACHMENT_ONLY', ocrStatus: 'FAILED',
+      materialClassification: { status: 'needs_confirmation', kind: 'unknown', reason: null, pageCount: 1,
+        error: { message: '无法读取材料版面', code: 'OCR_FAILED', requestId: 'synthetic-previous-attempt' } },
+    }
+    const current: ReimbursementDraftFile = { ...previous, materialClassification: confirmed
+      ? { status: 'confirmed', kind: 'other', reason: null, pageCount: 1 }
+      : { status: 'needs_confirmation', kind: 'unknown', reason: null, pageCount: 1,
+        error: { message: '无法读取材料版面', code: 'OCR_FAILED', requestId: 'synthetic-current-attempt' } } }
+    store.files = [previous]
+    const failure = new Error('识别响应丢失')
+    vi.mocked(recognizeReimbursementDraftFile).mockRejectedValueOnce(failure)
+    vi.mocked(getReimbursementDraft).mockResolvedValueOnce(draft('draft-1', 2))
+    vi.mocked(listReimbursementDraftFiles).mockResolvedValueOnce({ draftId: 'draft-1', revision: 2, items: [current] })
+
+    const request = store.recognizeFile(current.id)
+    if (confirmed) await expect(request).rejects.toBe(failure)
+    else await expect(request).resolves.toMatchObject({ file: current })
+    expect(store.files).toEqual([current])
   })
 
   it('stops after one OCR conflict retry and exposes the refreshed state', async () => {
@@ -1716,6 +1875,7 @@ describe('persistent reimbursement draft store', () => {
 
     await store.saveRelatedApprovals([])
     await store.markReviewReady()
+    store.files = [serverFile()]
     await store.updateFile('file-1', { role: 'ATTACHMENT_ONLY' })
     await store.recognizeFile('file-1', 2026)
     await store.removeFile('file-1')

@@ -5,17 +5,21 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from datetime import date
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from typing import Literal
 
-from app.domain.money import money_string, quantize_money
-from app.ocr.extractors import extract_date
+from app.domain.money import money_string
+from app.ocr.extractors import extract_date, printed_amount_field
 from app.ocr.itinerary import ItineraryPage
 from app.ocr.types import OcrLine
 
 _AMOUNT_LABELS = ("转账金额", "支付金额", "付款金额", "交易金额", "实付金额", "实付")
 _BANK_AMOUNT_LABELS = ("结算金额",)
 _BANK_POSTED_DATE_LABELS = ("记账时间", "记账日期")
+_BANK_JOINED_TIMESTAMP = re.compile(
+    r"\A(?P<date>20[0-9]{2}(?P<separator>[/.-])[0-9]{1,2}(?P=separator)[0-9]{2})"
+    r"(?:[01][0-9]|2[0-3])[:：][0-5][0-9](?:[:：][0-5][0-9])?\Z"
+)
 _DATE_LABELS = (
     "交易时间",
     "付款时间",
@@ -45,11 +49,6 @@ _FIELD_LABELS = (
     "卡号",
     "交易国家/地区",
 )
-_AMOUNT = re.compile(r"[¥￥]?\s*(\d{1,9}(?:,\d{3})*(?:\.\d{1,2})?)\s*(?:元|人民币|CNY|RMB)?$")
-_FOREIGN_CURRENCY = re.compile(
-    r"\b(?:USD|VND|EUR|GBP|HKD|JPY|SGD|AUD|CAD)\b|[$€£]|美元|越南盾|港币", re.I
-)
-_CNY = re.compile(r"人民币|[¥￥]|\b(?:CNY|RMB)\b", re.I)
 _NON_EXPENDITURE = re.compile(
     r"退款|退回|退还|撤销|失败|已关闭|已取消|待支付|待付款|需支付|refund|failed|cancelled", re.I
 )
@@ -58,29 +57,39 @@ _NON_EXPENDITURE = re.compile(
 def _labeled_values(texts: list[str], labels: tuple[str, ...]) -> list[str]:
     """Accept a label's own value or the immediately following OCR line only."""
     result = []
-    for label in labels:
-        for index, text in enumerate(texts):
-            if not text.startswith(label):
+    for index, text in enumerate(texts):
+        label = next((label for label in labels if text.startswith(label)), None)
+        if label is None:
+            continue
+        value = text[len(label):].strip(" :：")
+        if not value and index + 1 < len(texts):
+            value = texts[index + 1]
+            if any(value.startswith(other) for other in _FIELD_LABELS):
                 continue
-            value = text[len(label) :].strip(" :：")
-            if not value and index + 1 < len(texts):
-                value = texts[index + 1]
-                if any(value.startswith(other) for other in _FIELD_LABELS):
-                    continue
-            if value:
-                result.append(value)
+        if value:
+            result.append(value)
     return result
 
 
-def _positive_amount(value: str) -> Decimal | None:
-    match = _AMOUNT.fullmatch(value)
-    if not match:
-        return None
-    try:
-        amount = quantize_money(Decimal(match.group(1).replace(",", "")))
-    except (InvalidOperation, ValueError):
-        return None
-    return amount if amount > 0 else None
+def _payment_amount(texts: list[str], labels: tuple[str, ...]) -> Decimal | None:
+    amount = printed_amount_field(
+        "\n".join(texts),
+        "^(?:" + "|".join(map(re.escape, labels)) + ")",
+        end_labels="|".join(map(re.escape, _FIELD_LABELS)),
+        label_is_evidence=True,
+    ).amount
+    return amount if amount is not None and amount > 0 else None
+
+
+def _payment_dates(texts: list[str], reference_year: int, *, bank: bool = False) -> set[date]:
+    # Bank screenshots can lose the space between a labeled date and clock time.
+    # Only recover a whole timestamp and let the usual parser validate its date.
+    if bank:
+        texts = [_BANK_JOINED_TIMESTAMP.sub(r"\g<date>", text) for text in texts]
+    return {
+        value for text in texts
+        if (value := extract_date([OcrLine(text, 1)], reference_year)) is not None
+    }
 
 
 def classify_bank_payment(
@@ -109,23 +118,16 @@ def classify_bank_payment(
         return "unconfirmed"
     if not any("消费" in value for value in _labeled_values(texts, ("交易描述",))):
         return "unconfirmed"
-    amounts = {
-        amount
-        for value in _labeled_values(texts, _BANK_AMOUNT_LABELS)
-        if (amount := _positive_amount(value)) is not None
-    }
-    transaction_dates = {
-        value
-        for text in _labeled_values(texts, ("交易时间", "交易日期"))
-        if (value := extract_date([OcrLine(text, 1)], date.today().year)) is not None
-    }
-    posted_dates = {
-        value
-        for text in _labeled_values(texts, _BANK_POSTED_DATE_LABELS)
-        if (value := extract_date([OcrLine(text, 1)], date.today().year)) is not None
-    }
+    amount = _payment_amount(texts, _BANK_AMOUNT_LABELS)
+    reference_year = date.today().year
+    transaction_dates = _payment_dates(
+        _labeled_values(texts, ("交易时间", "交易日期")), reference_year, bank=True,
+    )
+    posted_dates = _payment_dates(
+        _labeled_values(texts, _BANK_POSTED_DATE_LABELS), reference_year, bank=True,
+    )
     posted = (
-        len(amounts) == len(transaction_dates) == len(posted_dates) == 1
+        amount is not None and len(transaction_dates) == len(posted_dates) == 1
         and next(iter(transaction_dates)) <= next(iter(posted_dates))
     )
     return "posted" if posted else "unconfirmed"
@@ -134,7 +136,7 @@ def classify_bank_payment(
 def payment_proof_details(
     pages: Sequence[ItineraryPage], *, reference_year: int
 ) -> dict[str, str | None]:
-    """Leave ambiguous/foreign amounts blank because the manual form is in RMB."""
+    """Read a single positive payment amount when the payment status is clear."""
     empty: dict[str, str | None] = {
         "amount": None,
         "date": None,
@@ -145,32 +147,18 @@ def payment_proof_details(
         return empty
     texts = [" ".join(line.text.split()) for line in pages[0].lines if line.text.strip()]
     text = "\n".join(texts)
-    currencies = _labeled_values(texts, ("币种",))
-    foreign_currency = any(value.upper() not in {"人民币", "CNY", "RMB"} for value in currencies)
-    amounts: set[Decimal] = set()
-    if (
-        _CNY.search(text)
-        and not foreign_currency
-        and not _FOREIGN_CURRENCY.search(text)
-        and not _NON_EXPENDITURE.search(text)
-    ):
+    amount = None
+    bank_posted = classify_bank_payment(pages) == "posted"
+    if not _NON_EXPENDITURE.search(text):
         amount_labels = (
-            (*_AMOUNT_LABELS, *_BANK_AMOUNT_LABELS)
-            if classify_bank_payment(pages) == "posted"
-            else _AMOUNT_LABELS
+            (*_AMOUNT_LABELS, *_BANK_AMOUNT_LABELS) if bank_posted else _AMOUNT_LABELS
         )
-        for value in _labeled_values(texts, amount_labels):
-            if (amount := _positive_amount(value)) is not None:
-                amounts.add(amount)
+        amount = _payment_amount(texts, amount_labels)
     date_values = _labeled_values(texts, _DATE_LABELS)
-    dates = {
-        value
-        for text in (date_values or texts)
-        if (value := extract_date([OcrLine(text, 1)], reference_year)) is not None
-    }
+    dates = _payment_dates(date_values or texts, reference_year, bank=bank_posted)
     descriptions = set(_labeled_values(texts, _DESCRIPTION_LABELS))
     return {
-        "amount": money_string(next(iter(amounts))) if len(amounts) == 1 else None,
+        "amount": money_string(amount) if amount is not None else None,
         "date": next(iter(dates)).isoformat() if len(dates) == 1 else None,
         "description": next(iter(descriptions))[:200] if len(descriptions) == 1 else None,
         # A transfer does not establish the business category. Ask the employee.

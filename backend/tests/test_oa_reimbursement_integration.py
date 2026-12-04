@@ -2815,6 +2815,7 @@ def test_expense_output_order_across_preview_oa_excel_and_bundle(
 def test_submit_worker_readback_and_cleanup_are_one_durable_local_flow(
     enabled_manual_worker_client,
     exclusion_kind,
+    monkeypatch,
 ) -> None:
     reimbursement_schema, _travel_schema, travel_type = _schemas()
     travel_schema = _itinerary_schema()
@@ -2976,6 +2977,29 @@ def test_submit_worker_readback_and_cleanup_are_one_durable_local_flow(
             client.app.state.reimbursement_staging.root / item.local_storage_key for item in uploads
         )
         assert all(path.is_file() for path in local_paths)
+        first_upload = min(uploads, key=lambda upload: upload.id).local_storage_key
+        first_source = database.get(ReimbursementDraftFile, min(source_file_ids)).storage_key
+
+    if not with_exclusions:
+        staging = client.app.state.reimbursement_staging
+        delete = staging.delete
+        attempted = []
+
+        def fail_first_in_each_scan(storage_key, **kwargs):
+            attempted.append(storage_key)
+            if storage_key in {first_upload, first_source}:
+                raise OSError("synthetic persistent cleanup failure")
+            return delete(storage_key, **kwargs)
+
+        maintenance = LinkedLocalFileMaintenance(
+            session_factory=client.app.state.database_session_factory, staging=staging,
+        )
+        with monkeypatch.context() as failure:
+            failure.setattr(staging, "delete", fail_first_in_each_scan)
+            assert asyncio.run(maintenance.release_linked_local_files(limit=1)) == 0
+            assert attempted == [first_upload, first_source]
+            assert asyncio.run(maintenance.release_linked_local_files(limit=1)) == 2
+            assert not {first_upload, first_source}.intersection(attempted[2:])
 
     assert asyncio.run(_worker(client, workflow, storage).run_once()) is False
 

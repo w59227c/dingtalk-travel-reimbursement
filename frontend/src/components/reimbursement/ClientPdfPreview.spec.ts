@@ -166,6 +166,38 @@ describe('ClientPdfPreview', () => {
     }
   })
 
+  it('waits for the receipt tab to have a usable width before showing the preview and zoom controls', async () => {
+    let width = 0
+    let resize!: (nextWidth: number) => void
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockImplementation(() => width)
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(notify: (entries: { contentRect: { width: number } }[]) => void) {
+        resize = nextWidth => notify([{ contentRect: { width: nextWidth } }])
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    })
+    const wrapper = mount(ClientPdfPreview, {
+      props: { source: new Blob(['pdf'], { type: 'application/pdf' }) },
+      global: { plugins: [ElementPlus] },
+    })
+    try {
+      await flushPromises()
+      expect(pdfMocks.getDocument).toHaveBeenCalledOnce()
+      expect(render).not.toHaveBeenCalled()
+      expect(wrapper.find('.material-preview-toolbar').exists()).toBe(false)
+      width = 280
+      resize(width)
+      await flushPromises()
+      expect(wrapper.get('canvas').element.style.width).toBe('256px')
+      expect(wrapper.get('.material-preview-toolbar').text()).toContain('100%')
+    } finally {
+      wrapper.unmount()
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('hands unsupported client rendering to the compatible preview exactly once', async () => {
     pdfMocks.getDocument.mockReturnValue({
       promise: Promise.reject(new Error('unsupported runtime')),
@@ -178,7 +210,7 @@ describe('ClientPdfPreview', () => {
     await flushPromises()
 
     await vi.waitFor(() => expect(wrapper.emitted('failed')).toHaveLength(1))
-    expect(wrapper.emitted('failed')?.[0]).toEqual(['手机端 PDF 加载失败'])
+    expect(wrapper.emitted('failed')?.[0]).toEqual(['PDF 加载失败'])
     wrapper.unmount()
   })
 })

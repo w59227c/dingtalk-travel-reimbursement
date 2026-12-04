@@ -155,20 +155,14 @@ def request_submission_recheck(
     return require_owned_submission(database, actor=actor, submission_id=submission_id)
 
 
-def admin_resume_manual_review_with_instance(
+def admin_instance_recovery_candidate(
     database: Session,
     *,
     corp_id: str,
     submission_id: str,
     process_instance_id: str,
-    admin_user_id: str,
-    verification_note: str,
-    diagnostics: RequestDiagnostics | None = None,
-) -> ReimbursementSubmission:
-    """Attach an OA id verified by an administrator and resume readback only."""
-
-    from app.services.oa_reimbursement_payload import parse_create_command
-
+) -> tuple[ReimbursementSubmission, str]:
+    """Find a recoverable task before fetching the candidate OA instance."""
     normalized_corp = _required_text(corp_id, maximum=128)
     normalized_submission = _required_text(submission_id, maximum=36)
     normalized_instance = normalize_workflow_identifier(
@@ -176,8 +170,6 @@ def admin_resume_manual_review_with_instance(
     )
     if normalized_instance is None:
         raise ApiError("OA_INSTANCE_ID_INVALID", "审批编号格式无效，请重新填写后再核对", 422)
-    normalized_admin = _required_text(admin_user_id, maximum=128)
-    normalized_note = _required_text(verification_note, maximum=500)
     current = database.scalar(
         select(ReimbursementSubmission).where(
             ReimbursementSubmission.id == normalized_submission,
@@ -194,32 +186,44 @@ def admin_resume_manual_review_with_instance(
         }
         and current.process_instance_id == normalized_instance
     ):
-        return current
+        return current, normalized_instance
     if (
         current.status != ReimbursementSubmissionStatus.MANUAL_REVIEW.value
-        or current.process_instance_id is not None
         or current.lease_token is not None
     ):
         raise ApiError("OA_ADMIN_RECOVERY_NOT_ALLOWED", "当前提交状态不能绑定审批编号", 409)
-    if (
-        database.scalar(
-            select(ReimbursementUpload.id)
-            .where(
-                ReimbursementUpload.submission_id == current.id,
-                ReimbursementUpload.upload_status.in_(
-                    {
-                        ReimbursementUploadStatus.CLEANUP_PENDING.value,
-                        ReimbursementUploadStatus.CLEANED.value,
-                    }
-                ),
-            )
-            .limit(1)
+    if current.process_instance_id is not None:
+        prior_audit = database.scalar(
+            select(ReimbursementSubmissionRecoveryAudit.id).where(
+                ReimbursementSubmissionRecoveryAudit.submission_id == current.id,
+                ReimbursementSubmissionRecoveryAudit.corp_id == normalized_corp,
+                ReimbursementSubmissionRecoveryAudit.action == "ATTACH_INSTANCE",
+                ReimbursementSubmissionRecoveryAudit.process_instance_id
+                == current.process_instance_id,
+                ReimbursementSubmissionRecoveryAudit.status_version_before < current.status_version,
+            ).limit(1)
         )
-        is not None
-    ):
+        if current.business_id is not None or prior_audit is None:
+            raise ApiError("OA_ADMIN_RECOVERY_NOT_ALLOWED", "只能纠正尚未确认的人工补录编号", 409)
+    linked_status = ReimbursementUploadStatus.LINKED.value
+    blocking_upload = database.scalar(
+        select(ReimbursementUpload.upload_status)
+        .where(
+            ReimbursementUpload.submission_id == current.id,
+            ReimbursementUpload.upload_status.in_({
+                linked_status,
+                ReimbursementUploadStatus.CLEANUP_PENDING.value,
+                ReimbursementUploadStatus.CLEANED.value,
+            }),
+        )
+        .order_by(ReimbursementUpload.upload_status == linked_status)
+        .limit(1)
+    )
+    if blocking_upload is not None:
         raise ApiError(
             "OA_ADMIN_RECOVERY_NOT_ALLOWED",
-            "附件已进入清理，不能绑定审批；请核实 OA 未创建后继续清理",
+            "附件已关联审批，不能变更审批编号" if blocking_upload == linked_status
+            else "附件已进入清理，不能绑定审批；请核实 OA 未创建后继续清理",
             409,
         )
     if (
@@ -228,17 +232,54 @@ def admin_resume_manual_review_with_instance(
         or not current.oa_create_started_at
     ):
         raise ApiError("OA_CREATE_CHECKPOINT_MISSING", "审批提交快照缺失，不能自动核对", 409)
-    parse_create_command(current.oa_request_json, expected_sha256=current.oa_request_hash)
+    return current, normalized_instance
+
+
+def admin_resume_manual_review_with_instance(
+    database: Session,
+    *,
+    submission_id: str,
+    process_instance_id: str,
+    verified_status_version: int,
+    administrator: SessionIdentity,
+    verification_note: str,
+    diagnostics: RequestDiagnostics | None = None,
+) -> ReimbursementSubmission:
+    """Bind the externally verified instance to the same checkpoint and resume readback."""
+    database.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    administrator.require_active(database)
+    current, normalized_instance = admin_instance_recovery_candidate(
+        database, corp_id=administrator.corp_id, submission_id=submission_id,
+        process_instance_id=process_instance_id,
+    )
+    if current.status != ReimbursementSubmissionStatus.MANUAL_REVIEW.value:
+        return current
+    if current.status_version != verified_status_version:
+        raise ApiError("OA_ADMIN_RECOVERY_CONFLICT", "提交状态已变化，请刷新后重试", 409)
+    submission_id = current.id
+    normalized_admin = _required_text(administrator.user_id, maximum=128)
+    normalized_note = _required_text(verification_note, maximum=500)
     changed_at = utc_now()
     try:
+        _record_admin_recovery_audit(
+            database,
+            submission=current,
+            action="ATTACH_INSTANCE",
+            admin_user_id=normalized_admin,
+            verification_note=normalized_note,
+            process_instance_id=normalized_instance,
+            status_after=ReimbursementSubmissionStatus.VERIFYING.value,
+            created_at=changed_at,
+        )
+        database.flush()
         changed = database.execute(
             update(ReimbursementSubmission)
             .where(
                 ReimbursementSubmission.id == current.id,
-                ReimbursementSubmission.corp_id == normalized_corp,
+                ReimbursementSubmission.corp_id == current.corp_id,
                 ReimbursementSubmission.status == ReimbursementSubmissionStatus.MANUAL_REVIEW.value,
                 ReimbursementSubmission.status_version == current.status_version,
-                ReimbursementSubmission.process_instance_id.is_(None),
+                ReimbursementSubmission.process_instance_id == current.process_instance_id,
                 ReimbursementSubmission.lease_token.is_(None),
             )
             .values(
@@ -255,16 +296,6 @@ def admin_resume_manual_review_with_instance(
         )
         if changed.rowcount != 1:
             raise ReimbursementSubmissionConflict("manual-review submission changed")
-        _record_admin_recovery_audit(
-            database,
-            submission=current,
-            action="ATTACH_INSTANCE",
-            admin_user_id=normalized_admin,
-            verification_note=normalized_note,
-            process_instance_id=normalized_instance,
-            status_after=ReimbursementSubmissionStatus.VERIFYING.value,
-            created_at=changed_at,
-        )
         database.commit()
         _record_recovered_transition(
             diagnostics, current, ReimbursementSubmissionStatus.VERIFYING,
@@ -277,7 +308,7 @@ def admin_resume_manual_review_with_instance(
     except ReimbursementSubmissionConflict:
         database.rollback()
         raise ApiError("OA_ADMIN_RECOVERY_CONFLICT", "提交状态已变化，请刷新后重试", 409) from None
-    return database.get(ReimbursementSubmission, normalized_submission)
+    return database.get(ReimbursementSubmission, submission_id)
 
 
 def admin_confirm_manual_review_not_created(
@@ -1946,7 +1977,8 @@ def list_due_linked_local_release_candidates(
     *,
     limit: int = 100,
     now: datetime | None = None,
-) -> tuple[LinkedLocalReleaseCandidate, ...]:
+    after_id: str | None = None,
+) -> tuple[tuple[LinkedLocalReleaseCandidate, ...], str | None]:
     """Return bounded restart-safe local cleanup work across submissions.
 
     A FAILED_FINAL row is eligible only when the OA-create checkpoint was never
@@ -1958,7 +1990,7 @@ def list_due_linked_local_release_candidates(
     if limit > 1000:
         raise ValueError("limit must not exceed 1000")
     release_at = _naive_utc(now) if now is not None else utc_now()
-    rows = database.execute(
+    query = (
         select(ReimbursementUpload, ReimbursementSubmission)
         .join(
             ReimbursementSubmission,
@@ -2002,9 +2034,11 @@ def list_due_linked_local_release_candidates(
             ReimbursementUpload.size_bytes.is_not(None),
             ReimbursementUpload.sha256.is_not(None),
         )
-        .order_by(ReimbursementUpload.linked_at, ReimbursementUpload.id)
-        .limit(limit)
-    ).all()
+    )
+    if after_id is not None:
+        query = query.where(ReimbursementUpload.id > after_id)
+    rows = database.execute(query.order_by(ReimbursementUpload.id).limit(limit)).all()
+    next_after = rows[-1][0].id if len(rows) == limit else None
     candidates = tuple(
         LinkedLocalReleaseCandidate(
             corp_id=submission.corp_id,
@@ -2021,7 +2055,7 @@ def list_due_linked_local_release_candidates(
         for upload, submission in rows
     )
     database.rollback()
-    return candidates
+    return candidates, next_after
 
 
 def finalize_local_upload_release(
@@ -2333,22 +2367,28 @@ def _bundled_source_release_query(release_at: datetime):
 
 
 def list_due_bundled_source_release_candidates(
-    database: Session, *, limit: int = 100, now: datetime | None = None
-) -> tuple[BundledSourceReleaseCandidate, ...]:
+    database: Session, *, limit: int = 100, now: datetime | None = None,
+    after_id: str | None = None,
+) -> tuple[tuple[BundledSourceReleaseCandidate, ...], str | None]:
     _require_positive_integer(limit, name="limit")
     if limit > 1000:
         raise ValueError("limit must not exceed 1000")
-    rows = database.execute(
-        _bundled_source_release_query(_naive_utc(now) if now is not None else utc_now())
-        .order_by(ReimbursementDraftFile.id)
-        .limit(limit)
-    ).all()
+    query = _bundled_source_release_query(_naive_utc(now) if now is not None else utc_now())
+    if after_id is not None:
+        query = query.where(ReimbursementDraftFile.id > after_id)
+    rows = database.execute(query.order_by(ReimbursementDraftFile.id).limit(limit)).all()
+    next_after = rows[-1][0].id if len(rows) == limit else None
     candidates = []
     for source, submission in rows:
         # Only immutable snapshot source identities are covered by the bundle.
-        snapshot_files = json.loads(submission.form_snapshot_json).get("originalFiles", [])
-        if not any(
-            entry.get("draftFileId") == source.id
+        try:
+            snapshot = json.loads(submission.form_snapshot_json)
+        except (ValueError, TypeError):
+            continue
+        snapshot_files = snapshot.get("originalFiles") if isinstance(snapshot, dict) else None
+        if not isinstance(snapshot_files, list) or not any(
+            isinstance(entry, dict)
+            and entry.get("draftFileId") == source.id
             and entry.get("storageKey") == source.storage_key
             and entry.get("sizeBytes") == source.size_bytes
             and entry.get("sha256") == source.sha256
@@ -2365,7 +2405,7 @@ def list_due_bundled_source_release_candidates(
             )
         )
     database.rollback()
-    return tuple(candidates)
+    return tuple(candidates), next_after
 
 
 def finalize_bundled_source_release(

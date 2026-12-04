@@ -1004,7 +1004,7 @@ def test_explicit_oa_rejection_can_enter_and_complete_orphan_cleanup(
     assert database.get(ReimbursementSubmission, submission.id).status == (
         ReimbursementSubmissionStatus.FAILED_FINAL.value
     )
-    cleanup_candidates = list_due_linked_local_release_candidates(database)
+    cleanup_candidates, _ = list_due_linked_local_release_candidates(database)
     assert {item.upload_id for item in cleanup_candidates} == {original.id, generated.id}
     for candidate in cleanup_candidates:
         finalize_local_upload_release(

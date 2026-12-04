@@ -1,15 +1,14 @@
 """Shared PDF sufficiency and complementary evidence rules for receipt parsing."""
 
+from collections.abc import Sequence
+from dataclasses import replace
+
 from app.domain.categories import ExpenseCategory
 from app.ocr.parsers import is_passenger_transport_text
-from app.ocr.types import OcrLine, ParsedExpense
+from app.ocr.types import OcrLine, ParseContext, ParsedExpense
 
 
 def needs_pdf_ocr_fallback(parsed: ParsedExpense, lines: list[OcrLine]) -> bool:
-    if parsed.receipt_type == "foreign_receipt":
-        # CNY is deliberately empty for foreign receipts. Only a missing original
-        # amount warrants another pass, not ambiguous dates/currency.
-        return parsed.original_amount is None
     if parsed.amount is None or parsed.date is None:
         return True
     if parsed.receipt_type == "train":
@@ -36,3 +35,10 @@ def merge_pdf_ocr_lines(
             seen.add(line.text)
             merged.append(line)
     return merged
+
+
+def with_pdf_amount_layers(
+    context: ParseContext, native: Sequence[OcrLine], scanned: Sequence[OcrLine],
+) -> ParseContext:
+    """Retain each layer's amount labels and adjacent lines in their original order."""
+    return replace(context, amount_layers=(tuple(native), tuple(scanned)))

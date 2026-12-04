@@ -1,49 +1,101 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import type { ReimbursementDraftFile } from '@/types/reimbursements'
 import { MAX_EXPENSE_MATERIALS_PER_KIND } from '@/utils/expenseProofs'
-import { formatFileSize } from '@/utils/receiptFiles'
+import type { ItineraryFileOption } from '@/utils/itineraryPresentation'
+import { effectiveMaterialDetails } from '@/utils/materialDetails'
+import { formatFileSize, proofAmountText } from '@/utils/receiptFiles'
 import MaterialSelectionRow from './MaterialSelectionRow.vue'
 
 const props = defineProps<{
   files: ReimbursementDraftFile[]
   label: string
   mobile: boolean
+  disabled?: boolean
+  clearSelection?: boolean
   previewLoading?: boolean
+  itineraryOptions?: readonly ItineraryFileOption[]
 }>()
 const emit = defineEmits<{ preview: [file: ReimbursementDraftFile] }>()
 const selected = defineModel<string[]>({ required: true })
-const search = ref('')
+const search = defineModel<string>('search', { default: '' })
+const revealedMatch = defineModel<string>('revealedMatch', { default: '' })
+const list = ref<{ $el: HTMLElement }>()
+watch(search, () => { revealedMatch.value = '' }, { flush: 'sync' })
 const rows = computed(() => {
-  const keyword = search.value.trim().toLowerCase()
+  const itineraryOptions = new Map(props.itineraryOptions?.map(option => [option.file.id, option]))
   return props.files.map(file => {
-    const payment = file.paymentDetails
-    const hotel = file.hotelBillDetails
-    const date = payment?.date || [hotel?.checkIn, hotel?.checkOut].filter(Boolean).join(' 至 ')
-    const amount = payment?.amount ? `¥${payment.amount}`
-      : [hotel?.currency, hotel?.total].filter(Boolean).join(' ')
-    return { id: file.id, name: file.name, file, date, amount, size: formatFileSize(file.sizeBytes) }
-  }).filter(row => [row.name, row.date, row.amount].join(' ').toLowerCase().includes(keyword))
+    const details = effectiveMaterialDetails(file)
+    const itinerary = itineraryOptions.get(file.id)
+    const payment = details?.kind === 'payment_proof' ? details : undefined
+    const hotel = details?.kind === 'hotel_bill' ? details : undefined
+    const waybill = details?.kind === 'waybill' ? details : undefined
+    const date = payment?.date || waybill?.invoiceDate || [hotel?.checkIn, hotel?.checkOut].filter(Boolean).join(' 至 ')
+    const total = payment?.amount ?? hotel?.total ?? waybill?.total
+    const amount = proofAmountText(total)
+    const summary = itinerary?.summary || payment?.description || (waybill?.shipments?.length ? `${waybill.shipments.length} 条运单` : '')
+    const route = itinerary?.route || ''
+    const searchText = [file.name, date, amount, summary, route, itinerary?.searchText, waybill?.invoiceNumber,
+      ...(waybill?.shipments ?? []).flatMap(shipment => [
+        shipment.number, shipment.date, shipment.senderCity, shipment.recipientCity, proofAmountText(shipment.amount),
+      ]),
+    ].join(' ').toLowerCase()
+    return { id: file.id, name: file.name, file, date, amount, summary, route, matchedTripSummary: itinerary?.matchedTripSummary,
+      association: itinerary?.association, searchText, size: formatFileSize(file.sizeBytes) }
+  })
 })
+const visibleRows = computed(() => {
+  const keyword = search.value.trim().toLowerCase()
+  const filtered = rows.value.filter(row => row.searchText.includes(keyword))
+  const match = selected.value.includes(revealedMatch.value)
+    ? rows.value.find(row => row.id === revealedMatch.value)
+    : undefined
+  return match ? [match, ...filtered.filter(row => row.id !== match.id)] : filtered
+})
+
+async function revealMatch(id: string): Promise<void> {
+  revealedMatch.value = id
+  await nextTick()
+  const element = list.value?.$el
+  if (element && revealedMatch.value === id) element.scrollTop = 0
+}
+
+defineExpose({ revealMatch })
 </script>
 
 <template>
-  <el-input
-    v-model="search"
-    clearable
-    placeholder="搜索文件名、日期或金额"
-    :aria-label="`搜索${label}`"
-    data-testid="proof-material-search"
-  />
+  <div class="proof-search">
+    <el-input
+      v-model="search"
+      clearable
+      :placeholder="itineraryOptions ? '搜索文件名、日期、金额或路线' : '搜索文件名、日期或金额'"
+      :aria-label="`搜索${label}`"
+      :disabled="disabled"
+      data-testid="proof-material-search"
+      @keydown.enter.prevent
+    />
+    <el-button
+      v-if="clearSelection"
+      type="primary"
+      link
+      :aria-label="`清空所选${label}`"
+      :disabled="disabled || !selected.length"
+      @click="selected = []"
+    >
+      清空
+    </el-button>
+  </div>
   <el-checkbox-group
+    ref="list"
     v-model="selected"
     :max="MAX_EXPENSE_MATERIALS_PER_KIND"
+    :disabled="disabled"
     class="proof-list"
     :aria-label="`可关联的${label}`"
     data-testid="proof-material-list"
   >
     <MaterialSelectionRow
-      v-for="row in rows"
+      v-for="row in visibleRows"
       :key="row.id"
       :file="row.file"
       :mobile="mobile"
@@ -53,6 +105,22 @@ const rows = computed(() => {
     >
       <span class="proof-list-name">{{ row.name }}</span>
       <span class="proof-list-meta">
+        <span
+          v-if="row.summary"
+          class="proof-list-summary"
+        >{{ row.summary }}</span>
+        <span
+          v-if="row.route"
+          class="proof-list-summary"
+        >{{ row.route }}</span>
+        <span
+          v-if="row.matchedTripSummary"
+          class="proof-list-summary"
+        >{{ row.matchedTripSummary }}</span>
+        <span
+          v-if="row.association"
+          class="proof-list-summary"
+        >{{ row.association }}</span>
         <span v-if="row.date">{{ row.date }}</span>
         <span :class="{ 'proof-list-size--after-date': row.date }">{{ row.size }}</span>
       </span>
@@ -62,7 +130,7 @@ const rows = computed(() => {
       >{{ row.amount }}</span>
     </MaterialSelectionRow>
     <p
-      v-if="!rows.length"
+      v-if="!visibleRows.length"
       class="proof-list-empty"
     >
       未找到匹配的{{ label }}
@@ -71,13 +139,15 @@ const rows = computed(() => {
 </template>
 
 <style scoped>
+.proof-search { display: flex; align-items: center; gap: 8px; width: 100%; }
+.proof-search :deep(.el-input) { min-width: 0; }
 .proof-list {
   container: proof-list / inline-size;
   width: 100%;
-  max-height: 244px;
+  max-height: var(--proof-list-max-height, 244px);
   margin-top: 8px;
   overflow: auto;
-  overscroll-behavior: contain;
+  overscroll-behavior: contain var(--proof-list-overscroll-y, contain);
   border: 1px solid var(--el-border-color-lighter);
   border-radius: 8px;
 }
@@ -97,7 +167,8 @@ const rows = computed(() => {
   gap: 0 4px;
   min-width: 0;
 }
-.proof-list-meta > span { white-space: nowrap; }
+.proof-list-meta > span { min-width: 0; overflow-wrap: anywhere; }
+.proof-list-meta > .proof-list-summary { flex-basis: 100%; white-space: normal; overflow-wrap: anywhere; }
 .proof-list-size--after-date::before { content: '·'; margin-inline-end: 4px; }
 .proof-list-entry :deep(.el-checkbox__label) {
   grid-template-columns: minmax(0, 1fr) auto;
@@ -112,7 +183,6 @@ const rows = computed(() => {
 @container proof-list (width < 284px) {
   .proof-list-entry :deep(.el-checkbox__label) { grid-template-columns: minmax(0, 1fr); }
   .proof-list-entry .proof-list-amount { grid-area: 3 / 1; justify-self: start; white-space: normal; overflow-wrap: anywhere; }
-  .proof-list-meta > span { white-space: normal; overflow-wrap: anywhere; }
 }
-.proof-list-empty { margin: 0; padding: 10px; text-align: center; color: var(--el-text-color-secondary); font-size: 13px; }
+.proof-list-empty { margin: 0; padding: 10px; text-align: center; color: var(--expense-supporting-text-color); font-size: 13px; }
 </style>

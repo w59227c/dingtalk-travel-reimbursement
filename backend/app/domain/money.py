@@ -36,10 +36,6 @@ def money_string(value: Decimal) -> str:
     return format(quantize_money(value), ".2f")
 
 
-def original_amount_string(value: Decimal) -> str:
-    return format(quantize_original_amount(value), ".2f")
-
-
 def _four_digit_group(value: int) -> str:
     parts: list[str] = []
     pending_zero = False

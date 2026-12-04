@@ -30,17 +30,26 @@ BANK_PURCHASE = (
     "交易国家/地区\n中国\n交易描述\n测试支付-消费-测试商户\n结算金额\n￥68.50\n"
     "记账时间\n2026/09/04"
 )
+BANK_PURCHASE_JOINED_TIME = BANK_PURCHASE.replace("2026/09/03 12:30", "2026/09/0312:30")
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        BANK_PURCHASE,
+        BANK_PURCHASE_JOINED_TIME,
+        BANK_PURCHASE_JOINED_TIME.replace("2026/09/04", "2026/09/0409:45:01"),
+    ],
+)
 def test_posted_bank_purchase_is_payment_proof_with_optional_manual_entry_hints(
-    settings_factory, tmp_path, run_itinerary_in_process
+    text, settings_factory, tmp_path, run_itinerary_in_process
 ):
     class CountingOcr(FakeOcrEngine):
         calls = 0
 
         def recognize(self, _path):
             self.calls += 1
-            return [OcrLine(text, 0.95) for text in BANK_PURCHASE.splitlines()]
+            return [OcrLine(line, 0.95) for line in text.splitlines()]
 
     path = tmp_path / "unrelated-name.jpg"
     path.write_bytes(_image_bytes())
@@ -54,7 +63,7 @@ def test_posted_bank_purchase_is_payment_proof_with_optional_manual_entry_hints(
         settings.ocr_worker_limits,
         2026,
         engine,
-        True,
+        "auto",
     )
     assert result["ok"] and result["materialKind"] == "payment_proof"
     assert result["paymentDetails"] == {
@@ -85,6 +94,11 @@ def test_posted_bank_purchase_is_payment_proof_with_optional_manual_entry_hints(
         BANK_PURCHASE + "\n预授权",
         BANK_PURCHASE.replace("2026/09/04", "2026/09/02"),
         BANK_PURCHASE.replace("￥68.50", "￥0.00"),
+        BANK_PURCHASE_JOINED_TIME.replace("结算金额\n￥68.50\n", ""),
+        BANK_PURCHASE_JOINED_TIME.replace("2026/09/0312:30", "2026/09/0325:30"),
+        BANK_PURCHASE_JOINED_TIME.replace("2026/09/0312:30", "2026/09/3112:30"),
+        BANK_PURCHASE_JOINED_TIME.replace("2026/09/04", "2026/09/0211:30"),
+        BANK_PURCHASE_JOINED_TIME + "\n交易时间\n2026/09/0211:30",
     ],
 )
 def test_bank_transaction_requires_posted_purchase_evidence(text):
@@ -108,28 +122,41 @@ def test_transfer_hints_are_labeled_and_do_not_use_account_numbers():
     assert payment_proof_details(_pages(CARD_PAYMENT), reference_year=2026) == EXPECTED
 
 
+def test_joined_bank_timestamp_rule_does_not_apply_to_transfer_receipts():
+    pages = _pages(CARD_PAYMENT.replace("2026-07-09 21:34:01", "2026-07-0921:34:01"))
+    assert payment_proof_details(pages, reference_year=2026) == {**EXPECTED, "date": None}
+
+
 @pytest.mark.parametrize(
     "text",
     [
         "付款成功\n收款账户 999999\n交易单号 50000000\n余额 ￥10000.00",
         "付款成功\n支付金额 -50.00元\n收款方 测试商户",
         "付款成功\n支付金额 0.00元\n收款方 测试商户",
-        "付款成功\n支付金额 50.00 USD\n收款方 测试商户",
-        "付款成功\n支付金额 50.00\n币种 VND\n收款方 测试商户",
         "付款成功\n支付金额 50.00元\n支付金额 80.00元\n收款方 测试商户",
         "付款成功\n支付金额\n交易单号\n50000000\n收款方 测试商户",
-        "付款成功\n支付金额 50.00\n收款方 测试商户",
         "付款失败\n支付金额 ￥50.00\n收款方 测试商户",
         "退款成功\n支付金额 ￥50.00\n收款方 测试商户",
         "付款成功\n支付金额 ￥50.00\n支付金额 ￥80.00\n收款方 测试商户",
-        "付款成功\n支付金额 ￥1000\n币种：泰铢\n收款方 商户",
         "付款成功\n支付金额 ￥100.00元\n退款成功\n退款金额 ￥100.00元",
+        "付款成功\n付款金额 ¥21.00\n支付金额 ¥100.00 / ¥650.00\n收款方 测试商户",
+        "付款成功\n付款金额\n¥21.00\n¥650.00\n收款方 测试商户",
+        "付款成功\n付款金额 ¥21.00\n/ ¥650.00\n收款方 测试商户",
     ],
 )
 def test_uncertain_amounts_stay_empty_for_manual_confirmation(text):
     result = payment_proof_details(_pages(text), reference_year=2026)
     assert result["amount"] is None
     assert result["categoryId"] is None
+
+
+def test_payment_reads_longer_amount_label_and_rejects_ambiguous_bank_amount():
+    transfer = _pages("付款成功\n实付金额 ¥50.00\n实付 ¥50.00")
+    details = payment_proof_details(transfer, reference_year=2026)
+    assert details["amount"] == "50.00"
+    pages = _pages(BANK_PURCHASE + "\n结算金额 ￥68.50 / ￥89.00")
+    assert classify_material(pages, page_count=1)[0] == "unknown"
+    assert payment_proof_details(pages, reference_year=2026)["amount"] is None
 
 
 def test_conflicting_dates_descriptions_or_multiple_pages_are_not_prefilled():
@@ -169,7 +196,7 @@ def test_electronic_payment_receipt_uses_native_text_and_never_returns_expense(
         settings.ocr_worker_limits,
         2026,
         NeverOcr(),
-        True,
+        "auto",
     )
     assert result["ok"]
     assert result["materialKind"] == "payment_proof"
@@ -199,7 +226,7 @@ def test_photographed_payment_receipt_uses_only_one_ocr_pass(
         settings.ocr_worker_limits,
         2026,
         engine,
-        True,
+        "auto",
     )
     assert result["paymentDetails"] == EXPECTED
     assert result["materialKind"] == "payment_proof"
@@ -232,3 +259,8 @@ def test_payment_details_survive_reload_without_creating_or_hydrating_expense(cl
         assert ReimbursementDraftInput.model_validate_json(
             after
         ) == ReimbursementDraftInput.model_validate_json(before)
+
+@pytest.mark.parametrize("amount", ["50.00", "50.00 USD", "50.00 CNY", "EUR 50.00"])
+def test_payment_amount_is_independent_of_currency_and_description(amount):
+    text = f"付款成功\n付款金额 {amount}\n摘要 Try Again 咖啡"
+    assert payment_proof_details(_pages(text), reference_year=2026)["amount"] == "50.00"

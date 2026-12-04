@@ -5,7 +5,7 @@ import MaterialPreviewToolbar from './MaterialPreviewToolbar.vue'
 import ClientPdfPreview from './ClientPdfPreview.vue'
 import type { useMaterialPreview } from './useMaterialPreview'
 
-const props = defineProps<{ controller: ReturnType<typeof useMaterialPreview>; mobile: boolean }>()
+const props = defineProps<{ controller: ReturnType<typeof useMaterialPreview> }>()
 const materialPreview = props.controller
 const preview = materialPreview.state
 const previewLoading = computed(() => preview.loading)
@@ -95,19 +95,9 @@ function measureImage(event: Event) {
       :alt="`${preview.name} 预览`"
       @load="measureImage"
     >
-    <iframe
-      v-else-if="preview.kind === 'pdf'
-        && preview.mode === 'direct'
-        && !props.mobile
-        && preview.url"
-      :src="preview.url"
-      :title="`${preview.name} PDF 预览`"
-      @error="materialPreview.setMode('compatible')"
-    />
     <ClientPdfPreview
       v-else-if="preview.kind === 'pdf'
         && preview.mode === 'direct'
-        && props.mobile
         && preview.blob"
       :source="preview.blob"
       @failed="materialPreview.setMode('compatible')"

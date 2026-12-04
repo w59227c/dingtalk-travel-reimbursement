@@ -1,0 +1,160 @@
+<script setup lang="ts">
+import type { ButtonInstance } from 'element-plus'
+import { ref, useId } from 'vue'
+import ActionableAlert from '@/components/ActionableAlert.vue'
+import type { ExpenseItem } from '@/types/expenses'
+import type { ReimbursementDraftFile } from '@/types/reimbursements'
+import type { ItineraryFileOption } from '@/utils/itineraryPresentation'
+import ProofMaterialList from './ProofMaterialList.vue'
+
+defineProps<{
+  label: string
+  item?: ExpenseItem
+  files: ReimbursementDraftFile[]
+  mobile: boolean
+  disabled: boolean
+  confirmDisabled: boolean
+  previewLoading: boolean
+  uploadReason: string
+  uploading: boolean
+  uploadTestId: string
+  itineraryOptions?: readonly ItineraryFileOption[]
+  error?: string
+}>()
+const emit = defineEmits<{ upload: []; confirm: []; preview: [file: ReimbursementDraftFile] }>()
+const visible = defineModel<boolean>({ required: true })
+const selected = defineModel<string[]>('selected', { required: true })
+const uploadHintId = useId()
+const confirmButton = ref<ButtonInstance>()
+const list = ref<InstanceType<typeof ProofMaterialList>>()
+defineExpose({
+  focusConfirm: () => confirmButton.value?.ref?.focus({ preventScroll: true }),
+  revealMatch: (id: string) => list.value?.revealMatch(id),
+})
+</script>
+
+<template>
+  <el-dialog
+    v-model="visible"
+    class="material-association-dialog"
+    :title="`关联${label}`"
+    width="min(560px, calc(100% - 24px))"
+    align-center
+    data-testid="proof-association-dialog"
+  >
+    <div
+      v-if="item"
+      class="material-association-summary"
+      :data-testid="itineraryOptions ? 'itinerary-picker-summary' : 'proof-picker-summary'"
+    >
+      <span>{{ item.displayDate || '日期待补充' }}</span>
+      <strong>{{ item.description || '本笔费用' }}</strong>
+      <b>{{ item.amount ? `¥${item.amount}` : '金额待补充' }}</b>
+    </div>
+    <el-form
+      class="material-association-form"
+      :disabled="disabled"
+      @submit.prevent
+    >
+      <div
+        class="material-association-heading"
+        :class="{ 'material-association-heading--mobile': mobile }"
+      >
+        <span>对应{{ label }}</span>
+        <div>
+          <slot name="before-upload" />
+          <el-button
+            plain
+            type="primary"
+            :disabled="Boolean(uploadReason)"
+            :loading="uploading"
+            :aria-describedby="uploadReason ? uploadHintId : undefined"
+            :data-testid="uploadTestId"
+            @click="emit('upload')"
+          >
+            上传{{ label }}
+          </el-button>
+        </div>
+      </div>
+      <ProofMaterialList
+        v-if="visible && (files.length || selected.length)"
+        ref="list"
+        v-model="selected"
+        :files="files"
+        :label="label"
+        :mobile="mobile"
+        :preview-loading="previewLoading"
+        :itinerary-options="itineraryOptions"
+        @preview="emit('preview', $event)"
+      />
+      <p
+        v-if="uploadReason"
+        :id="uploadHintId"
+        class="field-help"
+      >
+        {{ uploadReason }}
+      </p>
+      <p
+        v-else-if="!files.length"
+        class="field-help"
+      >
+        还没有可关联的{{ label }}，请先上传。
+      </p>
+    </el-form>
+    <slot name="status" />
+    <ActionableAlert
+      v-if="error"
+      class="material-association-error"
+      :message="error"
+    />
+    <template #footer>
+      <div class="material-association-footer">
+        <span
+          class="field-help"
+          role="status"
+        >{{ selected.length ? `已选 ${selected.length} 份` : '' }}</span>
+        <div>
+          <el-button @click="visible = false">
+            取消
+          </el-button>
+          <el-button
+            ref="confirmButton"
+            type="primary"
+            :disabled="confirmDisabled"
+            @click="emit('confirm')"
+          >
+            确认关联
+          </el-button>
+        </div>
+      </div>
+    </template>
+  </el-dialog>
+</template>
+
+<style scoped>
+.material-association-summary {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 3px 12px;
+  margin-bottom: 16px;
+  padding: 12px;
+  background: var(--el-fill-color-light);
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+}
+.material-association-summary span { grid-column: 1; color: var(--el-text-color-regular); font-size: 13px; }
+.material-association-summary strong { grid-column: 1; }
+.material-association-summary b { grid-area: 1 / 2 / 3 / 3; font-variant-numeric: tabular-nums; }
+.material-association-heading,
+.material-association-heading > div,
+.material-association-footer { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.material-association-heading { margin-bottom: 8px; }
+.material-association-heading > div,
+.material-association-footer > div { margin-inline-start: auto; }
+.material-association-heading :deep(.el-button) { margin-inline-start: 0; }
+.material-association-heading--mobile :deep(.el-button) { min-height: 44px; }
+.material-association-error { margin-top: 8px; }
+.material-association-footer { justify-content: space-between; }
+.material-association-footer .field-help { margin: 0; }
+</style>

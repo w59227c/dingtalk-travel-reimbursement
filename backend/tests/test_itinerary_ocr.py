@@ -9,18 +9,27 @@ from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 from app.ocr.engine import FakeOcrEngine
 from app.ocr.itinerary import ItineraryPage, parse_itinerary_pages
 from app.ocr.types import OcrLine
-from app.services.ocr_service import OcrService
+from app.services.ocr_service import OcrService, parsed_itinerary_payload
 from app.services.process_jobs import KillableProcessRunner
 from app.services.temp_files import StoredFile
 
 
-def test_single_itinerary_keeps_total_and_trip_as_separate_evidence():
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        "",
+        "\n说明：合计金额仅供报销核对，以实际付款为准。",
+        "\n备注：Total payable excludes optional gratuity.",
+        "\n费用合计：12.30元（优惠已扣减）",
+    ],
+)
+def test_single_itinerary_keeps_total_and_trip_as_separate_evidence(annotation):
     text = (
         "出行行程单\n"
         "行程金额合计：12.30元\n"
         "乘车日期：2026-09-03\n"
         "起点：测试起点\n终点：测试终点\n"
-        "订单号：ORDER-00123"
+        "订单号：ORDER-00123" + annotation
     )
     parsed = parse_itinerary_pages(
         [ItineraryPage(1, tuple(OcrLine(line, 1) for line in text.splitlines()), text, "pdf_text")],
@@ -78,6 +87,36 @@ def test_layout_columns_survive_merged_leading_cells_and_wrapped_origin():
     assert len(result.trips) == 1
     assert result.trips[0].date == date(2026, 9, 3)
     assert result.trips[0].amount == Decimal("9.20")
+
+
+@pytest.mark.parametrize(
+    ("printed_time", "expected"),
+    [
+        ("2026-09-0312:03:04", "12:03:04"),
+        ("2026-09-0312:03", "12:03"),
+        ("2026-09-0324:03:04", None),
+        ("2026-09-03 12:03:04", "12:03:04"),
+    ],
+)
+def test_itinerary_reads_the_whole_clock_after_its_date(printed_time, expected):
+    text = f"行程单\n日期  起点  终点  金额\n{printed_time}  测试甲  测试乙  12.30"
+    parsed = parse_itinerary_pages(
+        [ItineraryPage(1, tuple(OcrLine(line, 1) for line in text.splitlines()), text, "pdf_text")],
+        page_count=1,
+        reference_year=2026,
+    )
+    assert parsed.trips[0].time == expected
+
+
+def test_itinerary_malformed_amount_grouping_is_not_used_as_total():
+    text = "行程单\n日期  起点  终点  金额\n2026-09-03  测试甲  测试乙  12,30"
+    parsed = parse_itinerary_pages(
+        [ItineraryPage(1, tuple(OcrLine(line, 1) for line in text.splitlines()), text, "pdf_text")],
+        page_count=1,
+        reference_year=2026,
+    )
+    assert parsed.summary.amount is None
+    assert "ITINERARY_ROWS_INCOMPLETE" in parsed.warnings
 
 
 def _digital_pdf(path: Path, texts: tuple[str, ...]) -> StoredFile:
@@ -220,10 +259,8 @@ def test_every_page_is_safety_checked_before_any_fallback(
             "行程单 人民币\n乘车日期：2026-09-03\n合计：12.30元\n总金额：14.50元",
             "ITINERARY_TOTAL_CONFLICT",
         ),
-        ("行程单\n乘车日期：2026-09-03\n合计：12.30", "ITINERARY_CURRENCY_UNKNOWN"),
         ("行程单 人民币\n申请时间：2026-09-03\n合计：12.30元", "MISSING_DATE"),
         ("行程单 人民币\n乘车日期：2026-09-03\n合计1笔", "MISSING_AMOUNT"),
-        ("行程单 人民币 USD\n乘车日期：2026-09-03\n合计12.30元", "ITINERARY_CURRENCY_CONFLICT"),
         ("行程单 人民币\n行程日期：2026-09-05至2026-09-03\n合计12.30元", "ITINERARY_DATE_CONFLICT"),
     ],
 )
@@ -237,16 +274,92 @@ def test_ambiguous_evidence_never_becomes_complete(text, warning):
     assert warning in parsed.warnings
 
 
-def test_foreign_itinerary_keeps_currency_and_does_not_assume_yen_is_cny():
-    text = "Itinerary JPY\nTrip date: 2026-09-03\nTotal amount: ¥1230"
+@pytest.mark.parametrize(
+    ("total", "warning"),
+    [
+        ("合计：12.00 / 650.00", "ITINERARY_TOTAL_CONFLICT"),
+        ("合计：12.00\n总金额：12.00 650.00", "ITINERARY_TOTAL_CONFLICT"),
+        ("Total 2 rooms", "MISSING_AMOUNT"),
+    ],
+)
+def test_unreliable_itinerary_total_does_not_produce_an_automatic_match_candidate(total, warning):
+    text = f"打车行程单\n乘车日期：2026-09-03\n起点：测试甲\n终点：测试乙\n{total}"
+    parsed = parse_itinerary_pages(
+        [ItineraryPage(1, tuple(OcrLine(line, 1) for line in text.splitlines()), text, "pdf_text")],
+        page_count=1,
+        reference_year=2026,
+    )
+    assert parsed.summary.amount is None
+    assert not parsed.trips
+    assert not parsed.complete
+    assert warning in parsed.warnings
+
+
+@pytest.mark.parametrize(
+    "total",
+    [
+        "合计：12.30 / 650.00",
+        "合计（元）：12.30 / 650.00",
+        "合计（元）：650.00",
+        "合计[元]：650.00",
+        "合计（元）：未识别",
+        "合计（元）：",
+        "合计（单位：元）：¥−650.00",
+        "合计（元）：12.30\n/ ¥650.00",
+    ],
+)
+def test_conflicting_itinerary_total_is_not_replaced_by_a_table_sum(total):
+    text = (
+        "打车行程单\n日期  起点  终点  金额\n2026-09-03  测试甲  测试乙  12.30\n"
+        f"{total}"
+    )
+    parsed = parse_itinerary_pages(
+        [ItineraryPage(1, tuple(OcrLine(line, 1) for line in text.splitlines()), text, "pdf_text")],
+        page_count=1,
+        reference_year=2026,
+    )
+    assert len(parsed.trips) == 1
+    assert parsed.summary.amount is None
+    assert not parsed.complete
+    assert "ITINERARY_TOTAL_CONFLICT" in parsed.warnings
+
+
+@pytest.mark.parametrize(
+    "total", ["合计（元）：\n12.30", "合计12.30元（不含附加费、已减免优惠金额）"],
+)
+def test_itinerary_total_with_printed_unit_can_match_its_rows(total):
+    text = (
+        "打车行程单\n日期  起点  终点  金额\n2026-09-03  测试甲  测试乙  12.30\n"
+        + total
+    )
     parsed = parse_itinerary_pages(
         [ItineraryPage(1, tuple(OcrLine(line, 1) for line in text.splitlines()), text, "pdf_text")],
         page_count=1,
         reference_year=2026,
     )
     assert parsed.complete
-    assert parsed.summary.currency == "JPY"
+    assert parsed.summary.amount == Decimal("12.30")
+
+
+def test_itinerary_result_defaults_the_printed_amount_to_yuan():
+    text = (
+        "行程单 JPY\n行程金额合计：¥1230\n乘车日期：2026-09-03\n"
+        "起点：测试起点\n终点：测试终点"
+    )
+    parsed = parse_itinerary_pages(
+        [ItineraryPage(1, tuple(OcrLine(line, 1) for line in text.splitlines()), text, "pdf_text")],
+        page_count=1,
+        reference_year=2026,
+    )
+    assert parsed.summary.currency == "CNY"
     assert parsed.summary.amount == Decimal("1230.00")
+    assert parsed.trips[0].amount == Decimal("1230.00")
+    payload = parsed_itinerary_payload("synthetic-file", parsed)
+    assert payload["complete"] is True
+    assert payload["summary"]["amount"] == "1230.00"
+    assert payload["summary"]["currency"] == "CNY"
+    assert payload["trips"][0]["amount"] == "1230.00"
+    assert payload["trips"][0]["origin"] == "测试起点"
 
 
 def test_unknown_year_is_not_filled_with_current_year():
@@ -382,20 +495,19 @@ def test_joined_destination_and_mileage_stays_incomplete_instead_of_becoming_an_
     assert not result.trips
 
 
-def test_yen_symbol_on_baidu_itinerary_does_not_force_currency_or_create_an_expense():
+def test_baidu_itinerary_without_a_unit_label_is_complete():
     result = _parse_layout(
         "百度地图打车行程单\n共1笔行程\n"
         "序号  用车时间  服务方  起点  终点  实付金额\n"
         "1  2026-06-30  哈啰出行  测试起点  测试终点  ￥14.97"
     )
     assert result.summary.amount == Decimal("14.97")
-    assert result.summary.currency is None
-    assert not result.complete
-    assert result.warnings == ("ITINERARY_CURRENCY_UNKNOWN",)
+    assert result.summary.currency == "CNY"
+    assert result.complete
 
 
 @pytest.mark.parametrize("currency", ["", "JPY", "USD", "港元"])
-def test_recognized_baidu_domestic_template_resolves_yuan_but_never_overrides_foreign_currency(
+def test_baidu_template_uses_the_same_amount_for_any_printed_unit(
     currency,
 ):
     result = _parse_layout(
@@ -404,7 +516,7 @@ def test_recognized_baidu_domestic_template_resolves_yuan_but_never_overrides_fo
         "1  2026-06-30  哈啰出行  快车  合肥  测试起点  测试终点  ￥14.97"
     )
     assert result.complete
-    assert result.summary.currency == ("HKD" if currency == "港元" else currency or "CNY")
+    assert result.summary.currency == "CNY"
     assert result.summary.amount == Decimal("14.97")
 
 
@@ -467,22 +579,22 @@ def test_text_header_only_still_uses_local_ocr_fallback(
     parsed = run_itinerary_in_process(
         str(stored.path), "pdf", {}, settings.pdf_limits, settings.ocr_worker_limits, 2026, fake
     )["parsed"]
-    assert parsed.source == "paddle"
+    assert parsed.source == "mixed"
     assert parsed.complete
     assert parsed.summary.amount == Decimal("12.30")
 
 
 @pytest.mark.parametrize(
-    "currency,expected", [("美元", "USD"), ("日元 ￥", "JPY"), ("港元", "HKD")]
+    "currency", ["美元", "日元 ￥", "港元"]
 )
-def test_foreign_currency_names_are_not_yuan(currency, expected):
+def test_itinerary_ignores_printed_currency_names(currency):
     text = f"行程单 {currency}\n乘车日期：2026-09-03\n合计12.30"
     parsed = parse_itinerary_pages(
         [ItineraryPage(1, tuple(OcrLine(line, 1) for line in text.splitlines()), text, "pdf_text")],
         page_count=1,
         reference_year=2026,
     )
-    assert parsed.summary.currency == expected
+    assert parsed.summary.currency == "CNY"
 
 
 def test_ocr_layout_keeps_table_column_geometry_without_second_model_pass(settings_factory):
@@ -741,7 +853,7 @@ def test_worker_keeps_titleless_continuation_native(
         settings.ocr_worker_limits,
         2026,
         NoScan(),
-        classify=True,
+        mode="auto",
     )
     assert result["parsed"].complete
     assert len(result["parsed"].trips) == 2

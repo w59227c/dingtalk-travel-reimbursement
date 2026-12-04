@@ -6,7 +6,7 @@ import type { ReimbursementDraftFile } from '@/types/reimbursements'
 import { isCourierExpense, requiresPaymentProof } from '@/utils/expenseProofs'
 import type { ExpenseReviewHint } from '@/utils/expenseReview'
 import type { ItinerarySuggestion } from '@/utils/itineraryMatching'
-import { durableOcrSummary, readableMobileFileName } from '@/utils/receiptFiles'
+import { durableOcrSummary, readableMobileFileName, type MaterialRecognitionStatus } from '@/utils/receiptFiles'
 import ExpenseItinerarySuggestion from './ExpenseItinerarySuggestion.vue'
 import ExpenseMaterialFile from './ExpenseMaterialFile.vue'
 import ExpenseMaterialGroup from './ExpenseMaterialGroup.vue'
@@ -25,6 +25,8 @@ const props = withDefaults(defineProps<{
   allowPurged: boolean
   canAddOptionalPaymentProof: boolean
   disabled: boolean
+  editDisabledReason: (file: ReimbursementDraftFile) => string
+  proofRecognition: (file: ReimbursementDraftFile) => MaterialRecognitionStatus | undefined
   previewLoading: boolean
 }>(), { source: undefined, suggestion: undefined })
 
@@ -35,10 +37,9 @@ defineEmits<{
   'preview-itinerary-suggestion': []
   itinerary: []
   preview: [file: ReimbursementDraftFile]
+  retry: [file: ReimbursementDraftFile]
   purpose: [file: ReimbursementDraftFile]
   manage: [kind: 'payment_proof' | 'hotel_bill' | 'waybill']
-  'unlink-itinerary': [fileId: string]
-  'unlink-payment-proof': [fileId: string]
 }>()
 
 const itineraries = computed(() => props.files.filter(file => props.item.itineraryFileIds?.includes(file.id)))
@@ -48,7 +49,7 @@ const hasMaterials = computed(() => {
   const item = props.item
   return Boolean(
     props.source || itineraries.value.length || item.category === 'lodging' || item.transportType === 'ride_hailing'
-    || requiresPaymentProof(item) || item.hotelBillFileIds?.length || item.paymentProofFileIds?.length
+    || requiresPaymentProof(item) || props.canAddOptionalPaymentProof || item.hotelBillFileIds?.length || item.paymentProofFileIds?.length
     || item.waybillFileIds?.length || (!props.submitted && isCourierExpense(item)) || item.receiptAttachmentFileIds?.length,
   )
 })
@@ -82,20 +83,24 @@ function fileName(file: ReimbursementDraftFile): string {
         :preview-label="`预览票据 ${source.file.name}`"
         :inline-actions="cardLayout && sourceActionsAvailable"
         :mobile="mobile"
+        :action-reason="sourceActionsAvailable ? editDisabledReason(source.file) : ''"
         @preview="$emit('preview-source')"
       >
         <template
           v-if="sourceActionsAvailable"
-          #actions
+          #actions="{ describedBy }"
         >
           <el-button
             type="primary"
             plain
             size="small"
-            :disabled="disabled"
+            :disabled="Boolean(editDisabledReason(source.file))"
+            :aria-describedby="describedBy"
+            :title="editDisabledReason(source.file) || undefined"
+            data-testid="edit-reimbursement-material"
             @click="$emit('change-source-purpose')"
           >
-            修改用途
+            编辑
           </el-button>
         </template>
       </ExpenseMaterialFile>
@@ -119,6 +124,7 @@ function fileName(file: ReimbursementDraftFile): string {
         #actions
       >
         <el-button
+          class="material-associate-button"
           type="primary"
           plain
           size="small"
@@ -139,24 +145,28 @@ function fileName(file: ReimbursementDraftFile): string {
         :preview-available="!submitted && file.status !== 'PURGED'"
         :preview-loading="previewLoading"
         :summary="durableOcrSummary(file)"
-        :unlinkable="canManageItineraries"
-        :unlink-disabled="disabled"
+        :inline-actions="!submitted"
         :mobile="mobile"
+        :action-reason="submitted ? '' : editDisabledReason(file)"
+        :recognition="submitted ? undefined : proofRecognition(file)"
         @preview="$emit('preview', file)"
-        @unlink="$emit('unlink-itinerary', file.id)"
+        @retry="$emit('retry', file)"
       >
         <template
-          v-if="!submitted && !canManageItineraries"
-          #actions
+          v-if="!submitted"
+          #actions="{ describedBy }"
         >
           <el-button
             type="primary"
             plain
             size="small"
-            :disabled="disabled"
+            :disabled="Boolean(editDisabledReason(file))"
+            :aria-describedby="describedBy"
+            :title="editDisabledReason(file) || undefined"
+            data-testid="edit-reimbursement-material"
             @click="$emit('purpose', file)"
           >
-            修改用途
+            编辑
           </el-button>
         </template>
       </ExpenseMaterialFile>
@@ -172,6 +182,8 @@ function fileName(file: ReimbursementDraftFile): string {
       @preview="$emit('preview-itinerary-suggestion')"
     />
     <ExpenseMaterialLinks
+      :edit-disabled-reason="editDisabledReason"
+      :proof-recognition="proofRecognition"
       :item="item"
       :mobile="mobile"
       :files="files"
@@ -182,9 +194,9 @@ function fileName(file: ReimbursementDraftFile): string {
       :disabled="disabled"
       :preview-loading="previewLoading"
       @preview="$emit('preview', $event)"
+      @retry="$emit('retry', $event)"
       @purpose="$emit('purpose', $event)"
       @manage="$emit('manage', $event)"
-      @unlink-payment-proof="$emit('unlink-payment-proof', $event)"
       @itinerary="$emit('itinerary')"
     />
   </component>

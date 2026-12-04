@@ -1,5 +1,5 @@
-import { isForeignExpense, isTaxiExpense, type ExpenseItem } from '@/types/expenses'
-import { isItineraryOcrResult, type ItineraryOcrResult } from '@/types/receipts'
+import { isTaxiExpense, type ExpenseItem } from '@/types/expenses'
+import { isCurrentItineraryOcrResult, type ItineraryOcrResult } from '@/types/receipts'
 import { receiptOcrResult, type ReimbursementDraftFile } from '@/types/reimbursements'
 import { isActiveProof, needsMaterialConfirmation } from '@/utils/expenseProofs'
 import { moneyToCents } from '@/utils/money'
@@ -8,6 +8,7 @@ import { expenseReviewWarnings } from './expenseReview'
 interface NumberedEvidence { invoiceNumbers?: string[]; orderNumbers?: string[] }
 interface SourceInvoice { item: ExpenseItem; tokens: Set<string> }
 interface ItineraryEvidence { fileId: string; result: ItineraryOcrResult; tokens: Set<string> }
+type ItineraryTrip = ItineraryOcrResult['trips'][number]
 export interface ItineraryMatch {
   sourceFileId: string
   itineraryFileId: string
@@ -44,61 +45,107 @@ function conflictingIdentifiers(left: Set<string>, right: Set<string>): boolean 
   })
 }
 
-function matchingTrip(invoice: SourceInvoice, trip: ItineraryOcrResult['trips'][number]): boolean {
-  const amount = moneyToCents(invoice.item.amount)
-  if (amount === null || amount <= 0 || moneyToCents(trip.amount ?? '') !== amount
-    || !invoice.item.date || invoice.item.date !== trip.date) return false
+function tripDirection(descriptionText: string, trip: ItineraryTrip): 'forward' | 'unknown' | 'conflict' {
   const normalize = (value: string) => value.replace(/[\s\p{P}|｜]/gu, '').toUpperCase()
   const origin = normalize(trip.origin ?? '')
   const destination = normalize(trip.destination ?? '')
-  const description = normalize(invoice.item.description)
-  if (origin.length < 2 || destination.length < 2
-    || origin.includes(destination) || destination.includes(origin)) return false
+  const description = normalize(descriptionText)
+  if (origin.length < 2 || destination.length < 2) return 'unknown'
   const start = description.indexOf(origin)
   const end = description.indexOf(destination)
-  return start >= 0 && end >= start + origin.length
+  if (start < 0 || end < 0) return 'unknown'
+  return !origin.includes(destination) && !destination.includes(origin) && end >= start + origin.length
     && start === description.lastIndexOf(origin) && end === description.lastIndexOf(destination)
+    ? 'forward' : 'conflict'
 }
 
-export function matchItineraries(items: readonly ExpenseItem[], files: readonly ReimbursementDraftFile[]): ItineraryMatch[] {
+function matchingTrip(invoice: SourceInvoice, trip: ItineraryTrip): boolean {
+  const amount = moneyToCents(invoice.item.amount)
+  return amount !== null && amount > 0 && moneyToCents(trip.amount ?? '') === amount
+    && Boolean(invoice.item.date) && invoice.item.date === trip.date
+    && !conflictingIdentifiers(invoice.tokens, identifiers(trip))
+    && tripDirection(invoice.item.description, trip) === 'forward'
+}
+
+function tripsForIdentifier(source: SourceInvoice, proof: ItineraryEvidence): ItineraryTrip[] {
+  const trips = proof.result.trips
+  const numbered = trips.filter(trip => [...identifiers(trip)].some(token => source.tokens.has(token)))
+  const candidates = numbered.length ? numbered : trips.filter(trip =>
+    trips.length === 1 || matchingTrip(source, trip))
+  if (candidates.length !== 1) return []
+  return candidates.filter(trip => !conflictingIdentifiers(source.tokens, identifiers(trip))
+    && tripDirection(source.item.description, trip) !== 'conflict')
+}
+
+export function recognizedItinerarySource(file: ReimbursementDraftFile | undefined) {
+  if (file?.role !== 'EXPENSE_SOURCE' || file.status !== 'ACTIVE') return null
+  const evidence = receiptOcrResult(file)
+  return evidence?.status === 'recognized' && evidence.fileId === file.id ? evidence : null
+}
+
+export function matchItineraries(
+  items: readonly ExpenseItem[], files: readonly ReimbursementDraftFile[],
+  { includeManualAssociation = false }: { includeManualAssociation?: boolean } = {},
+): ItineraryMatch[] {
   const sources: SourceInvoice[] = items.flatMap((item) => {
     const file = files.find((candidate) => candidate.id === item.sourceFileId)
-    const evidence = receiptOcrResult(file)
-    return item.sourceFileId && item.transportType === 'ride_hailing' && file?.role === 'EXPENSE_SOURCE'
-      && file.status === 'ACTIVE' && evidence?.status === 'recognized' && evidence.fileId === file.id
+    const evidence = recognizedItinerarySource(file)
+    return item.sourceFileId && item.transportType === 'ride_hailing' && evidence
       ? [{ item, tokens: identifiers(evidence) }] : []
   })
   const itineraries: ItineraryEvidence[] = files.flatMap((file) => {
     const result = file.ocrResult
-    if (!isActiveProof(file, 'itinerary') || file.materialClassification?.manualAssociation || !isItineraryOcrResult(result)
+    if (!isActiveProof(file, 'itinerary') || (!includeManualAssociation && file.materialClassification?.manualAssociation)
+      || !isCurrentItineraryOcrResult(result)
       || result.fileId !== file.id || result.status !== 'recognized' || !result.complete
       || result.processedPageCount !== result.pageCount || result.warnings.length || result.error) return []
     const tokens = identifiers(result.summary)
     for (const trip of result.trips) for (const token of identifiers(trip)) tokens.add(token)
     return [{ fileId: file.id, result, tokens }]
   })
-  const matches: ItineraryMatch[] = []
+  const matches: { match: ItineraryMatch; proof: ItineraryEvidence; trip: ItineraryTrip }[] = []
   for (const source of sources) {
     if (source.item.itineraryAutoMatchDisabled || source.item.itineraryFileIds?.length) continue
     const compatible = itineraries.filter((proof) => !conflictingIdentifiers(source.tokens, proof.tokens))
     const numbered = compatible.filter((proof) => [...source.tokens].some((token) => proof.tokens.has(token)))
     if (numbered.length) {
       const proof = numbered[0]!
-      if (numbered.length === 1 && [...source.tokens].some((token) => proof.tokens.has(token)
+      const [trip] = numbered.length === 1 ? tripsForIdentifier(source, proof) : []
+      if (trip && [...source.tokens].some((token) => proof.tokens.has(token)
         && sources.filter((candidate) => candidate.tokens.has(token)).length === 1)) {
-        matches.push({ sourceFileId: source.item.sourceFileId!, itineraryFileId: proof.fileId, basis: 'identifier' })
+        matches.push({
+          match: { sourceFileId: source.item.sourceFileId!, itineraryFileId: proof.fileId, basis: 'identifier' },
+          proof, trip,
+        })
       }
       continue
     }
-    const routed = compatible.filter((proof) => proof.result.summary.currency === 'CNY'
-      && proof.result.trips.some((trip) => matchingTrip(source, trip)))
+    const routed = compatible.flatMap(proof => proof.result.trips
+      .filter(trip => matchingTrip(source, trip)).map(trip => ({ proof, trip })))
     if (routed.length !== 1) continue
-    const proof = routed[0]!
-    const unique = proof.result.trips.some((trip) => matchingTrip(source, trip)
-      && sources.filter((candidate) => matchingTrip(candidate, trip)).length === 1)
-    if (unique) matches.push({ sourceFileId: source.item.sourceFileId!, itineraryFileId: proof.fileId, basis: 'amount_date_route' })
+    const { proof, trip } = routed[0]!
+    const unique = sources.filter(candidate => matchingTrip(candidate, trip)).length === 1
+    if (unique) matches.push({
+      match: { sourceFileId: source.item.sourceFileId!, itineraryFileId: proof.fileId, basis: 'amount_date_route' },
+      proof, trip,
+    })
   }
-  return matches
+  return matches.filter(candidate => {
+    const { proof, trip, match } = candidate
+    const occupied = items.some(item => {
+      if (!item.itineraryFileIds?.includes(proof.fileId)) return false
+      const source = sources.find(entry => entry.item.id === item.id) ?? { item, tokens: new Set<string>() }
+      const numbered = [...source.tokens].some(token => proof.tokens.has(token))
+      const used = numbered ? tripsForIdentifier(source, proof)
+        : proof.result.trips.filter(row => matchingTrip(source, row))
+      return used.length !== 1 || used[0] === trip
+    })
+    if (occupied) return false
+    // Trust a unique identifier match over a weaker route match. Equal claims
+    // to the same trip must be resolved by the employee.
+    return !matches.some(other => other !== candidate && other.proof === proof && other.trip === trip
+      && (other.match.basis === 'identifier' || match.basis !== 'identifier'))
+  }).map(candidate => candidate.match)
 }
 
 /** Proposals only: uncertain transport types still need the employee's confirmation. */
@@ -106,11 +153,10 @@ function suggestExactItineraries(items: readonly ExpenseItem[], files: readonly 
   const sources: SourceInvoice[] = items.flatMap((item) => {
     const file = files.find((candidate) => candidate.id === item.sourceFileId)
     const evidence = receiptOcrResult(file)
-    if (!item.sourceFileId || item.category !== 'local_transport' || isForeignExpense(item)
+    if (!item.sourceFileId || item.category !== 'local_transport'
       || file?.role !== 'EXPENSE_SOURCE' || file.status !== 'ACTIVE' || file.ocrStatus !== 'COMPLETE'
       || evidence?.status !== 'recognized' || evidence.fileId !== file.id || evidence.error || evidence.warnings.length
-      || evidence.categoryId !== 'local_transport'
-      || (evidence.originalCurrency && evidence.originalCurrency.toUpperCase() !== 'CNY')) return []
+      || evidence.categoryId !== 'local_transport') return []
     // Confirmed taxi lines participate in ambiguity checks, even when already linked.
     const uncertain = (!item.transportType || item.transportType === 'other')
       && (!evidence.transportType || evidence.transportType === 'other') && evidence.type === 'invoice'
@@ -118,10 +164,10 @@ function suggestExactItineraries(items: readonly ExpenseItem[], files: readonly 
   })
   const proofs: ItineraryEvidence[] = files.flatMap((file) => {
     const result = file.ocrResult
-    if (!isActiveProof(file, 'itinerary') || file.ocrStatus !== 'COMPLETE' || !isItineraryOcrResult(result)
+    if (!isActiveProof(file, 'itinerary') || file.ocrStatus !== 'COMPLETE' || !isCurrentItineraryOcrResult(result)
       || result.fileId !== file.id || result.status !== 'recognized' || !result.complete
       || result.processedPageCount !== result.pageCount || result.pageCount < 1
-      || result.warnings.length || result.error || result.summary.currency !== 'CNY'
+      || result.warnings.length || result.error
       || (moneyToCents(result.summary.amount ?? '') ?? 0) <= 0) return []
     const tokens = identifiers(result.summary)
     for (const trip of result.trips) for (const token of identifiers(trip)) tokens.add(token)
@@ -130,14 +176,12 @@ function suggestExactItineraries(items: readonly ExpenseItem[], files: readonly 
   return sources.flatMap((source) => {
     if (isTaxiExpense(source.item) || source.item.itineraryAutoMatchDisabled || source.item.itineraryFileIds?.length) return []
     const candidates = proofs.flatMap((proof) => conflictingIdentifiers(source.tokens, proof.tokens) ? []
-      : proof.result.trips.filter((trip) => matchingTrip(source, trip)
-        && !conflictingIdentifiers(source.tokens, identifiers(trip))).map((trip) => ({ proof, trip })))
+      : proof.result.trips.filter((trip) => matchingTrip(source, trip)).map((trip) => ({ proof, trip })))
     // One candidate trip, not just one PDF: duplicate rows in a PDF are ambiguous too.
     if (candidates.length !== 1) return []
     const { proof, trip } = candidates[0]!
     if (sources.filter((candidate) => matchingTrip(candidate, trip)
-      && !conflictingIdentifiers(candidate.tokens, proof.tokens)
-      && !conflictingIdentifiers(candidate.tokens, identifiers(trip))).length !== 1) return []
+      && !conflictingIdentifiers(candidate.tokens, proof.tokens)).length !== 1) return []
     // Links are file-level today. Only reuse a linked multi-trip file when the
     // other expense can be located on exactly one different trip in that file.
     const occupied = items.some((item) => {
@@ -169,8 +213,7 @@ function suggestAmountItineraries(items: readonly ExpenseItem[], files: readonly
     if (!file || file.role !== 'EXPENSE_SOURCE' || file.status !== 'ACTIVE' || file.ocrStatus !== 'COMPLETE'
       || needsMaterialConfirmation(file) || !evidence || evidence.fileId !== file.id || evidence.status !== 'recognized'
       || evidence.type !== 'invoice' || evidence.error || evidence.warnings.some((warning) => !MISSING_TRAVEL_WARNINGS.has(warning))
-      || item.category !== 'local_transport' || evidence.categoryId !== 'local_transport' || isForeignExpense(item)
-      || (evidence.originalCurrency && evidence.originalCurrency.toUpperCase() !== 'CNY')
+      || item.category !== 'local_transport' || evidence.categoryId !== 'local_transport'
       || [item.transportType, evidence.transportType].some((type) => type && !['ride_hailing', 'taxi', 'other'].includes(type))
       || item.transportType === 'taxi' || item.itineraryAutoMatchDisabled || item.itineraryFileIds?.length
       || amount === null || amount <= 0 || moneyToCents(evidence.amount ?? '') !== amount) return []
@@ -179,14 +222,14 @@ function suggestAmountItineraries(items: readonly ExpenseItem[], files: readonly
     if (evidence.date && evidence.description?.trim() && !issueDate) return []
     // Count all competing local expenses, including edited, linked and warned
     // ones. Their exclusion from recommendations must not create false uniqueness.
-    if (items.filter((other) => other.category === 'local_transport' && !isForeignExpense(other)
+    if (items.filter((other) => other.category === 'local_transport'
       && moneyToCents(other.amount) === amount).length !== 1) return []
     const candidates = files.filter((proof) => {
       const result = proof.ocrResult
-      if (!isActiveProof(proof, 'itinerary') || proof.ocrStatus !== 'COMPLETE' || !isItineraryOcrResult(result)
+      if (!isActiveProof(proof, 'itinerary') || proof.ocrStatus !== 'COMPLETE' || !isCurrentItineraryOcrResult(result)
         || result.fileId !== proof.id || result.status !== 'recognized' || !result.complete || result.error
         || result.warnings.length || result.pageCount < 1 || result.processedPageCount !== result.pageCount
-        || result.summary.currency !== 'CNY' || moneyToCents(result.summary.amount ?? '') !== amount
+        || moneyToCents(result.summary.amount ?? '') !== amount
         || result.trips.length < 1) return false
       const sourceTokens = identifiers(evidence)
       const amounts = result.trips.map((trip) => moneyToCents(trip.amount ?? ''))

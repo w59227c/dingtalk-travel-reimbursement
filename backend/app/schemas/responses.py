@@ -139,6 +139,8 @@ class DraftFileData(TypedDict):
     ocrInterruptedRequestId: NotRequired[str]
     ocrResult: Any
     paymentDetails: dict[str, Any] | None
+    waybillDetails: NotRequired[dict[str, Any] | None]
+    materialEdits: NotRequired[dict[str, Any] | None]
     materialClassification: dict[str, Any] | None
 
 

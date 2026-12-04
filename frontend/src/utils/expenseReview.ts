@@ -1,5 +1,5 @@
-import { isForeignExpense, type ExpenseItem } from '@/types/expenses'
-import { isItineraryOcrResult, type OcrReceiptCandidate } from '@/types/receipts'
+import type { ExpenseItem } from '@/types/expenses'
+import { isCurrentItineraryOcrResult, type OcrReceiptCandidate } from '@/types/receipts'
 import { receiptOcrResult, type ReimbursementDraftFile } from '@/types/reimbursements'
 import { isActiveProof } from './expenseProofs'
 import { moneyToCents } from './money'
@@ -24,7 +24,7 @@ function itineraryEvidence(item: ExpenseItem, files: readonly ReimbursementDraft
     const recorded = file && (isActiveProof(file, 'itinerary') || (allowPurged && file.status === 'PURGED'
       && file.role === 'ATTACHMENT_ONLY' && file.attachmentKind === 'itinerary'))
     return recorded && file.ocrStatus === 'COMPLETE' && file.ocrStale !== true
-      && isItineraryOcrResult(result) && result.fileId === file.id
+      && isCurrentItineraryOcrResult(result) && result.fileId === file.id
       && result.status === 'recognized' && result.complete && !result.error
       && Array.isArray(result.warnings) && !result.warnings.length
       && result.pageCount > 0 && result.processedPageCount === result.pageCount
@@ -48,26 +48,11 @@ function itineraryEvidence(item: ExpenseItem, files: readonly ReimbursementDraft
   const date = dates.size === 1 && calendarDate(trips[0]?.date) ? trips[0]!.date : null
   // A multi-trip PDF can be shared by several expenses: its whole total is not
   // proof of the amount belonging to any one expense.
-  const singleTripFiles = clean.every(result => result.trips.length === 1 && result.summary.currency === 'CNY'
+  const singleTripFiles = clean.every(result => result.trips.length === 1
     && moneyToCents(result.summary.amount ?? '') !== null
     && moneyToCents(result.trips[0]!.amount ?? '') === moneyToCents(result.summary.amount ?? ''))
   const amount = singleTripFiles ? trips.reduce((total, trip) => total + BigInt(moneyToCents(trip.amount ?? '')!), 0n) : null
   return { trips, date, amount, conflict }
-}
-
-export function expenseRequiresCnyConfirmation(
-  item: Pick<ExpenseItem, 'originalCurrency' | 'requiresCnyConfirmation' | 'warnings'>,
-  source: OcrReceiptCandidate | null,
-): boolean {
-  // With durable evidence, transient display warnings are never an input.
-  // Original-currency fields remain optional, even when CNY needs confirming.
-  return Boolean(item.requiresCnyConfirmation)
-    || Boolean(item.originalCurrency && item.originalCurrency.toUpperCase() !== 'CNY')
-    || Boolean(source && (source.type === 'foreign_receipt'
-      || (source.originalCurrency && source.originalCurrency.toUpperCase() !== 'CNY')
-      || source.warnings.includes('FOREIGN_CURRENCY_REQUIRES_CNY_AMOUNT')
-      || source.warnings.includes('FOREIGN_CURRENCY_REQUIRES_CONFIRMATION')))
-    || (!source && isForeignExpense(item))
 }
 
 /** Rebuild display warnings from immutable OCR evidence and the current input. */
@@ -77,12 +62,13 @@ export function expenseReviewWarnings(item: ExpenseItem, files: readonly Reimbur
   const source = candidate && sourceFile && candidate.fileId === sourceFile.id ? candidate : null
   // item.warnings is a compatibility fallback only. Old derived review flags
   // must not outlive their original cause, nor conceal a later OCR result.
-  const warnings = new Set((source ? source.warnings : item.warnings ?? []).filter(code => !DERIVED_WARNINGS.includes(code)))
+  const warnings = new Set((source ? source.warnings : item.warnings ?? []).filter(code => !DERIVED_WARNINGS.includes(code)
+    && !['CURRENCY_REQUIRES_REVIEW', 'MISSING_ORIGINAL_AMOUNT', 'AMBIGUOUS_ORIGINAL_AMOUNT',
+      'FOREIGN_CURRENCY_REQUIRES_CONFIRMATION', 'FOREIGN_CURRENCY_REQUIRES_CNY_AMOUNT'].includes(code)))
   if (source?.status === 'failed') warnings.add('MANUAL_REVIEW_REQUIRED')
   const validDate = calendarDate(item.date)
   const completeDate = validDate && Boolean(item.displayDate.trim())
   const amount = moneyToCents(item.amount)
-  const foreign = expenseRequiresCnyConfirmation(item, source)
   const proof = itineraryEvidence(item, files, source, sourceFile?.status === 'PURGED')
   const confirmed = item.itineraryAutoMatchDisabled && proof && !proof.conflict
   const confirmedDate = Boolean(confirmed && proof.date && validDate && item.date === proof.date && item.displayDate === item.date)
@@ -96,19 +82,15 @@ export function expenseReviewWarnings(item: ExpenseItem, files: readonly Reimbur
   if (description) warnings.delete('MISSING_DESCRIPTION')
   if (confirmedRoute || editedDescription) warnings.delete('MISSING_ROUTE')
   if (amount !== null) warnings.delete('MISSING_AMOUNT')
-  if (!foreign || (item.cnyAmountConfirmed && amount !== null)) {
-    warnings.delete('FOREIGN_CURRENCY_REQUIRES_CONFIRMATION')
-    warnings.delete('FOREIGN_CURRENCY_REQUIRES_CNY_AMOUNT')
-  }
+  if (amount !== null) warnings.delete('AMOUNT_REQUIRES_MANUAL_ENTRY')
   if (item.source === 'ocr') {
     if (!completeDate) warnings.add('MISSING_DATE')
     if (amount === null) warnings.add('MISSING_AMOUNT')
   }
-  if (foreign && !item.cnyAmountConfirmed) warnings.add('FOREIGN_CURRENCY_REQUIRES_CNY_AMOUNT')
   if (proof && item.transportType === 'ride_hailing') {
     if (proof.conflict) warnings.add('ITINERARY_IDENTIFIER_MISMATCH')
     if (proof.date && validDate && item.date !== proof.date) warnings.add('ITINERARY_DATE_MISMATCH')
-    if (!foreign && proof.amount !== null && amount !== null && BigInt(amount) !== proof.amount) warnings.add('ITINERARY_AMOUNT_MISMATCH')
+    if (proof.amount !== null && amount !== null && BigInt(amount) !== proof.amount) warnings.add('ITINERARY_AMOUNT_MISMATCH')
   }
   return [...warnings]
 }
@@ -116,6 +98,7 @@ export function expenseReviewWarnings(item: ExpenseItem, files: readonly Reimbur
 const HINTS: Record<string, readonly [ExpenseReviewField, string]> = {
   MANUAL_REVIEW_REQUIRED: ['category', '请核对费用类别和原件'],
   MISSING_AMOUNT: ['amount', '请填写人民币报销金额'],
+  AMOUNT_REQUIRES_MANUAL_ENTRY: ['amount', '请填写人民币报销金额'],
   MISSING_DATE: ['date', '请补充发生日期'],
   MISSING_DESCRIPTION: ['description', '请补充费用说明'],
   MISSING_ROUTE: ['description', '行程路线识别不完整，请核对起终点'],
@@ -125,8 +108,6 @@ const HINTS: Record<string, readonly [ExpenseReviewField, string]> = {
   QR_AMOUNT_MISMATCH: ['amount', '二维码与票面金额不一致，请核对'],
   QR_ISSUE_DATE_USED: ['date', '发生日期暂用二维码开票日期，请核对'],
   INVOICE_DATE_USED_AS_OCCURRENCE: ['date', '发生日期暂用开票日期，请核对'],
-  FOREIGN_CURRENCY_REQUIRES_CONFIRMATION: ['amount', '请确认人民币金额'],
-  FOREIGN_CURRENCY_REQUIRES_CNY_AMOUNT: ['amount', '请确认人民币金额'],
   ITINERARY_AMOUNT_MISMATCH: ['amount', '金额与关联行程不一致，请核对'],
   ITINERARY_DATE_MISMATCH: ['date', '费用日期与关联行程不一致，请核对'],
   ITINERARY_IDENTIFIER_MISMATCH: ['itinerary', '发票或订单编号与关联行程不一致，请核对关联'],

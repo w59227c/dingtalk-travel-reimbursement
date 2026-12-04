@@ -25,6 +25,7 @@ const directoryNotice = ref('')
 const selected = ref<string[]>([])
 const keyword = ref('')
 let active = true
+let completeDirectory: GeneralApprovalTemplate[] = []
 let directoryRequest: AbortController | undefined
 let settingsRequest: AbortController | undefined
 const originalCodes = computed(() => policy.value?.excludedTemplates.map(item => item.processCode) ?? [])
@@ -75,6 +76,7 @@ async function loadDirectory(refresh = false): Promise<void> {
     if (!active || !dialogOpen.value || controller.signal.aborted) return
     directoryComplete.value = result.complete
     if (result.complete) {
+      completeDirectory = result.items
       directory.value = result.items
       const available = new Set([...originalCodes.value, ...result.items.map(item => item.processCode)])
       const retained = selected.value.filter(code => available.has(code))
@@ -104,7 +106,8 @@ function open(): void {
   if (!policy.value || loading.value || saving.value) return
   selected.value = [...originalCodes.value]
   keyword.value = ''; saveError.value = ''; conflict.value = false
-  directory.value = []; directoryComplete.value = false
+  directory.value = completeDirectory
+  directoryComplete.value = false
   dialogOpen.value = true
   void loadDirectory()
 }
@@ -292,7 +295,6 @@ onBeforeUnmount(() => {
         :closable="false"
       />
       <div
-        v-loading="directoryLoading"
         class="template-options"
         :aria-busy="directoryLoading"
         role="group"
@@ -315,10 +317,10 @@ onBeforeUnmount(() => {
           </span>
         </el-checkbox>
         <p
-          v-if="!rows.length && !directoryLoading"
+          v-if="!rows.length"
           class="field-help template-empty"
         >
-          {{ keyword ? '没有匹配的模板' : '暂无可显示的模板' }}
+          {{ directoryLoading ? '正在加载模板…' : keyword ? '没有匹配的模板' : '暂无可显示的模板' }}
         </p>
       </div>
       <ActionableAlert

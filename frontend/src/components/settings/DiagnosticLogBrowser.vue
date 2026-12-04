@@ -92,8 +92,8 @@ function reset(): void {
   collapseSpace.value = 0
 }
 
-async function load(more = false, refresh = false): Promise<void> {
-  if (!auth.isAdmin || (more && loading.value)) return
+async function load(more = false, refresh = false): Promise<boolean> {
+  if (!auth.isAdmin || (more && loading.value)) return false
   if (!more && !refresh) reset()
   else controller?.abort()
   const pending = new AbortController()
@@ -118,7 +118,7 @@ async function load(more = false, refresh = false): Promise<void> {
         page = await listRequestLogs(filters, pending.signal, page.nextCursor)
         items.push(...page.items)
       }
-      if (controller !== pending) return
+      if (controller !== pending) return false
       requests.value = more ? [...requests.value, ...items] : items
       requestCursor.value = page.nextCursor
       const visibleIds = new Set(requests.value.map(entry => entry.requestId))
@@ -142,17 +142,19 @@ async function load(more = false, refresh = false): Promise<void> {
         page = await listSystemEvents(range, pending.signal, page.nextBeforeId)
         items.push(...page.items)
       }
-      if (controller !== pending) return
+      if (controller !== pending) return false
       incidents.value = more ? [...incidents.value, ...items] : items
       systemCursor.value = page.nextBeforeId
     }
     loaded.value = true
+    return true
   } catch (failure) {
-    if (controller !== pending) return
+    if (controller !== pending) return false
     if (refreshOpenDetails) emit('refreshFailed')
     const expired = apiErrorCode(failure) === 'REQUEST_LOG_CURSOR_EXPIRED'
     retryMore = more && !expired
     error.value = apiErrorMessage(failure, '诊断记录暂时无法读取，请重试')
+    return false
   } finally {
     if (controller === pending) {
       controller = undefined
@@ -162,9 +164,12 @@ async function load(more = false, refresh = false): Promise<void> {
 }
 
 async function loadMore(event: MouseEvent): Promise<void> {
-  await load(true)
-  if (event.detail === 0 && !requestCursor.value && !systemCursor.value) {
-    await nextTick()
+  const button = event.currentTarget
+  const restoreFocus = event.detail === 0 && document.activeElement === button
+  const applied = await load(true)
+  if (!applied || !restoreFocus || requestCursor.value || systemCursor.value) return
+  await nextTick()
+  if (document.activeElement === button || document.activeElement === document.body) {
     visibleList.value?.focus({ preventScroll: true })
   }
 }

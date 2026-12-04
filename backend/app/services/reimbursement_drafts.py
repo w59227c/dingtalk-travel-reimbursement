@@ -1239,15 +1239,6 @@ def require_complete_draft_input(draft_input: ReimbursementDraftInput) -> None:
         complete_expense_items(draft_input)
     except ValueError:
         raise _not_ready_error("请补齐费用的日期、说明和人民币报销金额") from None
-    if any(
-        (
-            item.requires_cny_confirmation
-            or (item.original_currency and item.original_currency != "CNY")
-        )
-        and not item.cny_amount_confirmed
-        for item in draft_input.items
-    ):
-        raise _not_ready_error("请填写并确认海外票据对应的人民币报销金额")
     state = draft_input.editing_state
     if state is not None:
         calculated_trips = request_trips(trip=draft_input.trip, trips=draft_input.trips)
@@ -1408,13 +1399,6 @@ def validate_submission_evidence(
         requires_itinerary = item.requires_itinerary or item.transport_type == "ride_hailing"
         if requires_itinerary and not item.itinerary_file_ids:
             raise _not_ready_error("网约车费用缺少对应行程单，请上传并关联后提交")
-        currency = evidence.get("originalCurrency") or item.original_currency
-        if (
-            item.requires_cny_confirmation
-            or _evidence_requires_cny_confirmation(evidence)
-            or (currency and currency != "CNY")
-        ) and not item.cny_amount_confirmed:
-            raise _not_ready_error("请填写并确认海外票据对应的人民币报销金额")
 
 
 def _evidence_requires_cny_confirmation(evidence: dict[str, object]) -> bool:

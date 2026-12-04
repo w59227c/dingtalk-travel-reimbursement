@@ -2,7 +2,7 @@
 	backend-install backend-test backend-lint backend-format \
 	frontend-install frontend-test frontend-typecheck frontend-lint frontend-build \
 	browser-smoke browser-smoke-install \
-	compose-config compose-config-development nginx-policy-check \
+	compose-config compose-config-development compose-config-release nginx-policy-check \
 	ocr-models-check ocr-runtime-check ocr-memory-check verify deploy-check clean \
 	dev dev-backend dev-frontend \
 	dev-dingtalk dev-dingtalk-backend dev-dingtalk-frontend \
@@ -48,6 +48,9 @@ compose-config:
 
 compose-config-development:
 	APP_ENV=development docker compose config --quiet
+
+compose-config-release:
+	sh scripts/check-deployment-compose.sh
 
 nginx-policy-check:
 	sh scripts/check-nginx-policy.sh

@@ -29,7 +29,7 @@ function itinerary(id: string, changes: Partial<ItineraryOcrResult> = {}): Reimb
     id, name: `${id}.pdf`, role: 'ATTACHMENT_ONLY', attachmentKind: 'itinerary', status: 'ACTIVE',
     sortOrder: 1, mediaType: 'application/pdf', sizeBytes: 10, ocrStatus: 'COMPLETE',
     ocrResult: {
-      fileId: id, version: 1, kind: 'itinerary', status: 'recognized', source: 'pdf_text', pageCount: 1,
+      fileId: id, version: 2, kind: 'itinerary', status: 'recognized', source: 'pdf_text', pageCount: 1,
       processedPageCount: 1, complete: true, warnings: [], error: null,
       summary: { currency: 'CNY', amount: '60.00', startDate: '2026-09-01', endDate: '2026-09-01', invoiceNumbers: ['INV-001'], orderNumbers: [] },
       trips: [{ page: 1, row: 1, date: '2026-09-01', amount: '60.00', origin: '合肥机场', destination: '滨湖酒店', invoiceNumbers: [], orderNumbers: [] }],
@@ -65,6 +65,11 @@ describe('conservative itinerary matching', () => {
       .toEqual([{ sourceFileId: 'invoice', itineraryFileId: 'proof', basis: 'identifier' }])
   })
 
+  it('keeps a reverse route for manual review even with a matching invoice number', () => {
+    const files = [invoice('invoice', { invoiceNumbers: ['INV-001'] }), itinerary('proof')]
+    expect(matchItineraries([item('invoice', { description: '滨湖酒店至合肥机场' })], files)).toEqual([])
+  })
+
   it('matches by amount, occurrence date and both route endpoints only when unique', () => {
     const files = [invoice('invoice'), itinerary('proof')]
     expect(matchItineraries([item('invoice')], files)).toEqual([{ sourceFileId: 'invoice', itineraryFileId: 'proof', basis: 'amount_date_route' }])
@@ -92,6 +97,55 @@ describe('conservative itinerary matching', () => {
     expect(matchItineraries([item('invoice'), item('duplicate')], [invoice('invoice'), invoice('duplicate'), itinerary('proof')])).toEqual([])
   })
 
+  it('rejects two matching rows in one itinerary and accepts one distinct route in the same file', () => {
+    const proof = itinerary('proof')
+    const result = proof.ocrResult as ItineraryOcrResult
+    result.summary.amount = '120.00'
+    result.trips.push({ ...result.trips[0]!, row: 2 })
+    const files = [invoice('invoice'), proof]
+    expect(matchItineraries([item('invoice')], files)).toEqual([])
+    result.trips[1]!.destination = '示例车站'
+    expect(matchItineraries([item('invoice')], files)).toEqual([
+      { sourceFileId: 'invoice', itineraryFileId: 'proof', basis: 'amount_date_route' },
+    ])
+  })
+
+  it('reserves a single trip for the unique identifier match over a route match regardless of row order', () => {
+    const files = [invoice('numbered', { invoiceNumbers: ['INV-001'] }), invoice('routed'), itinerary('proof')]
+    const rows = [item('numbered', { amount: '99.00', description: '打车' }), item('routed')]
+    const expected = [{ sourceFileId: 'numbered', itineraryFileId: 'proof', basis: 'identifier' }]
+    expect(matchItineraries(rows, files)).toEqual(expected)
+    expect(matchItineraries([...rows].reverse(), files)).toEqual(expected)
+  })
+
+  it('leaves a single trip for manual review when different identifiers claim it', () => {
+    const proof = itinerary('proof')
+    ;(proof.ocrResult as ItineraryOcrResult).trips[0]!.orderNumbers = ['ORDER-001']
+    const files = [invoice('invoiced', { invoiceNumbers: ['INV-001'] }),
+      invoice('ordered', { orderNumbers: ['ORDER-001'] }), proof]
+    expect(matchItineraries([item('invoiced'), item('ordered')], files)).toEqual([])
+  })
+
+  it('arbitrates identifiers for the same row inside a multi-trip file', () => {
+    const proof = itinerary('proof')
+    const result = proof.ocrResult as ItineraryOcrResult
+    result.trips[0]!.invoiceNumbers = ['INV-001']
+    result.trips[0]!.orderNumbers = ['ORDER-001']
+    result.trips.push({ ...result.trips[0]!, row: 2, invoiceNumbers: ['INV-002'], orderNumbers: [] })
+    const files = [invoice('invoiced', { invoiceNumbers: ['INV-001'] }),
+      invoice('ordered', { orderNumbers: ['ORDER-001'] }), proof]
+    const rows = [item('invoiced'), item('ordered')]
+    expect(matchItineraries(rows, files)).toEqual([])
+    expect(matchItineraries([{ ...rows[0]!, itineraryFileIds: ['proof'] }, rows[1]!], files)).toEqual([])
+  })
+
+  it('does not automatically reuse a single trip already linked to another expense', () => {
+    const proof = itinerary('proof')
+    const linked = item('manual', { source: 'manual', sourceFileId: undefined, itineraryFileIds: [proof.id] })
+    const source = invoice('invoice', { invoiceNumbers: ['INV-001'] })
+    expect(matchItineraries([linked, item('invoice')], [source, proof])).toEqual([])
+  })
+
   it('rejects reversed, overlapping or repeated endpoints even for one candidate', () => {
     const files = [invoice('invoice'), itinerary('proof')]
     expect(matchItineraries([item('invoice', { description: '滨湖酒店至合肥机场' })], files)).toEqual([])
@@ -115,13 +169,17 @@ describe('conservative itinerary matching', () => {
       .toEqual([{ sourceFileId: 'invoice', itineraryFileId: 'proof', basis: 'identifier' }])
   })
 
-  it('never overwrites an existing link or matches non-taxi, partial, failed, foreign or warned evidence', () => {
+  it('never overwrites an existing link or matches non-taxi, partial, failed or warned evidence', () => {
     const source = invoice('invoice', { invoiceNumbers: ['INV-001'] })
     expect(matchItineraries([item('invoice', { itineraryFileIds: ['manual-proof'] })], [source, itinerary('proof')])).toEqual([])
     expect(matchItineraries([item('invoice', { itineraryAutoMatchDisabled: true })], [source, itinerary('proof')])).toEqual([])
     expect(matchItineraries([item('invoice', { itineraryAutoMatchDisabled: false })], [source, itinerary('proof')])).toHaveLength(1)
     expect(matchItineraries([item('invoice', { transportType: 'rail' })], [source, itinerary('proof')])).toEqual([])
-    for (const changes of [{ complete: false }, { status: 'failed' as const }, { warnings: ['ITINERARY_TOTAL_CONFLICT'] }]) {
+    for (const changes of [
+      { complete: false }, { status: 'failed' as const }, { warnings: ['ITINERARY_TOTAL_CONFLICT'] },
+      { warnings: ['ITINERARY_AMOUNT_NEEDS_REVIEW'] },
+      { version: 1 as const },
+    ]) {
       expect(matchItineraries([item('invoice')], [source, itinerary('proof', changes)])).toEqual([])
     }
     const proof = itinerary('proof')
@@ -129,7 +187,7 @@ describe('conservative itinerary matching', () => {
     expect(matchItineraries([item('invoice')], [source, proof])).toEqual([])
     const foreign = itinerary('proof')
     ;(foreign.ocrResult as ItineraryOcrResult).summary.currency = 'USD'
-    expect(matchItineraries([item('invoice')], [invoice('invoice'), foreign])).toEqual([])
+    expect(matchItineraries([item('invoice')], [invoice('invoice'), foreign])).toHaveLength(1)
   })
 
   it('supports multiple expenses referring to distinct trips in one itinerary regardless of file order', () => {
@@ -203,12 +261,12 @@ describe('amount-only suggestions for incomplete passenger invoices', () => {
     for (const changes of [
       { invoiceNumbers: ['INV-OTHER'] }, { warnings: ['LOW_OCR_CONFIDENCE'] },
       { warnings: ['INVOICE_DATE_USED_AS_OCCURRENCE', 'QR_AMOUNT_MISMATCH'] },
-      { originalCurrency: 'USD' }, { amount: null }, { type: 'taxi_receipt' },
+      { amount: null }, { type: 'taxi_receipt' },
       { transportType: 'rail' as const }, { status: 'failed' as const }, { fileId: 'wrong' },
     ]) expect(suggestItineraries([incompleteItem()], [incompleteInvoice('invoice', changes), earlierTrip()])).toEqual([])
     for (const changes of [
       { amount: '0' }, { amount: '60.01' }, { itineraryAutoMatchDisabled: true },
-      { itineraryFileIds: ['manual'] }, { category: 'lodging' }, { originalCurrency: 'USD' },
+      { itineraryFileIds: ['manual'] }, { category: 'lodging' },
     ]) expect(suggestItineraries([incompleteItem('invoice', changes)], [incompleteInvoice(), earlierTrip()])).toEqual([])
     const source = incompleteInvoice()
     source.ocrStatus = 'RUNNING'
@@ -219,11 +277,9 @@ describe('amount-only suggestions for incomplete passenger invoices', () => {
     for (const changes of [{ complete: false }, { warnings: ['ITINERARY_TOTAL_CONFLICT'] }, { processedPageCount: 0 }]) {
       expect(suggestItineraries([incompleteItem()], [incompleteInvoice(), itinerary('proof', changes)])).toEqual([])
     }
-    for (const field of ['currency', 'amount'] as const) {
-      const proof = earlierTrip()
-      ;(proof.ocrResult as ItineraryOcrResult).summary[field] = null
-      expect(suggestItineraries([incompleteItem()], [incompleteInvoice(), proof])).toEqual([])
-    }
+    const noAmount = earlierTrip()
+    ;(noAmount.ocrResult as ItineraryOcrResult).summary.amount = null
+    expect(suggestItineraries([incompleteItem()], [incompleteInvoice(), noAmount])).toEqual([])
     const proof = earlierTrip()
     const result = proof.ocrResult as ItineraryOcrResult
     result.trips.push({ ...result.trips[0]!, row: 2 })
@@ -325,11 +381,10 @@ describe('uncertain passenger invoice suggestions', () => {
       { itineraryFileIds: ['manual'] }, { itineraryAutoMatchDisabled: true },
       { transportType: 'rail' as const }, { transportType: 'hotel' as const },
       { category: 'rail_fare' }, { category: 'air_fare' }, { category: 'other' },
-      { originalCurrency: 'USD', cnyAmountConfirmed: true },
     ]) expect(suggestItineraries([uncertainItem('invoice', changes)], files)).toEqual([])
     for (const changes of [
       { type: 'train' }, { type: 'other' }, { categoryId: 'air_fare' },
-      { transportType: 'rail' as const }, { originalCurrency: 'USD' },
+      { transportType: 'rail' as const },
       { status: 'failed' as const }, { fileId: 'wrong-file' },
       { warnings: ['LOW_OCR_CONFIDENCE'] }, { error: { code: 'FAILED', message: 'failed' } },
     ]) expect(suggestItineraries([uncertainItem()], [uncertainInvoice('invoice', changes), itinerary('proof')])).toEqual([])
@@ -341,7 +396,7 @@ describe('uncertain passenger invoice suggestions', () => {
       { status: 'failed' as const }, { warnings: ['ITINERARY_TOTAL_CONFLICT'] },
       { fileId: 'wrong-proof' }, { error: { code: 'FAILED', message: 'failed' } },
     ]) expect(suggestItineraries([uncertainItem()], [uncertainInvoice(), itinerary('proof', changes)])).toEqual([])
-    for (const summaryChange of [{ currency: null }, { currency: 'USD' }, { amount: null }, { amount: '0' }]) {
+    for (const summaryChange of [{ amount: null }, { amount: '0' }]) {
       const proof = itinerary('proof')
       Object.assign((proof.ocrResult as ItineraryOcrResult).summary, summaryChange)
       expect(suggestItineraries([uncertainItem()], [uncertainInvoice(), proof])).toEqual([])

@@ -3,6 +3,7 @@ import { effectScope, nextTick, reactive, ref, type EffectScope, type Ref } from
 
 import type { ExpenseItem } from '@/types/expenses'
 import type { ReimbursementDraft, ReimbursementDraftFile } from '@/types/reimbursements'
+import { matchItineraries } from '@/utils/itineraryMatching'
 import { useExpenseMaterialPicker, type ProofKind } from './useExpenseMaterialPicker'
 
 function item(overrides: Partial<ExpenseItem> = {}): ExpenseItem {
@@ -189,11 +190,46 @@ describe('expense material selection transactions', () => {
     expect(items.value[0]!.itineraryFileIds).toEqual([])
     expect(items.value[0]!.itineraryAutoMatchDisabled).toBe(true)
     openItinerary()
-    picker.itinerary.previewMatch()
-    expect(picker.itinerary.matchMessage.value).toBe('未找到可自动匹配的行程单，请手动选择或上传。')
+    expect(picker.itinerary.previewMatch()).toBe('not_found')
     expect(picker.itinerary.changed.value).toBe(false)
     expect(editor.visible.value).toBe(true)
     expect(items.value[0]!.itineraryAutoMatchDisabled).toBe(true)
+  })
+  it.each([true, false])('offers a previously uploaded itinerary on explicit match (picker only: %s)', (pickerOnly) => {
+    const sourceId = 'synthetic-invoice'
+    const proofId = 'synthetic-itinerary-1'
+    const date = '2026-11-01'
+    const expense = items.value[0]!
+    expense.sourceFileId = sourceId
+    expense.date = date
+    expense.description = '示例机场至示例酒店'
+    const proof = files.value.find(entry => entry.id === proofId)!
+    proof.materialClassification = { status: 'confirmed', kind: 'itinerary', reason: null, pageCount: 1, manualAssociation: true }
+    proof.ocrStatus = 'COMPLETE'
+    proof.ocrResult = {
+      fileId: proofId, kind: 'itinerary', version: 2, status: 'recognized', source: 'pdf_text',
+      complete: true, pageCount: 1, processedPageCount: 1, warnings: [], error: null,
+      summary: { amount: '86.50', currency: 'CNY', startDate: date, endDate: date, invoiceNumbers: [], orderNumbers: [] },
+      trips: [{ page: 1, row: 1, amount: '86.50', date, origin: '示例机场', destination: '示例酒店', invoiceNumbers: [], orderNumbers: [] }],
+    }
+    files.value.push({
+      ...file(sourceId, 'other'), role: 'EXPENSE_SOURCE', ocrStatus: 'COMPLETE',
+      ocrResult: {
+        fileId: sourceId, type: 'ride_hailing', status: 'recognized', categoryId: 'local_transport',
+        categoryName: '市内交通', date, amount: '86.50', description: expense.description,
+        receiptCount: 1, source: 'ocr', confidence: '0.95', warnings: [], error: null,
+      },
+    })
+    openItinerary()
+    editor.pickerOnly.value = pickerOnly
+    expect(matchItineraries(items.value, files.value)).toEqual([])
+    expect(picker.itinerary.previewMatch()).toBe('matched')
+    expect(editor.state.itineraryFileIds).toEqual([proofId])
+    expect(expense.itineraryFileIds).toEqual([])
+    if (pickerOnly) {
+      expect(picker.itinerary.confirm()).toBeNull()
+      expect(expense.itineraryFileIds).toEqual([proofId])
+    }
   })
   it('adopts new automatic suggestions until an employee edits the selection and rejects a stale confirmation', async () => {
     openItinerary()

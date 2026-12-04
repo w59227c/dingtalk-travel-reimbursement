@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +32,8 @@ class PdfInspection:
     embedded_images: int
     embedded_pixels: int
     page_count: int = 1
+    page_has_images: tuple[bool, ...] = ()
+    page_has_document_images: tuple[bool, ...] = ()
 
 
 def _resolved(value: Any) -> Any:
@@ -119,10 +121,11 @@ class _ResourceInspection:
     xobjects: int = 0
     images: int = 0
     pixels: int = 0
+    image_flags: dict[tuple[object, ...], tuple[bool, bool]] = field(default_factory=dict)
 
-    def inspect_resources(self, raw_resources: Any, *, depth: int) -> None:
+    def inspect_resources(self, raw_resources: Any, *, depth: int) -> tuple[bool, bool]:
         if raw_resources is None:
-            return
+            return False, False
         if depth > self.limits.max_resource_depth:
             raise _too_complex("PDF 资源嵌套层级超过限制")
         try:
@@ -133,7 +136,7 @@ class _ResourceInspection:
             raise _too_complex("PDF 资源结构无效")
         raw_xobjects = _raw_get(resources, "/XObject")
         if raw_xobjects is None:
-            return
+            return False, False
         try:
             xobjects = _resolved(raw_xobjects)
         except (PdfReadError, OSError, TypeError, ValueError, KeyError, RecursionError) as exc:
@@ -144,10 +147,14 @@ class _ResourceInspection:
             values = list(xobjects.values())
         except (PdfReadError, OSError, TypeError, ValueError, KeyError, RecursionError) as exc:
             raise _too_complex("PDF 内嵌对象结构无效") from exc
+        contains_image = contains_document_image = False
         for raw_object in values:
-            self.inspect_xobject(raw_object, depth=depth)
+            has_image, has_document_image = self.inspect_xobject(raw_object, depth=depth)
+            contains_image |= has_image
+            contains_document_image |= has_document_image
+        return contains_image, contains_document_image
 
-    def inspect_xobject(self, raw_object: Any, *, depth: int) -> None:
+    def inspect_xobject(self, raw_object: Any, *, depth: int) -> tuple[bool, bool]:
         if depth > self.limits.max_resource_depth:
             raise _too_complex("PDF 资源嵌套层级超过限制")
         try:
@@ -161,25 +168,28 @@ class _ResourceInspection:
         if identity in self.active:
             raise _too_complex("PDF 资源包含循环引用")
         if identity in self.visited:
-            return
+            return self.image_flags[identity]
         self.visited.add(identity)
         self.active.add(identity)
         self.xobjects += 1
         if self.xobjects > self.limits.max_xobjects:
             raise _too_complex("PDF 内嵌对象过多")
+        flags = (False, False)
         try:
             subtype = str(pdf_object.get("/Subtype", ""))
             if subtype == "/Image":
-                self._inspect_image(pdf_object, depth=depth)
+                flags = (True, self._inspect_image(pdf_object, depth=depth))
             elif subtype == "/Form":
                 resources = _raw_get(pdf_object, "/Resources")
                 if resources is None:
                     raise _too_complex("PDF 表单资源结构无效")
-                self.inspect_resources(resources, depth=depth + 1)
+                flags = self.inspect_resources(resources, depth=depth + 1)
         finally:
             self.active.discard(identity)
+        self.image_flags[identity] = flags
+        return flags
 
-    def _inspect_image(self, pdf_object: Any, *, depth: int) -> None:
+    def _inspect_image(self, pdf_object: Any, *, depth: int) -> bool:
         width = _positive_int(pdf_object.get("/Width"))
         height = _positive_int(pdf_object.get("/Height"))
         if width is None or height is None:
@@ -205,6 +215,9 @@ class _ResourceInspection:
                 self.inspect_xobject(raw_mask, depth=depth + 1)
             elif key == "/SMask":
                 raise _too_complex("PDF 图片遮罩结构无效")
+        # A tiny icon on an otherwise text-readable page is not a scanned ticket.
+        # It still counts toward every PDF resource and pixel limit above.
+        return max(width, height) >= 64
 
 
 def inspect_single_page_pdf(
@@ -244,7 +257,7 @@ def inspect_single_page_pdf(
         resources = _raw_get(page, "/Resources")
         _decoded_page_bytes(page, limits)
         resource_inspection = _ResourceInspection(limits, set(), set())
-        resource_inspection.inspect_resources(resources, depth=0)
+        page_images = [resource_inspection.inspect_resources(resources, depth=0)]
 
         # Supporting itineraries may span pages, but every page is checked
         # before storage/printing; OCR itself retains the one-receipt limit.
@@ -262,7 +275,9 @@ def inspect_single_page_pdf(
             ):
                 raise ApiError("PDF_PAGE_TOO_LARGE", "PDF 页面渲染尺寸超过限制", 400)
             _decoded_page_bytes(extra_page, limits)
-            resource_inspection.inspect_resources(_raw_get(extra_page, "/Resources"), depth=0)
+            page_images.append(
+                resource_inspection.inspect_resources(_raw_get(extra_page, "/Resources"), depth=0)
+            )
 
         text = ""
         layout_text = ""
@@ -297,6 +312,8 @@ def inspect_single_page_pdf(
             embedded_images=resource_inspection.images,
             embedded_pixels=resource_inspection.pixels,
             page_count=len(reader.pages),
+            page_has_images=tuple(has_image for has_image, _ in page_images),
+            page_has_document_images=tuple(has_image for _, has_image in page_images),
         )
     except ApiError:
         raise

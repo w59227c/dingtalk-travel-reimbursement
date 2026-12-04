@@ -4,45 +4,102 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
+from unicodedata import normalize
 
 from app.ocr.itinerary import ItineraryPage
 from app.ocr.payment_proofs import classify_bank_payment
 from app.ocr.special_receipts import PhysicalTaxiReceiptParser
+from app.ocr.types import OcrLine
+from app.ocr.waybills import (
+    is_standalone_waybill_title,
+    is_waybill_shipment_line,
+    is_waybill_statement,
+)
+
+_AIRLINE_TITLE = re.compile(r"航空运输电子客票行程单|航空运输电子客票|航空运输客票")
+_PAYMENT_TITLE = re.compile(
+    r"payment\s+(?:receipt|confirmation)|transaction\s+(?:receipt|details)|"
+    r"(?:bank\s+)?transfer\s+(?:receipt|confirmation)",
+)
+_WAYBILL_INVOICE_HEADING = re.compile(r"[^\d:：()（）\n]{0,40}电子发票")
+_WAYBILL_COMBINED_HEADING = re.compile(
+    rf"{_WAYBILL_INVOICE_HEADING.pattern}\s*[-—–·|一]?\s*(?:运单明细|快递明细|寄件明细)"
+)
+MIXED_WAYBILL_REASON = "材料同时包含运单和票据，请拆分文件或确认用途"
+MIXED_INVOICE_PROOF_REASON = "材料同时包含发票和证明信息，请确认用途"
 
 
-def classify_material(pages: Sequence[ItineraryPage], *, page_count: int) -> tuple[str, str | None]:
-    text = "\n".join(line.text for page in pages for line in page.lines)
+def _has_legacy_railway_evidence(text: str) -> bool:
+    compact = re.sub(r"\s+", "", text)
+    return bool(
+        re.search(r"铁路|火车票|高铁|二等座|一等座", compact)
+        and (
+            re.search(r"票价|车次", compact)
+            or re.search(r"(?<![A-Za-z0-9])[GDCZTK]\d{1,5}(?![A-Za-z0-9])", text)
+        )
+    )
+
+
+def _has_invoice_evidence(lines: Sequence[OcrLine]) -> bool:
+    text = normalize("NFKC", "\n".join(line.text for line in lines))
     compact = re.sub(r"\s+", "", text)
     lower = text.lower()
-    airline = bool(re.search(r"航空运输电子客票行程单|航空运输电子客票|航空运输客票", compact))
-    invoice = (
+    return (
         bool(
             re.search(
                 r"电子发票|增值税.*发票|通用机打发票|出租车.*发票|价税合计|铁路电子客票|铁路.*客票",
                 compact,
             )
         )
-        or airline
+        or bool(_AIRLINE_TITLE.search(compact))
         # Stamps often hide 机打/出租车 in a paper receipt's title. Require both
         # invoice evidence and the existing meter-field signature, not 发票 alone.
         or (
             "发票" in compact
-            and PhysicalTaxiReceiptParser().match([line for page in pages for line in page.lines])
-            >= 0.9
+            and PhysicalTaxiReceiptParser().match(list(lines)) >= 0.9
+        )
+        or (
+            not _PAYMENT_TITLE.search(lower)
+            and bool(re.search(r"\b(?:guest\s+invoice|tax\s+invoice|invoice|receipt)\b", lower))
+            and bool(re.search(r"\b(?:total|amount|paid|subtotal)\b", lower))
         )
     )
-    payment_title = bool(
-        re.search(
-            r"payment\s+(?:receipt|confirmation)|transaction\s+(?:receipt|details)|"
-            r"(?:bank\s+)?transfer\s+(?:receipt|confirmation)",
-            lower,
-        )
-    )
-    foreign_invoice = (
-        not payment_title
-        and bool(re.search(r"\b(?:guest\s+invoice|tax\s+invoice|invoice|receipt)\b", lower))
-        and bool(re.search(r"\b(?:total|amount|paid|subtotal)\b", lower))
-    )
+
+
+def _has_separate_receipt(page: ItineraryPage) -> bool:
+    lines = [line for line in page.lines if line.text.strip()]
+    # A waybill table can print its heading on two lines. Ignore the adjacent
+    # title fragments, and still check the rest of the page for receipt evidence.
+    receipt_lines = []
+    for index, line in enumerate(lines):
+        text = normalize("NFKC", line.text).strip()
+        if re.match(r"^(?:备注|说明)\s*[:：]", text) or is_waybill_shipment_line(text):
+            continue
+        if _WAYBILL_COMBINED_HEADING.fullmatch(text):
+            continue
+        if (
+            _WAYBILL_INVOICE_HEADING.fullmatch(text)
+            and index + 1 < len(lines)
+            and is_standalone_waybill_title(lines[index + 1].text)
+        ):
+            continue
+        receipt_lines.append(line)
+    text = normalize("NFKC", "\n".join(line.text for line in receipt_lines))
+    return _has_legacy_railway_evidence(text) or _has_invoice_evidence(receipt_lines)
+
+
+def classify_material(
+    pages: Sequence[ItineraryPage],
+    *,
+    page_count: int,
+    waybill_receipt_pages: Sequence[ItineraryPage] | None = None,
+) -> tuple[str, str | None]:
+    lines = [line for page in pages for line in page.lines]
+    text = "\n".join(line.text for line in lines)
+    compact = re.sub(r"\s+", "", text)
+    lower = text.lower()
+    airline = bool(_AIRLINE_TITLE.search(compact))
+    payment_title = bool(_PAYMENT_TITLE.search(lower))
     # A generic 明细 label is also found on invoices and payment screens. Require
     # a lodging bill title and multiple independent stay/table field signatures.
     hotel_bill = (
@@ -86,11 +143,19 @@ def classify_material(pages: Sequence[ItineraryPage], *, page_count: int) -> tup
     )
     if bank_payment is not None:
         payment = bank_payment == "posted"
-    if invoice or foreign_invoice:
+    if is_waybill_statement(pages):
+        # The waybill heading can quote its invoice title. Check the other
+        # lines in each reading layer for evidence of an actual source receipt.
+        if itinerary or payment or airline or any(
+            _has_separate_receipt(page) for page in (waybill_receipt_pages or pages)
+        ):
+            return "unknown", MIXED_WAYBILL_REASON
+        return "waybill", None
+    if _has_invoice_evidence(lines):
         if page_count != 1:
             return "unknown", "多页或混合票据请拆分为单张发票，或确认作为证明材料"
         if itinerary or payment:
-            return "unknown", "材料同时包含发票和证明信息，请确认用途"
+            return "unknown", MIXED_INVOICE_PROOF_REASON
         return "expense", None
     if hotel_bill:
         # A bill can contain an amount due; it is never proof of successful payment.
@@ -102,10 +167,6 @@ def classify_material(pages: Sequence[ItineraryPage], *, page_count: int) -> tup
     if payment:
         return "payment_proof", None
     # Legacy railway paper tickets do not necessarily contain the word 发票.
-    if (
-        page_count == 1
-        and re.search(r"铁路|火车票|高铁|二等座|一等座", compact)
-        and re.search(r"票价|车次|[GDCZTK]\d{1,5}", compact)
-    ):
+    if page_count == 1 and _has_legacy_railway_evidence(text):
         return "expense", None
-    return "unknown", "未能确定材料用途，请选择发票、行程单、住宿明细、付款凭证或其他材料"
+    return "unknown", "未能确定材料用途，请选择发票、行程单、住宿明细、付款凭证、运单明细或其他材料"

@@ -22,7 +22,7 @@ class ReadinessReport:
     checks: dict[str, str]
 
 
-_EXPECTED_ALEMBIC_REVISION = "20261130_0032"
+_EXPECTED_ALEMBIC_REVISION = "20261203_0033"
 _REQUIRED_COLUMNS = {
     "oa_template_profiles": {
         "profile_key",

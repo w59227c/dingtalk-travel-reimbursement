@@ -8,6 +8,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Header, Request, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.core.errors import ApiError
 from app.core.request_id import submission_request_id
@@ -18,11 +19,14 @@ from app.schemas.reimbursement_submissions import SubmitReimbursementRequest
 from app.schemas.responses import SubmissionData
 from app.services.general_approvals import verify_general_approvals
 from app.services.general_reimbursement import refresh_general_catalog
+from app.services.oa_reimbursement import matches_checkpointed_instance
 from app.services.oa_reimbursement_payload import (
     SnapshotOaInitiator,
     build_snapshot,
     collect_snapshot_source,
     is_oa_department_id,
+    parse_create_command,
+    parse_snapshot,
     require_submission_revision,
     serialize_snapshot,
     snapshot_sha256,
@@ -37,6 +41,7 @@ from app.services.reimbursement_drafts import draft_actor, history_draft_actor, 
 from app.services.reimbursement_recovery import failed_recovery_availability
 from app.services.reimbursement_submissions import (
     admin_confirm_manual_review_not_created,
+    admin_instance_recovery_candidate,
     admin_resume_manual_review_with_instance,
     create_or_get_submission,
     find_owned_submission_for_draft,
@@ -46,6 +51,8 @@ from app.services.reimbursement_submissions import (
 from app.services.sessions import (
     CurrentSession,
     SessionIdentity,
+    get_current_session,
+    has_admin_access,
     require_admin_csrf,
     selectable_departments,
 )
@@ -266,7 +273,7 @@ def get_reimbursement_submission(
 
 
 @router.post("/admin/oa/reimbursements/submissions/{submission_id}/recover")
-def recover_reimbursement_submission_as_admin(
+async def recover_reimbursement_submission_as_admin(
     submission_id: str,
     body: AdminSubmissionRecoveryRequest,
     request: Request,
@@ -277,27 +284,64 @@ def recover_reimbursement_submission_as_admin(
 
     if not request.app.state.settings.dingtalk_oa_worker_enabled:
         raise ApiError("OA_SUBMISSION_DISABLED", "审批处理服务尚未启用", 503)
+    administrator = SessionIdentity.from_record(current.record)
+    instance_id = body.process_instance_id or ""
+    verified_version = None
     if body.action == "ATTACH_INSTANCE":
-        submission = admin_resume_manual_review_with_instance(
-            database,
-            corp_id=current.record.corp_id,
-            submission_id=submission_id,
-            process_instance_id=body.process_instance_id or "",
-            admin_user_id=current.record.dingtalk_user_id,
-            verification_note=body.verification_note,
-            diagnostics=request.app.state.request_diagnostics,
+        candidate, instance_id = admin_instance_recovery_candidate(
+            database, corp_id=administrator.corp_id, submission_id=submission_id,
+            process_instance_id=instance_id,
         )
-    else:
-        submission = admin_confirm_manual_review_not_created(
-            database,
-            corp_id=current.record.corp_id,
-            submission_id=submission_id,
-            admin_user_id=current.record.dingtalk_user_id,
-            verification_note=body.verification_note,
-            confirm_uncertain_uploads_absent=body.confirm_uncertain_uploads_absent,
-            diagnostics=request.app.state.request_diagnostics,
+        if candidate.status != ReimbursementSubmissionStatus.MANUAL_REVIEW.value:
+            return success(_submission_data(database, candidate))
+        verified_version = candidate.status_version
+        command = parse_create_command(
+            candidate.oa_request_json, expected_sha256=candidate.oa_request_hash,
         )
-    return success(_submission_data(database, submission))
+        snapshot = parse_snapshot(
+            candidate.form_snapshot_json, expected_sha256=candidate.snapshot_sha256,
+        )
+        database.rollback()
+        instance = await request.app.state.dingtalk_workflow.get_process_instance(instance_id)
+        fresh = await run_in_threadpool(get_current_session, request, database)
+        if SessionIdentity.from_record(fresh.record) != administrator:
+            raise ApiError("UNAUTHORIZED", "登录状态已失效，请重新进入", 401)
+        if not await has_admin_access(request, database, fresh, fresh_directory=True):
+            raise ApiError("FORBIDDEN", "仅管理员可以执行此操作", 403)
+        if instance.instance_id != instance_id or not matches_checkpointed_instance(
+            command, instance, lambda: snapshot,
+        ):
+            raise ApiError(
+                "OA_READBACK_MISMATCH", "该审批与原提交不一致，请核对审批编号", 409,
+            )
+    database.rollback()
+
+    def persist_recovery() -> dict[str, object]:
+        with request.app.state.database_session_factory() as writer:
+            if verified_version is not None:
+                submission = admin_resume_manual_review_with_instance(
+                    writer,
+                    submission_id=submission_id,
+                    process_instance_id=instance_id,
+                    verified_status_version=verified_version,
+                    administrator=administrator,
+                    verification_note=body.verification_note,
+                    diagnostics=request.app.state.request_diagnostics,
+                )
+            else:
+                administrator.require_active(writer)
+                submission = admin_confirm_manual_review_not_created(
+                    writer,
+                    corp_id=administrator.corp_id,
+                    submission_id=submission_id,
+                    admin_user_id=administrator.user_id,
+                    verification_note=body.verification_note,
+                    confirm_uncertain_uploads_absent=body.confirm_uncertain_uploads_absent,
+                    diagnostics=request.app.state.request_diagnostics,
+                )
+            return success(_submission_data(writer, submission))
+
+    return await run_in_threadpool(persist_recovery)
 
 
 @router.post("/oa/reimbursements/submissions/{submission_id}/recheck")

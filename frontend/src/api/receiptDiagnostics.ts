@@ -9,8 +9,6 @@ export interface ReceiptDiagnostic {
     categoryId?: string
     transportType?: string | null
     requiresItinerary?: boolean
-    originalCurrency?: string | null
-    originalAmount?: string | null
     date?: string | null
     amount?: string | null
     description?: string | null

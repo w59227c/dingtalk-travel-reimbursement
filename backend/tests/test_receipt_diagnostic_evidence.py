@@ -31,7 +31,7 @@ def test_pdf_supplement_keeps_original_extractions_separate_from_derived_fields(
         settings.ocr_worker_limits,
         2026,
         FakeOcrEngine({"*": [OcrLine(scanned, 1)]}),
-        True,
+        "auto",
     )
     normal = run_itinerary_in_process(*args)
     diagnosed = run_itinerary_in_process(*args, diagnostics=True)

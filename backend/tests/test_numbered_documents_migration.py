@@ -42,7 +42,7 @@ def test_0030_preserves_old_snapshots_and_protects_numbered_history(
         if populated:
             with factory() as session:
                 seed_verifying(session, version=13)
-            for alias in ("20261125", "head-2", "-2"):
+            for alias in ("20261125", "head-3", "-3"):
                 command.downgrade(config, alias)
                 with engine.connect() as connection:
                     assert (
@@ -50,7 +50,7 @@ def test_0030_preserves_old_snapshots_and_protects_numbered_history(
                         .scalar_one() == "20261125_0030"
                     )
                 command.upgrade(config, "head")
-            for target in ("20261119_0029", "-3", "head-3"):
+            for target in ("20261119_0029", "-4", "head-4"):
                 with pytest.raises(RuntimeError, match="Cannot downgrade numbered"):
                     command.downgrade(config, target)
                 assert _database_ready(engine)
@@ -80,12 +80,12 @@ def test_0031_relative_downgrades_preserve_general_v12_history(
             old_id, old_json = old.id, old.form_snapshot_json
 
         for current, target in (
-            ("head", "-3"),
-            ("head", "head-3"),
-            ("20261125_0030", "head-3"),
+            ("head", "-4"),
+            ("head", "head-4"),
+            ("20261125_0030", "head-4"),
         ):
             command.upgrade(config, current)
-            rejected_target = "-2" if current == "20261125_0030" else "-4"
+            rejected_target = "-2" if current == "20261125_0030" else "-5"
             with pytest.raises(RuntimeError, match="Cannot discard reimbursement data"):
                 command.downgrade(config, rejected_target)
             command.downgrade(config, target)

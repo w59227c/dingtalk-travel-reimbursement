@@ -23,10 +23,16 @@ from app.core.errors import ApiError
 from app.core.ocr_stages import measure_ocr_stage
 from app.domain.expenses import calculate_expense_totals
 from app.domain.material_classification import (
+    HOTEL_DATE_FIELDS,
+    ITINERARY_DATE_FIELDS,
     MATERIAL_CLASSIFICATION_KEY,
+    MATERIAL_EDITS_KEY,
     PENDING_CLASSIFICATION_STATUSES,
     failed_material_classification,
     material_classification,
+    material_dates_reversed,
+    material_edits,
+    omit_conflicting_ocr_dates,
 )
 from app.models.reimbursement import (
     ReimbursementAttachmentKind,
@@ -41,6 +47,7 @@ from app.models.reimbursement import (
     utc_now,
 )
 from app.models.session import UserSession
+from app.schemas.material_details import MaterialEdits
 from app.schemas.reimbursements import ReimbursementDraftInput
 from app.services.excel_generator import (
     ResolvedProject,
@@ -57,9 +64,8 @@ from app.services.oa_reimbursement_payload import (
 )
 from app.services.oa_template_profiles import require_submission_ready_catalog
 from app.services.ocr_service import (
+    ITINERARY_OCR_VERSION,
     OcrService,
-    failed_expense_payload,
-    failed_itinerary_payload,
     parsed_expense_payload,
 )
 from app.services.process_jobs import KillableProcessRunner
@@ -81,7 +87,8 @@ from app.services.reimbursement_drafts import (
 )
 from app.services.reimbursement_ocr_state import (
     OCR_RUNNING_REQUEST_ID_KEY,
-    failed_ocr_payload,
+    failed_ocr_result,
+    interrupted_ocr_payload,
     ocr_is_actively_running,
     recover_stale_running_ocr,
     running_ocr_request_id,
@@ -165,14 +172,59 @@ class WorkbookPreviewSnapshot:
     filename: str | None = None
 
 
+def _normalize_legacy_itinerary_amount(payload: dict[str, object]) -> None:
+    summary, warnings = payload.get("summary"), payload.get("warnings")
+    if payload.get("kind") != "itinerary" or not isinstance(summary, dict):
+        return
+    summary["currency"] = "CNY"
+    older_recognition = (
+        payload.get("status") == "recognized" and payload.get("version") != ITINERARY_OCR_VERSION
+    )
+    if not isinstance(warnings, list):
+        if not older_recognition:
+            return
+        warnings = []
+    amount_warnings = {
+        "ITINERARY_CURRENCY_UNKNOWN",
+        "ITINERARY_CURRENCY_CONFLICT",
+        "ITINERARY_AMOUNT_NEEDS_REVIEW",
+    }
+    remaining = [
+        warning for warning in warnings
+        if not isinstance(warning, str) or warning not in amount_warnings
+    ]
+    if not older_recognition and len(remaining) == len(warnings):
+        return
+    # A legacy candidate may have come from a partial parse of several values.
+    # Retain it for manual review, and require a new recognition to match it.
+    payload["warnings"] = [*remaining, "ITINERARY_AMOUNT_NEEDS_REVIEW"]
+    payload["complete"] = False
+
+
+def _recognized_itinerary_summary(
+    payload: dict[str, object], file_id: str,
+) -> dict[str, object] | None:
+    summary = payload.get("summary")
+    if (
+        payload.get("kind") == "itinerary"
+        and payload.get("status") == "recognized"
+        and payload.get("fileId") == file_id
+        and isinstance(summary, dict)
+    ):
+        return summary
+    return None
+
+
 def serialize_draft_file(
     file: DraftFileSnapshot,
     *,
     ocr_timeout_seconds: int | None = None,
 ) -> dict[str, object]:
+    edits = material_edits(file.ocr_result_json)
     ocr_result: object | None = None
     payment_details: object | None = None
     hotel_bill_details: object | None = None
+    waybill_details: object | None = None
     if (
         file.ocr_status
         in {
@@ -185,15 +237,32 @@ def serialize_draft_file(
             ocr_result = json.loads(file.ocr_result_json)
             if isinstance(ocr_result, dict):
                 ocr_result.pop(MATERIAL_CLASSIFICATION_KEY, None)
+                ocr_result.pop(MATERIAL_EDITS_KEY, None)
                 ocr_result.pop(_PIPELINE_INPUT_HASH_KEY, None)
+                _normalize_legacy_itinerary_amount(ocr_result)
+                if file.attachment_kind == ReimbursementAttachmentKind.ITINERARY.value:
+                    summary = _recognized_itinerary_summary(ocr_result, file.id)
+                    if summary is not None:
+                        ocr_result["summary"] = omit_conflicting_ocr_dates(
+                            summary, edits or {}, ITINERARY_DATE_FIELDS,
+                        )
                 details = ocr_result.pop("paymentDetails", None)
                 hotel_details = ocr_result.pop("hotelBillDetails", None)
+                shipment_details = ocr_result.pop("waybillDetails", None)
+                if (
+                    file.processing_role == ReimbursementDraftFileRole.ATTACHMENT_ONLY.value
+                    and file.attachment_kind == ReimbursementAttachmentKind.WAYBILL.value
+                    and isinstance(shipment_details, dict)
+                ):
+                    waybill_details = shipment_details
                 if (
                     file.processing_role == ReimbursementDraftFileRole.ATTACHMENT_ONLY.value
                     and file.attachment_kind == ReimbursementAttachmentKind.HOTEL_BILL.value
                     and isinstance(hotel_details, dict)
                 ):
-                    hotel_bill_details = hotel_details
+                    hotel_bill_details = omit_conflicting_ocr_dates(
+                        hotel_details, edits or {}, HOTEL_DATE_FIELDS,
+                    )
                 if (
                     file.processing_role == ReimbursementDraftFileRole.ATTACHMENT_ONLY.value
                     and file.attachment_kind == ReimbursementAttachmentKind.PAYMENT_PROOF.value
@@ -229,6 +298,8 @@ def serialize_draft_file(
         **({"ocrInterruptedRequestId": interrupted_request} if interrupted_request else {}),
         "ocrResult": ocr_result,
         "paymentDetails": payment_details,
+        "waybillDetails": waybill_details,
+        "materialEdits": edits,
         "materialClassification": material_classification(file.ocr_result_json),
     }
 
@@ -330,9 +401,7 @@ def read_draft_file_content(
             file.storage_key, expected_size=file.size_bytes, expected_sha256=file.sha256
         )
     except (StagingIntegrityError, StagingObjectNotFound, StagingLayoutError, OSError):
-        raise ApiError(
-            "REIMBURSEMENT_DRAFT_FILE_CHANGED", "附件已丢失或内容发生变化，请重新上传", 409
-        ) from None
+        raise _file_changed_error() from None
     return file, content
 
 
@@ -384,9 +453,6 @@ async def persist_draft_upload(
     if upload_operation_id and (
         auto_classify
         or processing_role is not ReimbursementDraftFileRole.ATTACHMENT_ONLY
-        or attachment_kind not in {
-            ReimbursementAttachmentKind.OTHER, ReimbursementAttachmentKind.PAYMENT_PROOF,
-        }
     ):
         raise ApiError("VALIDATION_ERROR", "此材料用途不支持指定上传编号", 422)
     size_bytes, first_bytes, worker_path = _inspect_upload_spool(upload, settings=settings)
@@ -429,6 +495,9 @@ async def persist_draft_upload(
                     and previous.original_name == upload_type.original_name
                     and previous.processing_role == processing_role.value
                     and previous.attachment_kind == attachment_kind.value
+                    and bool((material_classification(previous.ocr_result_json) or {}).get(
+                        "manualAssociation"
+                    )) == manual_itinerary_association
                 ):
                     return DraftFileMutationResult(draft.revision, _snapshot(previous))
                 raise ApiError("UPLOAD_OPERATION_CONFLICT", "原上传任务已变化，请重新选择文件", 409)
@@ -573,7 +642,10 @@ async def validate_expense_source_conversion(
         raise ApiError("REIMBURSEMENT_FILE_BUSY", "材料正在识别，请稍后再修改", 409)
     source = _snapshot(file)
     database.rollback()
-    path = await _materialize_cancellation_safe(source, settings, staging)
+    try:
+        path = await _materialize_cancellation_safe(source, settings, staging)
+    except (StagingIntegrityError, StagingObjectNotFound, StagingLayoutError):
+        raise _file_changed_error() from None
     try:
         await validate_new_file(path, source.extension, settings, process_runner)
     finally:
@@ -591,6 +663,7 @@ def update_draft_file(
     original_name: str | None,
     settings: Settings,
     attachment_kind: ReimbursementAttachmentKind | None = None,
+    edits: MaterialEdits | None = None,
 ) -> DraftFileMutationResult:
     draft = require_owned_draft(
         database,
@@ -611,7 +684,7 @@ def update_draft_file(
             "票据正在识别，请稍后再修改",
             409,
         )
-    if processing_role is None and original_name is None and attachment_kind is None:
+    if all(value is None for value in (processing_role, original_name, attachment_kind, edits)):
         raise ApiError("VALIDATION_ERROR", "请指定要修改的文件信息", 422)
     if original_name is not None:
         file.original_name = validate_upload_name(
@@ -629,6 +702,10 @@ def update_draft_file(
         next_kind = "other"
         if classification and (classification.get("pageCount") or 1) != 1:
             raise ApiError("MULTI_PAGE_PDF_UNSUPPORTED", "请将多页材料拆分为单张发票后上传", 400)
+    if edits is not None:
+        expected_kind = "expense" if next_role == "EXPENSE_SOURCE" else next_kind
+        if edits.kind != expected_kind:
+            raise ApiError("VALIDATION_ERROR", "材料信息与当前用途不一致，请重新核对", 422)
     if next_role != file.processing_role or next_kind != file.attachment_kind:
         detached_input_json = detach_draft_file_from_input(
             database,
@@ -639,8 +716,12 @@ def update_draft_file(
         file.attachment_kind = next_kind
         file.ocr_status = ReimbursementOcrStatus.NOT_REQUESTED.value
         file.ocr_result_json = None
+    payload = (
+        json.loads(file.ocr_result_json)
+        if (confirms_purpose or edits is not None) and file.ocr_result_json
+        else {}
+    )
     if confirms_purpose:
-        payload = json.loads(file.ocr_result_json) if file.ocr_result_json else {}
         next_classification = {
             "status": "confirmed",
             "kind": "expense" if next_role == "EXPENSE_SOURCE" else next_kind,
@@ -654,6 +735,26 @@ def update_draft_file(
         ):
             next_classification["manualAssociation"] = True
         payload[MATERIAL_CLASSIFICATION_KEY] = next_classification
+    if edits is not None:
+        existing = material_edits(file.ocr_result_json) or {}
+        patch = edits.model_dump(mode="json", by_alias=True, exclude_unset=True)
+        merged = {**existing, **patch}
+        if edits.kind == "hotel_bill" and any(field in patch for field in HOTEL_DATE_FIELDS):
+            recognized = payload.get("hotelBillDetails")
+            visible = omit_conflicting_ocr_dates(
+                recognized if isinstance(recognized, dict) else {}, existing, HOTEL_DATE_FIELDS,
+            )
+            if material_dates_reversed({**visible, **merged}, HOTEL_DATE_FIELDS):
+                raise ApiError("VALIDATION_ERROR", "离店日期不能早于入住日期", 422)
+        if edits.kind == "itinerary" and any(field in patch for field in ITINERARY_DATE_FIELDS):
+            visible = omit_conflicting_ocr_dates(
+                _recognized_itinerary_summary(payload, file.id) or {}, existing,
+                ITINERARY_DATE_FIELDS,
+            )
+            if material_dates_reversed({**visible, **merged}, ITINERARY_DATE_FIELDS):
+                raise ApiError("VALIDATION_ERROR", "结束日期不能早于开始日期", 422)
+        payload[MATERIAL_EDITS_KEY] = merged
+    if confirms_purpose or edits is not None:
         file.ocr_result_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
     new_revision = bump_owned_draft_revision(
@@ -992,24 +1093,28 @@ async def recognize_draft_file(
             marker_data[OCR_RUNNING_REQUEST_ID_KEY] = request_id
         if classification:
             marker_data[MATERIAL_CLASSIFICATION_KEY] = classification
+        edits = material_edits(file.ocr_result_json)
+        if edits is not None:
+            marker_data[MATERIAL_EDITS_KEY] = edits
         marker = json.dumps(marker_data, separators=(",", ":"), sort_keys=True)
-        is_itinerary = (
-            file.processing_role == ReimbursementDraftFileRole.ATTACHMENT_ONLY.value
-            and file.attachment_kind == ReimbursementAttachmentKind.ITINERARY.value
+        attachment_kind = (
+            file.attachment_kind
+            if file.processing_role == ReimbursementDraftFileRole.ATTACHMENT_ONLY.value
+            else ReimbursementAttachmentKind.OTHER.value
         )
-        is_hotel_bill = (
-            file.processing_role == ReimbursementDraftFileRole.ATTACHMENT_ONLY.value
-            and file.attachment_kind == ReimbursementAttachmentKind.HOTEL_BILL.value
-        )
+        is_itinerary = attachment_kind == ReimbursementAttachmentKind.ITINERARY.value
+        is_hotel_bill = attachment_kind == ReimbursementAttachmentKind.HOTEL_BILL.value
+        is_waybill = attachment_kind == ReimbursementAttachmentKind.WAYBILL.value
         if (
             file.processing_role != ReimbursementDraftFileRole.EXPENSE_SOURCE.value
             and not is_itinerary
             and not is_hotel_bill
+            and not is_waybill
             and not auto_classify
         ):
             raise ApiError(
                 "REIMBURSEMENT_FILE_OCR_NOT_ALLOWED",
-                "仅票据来源或行程单材料可进行识别",
+                "当前材料用途不支持重新识别",
                 409,
             )
         if ocr_is_actively_running(
@@ -1054,20 +1159,6 @@ async def recognize_draft_file(
 
     worker_path: Path | None = None
     final_status = ReimbursementOcrStatus.COMPLETE
-    failure_payload = failed_itinerary_payload if is_itinerary else failed_expense_payload
-    if is_hotel_bill:
-        # Stay OCR is advisory even if the model is unavailable or times out.
-        # Keep failed expense-shaped candidates out of this attachment's data.
-        def failure_payload(_file_id: str, code: str, message: str) -> dict[str, object]:
-            return {
-                "status": "failed",
-                "kind": "hotel_bill",
-                "error": {"code": code, "message": message},
-                "warnings": ["HOTEL_BILL_INCOMPLETE", "HOTEL_BILL_REVIEW_REQUIRED"],
-                "hotelBillDetails": {
-                    "warnings": ["HOTEL_BILL_INCOMPLETE", "HOTEL_BILL_REVIEW_REQUIRED"]
-                },
-            }
 
     try:
         with measure_ocr_stage("read_file"):
@@ -1080,7 +1171,7 @@ async def recognize_draft_file(
             size=source.size_bytes,
             original_name=source.original_name,
         )
-        if auto_classify or is_hotel_bill:
+        if auto_classify or is_hotel_bill or is_waybill:
             payload = await ocr_service.recognize_material_file(
                 stored,
                 reference_year=reference_year,
@@ -1095,6 +1186,19 @@ async def recognize_draft_file(
                         {"warnings": ["HOTEL_BILL_INCOMPLETE", "HOTEL_BILL_REVIEW_REQUIRED"]},
                     )
                 }
+            elif is_waybill and not auto_classify:
+                details = payload.get("waybillDetails")
+                if isinstance(details, dict) and any(
+                    details.get(key) is not None and details.get(key) != []
+                    for key in ("shipments", "invoiceNumber", "invoiceDate", "total")
+                ):
+                    payload = {"waybillDetails": details}
+                else:
+                    final_status = ReimbursementOcrStatus.FAILED
+                    payload = failed_ocr_result(
+                        file_id, attachment_kind,
+                        "WAYBILL_NOT_RECOGNIZED", "未识别到运单明细，原文件仍可关联",
+                    )
         elif is_itinerary:
             payload = await ocr_service.recognize_itinerary_file(
                 stored,
@@ -1108,8 +1212,9 @@ async def recognize_draft_file(
             )
             payload = parsed_expense_payload(file_id, parsed)
     except asyncio.CancelledError:
-        payload = failure_payload(
+        payload = failed_ocr_result(
             file_id,
+            attachment_kind,
             "OCR_CANCELLED",
             "票据识别已中断，请重试",
         )
@@ -1126,20 +1231,22 @@ async def recognize_draft_file(
                 pipeline_input_json=pipeline_input_json,
                 session_id_hash=session_id_hash,
                 request_id=request_id,
+                previous=source,
             )
         )
         raise
     except ApiError as exc:
         final_status = ReimbursementOcrStatus.FAILED
-        payload = failure_payload(file_id, exc.code, exc.message)
+        payload = failed_ocr_result(file_id, attachment_kind, exc.code, exc.message)
     except Exception as exc:  # Defensive: never log OCR text or a staging path.
         logger.error(
             "Unexpected durable reimbursement OCR error",
             extra={"draft_file_id": file_id, "exception_type": type(exc).__name__},
         )
         final_status = ReimbursementOcrStatus.FAILED
-        payload = failure_payload(
+        payload = failed_ocr_result(
             file_id,
+            attachment_kind,
             "OCR_FAILED",
             "票据识别失败，请手工填写",
         )
@@ -1161,7 +1268,7 @@ async def recognize_draft_file(
             session_id_hash=session_id_hash,
             request_id=request_id,
         )
-    except ApiError:
+    except ApiError as exc:
         _mark_ocr_interrupted(
             session_factory=session_factory,
             actor=actor,
@@ -1169,6 +1276,8 @@ async def recognize_draft_file(
             file_id=file_id,
             marker=marker,
             request_id=request_id,
+            session_ended=exc.status_code == 401,
+            previous=source,
         )
         raise
 
@@ -1616,7 +1725,8 @@ def _finish_ocr(
         if isinstance(final_classification, dict) and auto_attempt:
             kind = final_classification.get("kind")
             next_role = "EXPENSE_SOURCE" if kind == "expense" else "ATTACHMENT_ONLY"
-            next_kind = kind if kind in {"itinerary", "payment_proof", "hotel_bill"} else "other"
+            proof_kinds = {"itinerary", "payment_proof", "hotel_bill", "waybill"}
+            next_kind = kind if kind in proof_kinds else "other"
             if file.processing_role != next_role or file.attachment_kind != next_kind:
                 if pipeline_input_json is None:
                     draft.input_json = detach_draft_file_from_input(
@@ -1627,6 +1737,12 @@ def _finish_ocr(
                 elif _input_references_file(draft.input_json, file.id):
                     raise _pipeline_not_allowed_error()
                 file.processing_role, file.attachment_kind = next_role, next_kind
+        edits = material_edits(marker)
+        effective_kind = (
+            "expense" if file.processing_role == "EXPENSE_SOURCE" else file.attachment_kind
+        )
+        if edits is not None and edits.get("kind") == effective_kind:
+            payload[MATERIAL_EDITS_KEY] = edits
         file.ocr_status = final_status.value
         file.ocr_result_json = json.dumps(
             payload,
@@ -1639,7 +1755,7 @@ def _finish_ocr(
         return DraftFileMutationResult(revision=draft.revision, file=_snapshot(file))
 
 
-def _set_ocr_failed_without_revision(
+def _settle_interrupted_ocr_without_revision(
     session_factory: sessionmaker[Session],
     actor: DraftActor,
     draft_id: str,
@@ -1649,6 +1765,7 @@ def _set_ocr_failed_without_revision(
     message: str,
     *,
     request_id: str | None = None,
+    previous: DraftFileSnapshot | None = None,
 ) -> None:
     with session_factory() as database:
         file = database.scalar(
@@ -1667,16 +1784,18 @@ def _set_ocr_failed_without_revision(
         )
         if file is None:
             return
-        payload = failed_ocr_payload(
-            file,
-            marker=marker,
-            code=code,
-            message=message,
-            request_id=request_id,
-        )
-        # The SELECT above only prepares the safe failure payload. A newer
-        # retry can replace the marker before this write, so cleanup must CAS
-        # the old marker too rather than flushing an ORM update by primary key.
+        if previous is not None and previous.ocr_status == ReimbursementOcrStatus.COMPLETE.value:
+            status, result_json = previous.ocr_status, previous.ocr_result_json
+        else:
+            status = ReimbursementOcrStatus.FAILED.value
+            payload = interrupted_ocr_payload(
+                file, marker=marker, code=code, message=message, request_id=request_id,
+            )
+            result_json = json.dumps(
+                payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True,
+            )
+        # A newer retry can replace the marker before this write, so guard the
+        # settlement with the original marker as well as file ownership.
         database.execute(
             update(ReimbursementDraftFile)
             .where(
@@ -1693,12 +1812,7 @@ def _set_ocr_failed_without_revision(
                     )
                 ),
             )
-            .values(
-                ocr_status=ReimbursementOcrStatus.FAILED.value,
-                ocr_result_json=json.dumps(
-                    payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True
-                ),
-            )
+            .values(ocr_status=status, ocr_result_json=result_json)
             .execution_options(synchronize_session=False)
         )
         database.commit()
@@ -1712,16 +1826,19 @@ def _mark_ocr_interrupted(
     file_id: str,
     marker: str,
     request_id: str | None,
+    session_ended: bool = False,
+    previous: DraftFileSnapshot | None = None,
 ) -> None:
-    _set_ocr_failed_without_revision(
+    _settle_interrupted_ocr_without_revision(
         session_factory,
         actor,
         draft_id,
         file_id,
         marker,
-        "OCR_RESULT_CONFLICT",
-        "报销内容在识别期间已变更，请重试",
+        "OCR_CANCELLED" if session_ended else "OCR_RESULT_CONFLICT",
+        "登录已失效，识别已中断，请重试" if session_ended else "报销内容在识别期间已变更，请重试",
         request_id=request_id,
+        previous=previous if session_ended else None,
     )
 
 
@@ -1737,6 +1854,7 @@ def _settle_cancelled_ocr(
     pipeline_input_json: str | None = None,
     session_id_hash: str | None = None,
     request_id: str | None = None,
+    previous: DraftFileSnapshot | None = None,
 ) -> None:
     try:
         _finish_ocr(
@@ -1752,7 +1870,7 @@ def _settle_cancelled_ocr(
             session_id_hash=session_id_hash,
             request_id=request_id,
         )
-    except ApiError:
+    except ApiError as exc:
         _mark_ocr_interrupted(
             session_factory=session_factory,
             actor=actor,
@@ -1760,6 +1878,8 @@ def _settle_cancelled_ocr(
             file_id=file_id,
             marker=marker,
             request_id=request_id,
+            session_ended=exc.status_code == 401,
+            previous=previous,
         )
 
 
@@ -1947,6 +2067,12 @@ def _file_not_found_error() -> ApiError:
         "REIMBURSEMENT_FILE_NOT_FOUND",
         "票据文件不存在",
         404,
+    )
+
+
+def _file_changed_error() -> ApiError:
+    return ApiError(
+        "REIMBURSEMENT_DRAFT_FILE_CHANGED", "附件已丢失或内容发生变化，请重新上传", 409
     )
 
 

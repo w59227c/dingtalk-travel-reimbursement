@@ -5,11 +5,15 @@ import ExpenseMaterialFile from './ExpenseMaterialFile.vue'
 import type { ExpenseItem } from '@/types/expenses'
 import type { ReimbursementDraftFile } from '@/types/reimbursements'
 import { isCourierExpense, linkedExpenseProofs, missingExpenseMaterials } from '@/utils/expenseProofs'
+import { effectiveMaterialDetails } from '@/utils/materialDetails'
+import { durableOcrSummary, proofAmountText, type MaterialRecognitionStatus } from '@/utils/receiptFiles'
 
 const props = withDefaults(defineProps<{
   item: ExpenseItem
   files: ReimbursementDraftFile[]
   disabled: boolean
+  editDisabledReason: (file: ReimbursementDraftFile) => string
+  proofRecognition: (file: ReimbursementDraftFile) => MaterialRecognitionStatus | undefined
   previewLoading: boolean
   mobile?: boolean
   hasItinerarySuggestion?: boolean
@@ -19,10 +23,10 @@ const props = withDefaults(defineProps<{
 }>(), { allowPreview: true })
 const emit = defineEmits<{
   preview: [file: ReimbursementDraftFile]
+  retry: [file: ReimbursementDraftFile]
   purpose: [file: ReimbursementDraftFile]
   manage: [kind: 'payment_proof' | 'hotel_bill' | 'waybill']
   itinerary: []
-  'unlink-payment-proof': [fileId: string]
 }>()
 const missing = computed(() => missingExpenseMaterials(props.item, props.files, { allowPurged: props.allowPurged }))
 const paymentFiles = computed(() => linkedExpenseProofs(props.item, props.files, 'payment_proof', { allowPurged: props.allowPurged }))
@@ -32,11 +36,13 @@ const waybills = computed(() => linkedExpenseProofs(props.item, props.files, 'wa
 const canLinkWaybill = computed(() => props.allowPreview && (isCourierExpense(props.item) || waybills.value.length > 0))
 
 function hotelSummary(file: ReimbursementDraftFile): string {
-  const details = file.hotelBillDetails
-  if (!details) return props.allowPreview ? '请预览核对住宿信息。' : ''
-  return [details.guest, details.checkIn && `${details.checkIn} 入住`, details.checkOut && `${details.checkOut} 离店`,
-    details.nights && `${details.nights} 晚`, details.nightlyRate && `单价 ${details.nightlyRate}`,
-    details.total && `合计 ${details.total}`, details.currency].filter(Boolean).join(' · ')
+  const details = effectiveMaterialDetails(file)
+  const summary = details?.kind === 'hotel_bill' ? [
+    details.guest, details.checkIn && `${details.checkIn} 入住`, details.checkOut && `${details.checkOut} 离店`,
+    details.nights && `${details.nights} 晚`, details.nightlyRate && `每晚房价 ${proofAmountText(details.nightlyRate)}`,
+    details.total && `合计 ${proofAmountText(details.total)}`,
+  ].filter(Boolean).join(' · ') : ''
+  return summary || (props.allowPreview ? '请预览核对住宿信息。' : '')
 }
 </script>
 
@@ -56,6 +62,7 @@ function hotelSummary(file: ReimbursementDraftFile): string {
         #actions
       >
         <el-button
+          class="material-associate-button"
           type="primary"
           plain
           size="small"
@@ -75,22 +82,31 @@ function hotelSummary(file: ReimbursementDraftFile): string {
         v-for="file in waybills"
         :key="file.id"
         :name="file.name"
+        :summary="durableOcrSummary(file)"
+        :inline-actions="allowPreview"
+        :mobile="mobile"
         :preview-available="allowPreview && file.status !== 'PURGED'"
         :preview-loading="previewLoading"
+        :action-reason="canLinkWaybill ? editDisabledReason(file) : ''"
+        :recognition="canLinkWaybill ? proofRecognition(file) : undefined"
         @preview="emit('preview', file)"
+        @retry="emit('retry', file)"
       >
         <template
           v-if="canLinkWaybill"
-          #actions
+          #actions="{ describedBy }"
         >
           <el-button
             type="primary"
             plain
             size="small"
-            :disabled="disabled"
+            :disabled="Boolean(editDisabledReason(file))"
+            :aria-describedby="describedBy"
+            :title="editDisabledReason(file) || undefined"
+            data-testid="edit-reimbursement-material"
             @click="emit('purpose', file)"
           >
-            修改用途
+            编辑
           </el-button>
         </template>
       </ExpenseMaterialFile>
@@ -107,8 +123,29 @@ function hotelSummary(file: ReimbursementDraftFile): string {
         :preview-available="allowPreview && file.status !== 'PURGED'"
         :preview-loading="previewLoading"
         data-testid="manual-receipt-attached"
+        :inline-actions="allowPreview"
+        :mobile="mobile"
+        :action-reason="allowPreview ? editDisabledReason(file) : ''"
         @preview="emit('preview', file)"
-      />
+      >
+        <template
+          v-if="allowPreview"
+          #actions="{ describedBy }"
+        >
+          <el-button
+            type="primary"
+            plain
+            size="small"
+            :disabled="Boolean(editDisabledReason(file))"
+            :aria-describedby="describedBy"
+            :title="editDisabledReason(file) || undefined"
+            data-testid="edit-reimbursement-material"
+            @click="emit('purpose', file)"
+          >
+            编辑
+          </el-button>
+        </template>
+      </ExpenseMaterialFile>
     </ExpenseMaterialGroup>
     <ExpenseMaterialGroup
       v-if="item.category === 'lodging' || hotelFiles.length"
@@ -121,6 +158,7 @@ function hotelSummary(file: ReimbursementDraftFile): string {
         #actions
       >
         <el-button
+          class="material-associate-button"
           type="primary"
           plain
           size="small"
@@ -145,21 +183,29 @@ function hotelSummary(file: ReimbursementDraftFile): string {
         :preview-loading="previewLoading"
         :summary="hotelSummary(file)"
         class="attached-material"
+        :inline-actions="allowPreview"
+        :mobile="mobile"
         data-testid="hotel-bill-attached"
+        :action-reason="allowPreview ? editDisabledReason(file) : ''"
+        :recognition="allowPreview ? proofRecognition(file) : undefined"
         @preview="emit('preview', file)"
+        @retry="emit('retry', file)"
       >
         <template
           v-if="allowPreview"
-          #actions
+          #actions="{ describedBy }"
         >
           <el-button
             type="primary"
             plain
             size="small"
-            :disabled="disabled"
+            :disabled="Boolean(editDisabledReason(file))"
+            :aria-describedby="describedBy"
+            :title="editDisabledReason(file) || undefined"
+            data-testid="edit-reimbursement-material"
             @click="emit('purpose', file)"
           >
-            修改用途
+            编辑
           </el-button>
         </template>
       </ExpenseMaterialFile>
@@ -173,6 +219,7 @@ function hotelSummary(file: ReimbursementDraftFile): string {
         #actions
       >
         <el-button
+          class="material-associate-button"
           type="primary"
           plain
           size="small"
@@ -197,6 +244,7 @@ function hotelSummary(file: ReimbursementDraftFile): string {
         #actions
       >
         <el-button
+          class="material-associate-button"
           type="primary"
           plain
           size="small"
@@ -217,16 +265,34 @@ function hotelSummary(file: ReimbursementDraftFile): string {
         v-for="file in paymentFiles"
         :key="file.id"
         :name="file.name"
+        :summary="durableOcrSummary(file)"
         :preview-available="allowPreview && file.status !== 'PURGED'"
         :preview-loading="previewLoading"
         class="attached-material"
-        :unlinkable="allowPreview"
-        :unlink-disabled="disabled"
+        :inline-actions="allowPreview"
         :mobile="mobile"
         data-testid="payment-proof-attached"
+        :action-reason="allowPreview ? editDisabledReason(file) : ''"
         @preview="emit('preview', file)"
-        @unlink="emit('unlink-payment-proof', file.id)"
-      />
+      >
+        <template
+          v-if="allowPreview"
+          #actions="{ describedBy }"
+        >
+          <el-button
+            type="primary"
+            plain
+            size="small"
+            :disabled="Boolean(editDisabledReason(file))"
+            :aria-describedby="describedBy"
+            :title="editDisabledReason(file) || undefined"
+            data-testid="edit-reimbursement-material"
+            @click="emit('purpose', file)"
+          >
+            编辑
+          </el-button>
+        </template>
+      </ExpenseMaterialFile>
     </ExpenseMaterialGroup>
   </div>
 </template>

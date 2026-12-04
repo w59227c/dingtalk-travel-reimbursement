@@ -24,7 +24,6 @@ const sourceNames: Record<string, string> = { pdf_text: 'PDF 原生文字', padd
 const parserNames: Record<string, string> = {
   TrainTicketParser: '铁路票据专用规则',
   PhysicalTaxiReceiptParser: '纸质出租车票专用规则',
-  ForeignReceiptParser: '境外票据规则',
   GenericInvoiceParser: '通用发票规则',
   FallbackParser: '保守兜底规则',
 }
@@ -40,9 +39,6 @@ const transportNames: Record<string, string> = { ride_hailing: '网约车', taxi
 const diagnosticWarningMessages = new Map([
   ['MISSING_AMOUNT', '未可靠识别金额，请核对原件'],
   ['MISSING_DATE', '未可靠识别日期，请核对原件'],
-  ['CURRENCY_REQUIRES_REVIEW', '无法确定币种，请核对票面'],
-  ['MISSING_ORIGINAL_AMOUNT', '未识别原币金额，请核对票面'],
-  ['AMBIGUOUS_ORIGINAL_AMOUNT', '票面有多个候选金额，请核对原币合计'],
   ['AMBIGUOUS_RECEIPT_DATE', '无法确定票面日期，请核对日期格式和日期字段'],
 ])
 
@@ -235,9 +231,6 @@ async function run(): Promise<void> {
       </p>
       <p v-if="report.recognition.transportType">
         识别细分类型：{{ transportNames[report.recognition.transportType] ?? report.recognition.transportType }}<span v-if="report.recognition.requiresItinerary">；需关联行程单</span>
-      </p>
-      <p v-if="report.recognition.originalCurrency || report.recognition.originalAmount">
-        原币金额：{{ report.recognition.originalAmount ?? '未识别' }} {{ report.recognition.originalCurrency ?? '币种未识别' }}
       </p>
       <p
         v-for="warning in report.recognition.warnings ?? []"

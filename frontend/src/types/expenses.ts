@@ -89,12 +89,6 @@ export function isTaxiExpense(item: Pick<ExpenseItem, 'transportType'>): boolean
   return item.transportType === 'ride_hailing' || item.transportType === 'taxi'
 }
 
-export function isForeignExpense(item: Pick<ExpenseItem, 'originalCurrency' | 'warnings' | 'requiresCnyConfirmation'>): boolean {
-  return Boolean(item.requiresCnyConfirmation)
-    || Boolean(item.originalCurrency && item.originalCurrency.toUpperCase() !== 'CNY')
-    || Boolean(item.warnings?.includes('FOREIGN_CURRENCY_REQUIRES_CNY_AMOUNT'))
-}
-
 export interface SubsidyResult {
   /** Stable key used to keep each amount attached to its source approval. */
   relatedApprovalId?: string

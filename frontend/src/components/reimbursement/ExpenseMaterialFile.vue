@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { nextTick } from 'vue'
+import { useId } from 'vue'
+import RequestErrorMessage from '@/components/RequestErrorMessage.vue'
+import type { MaterialRecognitionStatus } from '@/utils/receiptFiles'
 
 withDefaults(defineProps<{
   name: string
@@ -8,30 +10,19 @@ withDefaults(defineProps<{
   previewLabel?: string
   summary?: string
   inlineActions?: boolean
-  unlinkable?: boolean
-  unlinkDisabled?: boolean
   mobile?: boolean
-}>(), { summary: '', previewLabel: undefined })
-const emit = defineEmits<{ preview: []; unlink: [] }>()
-
-async function unlink(event: MouseEvent): Promise<void> {
-  const button = event.currentTarget as HTMLButtonElement
-  const fallback = document.activeElement === button
-    ? button.closest('.el-table__row, .expense-mobile-card')?.querySelector<HTMLElement>('.expense-item-card__description')
-    : null
-  emit('unlink')
-  await nextTick()
-  if (fallback?.isConnected && !button.isConnected && document.activeElement === document.body) {
-    fallback.focus({ preventScroll: true })
-  }
-}
+  actionReason?: string
+  recognition?: MaterialRecognitionStatus
+}>(), { summary: '', previewLabel: undefined, actionReason: '', recognition: undefined })
+defineEmits<{ preview: []; retry: [] }>()
+const reasonId = useId()
 </script>
 
 <template>
   <div
     class="expense-material-file"
     :class="{
-      'expense-material-file--inline-actions': inlineActions || unlinkable,
+      'expense-material-file--inline-actions': inlineActions,
       'expense-material-file--mobile': mobile,
     }"
   >
@@ -56,24 +47,42 @@ async function unlink(event: MouseEvent): Promise<void> {
       {{ summary }}
     </p>
     <div
-      v-if="unlinkable || $slots.actions"
+      v-if="$slots.actions || recognition"
       class="material-actions"
     >
+      <slot
+        name="actions"
+        :described-by="actionReason ? reasonId : undefined"
+      />
       <el-button
-        v-if="unlinkable"
+        v-if="recognition"
+        type="primary"
         plain
         size="small"
-        :disabled="unlinkDisabled"
-        :aria-label="`解除关联 ${name}`"
-        @click="unlink"
+        :loading="recognition.retrying"
+        :disabled="Boolean(actionReason)"
+        :aria-describedby="actionReason ? reasonId : undefined"
+        @click="$emit('retry')"
       >
-        解除关联
+        重新识别
       </el-button>
-      <slot
-        v-else
-        name="actions"
-      />
     </div>
+    <p
+      v-if="recognition?.error"
+      class="field-error expense-material-file__recognition-error"
+    >
+      <RequestErrorMessage
+        :message="recognition.error"
+        omit-retry-hint
+      />
+    </p>
+    <p
+      v-if="actionReason"
+      :id="reasonId"
+      class="expense-material-file__action-reason"
+    >
+      {{ actionReason }}
+    </p>
   </div>
 </template>
 
@@ -82,12 +91,13 @@ async function unlink(event: MouseEvent): Promise<void> {
 .expense-material-file + .expense-material-file { padding-top: 8px; border-top: 1px solid #eaeef4; }
 .material-preview { justify-self: start; max-width: 100%; padding: 0; border: 0; background: none; color: var(--el-color-primary); cursor: pointer; overflow-wrap: anywhere; text-align: left; font: inherit; font-weight: 600; }
 .expense-material-file__name { color: #667085; overflow-wrap: anywhere; }
-.linked-proof-summary { margin: 0; color: #98a2b3; overflow-wrap: anywhere; }
+:is(.linked-proof-summary, .expense-material-file__action-reason) { margin: 0; color: #667085; overflow-wrap: anywhere; }
 .material-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; }
 .material-actions :deep(.el-button) { margin-left: 0; }
+.expense-material-file__recognition-error { margin: 0; overflow-wrap: anywhere; }
 .expense-material-file--inline-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
 .expense-material-file--inline-actions :is(.material-preview, .expense-material-file__name) { flex: 1 1 5.5em; min-width: 0; }
-.expense-material-file--inline-actions .linked-proof-summary { flex-basis: 100%; order: 1; }
+.expense-material-file--inline-actions :is(.linked-proof-summary, .expense-material-file__action-reason, .expense-material-file__recognition-error) { flex-basis: 100%; order: 1; }
 .expense-material-file--inline-actions .material-actions { flex: none; margin-inline-start: auto; }
 .expense-material-file--inline-actions.expense-material-file--mobile :deep(.material-actions .el-button) { min-height: 44px; }
 </style>

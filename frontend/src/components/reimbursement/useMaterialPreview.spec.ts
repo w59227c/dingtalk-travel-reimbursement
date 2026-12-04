@@ -28,7 +28,7 @@ function deferred<T>() {
 const image = new Blob(['synthetic-image'], { type: 'image/png' })
 const pdf = new Blob(['synthetic-pdf'], { type: 'application/pdf' })
 
-describe.each([false, true])('material preview lifecycle, mobile=%s', (mobile) => {
+describe('material preview lifecycle', () => {
   let scope: EffectScope
   let context: { draftId: string | undefined; submitted: boolean; files: ReimbursementDraftFile[] }
   let preview: ReturnType<typeof useMaterialPreview>
@@ -49,7 +49,6 @@ describe.each([false, true])('material preview lifecycle, mobile=%s', (mobile) =
     preview = scope.run(() => useMaterialPreview({
       draftId: () => context.draftId,
       files: () => context.files,
-      mobile: () => mobile,
       submitted: () => context.submitted,
     }))!
     vi.mocked(getReimbursementFileContent).mockResolvedValue(image)
@@ -72,11 +71,11 @@ describe.each([false, true])('material preview lifecycle, mobile=%s', (mobile) =
     expect(revokeUrl.mock.calls).toEqual([['blob:preview-1'], ['blob:preview-2']])
   })
 
-  it('uses the appropriate direct PDF renderer and can return from compatible mode', async () => {
+  it('loads the original PDF for the client renderer and can return from compatible mode', async () => {
     vi.mocked(getReimbursementFileContent).mockResolvedValue(pdf)
     await preview.open(context.files[1])
-    expect(preview.state.blob).toBe(mobile ? pdf : null)
-    expect(preview.state.url).toBe(mobile ? '' : 'blob:preview-1')
+    expect(preview.state.blob).toBe(pdf)
+    expect(preview.state.url).toBe('')
     expect(getReimbursementPdfPreviewPage).not.toHaveBeenCalled()
     await preview.setMode('compatible')
     expect(preview.state).toMatchObject({ mode: 'compatible', blob: null, page: 1, pageCount: 2 })

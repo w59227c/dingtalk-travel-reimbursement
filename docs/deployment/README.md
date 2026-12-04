@@ -20,6 +20,8 @@ OCR 单槽使用 8 个 CPU 线程并限制为 8 GiB，Web 限制 1 核、256 MiB
 30 GiB；剩余资源保留给宿主系统、Docker、页缓存、备份和突发任务。当前程序只允许一个 OCR
 执行槽，不要把 `OCR_CONCURRENCY` 改成大于 1。低资源测试服务器可参考 `compose.dev.yaml`。
 
+启动前，在私密 `.env` 中填写同一个钉钉企业内部应用的 `DINGTALK_CLIENT_ID`、`DINGTALK_CLIENT_SECRET`、`DINGTALK_CORP_ID` 和 `DINGTALK_AGENT_ID`，配置至少一个初始管理员 `ADMIN_USER_IDS`，并用 `openssl rand -hex 32` 生成 `SESSION_SECRET`。首次部署保持 `DINGTALK_OA_WORKER_ENABLED=false`。[权限和应用配置](../DINGTALK_OA_INTEGRATION_DESIGN.md#15-权限和应用配置)
+
 从目标成功发布的 `release.json` 取得 `image_tag`。拉取和启动使用同一个标签，确保前后端来自同一次发布。
 
 ```bash
@@ -32,12 +34,23 @@ cd /opt/dingtalk-travel-reimbursement &&
   docker compose ps
 ```
 
-访问地址由 `.env` 中的 `APP_BIND_ADDRESS` 和 `APP_PORT` 决定。16C/32 GiB 示例默认监听 `127.0.0.1:8080`，供本机反向代理访问；需要其他设备直接访问时，按实际网络配置绑定地址和端口。以下检查示例使用默认端口，修改后需同步替换：
+访问地址由 `.env` 中的 `APP_BIND_ADDRESS` 和 `APP_PORT` 决定。16C/32 GiB 示例默认监听 `127.0.0.1:8080`，供本机 HTTPS 反向代理访问，并启用 `SESSION_COOKIE_SECURE=true`。采用直接 HTTP 入口时，按实际网络配置绑定地址和端口，并将 `SESSION_COOKIE_SECURE` 设为 `false`。以下检查使用默认端口，修改后需同步替换：
 
 ```bash
 curl -fsS http://127.0.0.1:8080/api/ready
 docker compose logs --tail=100 backend web
 ```
+
+### 启用 OA 提交
+
+完成迁移、模板映射与权限预检，并核对待处理任务后，在实际传给后端的环境文件中设置 `DINGTALK_OA_WORKER_ENABLED=true`。默认使用 `.env`，设置 `APP_ENV_FILE` 时使用其指定文件。沿用当前已部署的标签重建容器，使后端读取新配置、Web 重新连接后端。[上线前检查](../DINGTALK_OA_INTEGRATION_DESIGN.md#201-上线前检查)
+
+```bash
+release_tag='<当前部署的 image_tag>'
+IMAGE_TAG="$release_tag" docker compose up -d --force-recreate --pull never --no-build --wait --wait-timeout 300
+```
+
+在实际入口读取 `/api/config/public`，确认 `data.oaSubmissionEnabled` 为 `true`，再进行正式 OA 联调或接单。
 
 ## 更新
 
@@ -52,9 +65,13 @@ cd /opt/dingtalk-travel-reimbursement &&
 
 日常升级无需编辑 `.env`。本次标签通过命令传入，拉取失败会停止命令。用 `docker compose images` 查看运行中的镜像；需要核对时，以发布清单中的两份 digest 为准。日后执行可能重建容器的命令时，沿用当前部署的标签。
 
-如果早期 0029 升级因 I/O 等异常中断，重启时报 `duplicate column name: kind`，先保留并一致性备份现状，不要手工修改 `alembic_version` 或删除列／表。包含恢复补丁的新镜像会核验已添加列的完整定义，再安全续跑；不一致的结构仍拒绝启动。新版 0029 失败时整体回滚，持续的存储 I/O 故障仍需先排查存储，不能靠反复重启绕过。
+### 迁移故障
+
+早期 0029 升级中断后若重启报 `duplicate column name: kind`，先保留并一致性备份现状。包含恢复补丁的镜像会核验已有列定义再安全续跑，结构不一致时停止启动。新版 0029 失败时整体回滚。持续出现 I/O 错误时先排查存储，保留现场和原 `alembic_version`。[迁移修复与兼容细节](../DINGTALK_OA_INTEGRATION_DESIGN.md#数据库版本与历史兼容)
 
 镜像入口在迁移前准备 `TEMP_DIR/.spool` 私有目录，并把它传给 SQLite 作为临时目录。只读根文件系统下，`/tmp/expense` 的 tmpfs 挂载会遮住镜像内预建的 `.spool`；有数据的材料表重建可能需要磁盘临时文件，因此不能等应用启动时再创建。旧镜像因 `SQLITE_IOERR_GETTEMPPATH`（6410，表面报 `disk I/O error`）失败时，使用本目录 `env_file` 配置可暂在 `.env` 设置 `TMPDIR=/tmp/expense` 后重新创建容器；只用于 Compose 插值、没有传入容器的变量不会生效。新镜像自动准备目录，无需这项临时设置。
+
+### OCR 配置兼容
 
 OCR 镜像内置经过校验的 PP-OCRv6 small ONNX 模型，默认使用 ONNX Runtime CPU。旧 `.env` 的 `OCR_ENGINE=paddle_static` 由新版映射到默认引擎，镜像内模型路径保持兼容。`OCR_CPU_THREADS` 控制每个模型的算子线程数，使用目标服务器的批量样本决定线程配置。
 
@@ -76,9 +93,7 @@ IMAGE_TAG="$release_tag" docker compose config --quiet &&
 
 先停止接单及 worker，记录当前数据库 revision，并核对目标后端镜像的 `alembic heads`、数据库约束和快照格式兼容性。**不能仅改镜像标签就跨数据库版本回滚**：旧镜像无法识别新 revision，启动时的 `alembic upgrade head` 会失败；部分降级还会因业务记录或审计证据而被明确拒绝。
 
-当前迁移版本是 `20261130_0032`。降回 0031 会移除上传操作编号，已保存的材料和费用关联保留。降回 `20261125_0030` 时，保留历史无效 OA 绑定的修复结果和审计。已有版本 13 编号快照时，系统拒绝降到 0029 或更早版本。[迁移与历史兼容](../DINGTALK_OA_INTEGRATION_DESIGN.md#数据库版本与历史兼容)
-
-即使数据库 revision 相同，也须核对目标镜像能读取已保存的快照、模板映射、普通费用科目、材料和跨部门工作区。差旅和普通费用的新单都使用版本 13 快照，冻结正式附件编号和清单。版本 11 差旅和版本 12 普通费用按历史格式读取。版本 11 快照可包含明细顺序、代报发起人和报销身份映射，出差模板还可使用 `schemaContractVersion=2`。保留现有数据时，目标镜像须支持已写入的全部格式。
+即使数据库 revision 相同，也须核对目标镜像能读取现有快照、模板映射、普通费用科目、材料和跨部门工作区。版本 13 的编号快照会阻止降到 0029 或更早版本。保留现有数据时，目标镜像须支持已写入的全部格式。[当前 revision、降级限制和快照格式](../DINGTALK_OA_INTEGRATION_DESIGN.md#数据库版本与历史兼容)
 
 确认目标镜像支持当前数据库和已保存快照后，从目标发布的 `release.json` 或部署备份中取得 `image_tag`，代入上方更新命令。新发布的标签包含本次执行编号，同一提交重新发布时仍能选回原来通过验证的那一对镜像。Actions 发布清单保留 90 天，长期回滚以部署备份保存的标签和 digest 为准。
 
@@ -106,4 +121,4 @@ docker compose up -d --pull never --no-build --wait --wait-timeout 300
 
 `sqlite_data` 保存数据库，`reimbursement_staging` 保存报销附件和生成文件。升级或重建容器不会删除它们；不要执行 `docker compose down -v`。这两个 volume 应在同一时间点一起备份。
 
-首次验收前可保持 `DINGTALK_OA_WORKER_ENABLED=false`；需要正式处理 OA 提交时再改为 `true` 并重启服务。
+完整恢复演练、就绪检查和提交核对步骤见[运行与运维](../OPERATIONS.md#备份与恢复)。

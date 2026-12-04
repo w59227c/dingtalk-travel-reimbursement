@@ -12,6 +12,7 @@ from fastapi import Depends, Header, Request, status
 from sqlalchemy import delete, inspect, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
+from starlette.concurrency import run_in_threadpool
 
 from app.core.config import Settings
 from app.core.errors import ApiError
@@ -434,7 +435,7 @@ async def has_admin_access(
             return False
         raise
     database.expire_all()
-    live = get_current_session(request, database)
+    live = await run_in_threadpool(get_current_session, request, database)
     if live.record.session_id_hash != session_id:
         raise ApiError("UNAUTHORIZED", "登录状态已失效，请重新进入", 401)
     return live.record.is_admin or (

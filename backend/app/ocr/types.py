@@ -19,6 +19,7 @@ class OcrLine:
 class ParseContext:
     reference_year: int
     invoice_qr: InvoiceQrEvidence | None = None
+    amount_layers: tuple[tuple[OcrLine, ...], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,8 +54,6 @@ class ParsedExpense:
     warnings: tuple[str, ...] = field(default_factory=tuple)
     requires_itinerary: bool = False
     transport_type: Literal["ride_hailing", "taxi", "rail", "hotel", "other"] | None = None
-    original_currency: str | None = None
-    original_amount: Decimal | None = None
     invoice_numbers: tuple[str, ...] = field(default_factory=tuple)
     order_numbers: tuple[str, ...] = field(default_factory=tuple)
     rail_type: Literal["high_speed", "emu", "regular", "unknown"] | None = None
@@ -81,6 +80,7 @@ class ItineraryTrip:
     destination: str | None = None
     invoice_numbers: tuple[str, ...] = ()
     order_numbers: tuple[str, ...] = ()
+    time: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

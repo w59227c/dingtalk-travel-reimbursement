@@ -65,9 +65,8 @@ class WarmOcrProcess:
     ) -> None:
         if allowed is None:
             from app.ocr.itinerary_worker import recognize_itinerary_worker
-            from app.ocr.workers import recognize_document_worker
 
-            allowed = (recognize_document_worker, recognize_itinerary_worker)
+            allowed = (recognize_itinerary_worker,)
         self.allowed = allowed
         self.idle_seconds = idle_seconds
         self.max_jobs = max_jobs

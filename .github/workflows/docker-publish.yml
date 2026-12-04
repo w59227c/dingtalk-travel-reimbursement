@@ -3,13 +3,11 @@ name: Build and publish Docker images
 on:
   pull_request:
     paths-ignore:
-      - 'docs/**'
       - '**/*.md'
   push:
     branches: [main]
     tags: ['v*']
     paths-ignore:
-      - 'docs/**'
       - '**/*.md'
 
 permissions:
@@ -68,6 +66,8 @@ jobs:
         working-directory: frontend
       - name: Check Nginx policy
         run: sh scripts/check-nginx-policy.sh
+      - name: Validate server Compose variants
+        run: make compose-config-release
 
   pull-request-images:
     name: Verify PR images without registry credentials

@@ -4,9 +4,11 @@ import asyncio
 import io
 import json
 import stat
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -286,7 +288,7 @@ def test_upload_rejects_duplicate_content_without_changing_the_draft(client_fact
         )
 
 
-@pytest.mark.parametrize("kind", ["other", "payment_proof"])
+@pytest.mark.parametrize("kind", ["other", "payment_proof", "itinerary", "hotel_bill", "waybill"])
 def test_replays_only_the_same_completed_upload_operation(client_factory, kind) -> None:
     client = client_factory(auth_mock_enabled=True)
     csrf = str(mock_login(client)["csrfToken"])
@@ -1032,6 +1034,273 @@ def test_patch_and_delete_use_revision_cas_and_delete_physical_first(client_fact
     assert repeated.json()["data"]["revision"] == 4
 
 
+@pytest.mark.parametrize("damage", ["missing", "hash_mismatch"])
+def test_expense_source_conversion_reports_missing_or_changed_original(
+    client_factory, damage: str,
+) -> None:
+    client = client_factory(auth_mock_enabled=True)
+    csrf = str(mock_login(client)["csrfToken"])
+    draft_id = _insert_draft(client)
+    uploaded = _upload(
+        client, csrf, draft_id, revision=1, role="ATTACHMENT_ONLY", attachment_kind="hotel_bill",
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    file_id = uploaded.json()["data"]["file"]["id"]
+    with client.app.state.database_session_factory() as database:
+        stored_file = database.get(ReimbursementDraftFile, file_id)
+        storage_path = client.app.state.reimbursement_staging.root / stored_file.storage_key
+    if damage == "missing":
+        storage_path.unlink()
+    else:
+        original = storage_path.read_bytes()
+        storage_path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+
+    response = client.patch(
+        f"/api/reimbursements/drafts/{draft_id}/files/{file_id}",
+        headers={"X-CSRF-Token": csrf},
+        json={"expectedRevision": 2, "role": "EXPENSE_SOURCE"},
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["error"] == {
+        "code": "REIMBURSEMENT_DRAFT_FILE_CHANGED",
+        "message": "附件已丢失或内容发生变化，请重新上传",
+    }
+    with client.app.state.database_session_factory() as database:
+        assert database.get(ReimbursementDraft, draft_id).revision == 2
+        stored_file = database.get(ReimbursementDraftFile, file_id)
+        assert stored_file.processing_role == "ATTACHMENT_ONLY"
+        assert stored_file.attachment_kind == "hotel_bill"
+    assert not list((client.app.state.settings.temp_dir / ".spool").glob("ocr-*"))
+
+
+def test_hotel_date_edits_validate_combined_fields_and_allow_clearing(client_factory) -> None:
+    client = client_factory(auth_mock_enabled=True)
+    csrf = str(mock_login(client)["csrfToken"])
+    draft_id = _insert_draft(client)
+    uploaded = _upload(
+        client, csrf, draft_id, revision=1, role="ATTACHMENT_ONLY", attachment_kind="hotel_bill"
+    )
+    file_id = uploaded.json()["data"]["file"]["id"]
+    endpoint = f"/api/reimbursements/drafts/{draft_id}/files/{file_id}"
+
+    def patch(revision: int, **fields: str | None):
+        return client.patch(
+            endpoint,
+            headers={"X-CSRF-Token": csrf},
+            json={"expectedRevision": revision, "materialEdits": {"kind": "hotel_bill", **fields}},
+        )
+
+    assert patch(2, checkIn="2026-11-10").status_code == 200
+    invalid = patch(3, checkOut="2026-11-09")
+    assert invalid.status_code == 422
+    assert invalid.json()["error"]["message"] == "离店日期不能早于入住日期"
+    assert patch(3, checkOut="2026-11-10").status_code == 200
+    cleared = patch(4, checkOut=None)
+    assert cleared.status_code == 200
+    assert cleared.json()["data"]["file"]["materialEdits"] == {
+        "kind": "hotel_bill", "checkIn": "2026-11-10", "checkOut": None,
+    }
+
+
+def test_hotel_readback_keeps_manual_date_when_later_ocr_conflicts(client_factory) -> None:
+    client = client_factory(auth_mock_enabled=True)
+    csrf = str(mock_login(client)["csrfToken"])
+    draft_id = _insert_draft(client)
+    uploaded = _upload(
+        client, csrf, draft_id, revision=1, role="ATTACHMENT_ONLY", attachment_kind="hotel_bill"
+    )
+    file_id = uploaded.json()["data"]["file"]["id"]
+    marker = {
+        "hotelBillDetails": {"checkIn": "2026-11-08", "checkOut": "2026-11-10", "total": "100.00"},
+        "_materialEdits": {"kind": "hotel_bill", "checkIn": "2026-11-12"},
+    }
+    with client.app.state.database_session_factory() as database:
+        file = database.get(ReimbursementDraftFile, file_id)
+        file.ocr_status = "COMPLETE"
+        file.ocr_result_json = json.dumps(marker)
+        database.commit()
+
+    files = client.get(f"/api/reimbursements/drafts/{draft_id}/files").json()["data"]["items"]
+    assert files[0]["hotelBillDetails"] == {**marker["hotelBillDetails"], "checkOut": None}
+    assert files[0]["materialEdits"] == marker["_materialEdits"]
+    with client.app.state.database_session_factory() as database:
+        assert json.loads(database.get(ReimbursementDraftFile, file_id).ocr_result_json) == marker
+
+
+@pytest.mark.parametrize("recognized_start", [False, True])
+def test_itinerary_date_edits_validate_merged_range_and_allow_one_date(
+    client_factory, recognized_start,
+):
+    client = client_factory(auth_mock_enabled=True)
+    csrf = str(mock_login(client)["csrfToken"])
+    draft_id = _insert_draft(client)
+    uploaded = _upload(
+        client, csrf, draft_id, revision=1, role="ATTACHMENT_ONLY", attachment_kind="itinerary"
+    )
+    file_id = uploaded.json()["data"]["file"]["id"]
+
+    def patch(revision: int, **fields: str | None):
+        return client.patch(
+            f"/api/reimbursements/drafts/{draft_id}/files/{file_id}",
+            headers={"X-CSRF-Token": csrf},
+            json={"expectedRevision": revision, "materialEdits": {"kind": "itinerary", **fields}},
+        )
+
+    revision = 2
+    if recognized_start:
+        with client.app.state.database_session_factory() as database:
+            file = database.get(ReimbursementDraftFile, file_id)
+            file.ocr_status = "COMPLETE"
+            file.ocr_result_json = json.dumps({
+                "kind": "itinerary", "status": "recognized", "fileId": file_id,
+                "summary": {"startDate": "2026-11-10"},
+            })
+            database.commit()
+    else:
+        assert patch(revision, startDate="2026-11-10").status_code == 200
+        revision += 1
+
+    invalid = patch(revision, endDate="2026-11-09")
+    assert invalid.status_code == 422
+    assert invalid.json()["error"]["message"] == "结束日期不能早于开始日期"
+    same_day = patch(revision, endDate="2026-11-10")
+    assert same_day.status_code == 200, same_day.text
+    end_only = patch(revision + 1, startDate=None, endDate="2026-11-09")
+    assert end_only.status_code == 200, end_only.text
+    assert end_only.json()["data"]["file"]["materialEdits"] == {
+        "kind": "itinerary", "startDate": None, "endDate": "2026-11-09",
+    }
+
+
+@pytest.mark.parametrize(
+    ("manual_field", "manual_date", "hidden_field", "effective_dates"),
+    [
+        ("startDate", "2026-11-20", "endDate", ("2026-11-20", None)),
+        ("endDate", "2026-11-12", "startDate", (None, "2026-11-12")),
+        ("endDate", "2026-11-14", None, ("2026-11-13", "2026-11-14")),
+    ],
+)
+def test_itinerary_rerecognition_preserves_manual_date_and_raw_evidence(
+    client_factory, manual_field, manual_date, hidden_field, effective_dates,
+):
+    observations = {"*": [OcrLine("出行行程单", 1)]}
+    client = client_factory(
+        auth_mock_enabled=True, ocr_enabled=True, ocr_fake_enabled=True,
+        ocr_engine=FakeOcrEngine(observations),
+    )
+    csrf = str(mock_login(client)["csrfToken"])
+    draft_id = _insert_draft(client)
+    uploaded = _upload(
+        client, csrf, draft_id, revision=1, role="ATTACHMENT_ONLY", attachment_kind="itinerary",
+    )
+    file_id = uploaded.json()["data"]["file"]["id"]
+    endpoint = f"/api/reimbursements/drafts/{draft_id}/files/{file_id}"
+    headers = {"X-CSRF-Token": csrf}
+    initial = client.post(endpoint + "/ocr", headers=headers, json={"expectedRevision": 2})
+    assert initial.status_code == 200, initial.text
+    initial_revision = initial.json()["data"]["revision"]
+    edits = {"kind": "itinerary", manual_field: manual_date}
+    edited = client.patch(
+        endpoint, headers=headers,
+        json={"expectedRevision": initial_revision, "materialEdits": edits},
+    )
+    assert edited.status_code == 200, edited.text
+    observations["*"] = [OcrLine(value, 1) for value in (
+        "出行行程单", "行程起止日期：2026-11-13 至 2026-11-14", "总金额：35.00元",
+        "序号  上车时间  起点  终点  金额",
+        "1  2026-11-13 09:10  合成甲场  合成乙场  15.00",
+        "2  2026-11-14 11:20  合成乙场  合成丙场  20.00",
+    )]
+    refreshed = client.post(
+        endpoint + "/ocr", headers=headers,
+        json={"expectedRevision": edited.json()["data"]["revision"], "tripYear": 2026},
+    )
+    assert refreshed.status_code == 200, refreshed.text
+    returned = refreshed.json()["data"]["file"]
+    listed = client.get(f"/api/reimbursements/drafts/{draft_id}/files").json()["data"]["items"][0]
+    for file in (returned, listed):
+        assert file["materialEdits"] == edits
+        assert file["ocrStatus"] == "COMPLETE"
+        if hidden_field:
+            assert file["ocrResult"]["summary"][hidden_field] is None
+        combined = {**file["ocrResult"]["summary"], **file["materialEdits"]}
+        assert (combined["startDate"], combined["endDate"]) == effective_dates
+        assert [trip["date"] for trip in file["ocrResult"]["trips"]] == ["2026-11-13", "2026-11-14"]
+    with client.app.state.database_session_factory() as database:
+        raw = json.loads(database.get(ReimbursementDraftFile, file_id).ocr_result_json)
+        assert raw["summary"]["startDate"] == "2026-11-13"
+        assert raw["summary"]["endDate"] == "2026-11-14"
+
+
+@pytest.mark.parametrize(
+    "legacy_warning",
+    ["ITINERARY_CURRENCY_UNKNOWN", "ITINERARY_CURRENCY_CONFLICT", "ITINERARY_AMOUNT_NEEDS_REVIEW"],
+)
+def test_itinerary_readback_keeps_legacy_unverified_amount_out_of_matching(
+    client_factory, legacy_warning,
+):
+    client = client_factory(auth_mock_enabled=True)
+    csrf = str(mock_login(client)["csrfToken"])
+    draft_id = _insert_draft(client)
+    uploaded = _upload(
+        client, csrf, draft_id, revision=1, role="ATTACHMENT_ONLY", attachment_kind="itinerary"
+    )
+    file_id = uploaded.json()["data"]["file"]["id"]
+    marker = {
+        "kind": "itinerary", "status": "recognized", "complete": False,
+        "pageCount": 1, "processedPageCount": 1, "warnings": [legacy_warning],
+        "summary": {"currency": None, "amount": "20.00", "startDate": "2026-11-10"},
+    }
+    with client.app.state.database_session_factory() as database:
+        file = database.get(ReimbursementDraftFile, file_id)
+        file.ocr_status = "COMPLETE"
+        file.ocr_result_json = json.dumps(marker)
+        database.commit()
+
+    found = client.get(f"/api/reimbursements/drafts/{draft_id}/files").json()["data"]["items"][0]
+    assert found["ocrResult"]["summary"] == {**marker["summary"], "currency": "CNY"}
+    assert found["ocrResult"]["complete"] is False
+    assert found["ocrResult"]["warnings"] == ["ITINERARY_AMOUNT_NEEDS_REVIEW"]
+    with client.app.state.database_session_factory() as database:
+        assert json.loads(database.get(ReimbursementDraftFile, file_id).ocr_result_json) == marker
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_itinerary_readback_requires_current_evidence_for_automatic_matching(
+    client_factory, version,
+):
+    client = client_factory(auth_mock_enabled=True)
+    csrf = str(mock_login(client)["csrfToken"])
+    draft_id = _insert_draft(client)
+    uploaded = _upload(
+        client, csrf, draft_id, revision=1, role="ATTACHMENT_ONLY", attachment_kind="itinerary"
+    )
+    file_id = uploaded.json()["data"]["file"]["id"]
+    marker = {
+        "kind": "itinerary", "version": version, "status": "recognized", "complete": True,
+        "pageCount": 1, "processedPageCount": 1, "warnings": [],
+        "summary": {"currency": "CNY", "amount": "12.30", "startDate": "2026-11-10"},
+        "trips": [{"page": 1, "row": 1, "amount": "12.30"}],
+    }
+    with client.app.state.database_session_factory() as database:
+        file = database.get(ReimbursementDraftFile, file_id)
+        file.ocr_status = "COMPLETE"
+        file.ocr_result_json = json.dumps(marker)
+        database.commit()
+
+    result = client.get(f"/api/reimbursements/drafts/{draft_id}/files").json()["data"]["items"][0]
+    assert result["ocrResult"]["complete"] is (version == 2)
+    assert result["ocrResult"]["warnings"] == (
+        [] if version == 2 else ["ITINERARY_AMOUNT_NEEDS_REVIEW"]
+    )
+    assert result["ocrResult"]["summary"] == marker["summary"]
+    assert result["ocrResult"]["trips"] == marker["trips"]
+    assert result["attachmentKind"] == "itinerary"
+    with client.app.state.database_session_factory() as database:
+        assert json.loads(database.get(ReimbursementDraftFile, file_id).ocr_result_json) == marker
+
+
 def test_delete_file_atomically_clears_linked_item_and_ocr_disposition(
     client_factory,
 ) -> None:
@@ -1201,6 +1470,75 @@ def test_ocr_result_is_persisted_and_recovered_after_restart(client_factory) -> 
     recovered = listed.json()["data"]["items"][0]
     assert recovered["ocrStatus"] == "COMPLETE"
     assert recovered["ocrResult"] == data["file"]["ocrResult"]
+
+
+@pytest.mark.parametrize("session_end", ["logout", "expiry"])
+@pytest.mark.parametrize("with_previous_result", [False, True])
+def test_ocr_completion_requires_the_original_live_session(
+    client_factory, monkeypatch, session_end, with_previous_result,
+):
+    engine = FakeOcrEngine({"*": [OcrLine(value, 0.99) for value in (
+        "铁路电子客票 G123", "2026年6月30日", "北京南-合肥南", "票价 ￥454.00",
+    )]})
+    client = client_factory(auth_mock_enabled=True, ocr_enabled=True, ocr_engine=engine)
+    csrf = str(mock_login(client)["csrfToken"])
+    headers = {"X-CSRF-Token": csrf}
+    draft_id = _insert_draft(client)
+    uploaded = _upload(client, csrf, draft_id, revision=1)
+    upload = uploaded.json()["data"]
+    file_id = upload["file"]["id"]
+    url = f"/api/reimbursements/drafts/{draft_id}/files/{file_id}/ocr"
+    revision = upload["revision"]
+    previous = None
+    if with_previous_result:
+        first = client.post(
+            url, headers=headers, json={"expectedRevision": revision, "tripYear": 2026},
+        )
+        assert first.status_code == 200, first.text
+        data = first.json()["data"]
+        assert data["file"]["ocrStatus"] == "COMPLETE"
+        assert data["file"]["ocrResult"]["amount"] == "454.00"
+        revision = data["revision"]
+        with client.app.state.database_session_factory() as database:
+            previous = database.get(ReimbursementDraftFile, file_id).ocr_result_json
+    service = client.app.state.ocr_service
+    recognize = service.recognize_file
+    started, finish = Event(), Event()
+
+    async def paused_recognition(*args, **kwargs):
+        started.set()
+        assert await asyncio.to_thread(finish.wait, 10)
+        return await recognize(*args, **kwargs)
+
+    monkeypatch.setattr(service, "recognize_file", paused_recognition)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        identification = executor.submit(
+            client.post, url, headers=headers,
+            json={"expectedRevision": revision, "tripYear": 2026},
+        )
+        try:
+            assert started.wait(5)
+            if session_end == "logout":
+                assert client.post("/api/auth/logout", headers=headers).status_code == 200
+            else:
+                with client.app.state.database_session_factory() as database:
+                    database.execute(update(UserSession).values(expires_at=utc_now()))
+                    database.commit()
+        finally:
+            finish.set()
+        response = identification.result(timeout=15)
+
+    assert response.status_code == 401, response.text
+    with client.app.state.database_session_factory() as database:
+        file = database.get(ReimbursementDraftFile, file_id)
+        if with_previous_result:
+            assert file.ocr_status == "COMPLETE"
+            assert file.ocr_result_json == previous
+        else:
+            assert file.ocr_status == "FAILED"
+            evidence = json.loads(file.ocr_result_json)
+            assert evidence["error"]["code"] == "OCR_CANCELLED"
+            assert evidence.get("amount") is None
 
 
 @pytest.mark.parametrize("auto_classify", [False, True])

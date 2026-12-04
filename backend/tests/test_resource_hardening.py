@@ -26,13 +26,11 @@ from starlette.datastructures import UploadFile
 
 from app.core.errors import ApiError
 from app.core.ocr_stages import capture_ocr_stages
-from app.ocr import image_validation, workers
+from app.ocr import image_validation, itinerary_worker, workers
 from app.ocr.pdf_inspection import PdfLimits, inspect_single_page_pdf
 from app.ocr.workers import (
     apply_worker_limits,
-    extract_pdf_text_worker,
     inspect_pdf_worker,
-    recognize_document_worker,
     validate_image_worker,
 )
 from app.services import process_jobs
@@ -857,7 +855,7 @@ def stub_worker_limits(monkeypatch):
     monkeypatch.setattr(image_validation, "apply_worker_limits", lambda _limits: None)
 
 
-def test_pdf_worker_wrappers_sanitize_memory_error(
+def test_pdf_preflight_worker_sanitizes_memory_error(
     settings_factory,
     monkeypatch,
     stub_worker_limits,
@@ -869,16 +867,15 @@ def test_pdf_worker_wrappers_sanitize_memory_error(
 
     monkeypatch.setattr(workers, "inspect_single_page_pdf", exhaust_memory)
     settings = settings_factory()
-    for wrapper in (inspect_pdf_worker, extract_pdf_text_worker):
-        result = wrapper(secret_path, settings.pdf_limits, settings.file_worker_limits)
-        assert result == {
-            "ok": False,
-            "code": "WORKER_RESOURCE_LIMIT",
-            "message": "本地文件处理超过资源限制",
-            "status": 422,
-        }
-        assert secret_path not in repr(result)
-        assert "secret allocation detail" not in repr(result)
+    result = inspect_pdf_worker(secret_path, settings.pdf_limits, settings.file_worker_limits)
+    assert result == {
+        "ok": False,
+        "code": "WORKER_RESOURCE_LIMIT",
+        "message": "本地文件处理超过资源限制",
+        "status": 422,
+    }
+    assert secret_path not in repr(result)
+    assert "secret allocation detail" not in repr(result)
 
 
 def test_image_worker_wrapper_sanitizes_memory_error(
@@ -905,23 +902,33 @@ def test_image_worker_wrapper_sanitizes_memory_error(
     assert "secret allocation detail" not in repr(result)
 
 
-def test_ocr_worker_wrapper_sanitizes_memory_error(
+@pytest.mark.parametrize("extension", ["pdf", "png"])
+@pytest.mark.parametrize(
+    ("mode", "message"),
+    [
+        ("expense", "票据超过本地处理限制，请手工填写"),
+        ("itinerary", "行程单超过本地处理限制"),
+    ],
+)
+def test_ocr_worker_sanitizes_memory_error_during_pdf_read_and_model_load(
     settings_factory,
     monkeypatch,
-    stub_worker_limits,
+    run_itinerary_in_process,
+    extension,
+    mode,
+    message,
 ) -> None:
-    secret_path = "/private/receipt-sensitive.png"
+    secret_path = f"/private/receipt-sensitive.{extension}"
 
-    class ExhaustedEngine:
-        def __init__(self, _settings):
-            raise MemoryError("secret model allocation detail")
+    def exhaust_memory(*_args, **_kwargs):
+        raise MemoryError("secret allocation detail")
 
-    workers._ENGINES.clear()
-    monkeypatch.setattr(workers, "PaddleLocalOcrEngine", ExhaustedEngine)
+    monkeypatch.setattr(itinerary_worker, "inspect_single_page_pdf", exhaust_memory)
+    monkeypatch.setattr(itinerary_worker, "cached_ocr_engine", exhaust_memory)
     settings = settings_factory()
-    result = recognize_document_worker(
+    result = run_itinerary_in_process(
         secret_path,
-        "png",
+        extension,
         {
             "ocr_detection_model_dir": "/models/det",
             "ocr_recognition_model_dir": "/models/rec",
@@ -930,11 +937,15 @@ def test_ocr_worker_wrapper_sanitizes_memory_error(
         },
         settings.pdf_limits,
         settings.ocr_worker_limits,
+        2026,
+        mode=mode,
     )
-    assert result["code"] == "WORKER_RESOURCE_LIMIT"
+    assert result["ok"] is False
+    assert result["code"] == "OCR_FAILED"
+    assert result["message"] == message
     assert result["status"] == 422
     assert secret_path not in repr(result)
-    assert "secret model allocation detail" not in repr(result)
+    assert "secret allocation detail" not in repr(result)
 
 
 @pytest.mark.asyncio
@@ -1018,6 +1029,29 @@ def _write_page_with_xobjects(path: Path, writer: PdfWriter, xobjects: Dictionar
     page[NameObject("/Resources")] = DictionaryObject({NameObject("/XObject"): xobjects})
     with path.open("wb") as stream:
         writer.write(stream)
+
+
+def test_pdf_reports_shared_nested_images_on_each_page_without_counting_twice(tmp_path: Path):
+    writer = PdfWriter()
+    image = _pdf_image(writer, 10, 10)
+    _, form = _pdf_form(writer, DictionaryObject({NameObject("/Im0"): image}))
+    for index in range(3):
+        page = writer.add_blank_page(width=100, height=100)
+        if index != 1:
+            page[NameObject("/Resources")] = DictionaryObject({
+                NameObject("/XObject"): DictionaryObject({NameObject("/Fm0"): form}),
+            })
+    path = tmp_path / "shared-nested.pdf"
+    with path.open("wb") as stream:
+        writer.write(stream)
+    limits = PdfLimits(
+        render_dpi=72, max_render_pixels=1_000_000, max_dimension=2_000,
+        max_xobjects=10, max_embedded_pixels=10_000,
+    )
+    result = inspect_single_page_pdf(path, limits, extract_text=False, max_pages=3)
+    assert result.page_has_images == (True, False, True)
+    assert result.embedded_images == 1
+    assert result.embedded_pixels == 100
 
 
 def test_pdf_nested_forms_count_images_and_reject_huge_nested_image(tmp_path: Path) -> None:

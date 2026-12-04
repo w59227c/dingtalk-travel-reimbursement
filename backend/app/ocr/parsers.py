@@ -21,7 +21,7 @@ from app.ocr.extractors import (
 )
 from app.ocr.invoice_parties import invoice_keyword_lines, invoice_seller_name
 from app.ocr.keyword_defaults import DEFAULT_RECEIPT_KEYWORD_RULES
-from app.ocr.special_receipts import ForeignReceiptParser, PhysicalTaxiReceiptParser
+from app.ocr.special_receipts import PhysicalTaxiReceiptParser
 from app.ocr.types import (
     BaseReceiptParser,
     OcrLine,
@@ -89,8 +89,11 @@ def _warnings(lines: list[OcrLine], *, amount: object, parsed_date: object) -> l
 
 class TrainTicketParser:
     _keywords = ("铁路电子客票", "火车票", "车次", "二等座", "一等座", "检票口")
+    _invoice_heading = re.compile(r"电子发票[（(]铁路电子客票[）)]")
 
     def match(self, lines: list[OcrLine]) -> float:
+        if any(self._invoice_heading.fullmatch("".join(line.text.split())) for line in lines):
+            return 1.0
         text = " ".join(line.text for line in lines)
         hits = sum(keyword in text for keyword in self._keywords)
         has_train_number = any(
@@ -105,7 +108,16 @@ class TrainTicketParser:
 
     def parse(self, lines: list[OcrLine], context: ParseContext) -> ParsedExpense:
         parsed_date = extract_train_travel_date(lines, context.reference_year)
-        amount = extract_amount(lines, ("票价", "金额", "价税合计"))
+        amount = extract_amount(
+            lines,
+            ("票价", "退票费", "价税合计（小写）", "价税合计", "车票金额", "票面金额", "金额"),
+            end_labels=(
+                r"检票口|检票|开票日期|乘车日期|车次|席别|车厢|电子客票号|发票号码"
+                r"|保[ \t]*险(?:[ \t]*费(?:[ \t]*金[ \t]*额)?|[ \t]*金[ \t]*额)"
+                r"|保[ \t]*费(?:[ \t]*金[ \t]*额)?"
+            ),
+            amount_layers=context.amount_layers,
+        )
         route = extract_train_route(lines)
         warnings = _warnings(lines, amount=amount, parsed_date=parsed_date)
         if uses_invoice_date_as_occurrence(
@@ -141,7 +153,14 @@ class GenericInvoiceParser:
             DEFAULT_RECEIPT_KEYWORD_RULES if keyword_rules is None else keyword_rules
         )
 
+    @staticmethod
+    def _lodging_heading(lines: list[OcrLine]) -> bool:
+        return any(re.match(r"\s*(?:hotel\b|guest invoice\b|khách sạn\b)", line.text, re.I)
+                   for line in lines[:3])
+
     def match(self, lines: list[OcrLine]) -> float:
+        if self._lodging_heading(lines):
+            return 0.45
         text = " ".join(line.text for line in lines)
         hits = sum(keyword in text for keyword in self._invoice_keywords)
         return min(0.9, 0.2 + hits * 0.15) if hits else 0.0
@@ -153,6 +172,8 @@ class GenericInvoiceParser:
         matches = {rule.category for rule in self.matching_rules(lines)}
         if len(matches) == 1:
             return next(iter(matches)), False
+        if not matches and self._lodging_heading(lines):
+            return ExpenseCategory.LODGING, False
         return ExpenseCategory.OTHER, True
 
     def matching_rules(self, lines: list[OcrLine]) -> tuple[ReceiptKeywordRule, ...]:
@@ -229,7 +250,9 @@ class GenericInvoiceParser:
         else:
             parsed_date = extract_date(lines, context.reference_year, ("开票日期",))
         qr_amount = context.invoice_qr.amount if context.invoice_qr else None
-        amount, qr_warnings = extract_invoice_amount(lines, qr_amount)
+        amount, qr_warnings = extract_invoice_amount(
+            lines, qr_amount, amount_layers=context.amount_layers,
+        )
         if parsed_date is None and context.invoice_qr and context.invoice_qr.issue_date:
             parsed_date = context.invoice_qr.issue_date
             qr_warnings = (*qr_warnings, QR_ISSUE_DATE_USED)
@@ -264,7 +287,9 @@ class FallbackParser:
     def parse(self, lines: list[OcrLine], context: ParseContext) -> ParsedExpense:
         parsed_date = extract_date(lines, context.reference_year)
         qr_amount = context.invoice_qr.amount if context.invoice_qr else None
-        amount, qr_warnings = extract_invoice_amount(lines, qr_amount)
+        amount, qr_warnings = extract_invoice_amount(
+            lines, qr_amount, amount_layers=context.amount_layers,
+        )
         if parsed_date is None and context.invoice_qr and context.invoice_qr.issue_date:
             parsed_date = context.invoice_qr.issue_date
             qr_warnings = (*qr_warnings, QR_ISSUE_DATE_USED)
@@ -291,7 +316,6 @@ class ReceiptParserRegistry:
         rules = DEFAULT_RECEIPT_KEYWORD_RULES if keyword_rules is None else keyword_rules
         self._parsers = (
             (
-                ForeignReceiptParser(),
                 PhysicalTaxiReceiptParser(),
                 TrainTicketParser(),
                 GenericInvoiceParser(keyword_rules=rules),
@@ -324,7 +348,7 @@ class ReceiptParserRegistry:
         warnings = tuple(
             warning
             for warning in parsed.warnings
-            if warning != MANUAL_REVIEW_REQUIRED or parsed.receipt_type == "foreign_receipt"
+            if warning != MANUAL_REVIEW_REQUIRED
         )
         return replace(parsed, category=category, warnings=warnings)
 

@@ -27,6 +27,7 @@ import {
 import type { ListOaTravelApprovalsOptions, ReimbursementRequestOptions } from '@/api/reimbursements'
 import { downloadBlob } from '@/api/excel'
 import { downloadAndOpenDingTalkDocument } from '@/utils/dingtalk'
+import { fileRecognitionEvidence, manualMaterialState, matchesMaterialFileUpdate } from '@/utils/materialDetails'
 import { inputSignature } from '@/utils/reimbursementInput'
 import type {
   OaReimbursementOptions,
@@ -76,6 +77,7 @@ interface RevisionedResult {
 }
 
 class UnconfirmedSaveConflict extends Error {}
+class MaterialEditConflict extends Error {}
 
 interface UnconfirmedSave {
   draftId: string
@@ -91,8 +93,10 @@ interface MutationOptions<T extends RevisionedResult> {
   retryRevisionConflictOnce?: boolean
   reconcileApprovalReadback?: boolean
   removingFileIds?: readonly string[]
+  detachedFileAfterReadback?: () => string | undefined
   pipeline?: FilePipeline
   benignErrorCodes?: readonly string[]
+  reportFailureInFileRow?: boolean
   reconcileReadback?: (draft: ReimbursementDraft, error: unknown) => T | undefined
 }
 
@@ -164,6 +168,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
   const currentDraft = ref<ReimbursementDraft | null>(null)
   const files = ref<ReimbursementDraftFile[]>([])
   const pendingUploads = ref<ReimbursementPendingUpload[]>([])
+  const fileReadVersion = ref(0)
   const loadingCurrentDraft = ref(false)
   const loadingReimbursementOptions = ref(false)
   const loadingTravelApprovals = ref(false)
@@ -200,8 +205,11 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
   let activeTravelApprovalsController: AbortController | null = null
   let activePreviewController: AbortController | null = null
   let fileRefreshFlight: Promise<'revision-changed' | undefined> | null = null
+  let fileReadError: { draftId: string; message: string } | null = null
   const controllers = new Set<AbortController>()
 
+  const runningOcrFiles = computed(() => files.value.filter(file =>
+    file.status === 'ACTIVE' && file.ocrStatus === 'RUNNING' && file.ocrStale !== true))
   const busy = computed(() =>
     loadingCurrentDraft.value
     || loadingReimbursementOptions.value
@@ -212,6 +220,15 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     || downloadingPreview.value,
   )
   const currentRevision = computed(() => currentDraft.value?.revision ?? null)
+
+  function applyFileRead(items: ReimbursementDraftFile[], pending: ReimbursementPendingUpload[]): void {
+    if (fileReadError && fileReadError.draftId === currentDraft.value?.id && fileReadError.message === mutationError.value
+      && !revisionConflict.value) mutationError.value = ''
+    fileReadError = null
+    files.value = items
+    pendingUploads.value = pending
+    fileReadVersion.value++
+  }
 
   function isFilePipelineActive(id: number): boolean {
     return filePipeline?.id === id && filePipeline.epoch === lifecycleEpoch
@@ -298,9 +315,12 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     const context = requestContext()
     const guard = draftReadGuard(pipeline.draftId, pipeline.intentVersion)
     pipeline.controllers.add(context.controller)
+    let readingFiles = false
     try {
       if (pipeline.needsRefresh) {
+        readingFiles = true
         const result = await readConsistentDraft(pipeline.draftId, { signal: context.controller.signal })
+        readingFiles = false
         if (!isFilePipelineActive(id) || !accepts(context)) return false
         if (observeReadOnlyDraft(result.draft, context, guard)) return false
         if (result.draft.id !== pipeline.draftId || !['DRAFT', 'REVIEW_READY'].includes(result.draft.status)
@@ -308,13 +328,16 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
           throw new Error('报销内容已发生变化，请刷新检查后继续')
         }
         if (adoptDraft(result.draft, context, pipeline.draftId)) {
-          files.value = result.files
-          pendingUploads.value = result.pendingUploads
+          applyFileRead(result.files, result.pendingUploads)
         }
       }
       return true
     } catch (error) {
-      if (isFilePipelineActive(id)) mutationError.value = apiErrorMessage(error, '文件状态同步失败，请刷新后继续')
+      if (isFilePipelineActive(id)) {
+        const message = apiErrorMessage(error, '文件状态同步失败，请刷新后继续')
+        mutationError.value = message
+        if (readingFiles) fileReadError = { draftId: pipeline.draftId, message }
+      }
       return false
     } finally {
       pipeline.controllers.delete(context.controller)
@@ -455,8 +478,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
   ): boolean {
     if (result.draft.id !== guard.draftId || !acceptsDraftRead(context, guard)) return false
     if (!adoptDraft(result.draft, context, guard.draftId)) return false
-    files.value = result.files
-    pendingUploads.value = result.pendingUploads
+    applyFileRead(result.files, result.pendingUploads)
     return true
   }
 
@@ -729,8 +751,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
           && result.draftId === draftId
         ) {
           if (result.revision !== revision) return 'revision-changed' as const
-          files.value = result.items
-          pendingUploads.value = result.pendingUploads ?? []
+          applyFileRead(result.items, result.pendingUploads ?? [])
         }
         return undefined
       } finally {
@@ -898,7 +919,8 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
           const cancelled = isCancellation(error)
           if (!cancelled && observeReadOnlyFailure(error, context, refreshGuard)) throw error
           const errorCode = apiErrorCode(error)
-          const conflict = errorCode === 'REIMBURSEMENT_DRAFT_REVISION_CONFLICT' || error instanceof UnconfirmedSaveConflict
+          const conflict = errorCode === 'REIMBURSEMENT_DRAFT_REVISION_CONFLICT'
+            || error instanceof UnconfirmedSaveConflict || error instanceof MaterialEditConflict
           const benign = errorCode !== null && options.benignErrorCodes?.includes(errorCode) === true
           const shouldReload = !benign && !options.pipeline && (conflict || options.reloadAfterFailure === true)
           const refreshed = accepts(context) && !cancelled && shouldReload
@@ -911,6 +933,8 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
           const refreshedRevision = readback?.revision ?? null
           const removedFileIds = new Set(options.removingFileIds?.filter((id) =>
             !files.value.some((file) => file.id === id && file.status === 'ACTIVE')))
+          const detachedFileId = refreshed ? options.detachedFileAfterReadback?.() : undefined
+          if (detachedFileId) removedFileIds.add(detachedFileId)
           // A newer revision is safe to reuse only if the server still holds the
           // same business input. The view may still be editing the old snapshot.
           const inputChanged = refreshed && readback !== null && !options.reconcileApprovalReadback
@@ -919,7 +943,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
               || readback.department.id !== target.department.id
               || readback.workspaceRetired || readback.recoveryPending
               || !['DRAFT', 'REVIEW_READY'].includes(readback.status))
-          if (refreshed && readback && !(error instanceof UnconfirmedSaveConflict) && !inputChanged
+          if (refreshed && readback && !(error instanceof UnconfirmedSaveConflict || error instanceof MaterialEditConflict) && !inputChanged
             && accepts(context) && intentVersion === currentIntentVersion) {
             const reconciled = options.reconcileReadback?.(readback, error)
             if (reconciled) return reconciled
@@ -951,7 +975,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
               mutationError.value = refreshed
                 ? '报销内容在操作期间已更新，请核对最新报销内容后重新操作'
                 : '报销内容在操作期间已更新，但最新内容加载失败；请手动重新加载'
-            } else {
+            } else if (!options.reportFailureInFileRow) {
               const message = apiErrorMessage(error, fallbackMessage)
               mutationError.value = options.reloadAfterFailure
                 ? refreshed
@@ -1208,7 +1232,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     uploading.value = true
     uploadProgress.value = 0
     const benignErrorCodes = ['REIMBURSEMENT_FILE_DUPLICATE']
-    if (attachmentKind === 'itinerary') benignErrorCodes.push('FILE_TOO_LARGE')
+    if (attachmentKind !== 'other') benignErrorCodes.push('FILE_TOO_LARGE')
     try {
       const result = await (pipeline ? performMutation : mutateCurrent)(
         (draftId, revision, signal) => uploadReimbursementDraftFile(
@@ -1241,9 +1265,15 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
                 if (!uploadOperationId) return
                 if (axios.isAxiosError(error) && error.response && error.response.status < 500
                   && apiErrorCode(error) !== 'REIMBURSEMENT_DRAFT_REVISION_CONFLICT') return
+                // FormData escapes these bytes in multipart filenames before the server reads them.
+                const wireName = file.name.replace(/["\r\n]/g, value => encodeURIComponent(value))
+                const basename = wireName.replace(/\\/g, '/').split('/').at(-1)?.trim() ?? ''
+                const storedName = Array.from(basename).slice(0, 255).join('') || '票据'
                 const uploaded = files.value.find(candidate => candidate.uploadOperationId === uploadOperationId
                   && candidate.status === 'ACTIVE' && candidate.role === role
-                  && candidate.attachmentKind === attachmentKind && candidate.sizeBytes === file.size)
+                  && candidate.attachmentKind === attachmentKind && candidate.sizeBytes === file.size
+                  && candidate.name === storedName
+                  && Boolean(candidate.materialClassification?.manualAssociation) === manualItineraryAssociation)
                 if (uploaded) return { draftId: draft.id, revision: draft.revision, file: uploaded }
               },
             },
@@ -1273,15 +1303,37 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     fileId: string,
     change: Omit<ReimbursementDraftFileUpdate, 'expectedRevision'>,
   ): Promise<ReimbursementDraftFileMutation> {
+    const previous = files.value.find(file => file.id === fileId)
+    const baseline = JSON.stringify(previous)
+    let revisionAtAttempt = 0
+    const purposeChanged = Boolean(previous && (
+      (change.role !== undefined && change.role !== previous.role)
+      || (change.attachmentKind !== undefined && change.attachmentKind !== previous.attachmentKind)
+    ))
+    const verifiedReadbackFile = () => files.value.find(file => file.id === fileId && matchesMaterialFileUpdate(file, change))
     return mutateCurrent(
-      (draftId, revision, signal) => updateReimbursementDraftFile(
-        draftId,
-        fileId,
-        { expectedRevision: revision, ...change },
-        { signal },
-      ),
+      async (draftId, revision, signal) => {
+        const readback = await listReimbursementDraftFiles(draftId, { signal })
+        const current = readback.items.find(file => file.id === fileId)
+        if (readback.draftId !== draftId || readback.revision !== revision || !current
+          || JSON.stringify(current) !== baseline) {
+          throw new MaterialEditConflict('材料信息已变化，请关闭后重新打开核对')
+        }
+        revisionAtAttempt = revision
+        return updateReimbursementDraftFile(draftId, fileId, { expectedRevision: revision, ...change }, { signal })
+      },
       applyFileMutation,
       '文件信息保存失败，请重试',
+      {
+        reloadAfterFailure: true,
+        detachedFileAfterReadback: () =>
+          purposeChanged && (currentDraft.value?.revision ?? 0) > revisionAtAttempt && verifiedReadbackFile() ? fileId : undefined,
+        reconcileReadback: (draft, error) => {
+          if (draft.revision <= revisionAtAttempt || (axios.isAxiosError(error) && error.response && error.response.status < 500)) return
+          const file = verifiedReadbackFile()
+          if (file) return { draftId: draft.id, revision: draft.revision, file }
+        },
+      },
     )
   }
 
@@ -1326,6 +1378,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     pipelineId?: number,
   ): Promise<ReimbursementDraftFileMutation> {
     const pipeline = pipelineId === undefined ? null : requireFilePipeline(pipelineId)
+    let attempt: { revision: number; evidence: string; manualState: string } | undefined
     if (pipeline) {
       if (pipeline.recognizing || !pipeline.uploadedIds.has(fileId) || pipeline.recognizedIds.has(fileId)) {
         throw new Error('本批仅可逐份识别已上传的新文件')
@@ -1335,21 +1388,40 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     }
     try {
       return await (pipeline ? performMutation : mutateCurrent)(
-        (draftId, revision, signal) => recognizeReimbursementDraftFile(
-          draftId,
-          fileId,
-          {
-            expectedRevision: revision,
-            ...(tripYear === undefined ? {} : { tripYear }),
-            ...(pipeline ? { allowUploadOverlap: true } : {}),
-          },
-          { signal },
-        ),
+        (draftId, revision, signal) => {
+          if (!pipeline) {
+            const file = files.value.find(candidate => candidate.id === fileId)
+            attempt = file ? {
+              revision, evidence: fileRecognitionEvidence(file), manualState: manualMaterialState(file),
+            } : undefined
+          }
+          return recognizeReimbursementDraftFile(
+            draftId,
+            fileId,
+            {
+              expectedRevision: revision,
+              ...(tripYear === undefined ? {} : { tripYear }),
+              ...(pipeline ? { allowUploadOverlap: true } : {}),
+            },
+            { signal },
+          )
+        },
         pipeline ? (result, draftId, context) => applyPipelineFileMutation(result, draftId, context, pipeline) : applyFileMutation,
         '票据识别失败，请重试或手工填写',
-        pipeline ? { pipeline } : {
+        pipeline ? { pipeline, reportFailureInFileRow: true } : {
           reloadAfterFailure: true,
           retryRevisionConflictOnce: true,
+          reconcileReadback: (draft, error) => {
+            if (!attempt || draft.revision !== attempt.revision + 1
+              || (axios.isAxiosError(error) && error.response && error.response.status < 500)) return
+            const file = files.value.find(candidate => candidate.id === fileId)
+            // Manual edits can change which OCR dates the server shows at the same next revision.
+            if (file?.status === 'ACTIVE' && file.ocrStatus !== 'NOT_REQUESTED'
+              && manualMaterialState(file) === attempt.manualState
+              && fileRecognitionEvidence(file) !== attempt.evidence) {
+              return { draftId: draft.id, revision: draft.revision, file }
+            }
+          },
         },
       )
     } catch (error) {
@@ -1527,6 +1599,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
   }
 
   function reset(): void {
+    fileReadError = null
     if (filePipeline) cancelFilePipeline(filePipeline.id)
     lifecycleEpoch += 1
     unconfirmedSave = null
@@ -1572,8 +1645,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     reimbursementOptionsError.value = options.status === 'rejected'
       ? apiErrorMessage(options.reason, '报销选项加载失败，请重试') : ''
     currentDraft.value = read.draft
-    files.value = read.files
-    pendingUploads.value = read.pendingUploads
+    applyFileRead(read.files, read.pendingUploads)
   }
 
   return {
@@ -1585,7 +1657,9 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     travelApprovalTemplateConfigVersion,
     currentDraft,
     files,
+    runningOcrFiles,
     pendingUploads,
+    fileReadVersion,
     loadingCurrentDraft,
     loadingReimbursementOptions,
     loadingTravelApprovals,

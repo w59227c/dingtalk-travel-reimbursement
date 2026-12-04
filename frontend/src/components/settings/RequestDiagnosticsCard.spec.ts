@@ -254,22 +254,30 @@ describe.each([false, true])('request diagnostics, mobile=%s', mobile => {
       .mockResolvedValueOnce({ nextBeforeId: null, items: [olderIncident] })
       .mockResolvedValueOnce({ nextBeforeId: 10, items: [incident] })
       .mockResolvedValueOnce({ nextBeforeId: null, items: [{ ...olderIncident, resolvedAt: second.at }] })
-    const wrapper = mount(RequestDiagnosticsCard, { props: { mobile }, global: { plugins: [pinia, ElementPlus] } })
+    const wrapper = mount(RequestDiagnosticsCard, {
+      attachTo: document.body, props: { mobile }, global: { plugins: [pinia, ElementPlus] },
+    })
     try {
       await flushPromises()
       const expectedFilters = { hours: 24, category: 'all', outcome: 'abnormal' }
       expect(listRequestLogs).toHaveBeenCalledWith(expectedFilters, expect.any(AbortSignal), undefined)
       expect(wrapper.get('[data-request-id="fixture-ocr"]').text()).toContain('识别超时')
-      await wrapper.findAll('button').find(button => button.text() === '加载更多')!.trigger('click')
+      const requestPager = wrapper.findAll('button').find(button => button.text() === '加载更多')!
+      requestPager.element.focus()
+      requestPager.element.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 0 }))
       await flushPromises()
       expect(listRequestLogs).toHaveBeenLastCalledWith(expectedFilters, expect.any(AbortSignal), cursor)
+      expect(document.activeElement).toBe(wrapper.get('ul[aria-label="请求记录"]').element)
       await wrapper.findAll('[role=tab]').find(tab => tab.text() === '系统事件')!.trigger('click')
       await flushPromises()
       expect(listSystemEvents).toHaveBeenCalledWith(168, expect.any(AbortSignal), undefined)
       const system = wrapper.get('[role="tabpanel"]:not([style*="display: none"])')
       expect(system.get('[aria-label="系统事件"]').text()).toContain('未记录恢复 · 2 次')
-      await system.findAll('button').find(button => button.text() === '加载更多')!.trigger('click')
+      const systemPager = system.findAll('button').find(button => button.text() === '加载更多')!
+      systemPager.element.focus()
+      systemPager.element.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 0 }))
       await flushPromises()
+      expect(document.activeElement).toBe(system.get('ul[aria-label="系统事件"]').element)
       await system.findAll('button').find(button => button.text() === '刷新列表')!.trigger('click')
       await flushPromises()
       expect(listSystemEvents).toHaveBeenLastCalledWith(168, expect.any(AbortSignal), 10)
@@ -281,6 +289,81 @@ describe.each([false, true])('request diagnostics, mobile=%s', mobile => {
       await flushPromises()
       expect(wrapper.find('[data-request-id="fixture-older"]').exists()).toBe(false)
       expect(wrapper.find('[aria-label="系统事件"]').exists()).toBe(false)
+    } finally { wrapper.unmount() }
+  })
+
+  it.each(['requests', 'system'] as const)('keeps the newly focused control when %s pagination finishes', async view => {
+    const pinia = createPinia()
+    useAuthStore(pinia).session = {
+      user: { userId: 'fixture', name: '合成管理员' }, departments: [], selectedDepartment: null,
+      csrfToken: 'synthetic-csrf', isAdmin: true,
+    }
+    const entry: RequestLogSummary = { ...second, requestId: 'fixture-new', category: 'dingtalk', outcome: 'failure' }
+    const incident: SystemLogEvent = {
+      id: 2, code: 'OA_WORKER_POLL', year: null, firstAt: first.at, lastAt: first.at,
+      resolvedAt: null, occurrences: 1, reason: null,
+    }
+    let finish!: () => void
+    const requestList = vi.mocked(listRequestLogs).mockReset()
+      .mockResolvedValue({ items: [entry], nextCursor: null })
+    const systemList = vi.mocked(listSystemEvents).mockReset()
+      .mockResolvedValue({ items: [incident], nextBeforeId: null })
+    if (view === 'requests') {
+      requestList.mockResolvedValueOnce({ items: [entry], nextCursor: { snapshotId: 2, beforeId: 2 } })
+        .mockImplementationOnce(() => new Promise(resolve => {
+          finish = () => resolve({ items: [{ ...entry, id: 1, requestId: 'fixture-older' }], nextCursor: null })
+        }))
+    } else {
+      systemList.mockResolvedValueOnce({ items: [incident], nextBeforeId: 2 })
+        .mockImplementationOnce(() => new Promise(resolve => {
+          finish = () => resolve({ items: [{ ...incident, id: 1 }], nextBeforeId: null })
+        }))
+    }
+    const wrapper = mount(RequestDiagnosticsCard, {
+      attachTo: document.body, props: { mobile }, global: { plugins: [pinia, ElementPlus] },
+    })
+    try {
+      if (view === 'system') await wrapper.get('[role="tab"][id$="system"]').trigger('click')
+      await flushPromises()
+      const panel = wrapper.get(`[role="tabpanel"][id$="${view}"]`)
+      const pager = panel.findAll('button').find(button => button.text() === '加载更多')!
+      pager.element.focus()
+      pager.element.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 0 }))
+      const filter = panel.get<HTMLInputElement>('input[aria-label="时间范围"]')
+      filter.element.focus()
+      expect(document.activeElement).toBe(filter.element)
+      finish()
+      await flushPromises()
+      expect(panel.findAll('.diagnostic-browser__row')).toHaveLength(2)
+      expect(panel.findAll('button').some(button => button.text() === '加载更多')).toBe(false)
+      expect(document.activeElement).toBe(filter.element)
+    } finally { wrapper.unmount() }
+  })
+
+  it('keeps the newly focused control when timeline pagination finishes', async () => {
+    const requestId = 'fixture-paginated-timeline'
+    let finish!: () => void
+    vi.mocked(searchRequestLogs).mockReset()
+      .mockResolvedValueOnce({ requestId, latest: second, events: [first], nextAfterId: 1 })
+      .mockImplementationOnce(() => new Promise(resolve => {
+        finish = () => resolve({ requestId, latest: second, events: [second], nextAfterId: null })
+      }))
+    const wrapper = mount(RequestDiagnosticsCard, {
+      attachTo: document.body, props: { mobile }, global: { plugins: [createPinia(), ElementPlus] },
+    })
+    try {
+      const input = wrapper.get<HTMLInputElement>('input[aria-label="请求编号"]')
+      await input.setValue(requestId)
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      const pager = wrapper.findAll('button').find(button => button.text() === '加载更多')!
+      pager.element.focus()
+      pager.element.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 0 }))
+      input.element.focus()
+      finish()
+      await flushPromises()
+      expect(wrapper.findAll('.request-diagnostics__event')).toHaveLength(2)
+      expect(document.activeElement).toBe(input.element)
     } finally { wrapper.unmount() }
   })
 
@@ -583,9 +666,12 @@ describe.each([false, true])('request diagnostics, mobile=%s', mobile => {
       expect((input.element as HTMLInputElement).value).toBe('oa-fixture')
       expect(wrapper.get('.request-diagnostics__latest').text()).not.toContain('oa-fixture')
       expect(wrapper.find('button[aria-label="复制请求编号"]').exists()).toBe(false)
-      await wrapper.findAll('button').find(button => button.text() === '加载更多')!.trigger('click')
+      const pager = wrapper.findAll('button').find(button => button.text() === '加载更多')!
+      pager.element.focus()
+      pager.element.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 0 }))
       await flushPromises()
       expect(searchRequestLogs).toHaveBeenLastCalledWith('oa-fixture', expect.any(AbortSignal), 1)
+      expect(document.activeElement).toBe(wrapper.get('[aria-label="排查结果"]').element)
       expect(wrapper.findAll('.request-diagnostics__event')).toHaveLength(2)
       expect(wrapper.text()).toContain('Fixture.Code')
       expect(wrapper.get('.request-reference').text()).toContain('fixture-upstream')

@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
+from PIL import Image
+from test_itinerary_ocr import _digital_pdf
 
 from app.core.errors import ApiError
 from app.ocr import engine as engine_module
@@ -47,11 +49,15 @@ async def test_production_startup_runs_real_ocr_runtime_smoke(
 
 @pytest.mark.parametrize("memory_profile", ["standard", "low"])
 @pytest.mark.parametrize(
-    "operation",
-    ["recognize_file", "recognize_material_file", "recognize_itinerary_file"],
+    ("operation", "mode"),
+    [
+        ("recognize_file", "expense"),
+        ("recognize_material_file", "auto"),
+        ("recognize_itinerary_file", "itinerary"),
+    ],
 )
 async def test_every_ocr_service_entry_forwards_profile_and_preserves_limits(
-    settings_factory, tmp_path, operation, memory_profile
+    settings_factory, tmp_path, operation, mode, memory_profile
 ):
     settings = settings_factory(
         ocr_enabled=True,
@@ -68,6 +74,7 @@ async def test_every_ocr_service_entry_forwards_profile_and_preserves_limits(
             assert args[2]["ocr_memory_profile"] == memory_profile
             assert args[3] == settings.pdf_limits
             assert args[4] == settings.ocr_worker_limits
+            assert args[7] == mode
             assert timeout_seconds == settings.ocr_timeout_seconds
             raise ProcessJobBusy()
 
@@ -102,53 +109,13 @@ def test_cached_ocr_engine_is_rebuilt_when_memory_profile_changes(monkeypatch, t
         workers._ENGINES.clear()
 
 
-async def test_pdf_text_missing_amount_falls_back_once_to_paddle(
-    settings_factory,
-    tmp_path: Path,
-) -> None:
-    class PdfFallbackRunner:
-        def __init__(self) -> None:
-            self.preferences: list[bool] = []
+async def test_pdf_text_missing_amount_falls_back_once_to_paddle(receipt_pdf):
+    native = ("铁路电子客票 G123", "乘车日期 2026年7月7日", "合肥南站-北京南站")
+    service, stored, engine = receipt_pdf(native, ("票价 ￥473.50",))
 
-        async def run(self, _function, *_args, timeout_seconds: float):
-            del timeout_seconds
-            prefer_pdf_text = bool(_args[-1])
-            self.preferences.append(prefer_pdf_text)
-            common = [
-                ("铁路电子客票 G123", 0.98),
-                ("乘车日期 2026年7月7日", 0.97),
-                ("合肥南站-北京南站", 0.96),
-            ]
-            if prefer_pdf_text:
-                return {"ok": True, "source": "pdf_text", "lines": common}
-            return {
-                "ok": True,
-                "source": "paddle",
-                "lines": [*common, ("票价 ￥473.50", 0.99)],
-            }
+    parsed = await service.recognize_file(stored, reference_year=2026)
 
-    receipt = tmp_path / "train.pdf"
-    receipt.write_bytes(b"%PDF-test-fixture")
-    stored = StoredFile(
-        temp_id="train-1",
-        path=receipt,
-        extension="pdf",
-        media_type="application/pdf",
-        size=receipt.stat().st_size,
-        original_name="高铁1.pdf",
-    )
-    settings = settings_factory(
-        ocr_enabled=True,
-        ocr_detection_model_dir=tmp_path / "det",
-        ocr_recognition_model_dir=tmp_path / "rec",
-    )
-    runner = PdfFallbackRunner()
-    parsed = await OcrService(settings, None, runner).recognize_file(  # type: ignore[arg-type]
-        stored,
-        reference_year=2026,
-    )
-
-    assert runner.preferences == [True, False]
+    assert engine.calls == 1
     assert parsed.receipt_type == "train"
     assert str(parsed.amount) == "473.50"
     assert parsed.date.isoformat() == "2026-07-07"
@@ -156,177 +123,207 @@ async def test_pdf_text_missing_amount_falls_back_once_to_paddle(
     assert "MISSING_AMOUNT" not in parsed.warnings
 
 
-@pytest.mark.asyncio
-async def test_ambiguous_passenger_pdf_text_falls_back_once_to_paddle(
-    settings_factory,
-    tmp_path: Path,
-) -> None:
-    class PassengerTransportFallbackRunner:
-        def __init__(self) -> None:
-            self.preferences: list[bool] = []
+@pytest.fixture
+def in_process_ocr_runner(run_itinerary_in_process):
+    class InProcessRunner:
+        async def run(self, function, *args, timeout_seconds):
+            assert function is run_itinerary_in_process
+            return function(*args)
 
-        async def run(self, _function, *_args, timeout_seconds: float):
-            del timeout_seconds
-            prefer_pdf_text = bool(_args[-1])
-            self.preferences.append(prefer_pdf_text)
-            common = [
-                ("电子发票 旅客运输服务", 0.98),
-                ("开票日期 2026年07月08日", 0.97),
-                ("价税合计 ￥9.20", 0.99),
-            ]
-            if prefer_pdf_text:
-                return {"ok": True, "source": "pdf_text", "lines": common}
-            return {
-                "ok": True,
-                "source": "paddle",
-                "lines": [*common, ("交通工具类型 出租车", 0.96)],
-            }
+    return InProcessRunner()
 
-    receipt = tmp_path / "taxi.pdf"
-    receipt.write_bytes(b"%PDF-test-fixture")
-    stored = StoredFile(
-        temp_id="taxi-1",
-        path=receipt,
-        extension="pdf",
-        media_type="application/pdf",
-        size=receipt.stat().st_size,
-        original_name="打车发票.pdf",
-    )
-    settings = settings_factory(
-        ocr_enabled=True,
-        ocr_detection_model_dir=tmp_path / "det",
-        ocr_recognition_model_dir=tmp_path / "rec",
-    )
-    runner = PassengerTransportFallbackRunner()
-    parsed = await OcrService(settings, None, runner).recognize_file(  # type: ignore[arg-type]
-        stored,
-        reference_year=2026,
-    )
 
-    assert runner.preferences == [True, False]
+@pytest.fixture
+def receipt_pdf(settings_factory, tmp_path, monkeypatch, in_process_ocr_runner):
+    class CountingOcr(FakeOcrEngine):
+        calls = 0
+
+        def recognize(self, path):
+            self.calls += 1
+            return super().recognize(path)
+
+    def make(native, scanned=(), *, has_image=False):
+        stored = _digital_pdf(tmp_path / "synthetic.pdf", ("Synthetic receipt",))
+        monkeypatch.setattr(
+            "app.ocr.itinerary_worker.PdfReader",
+            lambda *_args, **_kwargs: SimpleNamespace(
+                pages=[SimpleNamespace(extract_text=lambda **_kwargs: "\n".join(native))],
+            ),
+        )
+        monkeypatch.setattr(
+            "app.ocr.itinerary_worker.inspect_single_page_pdf",
+            lambda *_args, **_kwargs: SimpleNamespace(
+                page_has_images=(has_image,), page_has_document_images=(has_image,),
+            ),
+        )
+        engine = CountingOcr({"*": [OcrLine(line, 0.99) for line in scanned]})
+        service = OcrService(settings_factory(ocr_enabled=True), engine, in_process_ocr_runner)
+        return service, stored, engine
+
+    return make
+
+
+async def test_ambiguous_passenger_pdf_text_falls_back_once_to_paddle(receipt_pdf):
+    native = ("电子发票 旅客运输服务", "开票日期 2026年07月08日", "价税合计 ￥9.20")
+    service, stored, engine = receipt_pdf(native, ("交通工具类型 出租车",))
+
+    parsed = await service.recognize_file(stored, reference_year=2026)
+
+    assert engine.calls == 1
     assert parsed.category.value == "local_transport"
     assert "MANUAL_REVIEW_REQUIRED" not in parsed.warnings
 
 
-@pytest.mark.asyncio
-async def test_passenger_pdf_fallback_merges_occurrence_route_with_text_amount(
-    settings_factory,
-    tmp_path: Path,
-) -> None:
-    class PassengerFieldFallbackRunner:
-        def __init__(self) -> None:
-            self.preferences: list[bool] = []
-
-        async def run(self, _function, *_args, timeout_seconds: float):
-            del timeout_seconds
-            prefer_pdf_text = bool(_args[-1])
-            self.preferences.append(prefer_pdf_text)
-            if prefer_pdf_text:
-                return {
-                    "ok": True,
-                    "source": "pdf_text",
-                    "lines": [
-                        ("电子发票 旅客运输服务", 0.98),
-                        ("*交通运输服务*客运服务费", 0.98),
-                        ("开票日期：", 0.99),
-                        ("2026年07月08日", 0.99),
-                        ("价税合计（小写） ￥9.20", 0.99),
-                    ],
-                }
-            return {
-                "ok": True,
-                "source": "paddle",
-                "lines": [
-                    ("出行人", 0.99),
-                    ("有效身份证件号", 0.99),
-                    ("出行日期", 0.99),
-                    ("出发地", 0.99),
-                    ("到达地", 0.99),
-                    ("等级", 0.99),
-                    ("交通工具类型", 0.99),
-                    ("开票日期：2026年07月08日", 0.99),
-                    ("2026-07-06", 0.99),
-                    ("示例存储技术有限公司(东", 0.99),
-                    ("示例·测试产业园店", 0.99),
-                    ("其他", 0.99),
-                    ("出租车", 0.99),
-                    ("门)", 0.93),
-                ],
-            }
-
-    receipt = tmp_path / "taxi-fields.pdf"
-    receipt.write_bytes(b"%PDF-test-fixture")
-    stored = StoredFile(
-        temp_id="taxi-fields-1",
-        path=receipt,
-        extension="pdf",
-        media_type="application/pdf",
-        size=receipt.stat().st_size,
-        original_name="打车发票.pdf",
+async def test_passenger_pdf_fallback_merges_occurrence_route_with_text_amount(receipt_pdf):
+    native = (
+        "电子发票 旅客运输服务", "*交通运输服务*客运服务费",
+        "开票日期：", "2026年07月08日", "价税合计（小写） ￥9.20",
     )
-    settings = settings_factory(
-        ocr_enabled=True,
-        ocr_detection_model_dir=tmp_path / "det",
-        ocr_recognition_model_dir=tmp_path / "rec",
+    scanned = (
+        "出行人", "有效身份证件号", "出行日期", "出发地", "到达地", "等级", "交通工具类型",
+        "开票日期：2026年07月08日", "2026-07-06", "示例存储技术有限公司(东",
+        "示例·测试产业园店", "其他", "出租车", "门)",
     )
-    runner = PassengerFieldFallbackRunner()
-    parsed = await OcrService(settings, None, runner).recognize_file(  # type: ignore[arg-type]
-        stored,
-        reference_year=2026,
-    )
+    service, stored, engine = receipt_pdf(native, scanned)
 
-    assert runner.preferences == [True, False]
+    parsed = await service.recognize_file(stored, reference_year=2026)
+
+    assert engine.calls == 1
     assert parsed.date.isoformat() == "2026-07-06"
-    assert parsed.amount is not None and str(parsed.amount) == "9.20"
+    assert str(parsed.amount) == "9.20"
     assert parsed.description == "示例存储技术有限公司(东门)-示例·测试产业园店"
     assert "INVOICE_DATE_USED_AS_OCCURRENCE" not in parsed.warnings
 
 
-@pytest.mark.asyncio
-async def test_unclassified_non_transport_pdf_text_does_not_use_paddle(
-    settings_factory,
-    tmp_path: Path,
-) -> None:
-    class PlainInvoiceRunner:
-        def __init__(self) -> None:
-            self.preferences: list[bool] = []
-
-        async def run(self, _function, *_args, timeout_seconds: float):
-            del timeout_seconds
-            self.preferences.append(bool(_args[-1]))
-            return {
-                "ok": True,
-                "source": "pdf_text",
-                "lines": [
-                    ("电子发票", 0.98),
-                    ("开票日期 2026年07月08日", 0.97),
-                    ("价税合计 ￥9.20", 0.99),
-                ],
-            }
-
-    receipt = tmp_path / "plain.pdf"
-    receipt.write_bytes(b"%PDF-test-fixture")
-    stored = StoredFile(
-        temp_id="plain-1",
-        path=receipt,
-        extension="pdf",
-        media_type="application/pdf",
-        size=receipt.stat().st_size,
-        original_name="普通发票.pdf",
+@pytest.mark.parametrize(
+    ("native_total", "scanned_total", "expected"),
+    [
+        (("价税合计 ¥21.00", "¥650.00"), ("价税合计 ¥21.00",), None),
+        (("价税合计 ¥21.00",), ("价税合计 ¥21.00", "¥650.00"), None),
+        (("价税合计 ¥21.00",), ("价税合计 ¥650.00",), None),
+        (("价税合计 ¥21.00",), ("Grand Total: ¥650.00",), None),
+        (("价税合计 ¥650.00",), ("价税合计 ¥650.0",), "650.00"),
+        ((), ("价税合计 ¥650.00",), "650.00"),
+        (("¥21.00",), ("¥21.00",), None),
+    ],
+)
+async def test_pdf_amounts_match_between_automatic_and_explicit_recognition(
+    receipt_pdf, native_total, scanned_total, expected,
+):
+    header = ("电子发票", "*住宿服务*住宿费", "开票日期 2026-11-13")
+    service, stored, engine = receipt_pdf(
+        (*header, *native_total), (*header, *scanned_total), has_image=True,
     )
+
+    first = await service.recognize_material_file(stored, reference_year=2026)
+    retry = await service.recognize_file(stored, reference_year=2026)
+
+    assert engine.calls == 2
+    assert first["_materialClassification"]["kind"] == "expense"
+    assert first["amount"] == (str(retry.amount) if retry.amount is not None else None) == expected
+    assert ("MISSING_AMOUNT" in first["warnings"]) is (expected is None)
+    assert ("MISSING_AMOUNT" in retry.warnings) is (expected is None)
+    assert first["date"] == retry.date.isoformat() == "2026-11-13"
+
+
+async def test_unclassified_non_transport_pdf_text_does_not_use_paddle(receipt_pdf):
+    native = ("电子发票", "开票日期 2026年07月08日", "价税合计 ￥9.20")
+    service, stored, engine = receipt_pdf(native)
+
+    parsed = await service.recognize_file(stored, reference_year=2026)
+
+    assert engine.calls == 0
+    assert parsed.category.value == "other"
+    assert str(parsed.amount) == "9.20"
+
+
+@pytest.mark.parametrize(
+    ("native_amount", "expected"), [("21.00", "21.00"), ("650.00", None)],
+)
+async def test_pdf_without_image_resources_uses_same_fallback_after_purpose_is_set(
+    receipt_pdf, native_amount, expected,
+):
+    native = ("Customer copy", "Date: 2026-11-13", f"Grand Total: {native_amount}")
+    scan = ("Invoice", "Date: 2026-11-13", "Grand Total: 21.00")
+    service, stored, engine = receipt_pdf(native, scan)
+
+    initial = await service.recognize_material_file(stored, reference_year=2026)
+    retry = await service.recognize_file(stored, reference_year=2026)
+
+    assert engine.calls == 2
+    assert initial["_materialClassification"]["kind"] == "expense"
+    retry_amount = str(retry.amount) if retry.amount is not None else None
+    assert initial["amount"] == retry_amount == expected
+
+
+@pytest.mark.parametrize(
+    ("native_total", "expected"),
+    [("合计 21.00", "21.00"), ("合计 650.00", None), ("", "21.00")],
+)
+async def test_itinerary_retries_and_first_reads_compare_native_and_scanned_totals(
+    receipt_pdf, native_total, expected,
+):
+    header = (
+        "滴滴出行行程单", "行程日期 2026-11-13 至 2026-11-13", "上车时间  起点  终点  金额",
+    )
+    scanned = (*header, "2026-11-13  测试甲  测试乙  21.00", "合计 21.00")
+    service, stored, engine = receipt_pdf((*header, native_total), scanned)
+
+    initial = await service.recognize_material_file(stored, reference_year=2026)
+    retry = await service.recognize_itinerary_file(stored, reference_year=2026)
+
+    assert engine.calls == 2
+    assert initial["_materialClassification"]["kind"] == "itinerary"
+    assert initial["summary"] == retry["summary"]
+    assert retry["summary"]["amount"] == expected
+    assert initial["trips"] == retry["trips"]
+    assert len(retry["trips"]) == 1
+    assert ("ITINERARY_TOTAL_CONFLICT" in retry["warnings"]) is (expected is None)
+    assert initial["complete"] == retry["complete"] == (expected is not None)
+
+
+@pytest.mark.parametrize(("extension", "media_type"), [("jpg", "image/jpeg"), ("png", "image/png")])
+async def test_retry_preserves_photo_layout_evidence(
+    settings_factory, tmp_path, monkeypatch, in_process_ocr_runner, extension, media_type,
+):
+    class LayoutOcr:
+        is_fake = False
+        calls = 0
+
+        def recognize_itinerary(self, image, *, include_receipt_fields):
+            self.calls += 1
+            assert include_receipt_fields
+            text = (
+                "电子发票\n旅客运输服务\n出发地\n到达地\n交通工具类型\n"
+                + "其他字段\n" * 20 + "出租车\n价税合计12.30元"
+            )
+            layout = (
+                "出行日期    出发地    到达地    等级    交通工具类型\n"
+                "2026-09-03    测试起点    测试终点    无    出租车"
+            )
+            return [OcrLine(line, 0.99) for line in text.splitlines()], layout
+
+    image = LayoutOcr()
+    monkeypatch.setattr("app.ocr.itinerary_worker.cached_ocr_engine", lambda _: image)
+    path = tmp_path / f"synthetic.{extension}"
+    with Image.new("RGB", (72, 72), "white") as photo:
+        photo.save(path)
+    stored = StoredFile("synthetic", path, extension, media_type, path.stat().st_size, path.name)
     settings = settings_factory(
-        ocr_enabled=True,
-        ocr_detection_model_dir=tmp_path / "det",
+        ocr_enabled=True, ocr_detection_model_dir=tmp_path / "det",
         ocr_recognition_model_dir=tmp_path / "rec",
     )
-    runner = PlainInvoiceRunner()
-    parsed = await OcrService(settings, None, runner).recognize_file(  # type: ignore[arg-type]
-        stored,
-        reference_year=2026,
-    )
+    service = OcrService(settings, None, in_process_ocr_runner)
 
-    assert runner.preferences == [True]
-    assert parsed.category.value == "other"
+    initial = await service.recognize_material_file(stored, reference_year=2026)
+    retry = await service.recognize_file(stored, reference_year=2026)
+
+    assert image.calls == 2
+    assert initial["_materialClassification"]["kind"] == "expense"
+    assert initial["categoryId"] == retry.category.value == "local_transport"
+    assert initial["transportType"] == retry.transport_type == "taxi"
+    assert initial["date"] == retry.date.isoformat() == "2026-09-03"
+    assert initial["amount"] == str(retry.amount) == "12.30"
 
 
 def test_production_rejects_fake_and_missing_models(
@@ -430,8 +427,9 @@ def test_paddle_result_contract_rejects_mismatch_without_runtime(
         engine.recognize("not-opened-by-fake-pipeline.png")
 
 
+@pytest.mark.parametrize("preserve_layout", [False, True])
 def test_paddle_recovers_passenger_route_from_separate_header_guided_cell_crops(
-    settings_factory,
+    settings_factory, preserve_layout,
 ) -> None:
     texts = [
         "出行人",
@@ -506,55 +504,25 @@ def test_paddle_recovers_passenger_route_from_separate_header_guided_cell_crops(
 
     engine._recognize_region = recognize_region  # type: ignore[attr-defined,method-assign]
 
-    lines = engine.recognize("passenger-invoice.png")
+    if preserve_layout:
+        lines, layout = engine.recognize_itinerary(
+            "passenger-invoice.png", include_receipt_fields=True,
+        )
+        assert "出发地" in layout
+    else:
+        lines = engine.recognize("passenger-invoice.png")
 
     assert pipeline.calls == 1
     assert len(crop_regions) == 2
     assert OcrLine("行程路线：甲方园区(北门)-乙方酒店(南门)", 0.97) in lines
 
 
-async def test_complete_foreign_pdf_text_does_not_repeat_ocr_for_manual_confirmation(
-    settings_factory,
-    tmp_path: Path,
-) -> None:
-    class ForeignPdfRunner:
-        calls = 0
+async def test_invoice_pdf_reads_labeled_total_without_inspecting_currency(receipt_pdf):
+    native = ("Hotel invoice", "入住日期：2026-04-18", "Total $108.00")
+    service, stored, engine = receipt_pdf(native)
 
-        async def run(self, _function, *_args, **_kwargs):
-            self.calls += 1
-            return {
-                "ok": True,
-                "source": "pdf_text",
-                "lines": [
-                    ("Hotel invoice", 0.98),
-                    ("18/4/2026", 0.98),
-                    ("18/6/2026", 0.98),
-                    ("Total $108.00", 0.98),
-                ],
-            }
+    parsed = await service.recognize_file(stored, reference_year=2026)
 
-    runner = ForeignPdfRunner()
-    settings = settings_factory(
-        ocr_enabled=True,
-        ocr_detection_model_dir=tmp_path / "det",
-        ocr_recognition_model_dir=tmp_path / "rec",
-    )
-    stored = StoredFile(
-        temp_id="hotel-1",
-        path=tmp_path / "hotel.pdf",
-        extension="pdf",
-        media_type="application/pdf",
-        size=10,
-        original_name="hotel.pdf",
-    )
-    parsed = await OcrService(settings, None, runner).recognize_file(  # type: ignore[arg-type]
-        stored,
-        reference_year=2026,
-    )
-    assert runner.calls == 1
-    assert str(parsed.original_amount) == "108.00"
-    assert parsed.amount is None
-    assert parsed.original_currency is None
-    assert parsed.date is None
-    assert "CURRENCY_REQUIRES_REVIEW" in parsed.warnings
-    assert "MULTIPLE_RECEIPT_DATES" in parsed.warnings
+    assert engine.calls == 0
+    assert str(parsed.amount) == "108.00"
+    assert parsed.date.isoformat() == "2026-04-18"

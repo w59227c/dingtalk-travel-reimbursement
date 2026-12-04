@@ -31,38 +31,18 @@ make dev
 
 CPU 生产环境使用 Linux x86_64/amd64（支持 AVX）与 Docker Compose v2。已发布镜像包含模型、Excel 模板和 Web 配置，服务器无需安装 Python 或 Node.js。
 
-按[服务器部署说明](docs/deployment/README.md)准备 `compose.yaml` 和私密 `.env`。该说明包含 16 核／32 GiB／100 GiB 配置、首次启动、更新、回滚和备份。GitHub Actions 负责测试及镜像发布，不自动部署服务器。
-
-- 填写真实钉钉应用配置、至少一名初始管理员及随机 `SESSION_SECRET`；凭据只保存在后端，不提交 `.env`。
-- 生产环境禁止 Mock/Fake OCR。OA worker 默认关闭，完成迁移、模板映射、权限和真实验收后再显式启用。
-- SQLite 与 `reimbursement_staging` 必须在同一时间点一起备份；容器更新不应删除持久卷。
-- `/api/health` 表示进程存活，`/api/ready` 检查本地就绪状态；就绪不等于已完成钉钉权限与 OA 验收。
-
-源码构建部署、模型挂载和运维细节见[运行与运维](docs/OPERATIONS.md)。
+首次部署、运行检查、备份和升级回滚按服务器部署说明执行。正式 OA 接单前完成目标企业的权限、模板和提交验收。[服务器部署](docs/deployment/README.md) · [运行与运维](docs/OPERATIONS.md)
 
 ## 常用检查
 
 ```bash
-make backend-test backend-lint
-make frontend-test frontend-typecheck frontend-lint frontend-build
-make compose-config-development nginx-policy-check
-make ocr-models-check ocr-runtime-check
+make verify
+make browser-smoke
+make ocr-runtime-check
 ```
 
-OCR 检查需要已下载模型及锁定的 OCR 依赖；测试只能使用合成或脱敏材料。当前数据库迁移说明和变更要求见 [AGENTS.md](AGENTS.md)，实际迁移 head 以 Alembic 输出为准。
+按改动范围选用检查。`make verify` 包含 Docker Compose 配置和 OCR 模型校验。首次运行浏览器回归需安装 Chromium，OCR 检查需准备固定模型及锁定依赖。[协作与验证要求](AGENTS.md#验证要求) · [本机回归步骤](docs/DEVELOPMENT.md#组合浏览器回归)
 
 ## 文档
 
-| 需要了解 | 文档 |
-| --- | --- |
-| 业务规则、补助、Excel 与材料限制 | [产品与业务契约](docs/PRODUCT_CONTRACT.md) |
-| 自动保存、状态机、OA 提交、恢复与清理 | [OA 集成设计](docs/DINGTALK_OA_INTEGRATION_DESIGN.md) |
-| 依赖、本地启动、钉钉联调 | [本地开发与联调](docs/DEVELOPMENT.md) |
-| 报销与设置界面、桌面和手机验收 | [前端界面规范](docs/FRONTEND_UI_GUIDELINES.md) |
-| 服务器镜像部署、升级与回滚 | [部署指南](docs/deployment/README.md) |
-| 就绪检查、备份与源码部署 | [运行与运维](docs/OPERATIONS.md) |
-| CI 与镜像发布配置 | [GitHub Actions](docs/GITHUB_ACTIONS_SETUP.md) |
-| 协作要求与验证命令 | [AGENTS.md](AGENTS.md) |
-| 调研依据与项目概览 | [完整文档索引](docs/README.md) |
-
-业务变更同步更新产品契约与 OA 设计；根 README 保持为项目入口，不再记录逐次界面调整和历史阶段细节。
+业务契约、集成设计、界面规范和运维专题集中在[文档索引](docs/README.md)。

@@ -57,19 +57,25 @@ watch(copied, (value, _, onCleanup) => {
   onCleanup(() => window.clearTimeout(timer))
 })
 
-const focusAfterMore = ref(false)
-watch(() => props.loading, loading => {
-  if (loading || !focusAfterMore.value) return
-  focusAfterMore.value = false
-  if (props.result?.nextAfterId === null) {
-    void nextTick(() => resultRegion.value?.focus({ preventScroll: true }))
+let paginationTrigger: HTMLElement | undefined
+watch([() => props.loading, () => props.stale], async ([loading, stale]) => {
+  if (stale) paginationTrigger = undefined
+  if (loading || !paginationTrigger) return
+  const button = paginationTrigger
+  paginationTrigger = undefined
+  if (props.result?.nextAfterId !== null) return
+  await nextTick()
+  if (document.activeElement === button || document.activeElement === document.body) {
+    resultRegion.value?.focus({ preventScroll: true })
   }
 })
 
 function loadMoreEvents(event: MouseEvent): void {
   const cursor = props.result?.nextAfterId
   if (cursor == null) return
-  focusAfterMore.value = event.detail === 0
+  const button = event.currentTarget
+  paginationTrigger = event.detail === 0 && button instanceof HTMLElement && document.activeElement === button
+    ? button : undefined
   emit('more', cursor)
 }
 

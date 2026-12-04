@@ -1,32 +1,17 @@
 from __future__ import annotations
 
-import logging
-from datetime import date
-
 from app.core.config import Settings
 from app.core.errors import ApiError
-from app.core.ocr_stages import measure_ocr_stage
 from app.domain.categories import CATEGORY_BY_ID, ExpenseCategory
-from app.domain.money import money_string, original_amount_string
-from app.ocr.extractors import normalized_lines
-from app.ocr.itinerary_worker import recognize_itinerary_worker
-from app.ocr.parsers import ReceiptParserRegistry
-from app.ocr.qr import invoice_qr_from_payload
-from app.ocr.receipt_evidence import merge_pdf_ocr_lines, needs_pdf_ocr_fallback
+from app.domain.money import money_string
+from app.ocr.itinerary_worker import RecognitionMode, recognize_itinerary_worker
 from app.ocr.types import (
-    InvoiceQrEvidence,
     LocalOcrEngine,
-    OcrLine,
-    ParseContext,
     ParsedExpense,
     ParsedItinerary,
     ReceiptKeywordRule,
 )
-from app.ocr.workers import (
-    extract_pdf_text_worker,
-    recognize_document_worker,
-    verify_ocr_runtime_worker,
-)
+from app.ocr.workers import verify_ocr_runtime_worker
 from app.services.process_jobs import (
     KillableProcessRunner,
     ProcessJobBusy,
@@ -35,14 +20,32 @@ from app.services.process_jobs import (
 )
 from app.services.temp_files import StoredFile
 
-logger = logging.getLogger(__name__)
+ITINERARY_OCR_VERSION = 2
+_RECOGNITION_MESSAGES: dict[RecognitionMode, dict[str, str]] = {
+    "auto": {
+        "disabled": "自动识别尚未配置，请确认材料用途",
+        "timeout": "材料识别超时，请重试或确认用途",
+        "resource_limit": "材料识别超过处理限制，请确认用途",
+        "failure": "材料识别失败，请重试或确认用途",
+    },
+    "itinerary": {
+        "disabled": "自动识别尚未配置，请人工关联行程单",
+        "timeout": "行程单识别超时，请重试或人工关联",
+        "failure": "行程单识别失败，请人工关联",
+    },
+    "expense": {
+        "disabled": "自动识别尚未配置，可手工填写票据信息",
+        "timeout": "票据识别超时，请重试或手工填写",
+        "failure": "票据识别失败，请手工填写",
+    },
+}
 
 
 def parsed_itinerary_payload(file_id: str, parsed: ParsedItinerary) -> dict[str, object]:
     summary = parsed.summary
     return {
         "fileId": file_id,
-        "version": 1,
+        "version": ITINERARY_OCR_VERSION,
         "kind": "itinerary",
         "status": "recognized",
         "source": parsed.source,
@@ -50,7 +53,7 @@ def parsed_itinerary_payload(file_id: str, parsed: ParsedItinerary) -> dict[str,
         "processedPageCount": parsed.processed_page_count,
         "complete": parsed.complete,
         "summary": {
-            "currency": summary.currency,
+            "currency": "CNY",
             "amount": money_string(summary.amount) if summary.amount is not None else None,
             "startDate": summary.start_date.isoformat() if summary.start_date else None,
             "endDate": summary.end_date.isoformat() if summary.end_date else None,
@@ -62,6 +65,7 @@ def parsed_itinerary_payload(file_id: str, parsed: ParsedItinerary) -> dict[str,
                 "page": trip.page,
                 "row": trip.row,
                 "date": trip.date.isoformat() if trip.date else None,
+                **({"time": trip.time} if trip.time else {}),
                 "amount": money_string(trip.amount) if trip.amount is not None else None,
                 "origin": trip.origin,
                 "destination": trip.destination,
@@ -102,12 +106,6 @@ def parsed_expense_payload(file_id: str, parsed: ParsedExpense) -> dict[str, obj
         **({"welfareType": parsed.welfare_type} if parsed.welfare_type else {}),
         "invoiceNumbers": list(parsed.invoice_numbers),
         "orderNumbers": list(parsed.order_numbers),
-        "originalCurrency": parsed.original_currency,
-        "originalAmount": (
-            original_amount_string(parsed.original_amount)
-            if parsed.original_amount is not None
-            else None
-        ),
         "source": "ocr",
         "confidence": f"{max(0.0, min(1.0, parsed.confidence)):.2f}",
         "warnings": list(parsed.warnings),
@@ -131,8 +129,6 @@ def failed_expense_payload(file_id: str, code: str, message: str) -> dict[str, o
         "railType": None,
         "invoiceNumbers": [],
         "orderNumbers": [],
-        "originalCurrency": None,
-        "originalAmount": None,
         "source": "ocr",
         "confidence": "0.00",
         "warnings": ["MANUAL_REVIEW_REQUIRED"],
@@ -190,17 +186,18 @@ class OcrService:
     async def close(self) -> None:
         return None
 
-    async def recognize_material_file(
+    async def _run_recognition(
         self,
         stored: StoredFile,
         *,
+        mode: RecognitionMode,
         reference_year: int | None,
         keyword_rules: tuple[ReceiptKeywordRule, ...] | None = None,
         diagnostics: bool = False,
     ) -> dict[str, object]:
-        """Classify and parse from the same bounded extraction, never from a filename."""
+        messages = _RECOGNITION_MESSAGES[mode]
         if not self._settings.ocr_enabled:
-            raise ApiError("OCR_DISABLED", "自动识别尚未配置，请确认材料用途", 503)
+            raise ApiError("OCR_DISABLED", messages["disabled"], 503)
         try:
             result = await self._process_runner.run(
                 recognize_itinerary_worker,
@@ -211,19 +208,52 @@ class OcrService:
                 self._settings.ocr_worker_limits,
                 reference_year,
                 self._engine if self._engine is not None and self._engine.is_fake else None,
-                True,
+                mode,
                 keyword_rules,
                 diagnostics,
                 timeout_seconds=self._settings.ocr_timeout_seconds,
             )
         except ProcessJobBusy as exc:
-            raise ApiError("OCR_BUSY", "本地识别繁忙，请稍后重试", 429) from exc
+            message = (
+                "本地识别正在处理另一张票据，请稍后重试"
+                if mode == "expense" else "本地识别繁忙，请稍后重试"
+            )
+            raise ApiError("OCR_BUSY", message, 429) from exc
         except ProcessJobTimeout as exc:
-            raise ApiError("OCR_TIMEOUT", "材料识别超时，请重试或确认用途", 504) from exc
+            raise ApiError("OCR_TIMEOUT", messages["timeout"], 504) from exc
         except ProcessJobResourceLimit as exc:
-            raise ApiError("OCR_FAILED", "材料识别超过处理限制，请确认用途", 422) from exc
-        if not isinstance(result, dict) or not result.get("ok"):
-            raise ApiError("OCR_FAILED", "材料识别失败，请重试或确认用途", 422)
+            raise ApiError(
+                "OCR_FAILED", messages.get("resource_limit", messages["failure"]), 422,
+            ) from exc
+        if isinstance(result, dict):
+            if result.get("ok"):
+                return result
+            code = result.get("code")
+            if mode == "itinerary":
+                raise ApiError(
+                    str(result.get("code", "OCR_FAILED")),
+                    str(result.get("message", messages["failure"])),
+                    int(result.get("status", 422)),
+                )
+            if mode == "expense" and code and code not in {
+                "WORKER_LIMIT_SETUP_FAILED", "WORKER_RESOURCE_LIMIT",
+            }:
+                raise ApiError(str(code), str(result["message"]), int(result["status"]))
+        raise ApiError("OCR_FAILED", messages["failure"], 422)
+
+    async def recognize_material_file(
+        self,
+        stored: StoredFile,
+        *,
+        reference_year: int | None,
+        keyword_rules: tuple[ReceiptKeywordRule, ...] | None = None,
+        diagnostics: bool = False,
+    ) -> dict[str, object]:
+        """Classify and parse from the same bounded extraction, never from a filename."""
+        result = await self._run_recognition(
+            stored, mode="auto", reference_year=reference_year,
+            keyword_rules=keyword_rules, diagnostics=diagnostics,
+        )
         kind = result.get("materialKind", "unknown")
         payload: dict[str, object] = {}
         if kind == "expense" and isinstance(result.get("expense"), ParsedExpense):
@@ -234,6 +264,8 @@ class OcrService:
             payload["paymentDetails"] = result["paymentDetails"]
         elif kind == "hotel_bill" and isinstance(result.get("hotelBillDetails"), dict):
             payload["hotelBillDetails"] = result["hotelBillDetails"]
+        elif kind == "waybill" and isinstance(result.get("waybillDetails"), dict):
+            payload["waybillDetails"] = result["waybillDetails"]
         elif kind != "payment_proof":
             kind = "unknown"
         payload["_materialClassification"] = {
@@ -252,141 +284,13 @@ class OcrService:
         *,
         reference_year: int | None,
     ) -> dict[str, object]:
-        if not self._settings.ocr_enabled:
-            raise ApiError("OCR_DISABLED", "自动识别尚未配置，请人工关联行程单", 503)
-        try:
-            result = await self._process_runner.run(
-                recognize_itinerary_worker,
-                str(stored.path),
-                stored.extension,
-                self._worker_settings(),
-                self._settings.pdf_limits,
-                self._settings.ocr_worker_limits,
-                reference_year,
-                self._engine if self._engine is not None and self._engine.is_fake else None,
-                timeout_seconds=self._settings.ocr_timeout_seconds,
-            )
-        except ProcessJobBusy as exc:
-            raise ApiError("OCR_BUSY", "本地识别繁忙，请稍后重试", 429) from exc
-        except ProcessJobTimeout as exc:
-            raise ApiError("OCR_TIMEOUT", "行程单识别超时，请重试或人工关联", 504) from exc
-        except ProcessJobResourceLimit as exc:
-            raise ApiError("OCR_FAILED", "行程单识别失败，请人工关联", 422) from exc
-        if not isinstance(result, dict) or not result.get("ok"):
-            if isinstance(result, dict):
-                raise ApiError(
-                    str(result.get("code", "OCR_FAILED")),
-                    str(result.get("message", "行程单识别失败，请人工关联")),
-                    int(result.get("status", 422)),
-                )
-            raise ApiError("OCR_FAILED", "行程单识别失败，请人工关联", 422)
+        result = await self._run_recognition(
+            stored, mode="itinerary", reference_year=reference_year,
+        )
         parsed = result.get("parsed")
         if not isinstance(parsed, ParsedItinerary):
-            raise ApiError("OCR_FAILED", "行程单识别失败，请人工关联", 422)
+            raise ApiError("OCR_FAILED", _RECOGNITION_MESSAGES["itinerary"]["failure"], 422)
         return parsed_itinerary_payload(stored.temp_id, parsed)
-
-    async def _fake_lines(self, stored: StoredFile) -> list[OcrLine]:
-        """Deterministic test/development seam; never used in production."""
-
-        if self._engine is None or not self._engine.is_fake:
-            raise ApiError("OCR_FAILED", "票据识别失败，请手工填写", 422)
-        if stored.extension == "pdf":
-            try:
-                result = await self._process_runner.run(
-                    extract_pdf_text_worker,
-                    str(stored.path),
-                    self._settings.pdf_limits,
-                    self._settings.file_worker_limits,
-                    timeout_seconds=self._settings.pdf_preflight_timeout_seconds,
-                )
-            except ProcessJobBusy as exc:
-                raise ApiError("OCR_BUSY", "本地识别繁忙，请稍后重试", 429) from exc
-            except ProcessJobTimeout as exc:
-                raise ApiError("OCR_TIMEOUT", "票据识别超时，请手工填写", 504) from exc
-            except ProcessJobResourceLimit as exc:
-                raise ApiError("OCR_FAILED", "票据识别失败，请手工填写", 422) from exc
-            if not isinstance(result, dict) or not result.get("ok"):
-                raise ApiError("OCR_FAILED", "票据识别失败，请手工填写", 422)
-            raw_lines = result.get("lines")
-            if isinstance(raw_lines, list) and raw_lines:
-                return normalized_lines(
-                    [OcrLine(text=str(line), confidence=float(score)) for line, score in raw_lines]
-                )
-        with measure_ocr_stage("model"):
-            return normalized_lines(self._engine.recognize(str(stored.path)))
-
-    async def _ocr_lines(
-        self,
-        stored: StoredFile,
-        *,
-        prefer_pdf_text: bool = True,
-    ) -> tuple[list[OcrLine], str, InvoiceQrEvidence | None]:
-        if not self._settings.ocr_enabled:
-            raise ApiError("OCR_DISABLED", "自动识别尚未配置，可手工填写票据信息", 503)
-        if self._engine is not None and self._engine.is_fake:
-            return await self._fake_lines(stored), "fake", None
-        detection = self._settings.ocr_detection_model_dir
-        recognition = self._settings.ocr_recognition_model_dir
-        if detection is None or recognition is None:
-            raise ApiError("OCR_FAILED", "自动识别模型未配置，请手工填写", 503)
-        try:
-            result = await self._process_runner.run(
-                recognize_document_worker,
-                str(stored.path),
-                stored.extension,
-                self._worker_settings(),
-                self._settings.pdf_limits,
-                self._settings.ocr_worker_limits,
-                prefer_pdf_text,
-                timeout_seconds=self._settings.ocr_timeout_seconds,
-            )
-        except ProcessJobBusy as exc:
-            raise ApiError("OCR_BUSY", "本地识别正在处理另一张票据，请稍后重试", 429) from exc
-        except ProcessJobTimeout as exc:
-            raise ApiError("OCR_TIMEOUT", "票据识别超时，请重试或手工填写", 504) from exc
-        except ProcessJobResourceLimit as exc:
-            raise ApiError("OCR_FAILED", "票据识别失败，请手工填写", 422) from exc
-        if not isinstance(result, dict) or not result.get("ok"):
-            code = (
-                str(result.get("code", "OCR_FAILED")) if isinstance(result, dict) else "OCR_FAILED"
-            )
-            message = (
-                str(result.get("message", "票据识别失败，请手工填写"))
-                if isinstance(result, dict)
-                else "票据识别失败，请手工填写"
-            )
-            status_code = int(result.get("status", 422)) if isinstance(result, dict) else 422
-            if code in {"WORKER_LIMIT_SETUP_FAILED", "WORKER_RESOURCE_LIMIT"}:
-                code, message, status_code = "OCR_FAILED", "票据识别失败，请手工填写", 422
-            logger.warning("Local OCR failed", extra={"error_code": code})
-            raise ApiError(code, message, status_code)
-        raw_lines = result.get("lines")
-        if not isinstance(raw_lines, list):
-            raise ApiError("OCR_FAILED", "票据识别失败，请手工填写", 422)
-        source = result.get("source", "paddle")
-        if source not in {"pdf_text", "paddle"}:
-            raise ApiError("OCR_FAILED", "票据识别失败，请手工填写", 422)
-        try:
-            lines = normalized_lines(
-                [OcrLine(text=str(text), confidence=float(score)) for text, score in raw_lines]
-            )
-            return lines, str(source), invoice_qr_from_payload(result.get("invoiceQr"))
-        except (TypeError, ValueError) as exc:
-            raise ApiError("OCR_FAILED", "票据识别失败，请手工填写", 422) from exc
-
-    @staticmethod
-    def _needs_pdf_ocr_fallback(
-        parsed: ParsedExpense,
-        lines: list[OcrLine],
-    ) -> bool:
-        return needs_pdf_ocr_fallback(parsed, lines)
-
-    @staticmethod
-    def _merge_pdf_ocr_lines(
-        pdf_text_lines: list[OcrLine],
-        image_ocr_lines: list[OcrLine],
-    ) -> list[OcrLine]:
-        return merge_pdf_ocr_lines(pdf_text_lines, image_ocr_lines)
 
     async def recognize_file(
         self,
@@ -395,31 +299,10 @@ class OcrService:
         reference_year: int | None,
         keyword_rules: tuple[ReceiptKeywordRule, ...] | None = None,
     ) -> ParsedExpense:
-        lines, source, invoice_qr = await self._ocr_lines(stored)
-        if not lines:
-            raise ApiError("OCR_NO_TEXT", "未识别到可用文字，请手工填写", 422)
-        context = ParseContext(
-            reference_year=reference_year or date.today().year,
-            invoice_qr=invoice_qr,
+        result = await self._run_recognition(
+            stored, mode="expense", reference_year=reference_year, keyword_rules=keyword_rules,
         )
-        registry = ReceiptParserRegistry(keyword_rules=keyword_rules)
-        parsed = registry.parse(lines, context)
-        if source != "pdf_text" or not self._needs_pdf_ocr_fallback(parsed, lines):
-            return parsed
-
-        # A PDF text layer can omit visually rendered totals, routes, or transport
-        # types. Retry once with real OCR only when those omissions affect output.
-        try:
-            fallback_lines, _fallback_source, fallback_qr = await self._ocr_lines(
-                stored,
-                prefer_pdf_text=False,
-            )
-        except ApiError as exc:
-            logger.warning("PDF text fallback OCR failed", extra={"error_code": exc.code})
-            return parsed
-        if not fallback_lines:
-            return parsed
-        if context.invoice_qr is None and fallback_qr is not None:
-            context = ParseContext(reference_year=context.reference_year, invoice_qr=fallback_qr)
-        combined_lines = self._merge_pdf_ocr_lines(lines, fallback_lines)
-        return registry.parse(combined_lines, context)
+        parsed = result.get("expense")
+        if not isinstance(parsed, ParsedExpense):
+            raise ApiError("OCR_FAILED", _RECOGNITION_MESSAGES["expense"]["failure"], 422)
+        return parsed

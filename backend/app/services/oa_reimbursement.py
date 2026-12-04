@@ -829,16 +829,7 @@ class SnapshotSubmissionMaterializer:
         command: CreateProcessInstanceCommand,
         instance: WorkflowProcessInstance,
     ) -> bool:
-        empty_relation = None
-        if not any(field.component_type == "RelateField" for field in command.form_values):
-            snapshot = self._snapshot(job)
-            if snapshot.kind == "general" and not snapshot.input.general_approval_ids:
-                empty_relation = next(
-                    field
-                    for field in snapshot.template.fields
-                    if field.logical_key == "relatedApprovals"
-                )
-        return strict_instance_matches_command(command, instance, empty_relation=empty_relation)
+        return matches_checkpointed_instance(command, instance, lambda: self._snapshot(job))
 
     def approval_url(self, process_instance_id: str) -> str | None:
         if self._approval_url_factory is None:
@@ -1595,14 +1586,17 @@ class LinkedLocalFileMaintenance:
         self._session_factory = session_factory
         self._staging = staging
         self._clock = clock or _utc_now
+        self._upload_cursor: str | None = None
+        self._source_cursor: str | None = None
 
     async def release_linked_local_files(self, *, limit: int) -> int:
         release_at = self._clock()
         with self._session_factory() as database:
-            candidates = list_due_linked_local_release_candidates(
+            candidates, self._upload_cursor = list_due_linked_local_release_candidates(
                 database,
                 limit=limit,
                 now=release_at,
+                after_id=self._upload_cursor,
             )
         released = 0
         for candidate in candidates:
@@ -1637,10 +1631,11 @@ class LinkedLocalFileMaintenance:
                     },
                 )
         with self._session_factory() as database:
-            source_candidates = list_due_bundled_source_release_candidates(
+            source_candidates, self._source_cursor = list_due_bundled_source_release_candidates(
                 database,
                 limit=limit,
                 now=release_at,
+                after_id=self._source_cursor,
             )
         for candidate in source_candidates:
             try:
@@ -2785,6 +2780,22 @@ def _validate_committed_attachment(
             possible_space_id=(committed.space_id if isinstance(committed.space_id, str) else None),
             possible_file_id=(committed.file_id if isinstance(committed.file_id, str) else None),
         )
+
+
+def matches_checkpointed_instance(
+    command: CreateProcessInstanceCommand,
+    instance: WorkflowProcessInstance,
+    load_snapshot: Callable[[], ReimbursementSnapshot],
+) -> bool:
+    empty_relation = None
+    if not any(field.component_type == "RelateField" for field in command.form_values):
+        snapshot = load_snapshot()
+        if snapshot.kind == "general" and not snapshot.input.general_approval_ids:
+            empty_relation = next(
+                field for field in snapshot.template.fields
+                if field.logical_key == "relatedApprovals"
+            )
+    return strict_instance_matches_command(command, instance, empty_relation=empty_relation)
 
 
 def strict_instance_matches_command(

@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -16,6 +18,7 @@ from sqlalchemy.exc import IntegrityError
 from app.api import reimbursement_submissions as api
 from app.core.config import get_settings
 from app.core.request_id import submission_request_id
+from app.integrations.dingtalk.workflow import WorkflowFormValue, WorkflowProcessInstance
 from app.models.reimbursement import (
     ReimbursementDraft,
     ReimbursementDraftFile,
@@ -27,9 +30,12 @@ from app.models.reimbursement import (
     ReimbursementUpload,
     utc_now,
 )
+from app.models.setting import Setting
 from app.schemas.common import ApiSuccess
 from app.schemas.reimbursement_submissions import SubmitReimbursementRequest
 from app.schemas.responses import SubmissionData
+from app.services.application_settings import _admin_department_key
+from app.services.dingtalk import DepartmentIdentity, DingTalkIdentity
 from app.services.reimbursement_drafts import DraftActor
 from app.services.reimbursement_submissions import create_submission
 
@@ -68,6 +74,25 @@ def _manual_review_checkpoint(client, submission_id: str) -> None:
         database.commit()
 
 
+def _stub_recovery_readback(client, *, mismatched_id: str | None = None) -> list[str]:
+    calls = []
+
+    async def readback(instance_id):
+        calls.append(instance_id)
+        return WorkflowProcessInstance(
+            instance_id, "合成审批", "SYNTHETIC-OA", "owner-1", "100", "RUNNING", None,
+            "2026-09-04 00:00:00", None,
+            (WorkflowFormValue(
+                component_id=None, name="金额", component_type=None,
+                value="999.00" if instance_id == mismatched_id else "199.00",
+                ext_value=None, biz_alias=None,
+            ),),
+        )
+
+    client.app.state.dingtalk_workflow = SimpleNamespace(get_process_instance=readback)
+    return calls
+
+
 def test_admin_can_attach_known_instance_to_manual_review_submission(client_factory) -> None:
     client = client_factory(
         auth_mock_enabled=True,
@@ -77,8 +102,9 @@ def test_admin_can_attach_known_instance_to_manual_review_submission(client_fact
         dingtalk_oa_worker_enabled=False,
     )
     login = mock_login(client)
-    _, submission_id = _persist_submission_for_mock_user(client)
+    _, submission_id = _persist_submission_for_mock_user(client, valid_snapshot=True)
     _manual_review_checkpoint(client, submission_id)
+    calls = _stub_recovery_readback(client, mismatched_id="wrong-instance")
     client.app.state.settings.dingtalk_oa_worker_enabled = True
     url = f"/api/admin/oa/reimbursements/submissions/{submission_id}/recover"
     payload = {
@@ -104,6 +130,12 @@ def test_admin_can_attach_known_instance_to_manual_review_submission(client_fact
     )
     assert malformed.status_code == 422
     assert malformed.json()["error"]["code"] == "OA_INSTANCE_ID_INVALID"
+    wrong = client.post(
+        url, json={**payload, "processInstanceId": "wrong-instance"},
+        headers={"X-CSRF-Token": login["csrfToken"]},
+    )
+    assert wrong.status_code == 409, wrong.text
+    assert wrong.json()["error"]["code"] == "OA_READBACK_MISMATCH"
     with client.app.state.database_session_factory() as database:
         task = database.get(ReimbursementSubmission, submission_id)
         assert task.status == "MANUAL_REVIEW"
@@ -134,6 +166,7 @@ def test_admin_can_attach_known_instance_to_manual_review_submission(client_fact
         headers={"X-CSRF-Token": login["csrfToken"]},
     )
     assert repeated.status_code == 200
+    assert calls == ["wrong-instance", "oa-1"]
     diagnostic_id = submission_request_id(submission_id)
     timeline = client.post(
         "/api/admin/diagnostics/request-logs/search",
@@ -154,6 +187,116 @@ def test_admin_can_attach_known_instance_to_manual_review_submission(client_fact
         assert database.query(ReimbursementSubmissionRecoveryAudit).count() == 1
 
 
+@pytest.mark.parametrize("department_after_readback", ["100", "200"])
+def test_recovery_checks_live_department_admin_after_oa_readback(
+    client_factory, monkeypatch, department_after_readback,
+):
+    client = client_factory(
+        auth_mock_enabled=True,
+        auth_mock_user_id="department-admin",
+        admin_user_ids="other-admin",
+        dingtalk_oa_worker_enabled=False,
+    )
+    login = mock_login(client)
+    _, submission_id = _persist_submission_for_mock_user(client, valid_snapshot=True)
+    _manual_review_checkpoint(client, submission_id)
+    _stub_recovery_readback(client)
+    state = client.app.state
+    with state.database_session_factory() as database:
+        database.merge(Setting(
+            key=_admin_department_key(state.settings.dingtalk_corp_id), value='["100"]',
+        ))
+        database.commit()
+
+    department = "100"
+    checked_departments: list[str] = []
+
+    async def read_employee(user_id):
+        checked_departments.append(department)
+        return {"userid": user_id}
+
+    async def read_identity(user_id, _user):
+        return DingTalkIdentity(
+            user_id, f"mock-union-id:{user_id}", "合成员工",
+            (DepartmentIdentity(department, "合成部门"),),
+        )
+
+    readback = state.dingtalk_workflow.get_process_instance
+
+    async def readback_then_change_department(instance_id):
+        nonlocal department
+        department = department_after_readback
+        return await readback(instance_id)
+
+    monkeypatch.setattr(state.dingtalk_service, "_get_user", read_employee)
+    monkeypatch.setattr(state.dingtalk_service, "_identity_from_user", read_identity)
+    monkeypatch.setattr(
+        state.dingtalk_workflow, "get_process_instance", readback_then_change_department,
+    )
+    state.settings.dingtalk_oa_worker_enabled = True
+
+    response = client.post(
+        f"/api/admin/oa/reimbursements/submissions/{submission_id}/recover",
+        headers={"X-CSRF-Token": login["csrfToken"]},
+        json={
+            "action": "ATTACH_INSTANCE",
+            "processInstanceId": "oa-1",
+            "verificationNote": "已核对合成审批",
+        },
+    )
+
+    allowed = department_after_readback == "100"
+    assert response.status_code == (200 if allowed else 403), response.text
+    assert checked_departments == ["100", department_after_readback]
+    with state.database_session_factory() as database:
+        submission = database.get(ReimbursementSubmission, submission_id)
+        assert submission.status == ("VERIFYING" if allowed else "MANUAL_REVIEW")
+        assert submission.process_instance_id == ("oa-1" if allowed else None)
+        assert database.query(ReimbursementSubmissionRecoveryAudit).count() == int(allowed)
+
+
+def test_recovery_write_lock_does_not_block_health(client_factory, monkeypatch):
+    client = client_factory(
+        auth_mock_enabled=True, auth_mock_user_id="admin-1", admin_user_ids="admin-1",
+        dingtalk_oa_worker_enabled=False,
+    )
+    login = mock_login(client)
+    _, submission_id = _persist_submission_for_mock_user(client, valid_snapshot=True)
+    _manual_review_checkpoint(client, submission_id)
+    _stub_recovery_readback(client)
+    lock_requested = Event()
+    bind_instance = api.admin_resume_manual_review_with_instance
+
+    def track_recovery_write(*args, **kwargs):
+        lock_requested.set()
+        return bind_instance(*args, **kwargs)
+
+    monkeypatch.setattr(api, "admin_resume_manual_review_with_instance", track_recovery_write)
+    client.app.state.settings.dingtalk_oa_worker_enabled = True
+    with (
+        ThreadPoolExecutor(max_workers=2) as executor,
+        client.app.state.database_engine.connect() as lock,
+    ):
+        lock.exec_driver_sql("BEGIN IMMEDIATE")
+        try:
+            recovery = executor.submit(
+                client.post, f"/api/admin/oa/reimbursements/submissions/{submission_id}/recover",
+                headers={"X-CSRF-Token": login["csrfToken"]},
+                json={
+                    "action": "ATTACH_INSTANCE",
+                    "processInstanceId": "oa-1",
+                    "verificationNote": "已核对合成审批",
+                },
+            )
+            assert lock_requested.wait(5)
+            health = executor.submit(client.get, "/api/health")
+            assert health.result(timeout=2).status_code == 200
+            assert not recovery.done()
+        finally:
+            lock.rollback()
+        assert recovery.result(timeout=5).json()["data"]["status"] == "VERIFYING"
+
+
 def test_migration_releases_only_audited_invalid_bindings_and_allows_recovery(
     client_factory, tmp_path, monkeypatch,
 ):
@@ -169,7 +312,7 @@ def test_migration_releases_only_audited_invalid_bindings_and_allows_recovery(
             admin_user_ids="admin-1", dingtalk_oa_worker_enabled=False,
         )
         headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
-        ids = [_persist_submission_for_mock_user(client)[1] for _ in range(3)]
+        ids = [_persist_submission_for_mock_user(client, valid_snapshot=True)[1] for _ in range(3)]
         for submission_id in ids:
             _manual_review_checkpoint(client, submission_id)
         command.downgrade(config, "20261125_0030")
@@ -203,7 +346,13 @@ def test_migration_releases_only_audited_invalid_bindings_and_allows_recovery(
                     "WHERE id = :submission_id",
                 ), {"submission_id": ids[1]})
             database.rollback()
+            recoverable = database.get(ReimbursementSubmission, ids[1])
+            recoverable.status = "MANUAL_REVIEW"
+            recoverable.status_version += 1
+            recoverable.last_error_code = "OA_READBACK_MISMATCH"
+            database.commit()
         client.app.state.settings.dingtalk_oa_worker_enabled = True
+        _stub_recovery_readback(client)
         response = client.post(
             f"/api/admin/oa/reimbursements/submissions/{ids[0]}/recover",
             json={
@@ -214,6 +363,16 @@ def test_migration_releases_only_audited_invalid_bindings_and_allows_recovery(
         )
         assert response.status_code == 200, response.text
         assert response.json()["data"]["status"] == "VERIFYING"
+        correction = client.post(
+            f"/api/admin/oa/reimbursements/submissions/{ids[1]}/recover",
+            json={
+                "action": "ATTACH_INSTANCE", "processInstanceId": "corrected-valid-instance",
+                "verificationNote": "合成审批已回读并核对，原补录编号有误",
+            },
+            headers=headers,
+        )
+        assert correction.status_code == 200, correction.text
+        assert correction.json()["data"]["processInstanceId"] == "corrected-valid-instance"
         command.downgrade(config, "20261125_0030")
         with client.app.state.database_session_factory() as database:
             audits = (
@@ -227,6 +386,14 @@ def test_migration_releases_only_audited_invalid_bindings_and_allows_recovery(
             assert database.get(ReimbursementSubmission, ids[0]).process_instance_id == (
                 "corrected-instance"
             )
+            correction_audits = (
+                database.query(ReimbursementSubmissionRecoveryAudit)
+                .filter_by(submission_id=ids[1])
+                .order_by(ReimbursementSubmissionRecoveryAudit.status_version_before).all()
+            )
+            assert [row.process_instance_id for row in correction_audits] == [
+                "normal-instance", "corrected-valid-instance",
+            ]
         command.upgrade(config, "head")
     finally:
         get_settings.cache_clear()
@@ -449,13 +616,17 @@ async def test_submit_refresh_returns_existing_before_rebuilding_locked_snapshot
     ]
 
 
-def _persist_submission_for_mock_user(client) -> tuple[str, str]:
+def _persist_submission_for_mock_user(client, *, valid_snapshot: bool = False) -> tuple[str, str]:
     actor = DraftActor(
         corp_id=client.app.state.settings.dingtalk_corp_id,
         user_id="owner-1",
         department_id="100",
         department_name="测试部门",
     )
+    fixture = None
+    if valid_snapshot:
+        fixture_path = Path(__file__).parent / "fixtures/reimbursement_snapshots/adjusted_v11.json"
+        fixture = json.loads(fixture_path.read_text())
     with client.app.state.database_session_factory() as database:
         draft = ReimbursementDraft(
             corp_id=actor.corp_id,
@@ -465,8 +636,8 @@ def _persist_submission_for_mock_user(client) -> tuple[str, str]:
             department_id=actor.department_id,
             department_name=actor.department_name,
             template_process_code="PROC-REIMBURSEMENT",
-            template_config_version=1,
-            schema_fingerprint="a" * 64,
+            template_config_version=fixture["template"]["configVersion"] if fixture else 1,
+            schema_fingerprint=fixture["template"]["schemaFingerprint"] if fixture else "a" * 64,
             input_json="{}",
             related_instance_ids_json="[]",
             expires_at=utc_now() + timedelta(days=7),
@@ -491,6 +662,15 @@ def _persist_submission_for_mock_user(client) -> tuple[str, str]:
             )
         )
         database.commit()
+        if fixture:
+            fixture.update(draftId=draft.id, draftRevision=draft.revision)
+            fixture["identity"].update(
+                corpId=actor.corp_id, userId=actor.user_id, unionId="union-owner-1",
+                departmentId=actor.department_id, departmentName=actor.department_name,
+            )
+        snapshot_json = json.dumps(
+            fixture or {}, sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+        )
         result = create_submission(
             database,
             actor=actor,
@@ -499,10 +679,10 @@ def _persist_submission_for_mock_user(client) -> tuple[str, str]:
             originator_union_id="union-owner-1",
             originator_name="测试员工",
             idempotency_key="submission-recovery-test",
-            snapshot_version=6,
-            schema_fingerprint="a" * 64,
-            form_snapshot_json="{}",
-            snapshot_sha256=hashlib.sha256(b"{}").hexdigest(),
+            snapshot_version=fixture["snapshotVersion"] if fixture else 6,
+            schema_fingerprint=draft.schema_fingerprint,
+            form_snapshot_json=snapshot_json,
+            snapshot_sha256=hashlib.sha256(snapshot_json.encode()).hexdigest(),
         )
         return draft.id, result.submission_id
 

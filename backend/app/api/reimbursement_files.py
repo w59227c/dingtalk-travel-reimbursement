@@ -18,6 +18,7 @@ from app.database.session import get_db
 from app.models.reimbursement import ReimbursementAttachmentKind, ReimbursementDraftFileRole
 from app.models.session import UserSession, utc_now
 from app.schemas.common import binary_responses, json_responses, success
+from app.schemas.material_details import MaterialEdits
 from app.schemas.reimbursements import DraftRevisionRequest, ReimbursementDraftInput
 from app.schemas.responses import DraftFileListData, DraftFileMutationData
 from app.services.excel_generator import XLSX_MEDIA_TYPE, content_disposition
@@ -103,10 +104,12 @@ class UpdateDraftFileRequest(StrictRequest):
         default=None, alias="attachmentKind"
     )
     name: str | None = Field(default=None, min_length=1, max_length=255)
+    material_edits: MaterialEdits | None = Field(default=None, alias="materialEdits")
 
     @model_validator(mode="after")
     def require_change(self) -> UpdateDraftFileRequest:
-        if self.role is None and self.name is None and self.attachment_kind is None:
+        fields = (self.role, self.name, self.attachment_kind, self.material_edits)
+        if all(value is None for value in fields):
             raise ValueError("at least one file field must be supplied")
         return self
 
@@ -398,6 +401,7 @@ async def patch_file(
         processing_role=body.role,
         attachment_kind=body.attachment_kind,
         original_name=body.name,
+        edits=body.material_edits,
         settings=request.app.state.settings,
     )
     return success(
@@ -492,6 +496,7 @@ async def recognize_file(
     current: Annotated[CurrentSession, Depends(require_reimbursement_csrf)],
 ) -> dict[str, object]:
     actor = draft_actor(current)
+    session_id_hash = current.record.session_id_hash
     # The durable OCR service opens short transactions around state changes;
     # do not retain the authentication read transaction during OCR.
     database.rollback()
@@ -509,7 +514,7 @@ async def recognize_file(
             staging=request.app.state.reimbursement_staging,
             ocr_service=ocr_service,
             allow_upload_overlap=body.allow_upload_overlap,
-            session_id_hash=current.record.session_id_hash if body.allow_upload_overlap else None,
+            session_id_hash=session_id_hash,
             request_id=request_id_for(request),
         )
     file_data = serialize_draft_file(result.file)
