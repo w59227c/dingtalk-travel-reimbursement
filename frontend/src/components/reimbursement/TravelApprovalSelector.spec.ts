@@ -307,6 +307,10 @@ describe('TravelApprovalSelector', () => {
     expect(wrapper.get('.travel-approval-count').text()).toBe('已选 1 张')
     await wrapper.get('.travel-query-button').trigger('click')
     expect(load).toHaveBeenCalledOnce()
+    expect(rows()).toHaveLength(3)
+    expect(rows()[0]!.text()).toContain('演示出差 21')
+    drafts.travelApprovalQueryWindow = { from: '2026-08-01', to: '2026-08-30' }
+    await nextTick()
     expect(rows()).toHaveLength(10)
     expect(rows()[0]!.classes()).toContain('is-selected')
     wrapper.unmount()

@@ -57,6 +57,9 @@ const queryDay = ref(shanghaiToday())
 const keyword = ref('')
 const localError = ref('')
 const normalizedKeyword = computed(() => keyword.value.trim().toLowerCase())
+const resultScope = computed(() => JSON.stringify([
+  normalizedKeyword.value, drafts.travelApprovalQueryWindow?.from, drafts.travelApprovalQueryWindow?.to,
+]))
 const queryNeedsAdjustment = computed(() => !!approvalQueryDateError(...(dateRange.value ?? ['', '']), queryDay.value) || [
   'TRAVEL_APPROVAL_QUERY_HISTORY_UNAVAILABLE', 'TRAVEL_APPROVAL_QUERY_FUTURE',
   'TRAVEL_APPROVAL_QUERY_WINDOW_INVALID', 'DINGTALK_QUERY_TIME_INVALID',
@@ -313,7 +316,7 @@ function departmentLabelFor(row: ApprovalRow): string {
     :query-needs-adjustment="queryNeedsAdjustment"
     :empty-description="emptyDescription"
     :rows="rows"
-    :result-scope="normalizedKeyword"
+    :result-scope="resultScope"
     :search-label="hasLoadedRange ? '刷新审批' : '查询审批'"
     :selected-ids="selectedIds"
     :unavailable-reason="unavailableReason"

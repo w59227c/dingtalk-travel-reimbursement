@@ -77,6 +77,37 @@ async function openPicker(wrapper: ReturnType<typeof mountPicker>, props: {
 }
 
 describe.each([false, true])('automatic general approval search, mobile=%s', (mobile) => {
+  it('keeps the last partial failure visible until the same-range retry finishes', async () => {
+    const partial = (requestId: string): Awaited<ReturnType<typeof listGeneralApprovals>> => ({
+      items: [first], complete: false, incompleteReasons: ['detail', 'timeout'],
+      requestId, reused: true,
+    })
+    const pending = deferred<Awaited<ReturnType<typeof listGeneralApprovals>>>()
+    vi.mocked(listGeneralApprovals)
+      .mockResolvedValueOnce(partial('synthetic-first-failure'))
+      .mockReturnValueOnce(pending.promise)
+      .mockResolvedValueOnce({ items: [first], complete: true })
+    const wrapper = mountPicker(mobile)
+    await openPicker(wrapper)
+    const retry = () => wrapper.findAll('button').find(button => button.text() === '重试查询')!
+    const original = retry().element
+    await retry().trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('synthetic-first-failure')
+    expect(wrapper.find('[data-testid="general-approval-reused"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain(first.title)
+    expect(retry().element).toBe(original)
+    pending.resolve(partial('synthetic-second-failure'))
+    await flushPromises()
+    expect(wrapper.text()).toContain('synthetic-second-failure')
+    expect(wrapper.text()).not.toContain('synthetic-first-failure')
+    await retry().trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('synthetic-second-failure')
+    expect(wrapper.find('[data-testid="general-approval-reused"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('当前范围已查完')
+  })
+
   it('keeps a known category usable when a later directory page times out', async () => {
     vi.mocked(getGeneralApprovalTemplates).mockResolvedValueOnce({
       items: [], templates: types.slice(0, 1), complete: false,
@@ -1022,6 +1053,14 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     expect(wrapper.findAll('.travel-approval-row')).toHaveLength(10)
     expect(wrapper.text()).toContain('已选 1 张')
     expect(listGeneralApprovals).toHaveBeenCalledTimes(3)
+    const previousPage = wrapper.findAll('.travel-approval-row').map(row => row.text())
+    const refresh = deferred<Awaited<ReturnType<typeof listGeneralApprovals>>>()
+    vi.mocked(listGeneralApprovals).mockReturnValueOnce(refresh.promise)
+    await wrapper.get('.travel-query-button').trigger('click')
+    expect(wrapper.findAll('.travel-approval-row').map(row => row.text())).toEqual(previousPage)
+    refresh.resolve({ items: approvals, complete: true })
+    await flushPromises()
+    expect(wrapper.findAll('.travel-approval-row').map(row => row.text())).toEqual(previousPage)
   })
 
   it('retains earlier incomplete reasons until the entire range has been retried', async () => {

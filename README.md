@@ -45,4 +45,4 @@ make ocr-runtime-check
 
 ## 文档
 
-业务契约、集成设计、界面规范和运维专题集中在[文档索引](docs/README.md)。
+业务规则、技术参考、界面规范和运维专题集中在[文档索引](docs/README.md)。

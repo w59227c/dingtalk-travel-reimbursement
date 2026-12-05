@@ -126,14 +126,14 @@ describe('material submission readiness', () => {
     [{ role: 'EXPENSE_SOURCE', ocrStatus: 'NOT_REQUESTED' }, '票据尚未识别'],
     [{ role: 'EXPENSE_SOURCE', ocrStatus: 'FAILED' }, '票据尚未加入费用明细'],
   ] as const)('identifies a blocking file: %o', (overrides, reason) => {
-    expect(materialSubmissionBlockReason(file(overrides), [], [])).toBe(reason)
+    expect(materialSubmissionBlockReason(file(overrides), [], [], [])).toBe(reason)
   })
 
   it('does not block confirmed optional materials or disposed expense sources', () => {
-    expect(materialSubmissionBlockReason(file(), [], [])).toBe('')
+    expect(materialSubmissionBlockReason(file(), [], [], [])).toBe('')
     const source = file({ role: 'EXPENSE_SOURCE', ocrStatus: 'COMPLETE' })
-    expect(materialSubmissionBlockReason(source, [{ sourceFileId: source.id }], [])).toBe('')
-    expect(materialSubmissionBlockReason(source, [], [source.id])).toBe('')
+    expect(materialSubmissionBlockReason(source, [{ category: 'office', sourceFileId: source.id }], [], [source])).toBe('')
+    expect(materialSubmissionBlockReason(source, [], [source.id], [])).toBe('')
   })
 
   it.each([
@@ -142,11 +142,26 @@ describe('material submission readiness', () => {
     ['hotel_bill', 'hotelBillFileIds', '住宿明细'],
   ] as const)('requires %s to have an explicit expense association', (kind, field, label) => {
     const proof = file({ attachmentKind: kind })
-    expect(materialSubmissionBlockReason(proof, [], [])).toBe(`${label}尚未关联费用`)
-    expect(materialSubmissionBlockReason(proof, [], [proof.id])).toBe(`${label}尚未关联费用`)
-    expect(materialSubmissionBlockReason(proof, [{ [field]: [proof.id] }], [])).toBe('')
-    expect(materialSubmissionBlockReason({ ...proof, attachmentKind: 'other' }, [], [])).toBe('')
-    expect(materialSubmissionBlockReason({ ...proof, status: 'PURGED' }, [], [])).toBe('')
-    expect(materialSubmissionBlockReason({ ...proof, ocrStatus: 'RUNNING' }, [], [])).toBe('材料仍在识别')
+    expect(materialSubmissionBlockReason(proof, [], [], [])).toBe(`${label}尚未关联费用`)
+    expect(materialSubmissionBlockReason(proof, [], [proof.id], [])).toBe(`${label}尚未关联费用`)
+    expect(materialSubmissionBlockReason(proof, [{ category: 'office', [field]: [proof.id] }], [], [proof])).toBe('')
+    expect(materialSubmissionBlockReason({ ...proof, attachmentKind: 'other' }, [], [], [])).toBe('')
+    expect(materialSubmissionBlockReason({ ...proof, status: 'PURGED' }, [], [], [])).toBe('')
+    expect(materialSubmissionBlockReason({ ...proof, ocrStatus: 'RUNNING' }, [], [], [])).toBe('材料仍在识别')
+  })
+
+  it('requires a waybill to point to a courier expense with an active original', () => {
+    const waybill = file({ attachmentKind: 'waybill', ocrStatus: 'FAILED' })
+    const invoice = file({ id: 'invoice' })
+    const courier = { category: 'express', waybillFileIds: [waybill.id] }
+    const error = '运单明细须关联到已附对应发票的快递费用'
+    const withInvoice = { ...courier, receiptAttachmentFileIds: [invoice.id] }
+    expect(materialSubmissionBlockReason(waybill, [], [], [waybill, invoice])).toBe(error)
+    expect(materialSubmissionBlockReason(waybill, [courier], [], [waybill, invoice])).toBe(error)
+    expect(materialSubmissionBlockReason(waybill, [withInvoice], [], [waybill, invoice])).toBe('')
+    expect(materialSubmissionBlockReason(waybill, [withInvoice, courier], [], [waybill, invoice])).toBe(error)
+    expect(materialSubmissionBlockReason(waybill, [withInvoice], [], [waybill, { ...invoice, status: 'DELETING' }])).toBe(error)
+    const travelCourier = { ...courier, category: 'employee_welfare', welfareType: 'express' as const, sourceFileId: invoice.id }
+    expect(materialSubmissionBlockReason(waybill, [travelCourier], [], [waybill, { ...invoice, role: 'EXPENSE_SOURCE' }])).toBe('')
   })
 })

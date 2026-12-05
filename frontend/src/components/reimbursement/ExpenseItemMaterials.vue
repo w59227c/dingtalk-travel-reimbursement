@@ -26,9 +26,10 @@ const props = withDefaults(defineProps<{
   canAddOptionalPaymentProof: boolean
   disabled: boolean
   editDisabledReason: (file: ReimbursementDraftFile) => string
+  sharedActionReason?: { id: string; text: string }
   proofRecognition: (file: ReimbursementDraftFile) => MaterialRecognitionStatus | undefined
   previewLoading: boolean
-}>(), { source: undefined, suggestion: undefined })
+}>(), { source: undefined, suggestion: undefined, sharedActionReason: undefined })
 
 defineEmits<{
   'preview-source': []
@@ -83,6 +84,7 @@ function fileName(file: ReimbursementDraftFile): string {
         :preview-label="`预览票据 ${source.file.name}`"
         :inline-actions="cardLayout && sourceActionsAvailable"
         :mobile="mobile"
+        :shared-action-reason="sharedActionReason"
         :action-reason="sourceActionsAvailable ? editDisabledReason(source.file) : ''"
         @preview="$emit('preview-source')"
       >
@@ -147,6 +149,7 @@ function fileName(file: ReimbursementDraftFile): string {
         :summary="durableOcrSummary(file)"
         :inline-actions="!submitted"
         :mobile="mobile"
+        :shared-action-reason="sharedActionReason"
         :action-reason="submitted ? '' : editDisabledReason(file)"
         :recognition="submitted ? undefined : proofRecognition(file)"
         @preview="$emit('preview', file)"
@@ -183,6 +186,7 @@ function fileName(file: ReimbursementDraftFile): string {
     />
     <ExpenseMaterialLinks
       :edit-disabled-reason="editDisabledReason"
+      :shared-action-reason="sharedActionReason"
       :proof-recognition="proofRecognition"
       :item="item"
       :mobile="mobile"

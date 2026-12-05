@@ -113,6 +113,7 @@ describe('ExpenseSummaryCard', () => {
     await flushPromises()
 
     const alert = wrapper.get('.excel-preview-failure')
+    expect(action.element.compareDocumentPosition(alert.element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     expect(alert.text()).toContain('生成 Excel 预览超时')
     expect(alert.find('[aria-label="复制请求编号"]').exists()).toBe(true)
     expect(alert.findAll('button')).toHaveLength(1)
@@ -125,6 +126,7 @@ describe('ExpenseSummaryCard', () => {
     expect(preview).toHaveBeenCalledTimes(2)
     expect(action.text()).toBe('重试预览')
     expect(action.classes()).toContain('is-loading')
+    expect(alert.text()).toContain('生成 Excel 预览超时')
     finishRetry()
     await flushPromises()
     expect(wrapper.find('.excel-preview-failure').exists()).toBe(false)

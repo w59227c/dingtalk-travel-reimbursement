@@ -1374,6 +1374,99 @@ def test_general_can_preview_missing_supporting_proofs_but_cannot_review(
         assert database.query(ReimbursementSubmission).count() == 0
 
 
+def test_uploaded_waybill_requires_a_courier_expense_with_an_invoice(client_factory):
+    client = client_factory(auth_mock_enabled=True)
+    csrf = mock_login(client)["csrfToken"]
+    headers = {"X-CSRF-Token": csrf}
+    workflow = GeneralWorkflow()
+    asyncio.run(configure_profiles(client.app, workflow))
+    client.app.state.settings.dingtalk_oa_worker_enabled = True
+
+    def data(response, status=200):
+        assert response.status_code == status, response.text
+        return response.json()["data"]
+
+    root = "/api/reimbursements/drafts"
+    draft = data(client.post(root, headers=headers, json={
+        "kind": "general", "expectedRevision": 0, "input": {"items": []},
+    }), 201)
+    draft_id = draft["id"]
+    path = f"{root}/{draft_id}"
+    submit_headers = {**headers, "Idempotency-Key": "42000000-0000-4000-8000-000000000021"}
+    row = {
+        "category": "express",
+        "subjectValue": "synthetic-subject-2",
+        "date": "2026-11-10",
+        "displayDate": "11月10日",
+        "description": "合成快递",
+        "amount": "30.00",
+    }
+
+    def save(revision, item):
+        return data(client.put(path, headers=headers, json={
+            "expectedRevision": revision,
+            "input": {
+                "companyValue": "synthetic-company", "budgetCodeValue": "synthetic-budget",
+                "items": [item],
+            },
+        }))["revision"]
+
+    invoice = data(_upload(
+        client, csrf, draft_id, revision=draft["revision"], name="synthetic-courier-invoice.png",
+        role="ATTACHMENT_ONLY",
+    ), 201)
+    row_with_invoice = {**row, "receiptAttachmentFileIds": [invoice["file"]["id"]]}
+    revision = save(invoice["revision"], row_with_invoice)
+    data(client.post(path + "/review", headers=headers, json={"expectedRevision": revision}))
+    revision = data(client.get(path))["revision"]
+
+    waybill = data(_upload(
+        client, csrf, draft_id, revision=revision, name="synthetic-waybill.png",
+        role="ATTACHMENT_ONLY", attachment_kind="waybill",
+    ), 201)
+    waybill_id = waybill["file"]["id"]
+    revision = waybill["revision"]
+    for item in (row_with_invoice, {**row, "waybillFileIds": [waybill_id]}):
+        revision = save(revision, item)
+        body = {"expectedRevision": revision}
+        for rejected in (
+            client.post(path + "/excel-preview", headers=headers, json=body),
+            client.get(path + "/excel-preview", params=body),
+            client.post(path + "/excel-preview-ticket", headers=headers, json=body),
+            client.post(path + "/review", headers=headers, json=body),
+        ):
+            assert rejected.status_code == 409, rejected.text
+            assert rejected.json()["error"]["code"] == "REIMBURSEMENT_DRAFT_NOT_READY"
+            assert "运单明细" in rejected.json()["error"]["message"]
+        # A draft reviewed under the previous rules must also pass the lock-time check.
+        with client.app.state.database_session_factory() as database:
+            stored = database.get(ReimbursementDraft, draft_id)
+            stored.status = "REVIEW_READY"
+            database.commit()
+        rejected = client.post(
+            f"/api/oa/reimbursements/{draft_id}/submit", headers=submit_headers, json=body,
+        )
+        assert rejected.status_code == 409, rejected.text
+        assert rejected.json()["error"]["code"] == "REIMBURSEMENT_DRAFT_NOT_READY"
+        assert "运单明细" in rejected.json()["error"]["message"]
+    assert data(client.get(path))["revision"] == revision
+    assert workflow.create_calls == 0
+
+    revision = save(revision, {**row_with_invoice, "waybillFileIds": [waybill_id]})
+    body = {"expectedRevision": revision}
+    preview = client.post(path + "/excel-preview", headers=headers, json=body)
+    assert preview.status_code == 200, preview.text[:250]
+    ticket = data(client.post(path + "/excel-preview-ticket", headers=headers, json=body))
+    assert client.get(
+        ticket["downloadUrl"], headers={"X-Reimbursement-Download-Token": ticket["downloadToken"]},
+    ).status_code == 200
+    reviewed = data(client.post(path + "/review", headers=headers, json=body))
+    data(client.post(
+        f"/api/oa/reimbursements/{draft_id}/submit", headers=submit_headers,
+        json={"expectedRevision": reviewed["revision"]},
+    ), 202)
+
+
 @pytest.mark.parametrize(
     "scenario",
     [
@@ -1522,6 +1615,11 @@ def test_general_reimbursement_separates_workspaces_and_submits_exact_frozen_sub
         201,
     )
     waybill_id = uploaded["file"]["id"]
+    uploaded = data(_upload(
+        client, login["csrfToken"], general["id"], revision=uploaded["revision"],
+        name="synthetic-courier-invoice.png", role="ATTACHMENT_ONLY",
+    ), 201)
+    invoice_id = uploaded["file"]["id"]
     assert data(client.get(f"{root}/{travel['id']}/files"))["items"] == []
 
     def item(subject, description, amount, **fields):
@@ -1539,7 +1637,10 @@ def test_general_reimbursement_separates_workspaces_and_submits_exact_frozen_sub
         "companyValue": "synthetic-company-east",
         "budgetCodeValue": "synthetic-budget-project",
         "items": [
-            item(2, "寄送资料", "30", waybillFileIds=[waybill_id]),
+            item(
+                2, "寄送资料", "30",
+                waybillFileIds=[waybill_id], receiptAttachmentFileIds=[invoice_id],
+            ),
             item(0, "纸张", "45"),
             item(0, "文具", "18"),
         ],

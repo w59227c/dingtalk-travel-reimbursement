@@ -50,7 +50,8 @@ async function assertTextContrast(reference, expectedColor, minimum = 3) {
     return 0.2126 * r + 0.7152 * g + 0.0722 * b
   }
   if (expectedColor) assert.equal(colors.foreground, expectedColor)
-  const ratio = (luminance(colors.background) + 0.05) / (luminance(colors.foreground) + 0.05)
+  const values = [luminance(colors.background), luminance(colors.foreground)]
+  const ratio = (Math.max(...values) + 0.05) / (Math.min(...values) + 0.05)
   assert(ratio >= minimum, `Text contrast ${ratio.toFixed(3)} for ${colors.foreground} on ${colors.background}`)
 }
 
@@ -77,6 +78,39 @@ async function originWhenReady() {
 async function data(response) {
   assert(response.ok(), `Local API failed with HTTP ${response.status()}`)
   return (await response.json()).data
+}
+
+function failure(status, code, message, requestId) {
+  return { status, json: { error: { code, message }, requestId } }
+}
+
+async function sessionWithDelegation(route) {
+  const response = await route.fetch()
+  const body = await response.json()
+  await route.fulfill({ response, json: { ...body, data: { ...body.data, canDelegateReimbursements: true } } })
+}
+
+function elementTop(locator) {
+  return locator.evaluate(element => element.getBoundingClientRect().top)
+}
+
+function waitForDialogAnimation(dialog) {
+  return dialog.evaluate(async element => {
+    const animations = (element.closest('.el-overlay') ?? element).getAnimations({ subtree: true })
+    await Promise.allSettled(animations.filter(animation => Number.isFinite(animation.effect?.getComputedTiming().endTime))
+      .map(animation => animation.finished))
+  })
+}
+
+function assertStablePosition(actual, expected, label) {
+  assert(Math.abs(actual - expected) <= 1, `${label} shifted from ${expected} to ${actual}`)
+}
+
+async function scrollListToEnd(list) {
+  return list.evaluate(element => {
+    element.scrollTop = element.scrollHeight
+    return element.scrollTop
+  })
 }
 
 async function seed(context, date) {
@@ -162,18 +196,58 @@ async function reviewSourceReceipt(page, mobile) {
   await openKind(page, 'travel', mobile)
 
   const viewport = page.viewportSize()
-  await page.getByRole('button', { name: '报销记录', exact: true }).click()
-  const history = page.getByRole('dialog', { name: '报销记录', exact: true })
-  await history.waitFor()
-  if (mobile) {
-    await page.waitForFunction(() => {
-      const drawer = document.querySelector('.reimbursement-history-drawer')
-      return drawer && getComputedStyle(drawer).position === 'absolute'
-        && Math.abs(drawer.getBoundingClientRect().bottom - innerHeight) <= 1
-    })
+  for (const width of mobile ? [viewport.width, 320] : [viewport.width]) {
+    await page.setViewportSize({ ...viewport, width, height: width === 320 ? 568 : viewport.height })
+    const historyPath = '**/api/reimbursements/submission-history'
+    const repeatFailure = Promise.withResolvers()
+    const finish = Promise.withResolvers()
+    let reads = 0
+    await page.route(historyPath, localRoute(new URL(page.url()).origin, async route => {
+      if (++reads < 3) {
+        if (reads === 2) await repeatFailure.promise
+        return route.fulfill(failure(503, 'SYNTHETIC_TIMEOUT', '合成报销记录暂不可读'))
+      }
+      await finish.promise
+      return route.continue()
+    }))
+    try {
+      await page.getByRole('button', { name: '报销记录', exact: true }).click()
+      const history = page.getByRole('dialog', { name: '报销记录', exact: true })
+      const retry = history.getByRole('button', { name: '重新加载记录', exact: true })
+      await retry.waitFor()
+      await waitForDialogAnimation(history)
+      if (mobile) {
+        assert(await history.evaluate(drawer => getComputedStyle(drawer).position === 'absolute'
+          && Math.abs(drawer.getBoundingClientRect().bottom - innerHeight) <= 1))
+      }
+      const top = await elementTop(retry)
+      const bodyHeight = (await history.boundingBox()).height
+      const pending = retry.and(history.locator('[aria-busy="true"]'))
+      await retry.focus()
+      await page.keyboard.press('Enter')
+      await pending.waitFor()
+      assert(await retry.evaluate(button => button === document.activeElement))
+      repeatFailure.resolve()
+      await pending.waitFor({ state: 'hidden' })
+      assert(await retry.evaluate(button => button === document.activeElement))
+      assertStablePosition(await elementTop(retry), top, 'History retry after a second failure')
+      await page.keyboard.press('Enter')
+      await pending.waitFor()
+      assertStablePosition(await elementTop(retry), top, 'History retry while loading')
+      await history.getByText('合成报销记录暂不可读', { exact: true }).waitFor()
+      finish.resolve()
+      await retry.waitFor({ state: 'hidden' })
+      assert(await history.locator('.history-body').evaluate(body => body === document.activeElement))
+      assertStablePosition((await history.boundingBox()).height, bodyHeight, 'History popup height after retry success')
+      await history.locator('.el-dialog__headerbtn,.el-drawer__close-btn').click()
+      await history.waitFor({ state: 'hidden' })
+    } finally {
+      repeatFailure.resolve()
+      finish.resolve()
+      await page.unroute(historyPath)
+    }
   }
-  await history.locator('.el-dialog__headerbtn,.el-drawer__close-btn').click()
-  await history.waitFor({ state: 'hidden' })
+  await page.setViewportSize(viewport)
 
   const tableRows = page.locator('.expense-table .el-table__row:visible')
   const cards = page.locator('.expense-mobile-card:visible')
@@ -190,13 +264,13 @@ async function reviewSourceReceipt(page, mobile) {
       const titleFontSize = await sourceRow.getByText('报销材料', { exact: true })
         .evaluate(title => getComputedStyle(title).fontSize)
       assert.equal(titleFontSize, '13px')
-      await assertTextContrast(sourceRow.locator('.mobile-expense-meta'), 'rgb(102, 112, 133)', 4.5)
+      await assertTextContrast(sourceRow.locator('.mobile-expense-meta'), 'rgb(98, 108, 126)', 4.5)
     } else {
       await page.waitForFunction(() => {
         const body = document.querySelector('.expense-table .el-table__body-wrapper .el-scrollbar__wrap')
         return body && body.scrollWidth <= body.clientWidth + 1
       })
-      await assertTextContrast(sourceRow.locator('.expense-summary-cell > span'), 'rgb(102, 112, 133)', 4.5)
+      await assertTextContrast(sourceRow.locator('.expense-summary-cell > span'), 'rgb(98, 108, 126)', 4.5)
     }
     const buttons = sourceRow.locator('.expense-desktop-actions button, .expense-item-card__actions button')
     assert.deepEqual((await buttons.allTextContents()).map(text => text.trim()), ['编辑', '删除', '重试识别'])
@@ -213,10 +287,53 @@ async function reviewSourceReceipt(page, mobile) {
   const materialEdit = rows.filter({ hasText: '合成原票.png' })
     .locator('.expense-material-file').filter({ hasText: '合成原票.png' })
     .getByRole('button', { name: '编辑', exact: true })
-  await materialEdit.press('Enter')
   const materialDialog = page.getByTestId('material-edit-dialog')
-  await materialDialog.waitFor()
-  await page.setViewportSize({ width: 320, height: viewport.height })
+  const contents = '**/files/*/content'
+  const original = Promise.withResolvers()
+  const reloadOriginal = Promise.withResolvers()
+  let originalReads = 0
+  const originalRoute = localRoute(new URL(page.url()).origin, async route => {
+    if (++originalReads === 1) {
+      await original.promise
+      return route.fulfill({ status: 503, json: {
+        error: { code: 'SYNTHETIC_TIMEOUT', message: '合成原件读取超时' },
+      } })
+    }
+    await reloadOriginal.promise
+    return route.continue()
+  })
+  await page.route(contents, originalRoute)
+  try {
+    await materialEdit.press('Enter')
+    await materialDialog.waitFor()
+    await waitForDialogAnimation(materialDialog)
+    const save = materialDialog.getByRole('button', { name: '保存', exact: true })
+    const wideTop = await elementTop(save)
+    if (mobile) await materialDialog.getByRole('tab', { name: '原件', exact: true }).click()
+    await page.setViewportSize({ width: 320, height: viewport.height })
+    await materialDialog.getByRole('tab', { name: '原件', exact: true }).click()
+    const loading = materialDialog.getByText('正在读取票据…', { exact: true })
+    await loading.waitFor()
+    const narrowTop = await elementTop(save)
+    original.resolve()
+    const retry = materialDialog.getByRole('button', { name: '重试预览', exact: true })
+    await retry.waitFor()
+    assertStablePosition(await elementTop(save), narrowTop, 'Material save after a preview failure')
+    await retry.click()
+    await materialDialog.locator('.receipt-preview-error button[aria-busy="true"]').waitFor()
+    await materialDialog.getByText('合成原件读取超时', { exact: true }).waitFor()
+    assertStablePosition(await elementTop(save), narrowTop, 'Material save while retrying the preview')
+    reloadOriginal.resolve()
+    await materialDialog.getByTestId('receipt-preview-page').waitFor()
+    assertStablePosition(await elementTop(save), narrowTop, 'Material save after preview recovery at 320 px')
+    await page.setViewportSize(viewport)
+    assertStablePosition(await elementTop(save), wideTop, 'Material save before and after preview recovery')
+    await page.setViewportSize({ width: 320, height: viewport.height })
+  } finally {
+    original.resolve()
+    reloadOriginal.resolve()
+    await page.unroute(contents, originalRoute)
+  }
   await page.keyboard.press('Escape')
   await materialDialog.waitFor({ state: 'hidden' })
   await page.waitForFunction(() => {
@@ -411,6 +528,17 @@ async function resizeItineraryEditor(page, context, mobile, draft, csrfToken, pn
     headers, params: { attachmentKind: 'itinerary', role: 'ATTACHMENT_ONLY', expectedRevision: before.revision },
     multipart: { 'files[]': { name, mimeType: 'image/png', buffer: Buffer.concat([png, Buffer.from(name)]) } },
   }))
+  const files = new URL(`${draft.path}/files`, page.url()).href
+  const itineraryAliases = localRoute(new URL(page.url()).origin, async route => {
+    if (route.request().method() !== 'GET') return route.continue()
+    const response = await route.fetch()
+    const body = await response.json()
+    body.data.items.push(...Array.from({ length: 12 }, (_, index) => ({
+      ...file, id: `synthetic-itinerary-layout-${index}`, name: `合成额外行程单 ${index + 1}.png`,
+    })))
+    await route.fulfill({ response, json: body })
+  })
+  await page.route(files, itineraryAliases)
   try {
     await page.goto(route)
     await openKind(page, 'travel', mobile)
@@ -429,6 +557,19 @@ async function resizeItineraryEditor(page, context, mobile, draft, csrfToken, pn
     const search = dialog.getByRole('textbox', { name: '搜索行程单', exact: true })
     const checkbox = dialog.getByRole('checkbox', { name, exact: true })
     await showItineraries()
+    if (!mobile) await page.setViewportSize({ width: 690, height: viewport.height })
+    await dialog.getByTestId('proof-material-list').getByText('合成额外行程单 1.png', { exact: true }).waitFor()
+    await waitForDialogAnimation(dialog)
+    const save = dialog.getByRole('button', { name: '保存', exact: true })
+    const searchTop = await elementTop(search)
+    const saveTop = await elementTop(save)
+    await search.fill('没有匹配的行程单')
+    await dialog.getByText('未找到匹配的行程单', { exact: true }).waitFor()
+    assertStablePosition(await elementTop(search), searchTop, 'Inline itinerary search with no results')
+    assertStablePosition(await elementTop(save), saveTop, 'Expense save action with no itineraries matched')
+    await search.fill('')
+    await dialog.getByText(name, { exact: true }).waitFor()
+    assertStablePosition(await elementTop(save), saveTop, 'Expense save action after clearing itinerary search')
     await search.fill('合成响应式')
     await dialog.getByTestId('proof-material-list').locator('label').filter({ hasText: name }).click()
     for (const width of [690, 320, viewport.width]) {
@@ -447,6 +588,7 @@ async function resizeItineraryEditor(page, context, mobile, draft, csrfToken, pn
     await dialog.getByRole('button', { name: '取消', exact: true }).click()
     await dialog.waitFor({ state: 'hidden' })
   } finally {
+    await page.unroute(files, itineraryAliases)
     const latest = await data(await context.request.get(draft.path))
     await data(await context.request.delete(`${draft.path}/files/${file.id}?expectedRevision=${latest.revision}`, { headers }))
     await page.setViewportSize(viewport)
@@ -458,6 +600,7 @@ async function resizeItineraryEditor(page, context, mobile, draft, csrfToken, pn
 async function previewMaterials(page, mobile, kind, png) {
   currentCase = `${mobile ? 'mobile' : 'desktop'}-${kind}-preview`
   await openKind(page, kind, mobile)
+  const viewport = page.viewportSize()
   await page.evaluate(() => {
     const active = new Set()
     const create = URL.createObjectURL.bind(URL)
@@ -468,7 +611,15 @@ async function previewMaterials(page, mobile, kind, png) {
   })
   let pageRequests = 0
   let failSecondPage = true
+  const retryPage = Promise.withResolvers()
   const routePattern = '**/files/*/preview/pages/*'
+  const contents = '**/files/*/content'
+  const content = Promise.withResolvers()
+  const holdContent = localRoute(new URL(page.url()).origin, async route => {
+    await content.promise
+    await route.continue()
+  })
+  await page.route(contents, holdContent, { times: 1 })
   await page.route(routePattern, localRoute(new URL(page.url()).origin, async route => {
     const pageNumber = Number(new URL(route.request().url()).pathname.split('/').at(-1))
     pageRequests++
@@ -480,16 +631,23 @@ async function previewMaterials(page, mobile, kind, png) {
           message: '合成页面暂时无法读取' },
       }) })
     }
+    if (pageNumber === 2) await retryPage.promise
     await route.fulfill({ status: 200, contentType: 'image/png', body: png,
       headers: { 'x-pdf-page-number': String(pageNumber), 'x-pdf-page-count': '2' } })
   }))
   try {
+    if (mobile && kind === 'general') await page.setViewportSize({ ...viewport, width: 320 })
     const source = page.locator('.material-preview:visible').filter({ hasText: '合成票据.pdf' }).first()
     await source.click()
     const dialog = page.getByRole('dialog', { name: '票据预览：合成票据.pdf' })
+    await dialog.getByText('正在读取票据…', { exact: true }).waitFor()
+    const close = dialog.getByRole('button', { name: '关闭', exact: true })
+    await waitForDialogAnimation(dialog)
+    const loadingTop = await elementTop(close)
+    content.resolve()
     const client = dialog.getByTestId('client-pdf-preview')
     await client.getByText('第 1 / 2 页').waitFor()
-    const viewport = page.viewportSize()
+    assertStablePosition(await elementTop(close), loadingTop, 'Close button during PDF preview')
     for (const width of mobile ? [viewport.width, 320] : [viewport.width]) {
       await page.setViewportSize({ width, height: viewport.height })
       const canvas = client.locator('canvas')
@@ -515,8 +673,11 @@ async function previewMaterials(page, mobile, kind, png) {
       await surface.waitFor()
     }
     await page.setViewportSize(viewport)
+    if (mobile && kind === 'travel') await page.setViewportSize({ width: 320, height: 568 })
     if (kind === 'travel') {
       await client.locator('.client-pdf-preview__surface[aria-busy="false"]').waitFor()
+      const directToolbar = client.getByTestId('pdf-preview-page-status')
+      const directToolbarTop = await elementTop(directToolbar)
       await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
       await page.evaluate(() => {
         const getContext = HTMLCanvasElement.prototype.getContext
@@ -531,27 +692,74 @@ async function previewMaterials(page, mobile, kind, png) {
       await client.getByRole('button', { name: '下一页', exact: true }).click()
       await client.getByText('无法显示请求的 PDF 页面，当前页面已保留', { exact: true }).waitFor()
       await client.getByText('第 1 / 2 页', { exact: true }).waitFor()
-      await client.getByRole('button', { name: '重试预览', exact: true }).click()
+      assertStablePosition(await elementTop(directToolbar), directToolbarTop, 'PDF toolbar after a direct render failure')
+      const directSurface = await client.locator('.client-pdf-preview__surface').boundingBox()
+      assert(directSurface.y + directSurface.height <= await elementTop(client.locator('.receipt-preview-error')) + 1)
+      const directRetry = client.getByRole('button', { name: '重试预览', exact: true })
+      assert(await directRetry.evaluate(button => {
+        const { left, width, top, bottom } = button.getBoundingClientRect()
+        return [top + 2, bottom - 2].every(y => button.contains(document.elementFromPoint(left + width / 2, y)))
+      }), 'PDF render retry is reachable without scrolling')
+      if (!mobile) {
+        await page.setViewportSize({ width: 320, height: 568 })
+        assert(await client.locator('canvas').evaluate(canvas => {
+          const { width, height } = canvas.getBoundingClientRect()
+          return Math.abs(height - width * canvas.height / canvas.width) <= 2
+        }), 'The retained PDF page keeps its aspect ratio when a failed preview narrows')
+        await page.setViewportSize(viewport)
+      }
+      await directRetry.focus()
+      await directRetry.press('Enter')
+      await client.locator('.client-pdf-preview__surface:focus').waitFor()
     } else {
       await client.getByRole('button', { name: '下一页', exact: true }).click()
     }
     await client.getByText('第 2 / 2 页').waitFor()
     assert.equal(await dialog.locator('iframe').count(), 0)
-    await dialog.getByRole('button', { name: '用图片预览' }).click()
+    await dialog.getByRole('button', { name: '用图片预览' }).press('Enter')
     await dialog.getByTestId('pdf-preview-page-status').getByText('第 1 / 2 页').waitFor()
+    assert(await dialog.getByRole('button', { name: '用 PDF 预览' }).evaluate(button => button === document.activeElement))
     await dialog.getByRole('button', { name: '放大票据', exact: true }).click()
     await dialog.getByText('125%', { exact: true }).waitFor()
+    const toolbar = dialog.getByTestId('pdf-preview-page-status')
+    const previewSurface = dialog.locator('.receipt-preview-surface')
+    const previousPage = dialog.getByTestId('receipt-preview-page')
+    await dialog.locator('[data-testid="receipt-preview-page"].receipt-preview-image--fitted').waitFor()
+    const readingPosition = () => previousPage.evaluate(image => ({
+      width: image.getBoundingClientRect().width,
+      top: image.parentElement.scrollTop,
+      left: image.parentElement.scrollLeft,
+    }))
+    await previewSurface.evaluate(surface => { surface.scrollTop = 40; surface.scrollLeft = 12 })
+    const readingBeforeFailure = await readingPosition()
+    const toolbarTop = await elementTop(toolbar)
+    const surfaceTop = await elementTop(previewSurface)
     await dialog.getByRole('button', { name: '下一页', exact: true }).click()
     await dialog.getByRole('button', { name: '重试预览' }).waitFor()
-    await dialog.getByTestId('receipt-preview-page').waitFor()
+    await previousPage.waitFor()
     await dialog.getByTestId('pdf-preview-page-status').getByText('第 1 / 2 页').waitFor()
     await dialog.getByText('125%', { exact: true }).waitFor()
-    await dialog.getByRole('button', { name: '重试预览' }).click()
+    assertStablePosition(await elementTop(toolbar), toolbarTop, 'PDF toolbar after a failed page load')
+    assertStablePosition(await elementTop(previewSurface), surfaceTop, 'PDF surface after a failed page load')
+    assert.deepEqual(await readingPosition(), readingBeforeFailure)
+    const failedSurface = await previewSurface.boundingBox()
+    const retryPreview = dialog.getByRole('button', { name: '重试预览' })
+    const previewRetryTop = await elementTop(retryPreview)
+    assert(failedSurface.y + failedSurface.height <= await elementTop(dialog.locator('.receipt-preview-error')) + 1)
+    await retryPreview.focus()
+    await retryPreview.press('Enter')
+    await dialog.locator('.receipt-preview-error button[aria-busy="true"]:focus').waitFor()
+    assertStablePosition(await elementTop(toolbar), toolbarTop, 'PDF toolbar while retrying a page')
+    assertStablePosition(await elementTop(previewSurface), surfaceTop, 'PDF surface while retrying a page')
+    assertStablePosition(await elementTop(retryPreview), previewRetryTop, 'PDF retry while loading')
+    retryPage.resolve()
     await dialog.getByTestId('pdf-preview-page-status').getByText('第 2 / 2 页').waitFor()
+    await dialog.locator('.receipt-preview-surface:focus').waitFor()
     await dialog.getByText('125%', { exact: true }).waitFor()
     assert.equal(pageRequests, 4)
-    await dialog.getByRole('button', { name: '用 PDF 预览' }).click()
+    await dialog.getByRole('button', { name: '用 PDF 预览' }).press('Enter')
     await client.locator('.client-pdf-preview__surface[aria-busy="false"] canvas').waitFor()
+    assert(await dialog.getByRole('button', { name: '用图片预览' }).evaluate(button => button === document.activeElement))
     await dialog.locator('.el-dialog__headerbtn').click()
     await source.dispatchEvent('click')
     await dialog.waitFor()
@@ -559,7 +767,6 @@ async function previewMaterials(page, mobile, kind, png) {
     assert(await dialog.isVisible())
     await dialog.getByRole('button', { name: '关闭', exact: true }).click()
     await dialog.waitFor({ state: 'hidden' })
-    const contents = '**/files/*/content'
     const portrait = await page.evaluate(() => {
       const canvas = document.createElement('canvas')
       canvas.width = 400
@@ -596,17 +803,31 @@ async function previewMaterials(page, mobile, kind, png) {
     await imageDialog.getByRole('button', { name: '关闭', exact: true }).click()
     await imageDialog.waitFor({ state: 'hidden' })
     await page.waitForFunction(() => window.smokePreviewUrls.size === 0)
-  } finally { await page.unroute(routePattern) }
+  } finally {
+    content.resolve()
+    retryPage.resolve()
+    await page.unroute(contents, holdContent)
+    await page.unroute(routePattern)
+    await page.setViewportSize(viewport)
+  }
   console.log(`PASS ${currentCase}`)
 }
 
 async function focusUploadIssue(page, mobile, png) {
   currentCase = `${mobile ? 'mobile' : 'desktop'}-upload-issue-focus`
   const files = '**/api/reimbursements/drafts/*/files*'
+  const session = '**/api/me'
+  const origin = new URL(page.url()).origin
+  const enableDelegation = localRoute(origin, sessionWithDelegation)
+  const uploading = Promise.withResolvers()
+  const retryUpload = Promise.withResolvers()
+  await page.route(session, enableDelegation)
   let pending = false
-  await page.route(files, localRoute(new URL(page.url()).origin, async route => {
+  let attempts = 0
+  await page.route(files, localRoute(origin, async route => {
     if (!new URL(route.request().url()).pathname.endsWith('/files')) return route.fallback()
     if (route.request().method() === 'POST') {
+      await (++attempts === 1 ? uploading.promise : retryUpload.promise)
       pending = true
       return route.fulfill({ status: 504, json: {
         error: { code: 'SYNTHETIC_TIMEOUT', message: '材料上传超时，请重试' },
@@ -622,6 +843,14 @@ async function focusUploadIssue(page, mobile, png) {
   try {
     await page.goto(mobile ? '/m' : '/')
     await openKind(page, 'travel', mobile)
+    if (mobile) {
+      const doneStep = page.locator('.mobile-step-nav button.is-done').first()
+      await assertTextContrast(doneStep.locator('small'), 'rgb(21, 116, 81)', 4.5)
+      await assertTextContrast(doneStep.locator('span'), 'rgb(255, 255, 255)', 4.5)
+    }
+    const headerBottom = () => page.getByTestId('reimbursement-workspace-start')
+      .evaluate(element => element.getBoundingClientRect().bottom + window.scrollY)
+    const beforeUpload = await headerBottom()
     const upload = page.getByRole('button', { name: '上传报销材料', exact: true })
     await upload.focus()
     await page.keyboard.press('Tab')
@@ -629,10 +858,36 @@ async function focusUploadIssue(page, mobile, png) {
     const chooser = page.waitForEvent('filechooser')
     await upload.click()
     await (await chooser).setFiles({ name: '合成失败文件.png', mimeType: 'image/png', buffer: png })
+    await page.getByTestId('select-reimbursement-employee').getByText('材料处理中', { exact: true }).waitFor()
+    assertStablePosition(await headerBottom(), beforeUpload, 'Delegation during receipt upload')
+    uploading.resolve()
     const batch = page.getByTestId('batch-progress')
     const waiting = page.locator('[data-pending-uploads]')
     const retry = batch.getByRole('button', { name: '重试上传', exact: true })
     await retry.waitFor()
+    const delegate = page.getByTestId('select-reimbursement-employee')
+    await delegate.getByText('材料待处理', { exact: true }).waitFor()
+    assertStablePosition(await headerBottom(), beforeUpload, 'Delegation after failed receipt upload')
+    await retry.focus()
+    if (mobile) await retry.evaluate(button => {
+      const footer = document.querySelector('.mobile-step-footer-dock')
+      window.scrollBy({ top: button.getBoundingClientRect().bottom - footer.getBoundingClientRect().top + 4, behavior: 'instant' })
+    })
+    const retryTop = await elementTop(retry)
+    await page.keyboard.press('Enter')
+    await delegate.getByText('材料处理中', { exact: true }).waitFor()
+    assert(await retry.evaluate(button => button === document.activeElement))
+    assertStablePosition(await elementTop(retry), retryTop, 'Upload retry remains above the footer while pending')
+    if (mobile) assert(await retry.evaluate(button => {
+      const { left, width, top, height } = button.getBoundingClientRect()
+      return button.contains(document.elementFromPoint(left + width / 2, top + height / 2))
+    }))
+    assertStablePosition(await headerBottom(), beforeUpload, 'Delegation while retrying receipt upload')
+    retryUpload.resolve()
+    await delegate.getByText('材料待处理', { exact: true }).waitFor()
+    assert(await retry.evaluate(button => button === document.activeElement))
+    assertStablePosition(await elementTop(retry), retryTop, 'Upload retry after another failure')
+    assertStablePosition(await headerBottom(), beforeUpload, 'Delegation after failed upload retry')
     await assertTextContrast(batch.locator('.request-reference'), 'rgb(146, 149, 155)')
     const retryBox = await retry.boundingBox()
     const removeBox = await batch.getByRole('button', { name: '移除', exact: true }).boundingBox()
@@ -668,8 +923,73 @@ async function focusUploadIssue(page, mobile, png) {
     await confirmation.getByRole('button', { name: '舍弃本页修改并前往设置', exact: true }).click()
     await page.waitForURL(mobile ? '/m/settings#oa-template-catalog' : '/admin/settings#oa-template-catalog')
   } finally {
+    uploading.resolve()
+    retryUpload.resolve()
+    await page.unroute(session, enableDelegation)
     await page.unroute(files)
     await page.goto(mobile ? '/m' : '/')
+  }
+  console.log(`PASS ${currentCase}`)
+}
+
+async function focusAfterLastUploadRetry(page, png) {
+  currentCase = 'mobile-last-upload-retry-focus-320'
+  await page.goto('/m')
+  const files = '**/api/reimbursements/drafts/*/files*'
+  const repeatFailure = Promise.withResolvers()
+  const recovery = Promise.withResolvers()
+  let attempts = 0
+  await page.route(files, localRoute(new URL(page.url()).origin, async route => {
+    const request = route.request()
+    if (!new URL(request.url()).pathname.endsWith('/files') || request.method() !== 'POST') return route.fallback()
+    if (++attempts === 6) await repeatFailure.promise
+    if (attempts > 6) {
+      await recovery.promise
+      return route.fallback()
+    }
+    return route.fulfill(failure(504, 'SYNTHETIC_TIMEOUT', '合成上传超时', 'browser-batch-timeout'))
+  }))
+  try {
+    await openKind(page, 'travel', true)
+    const chooser = page.waitForEvent('filechooser')
+    await page.getByRole('button', { name: '上传报销材料', exact: true }).click()
+    await (await chooser).setFiles(Array.from({ length: 5 }, (_, index) => ({
+      name: `合成重试材料-${index + 1}.png`, mimeType: 'image/png',
+      buffer: Buffer.concat([png, Buffer.from(`batch-retry-${index}`)]),
+    })))
+    const batch = page.getByTestId('batch-progress')
+    const file = batch.getByTestId('batch-file').filter({ hasText: '合成重试材料-5.png' })
+    const retry = file.getByRole('button', { name: '重试上传', exact: true })
+    const ready = retry.and(file.locator('[aria-disabled="false"]'))
+    const busy = retry.and(file.locator('[aria-busy="true"]'))
+    await ready.waitFor()
+    await retry.focus()
+    await retry.evaluate(button => {
+      const footer = document.querySelector('.mobile-step-footer-dock')
+      window.scrollBy({ top: button.getBoundingClientRect().bottom - footer.getBoundingClientRect().top + 2, behavior: 'instant' })
+    })
+    const top = await elementTop(retry)
+    const scroll = await page.evaluate(() => window.scrollY)
+    await page.keyboard.press('Enter')
+    await busy.waitFor()
+    assertStablePosition(await elementTop(retry), top, 'Last retry action during upload')
+    repeatFailure.resolve()
+    await ready.waitFor()
+    assertStablePosition(await elementTop(retry), top, 'Last retry action after another failure')
+    assert(await retry.evaluate(button => button === document.activeElement))
+
+    await page.keyboard.press('Enter')
+    await busy.waitFor()
+    recovery.resolve()
+    await retry.waitFor({ state: 'hidden' })
+    assert(await batch.getByTestId('batch-end').evaluate(anchor => anchor === document.activeElement))
+    await page.keyboard.press('Tab')
+    assert(await page.evaluate(old => window.scrollY >= old - 32 && !document.activeElement?.closest('[data-testid="batch-file"]'), scroll),
+      'Tab continues past the last retry and does not return to the earlier file rows')
+  } finally {
+    repeatFailure.resolve()
+    recovery.resolve()
+    await page.unroute(files)
   }
   console.log(`PASS ${currentCase}`)
 }
@@ -702,6 +1022,7 @@ async function approvalSelection(page, mobile) {
     refreshFailure = null
     await route.fulfill({ json: { success: true, data: {
       items: [], complete: false,
+      reused: true,
       queryPolicy: { revision: 'synthetic-other-category-changed', restricted: true, excludedTemplateCount: 1 },
       incompleteReasons: reasons, batchIncompleteReasons: reasons, requestId,
     } } })
@@ -783,15 +1104,57 @@ async function approvalSelection(page, mobile) {
     await keyword.fill('')
     const beforeRefresh = reads.length
     const firstTitle = await section.locator('.travel-approval-row strong').first().innerText()
+    const viewport = page.viewportSize()
+    if (mobile) await page.setViewportSize({ width: 320, height: 568 })
     refreshFailure = { reasons: ['detail', 'timeout'], requestId: 'synthetic-refresh-timeout' }
     await section.getByRole('button', { name: '刷新审批', exact: true }).click()
     await section.getByText(/请求编号 synthetic-refresh-timeout/).waitFor()
     assert(await section.getByText(firstTitle, { exact: true }).isVisible())
     assert.equal(reads[beforeRefresh].refresh, 'true')
-    await section.getByRole('button', { name: '重试查询', exact: true }).click()
+    const retry = section.getByRole('button', { name: '重试查询', exact: true })
+    const retryPending = Promise.withResolvers()
+    await page.route(browse, async route => {
+      await retryPending.promise
+      return route.fulfill({ json: { success: true, data: {
+        items: [], complete: false, reused: true, incompleteReasons: ['detail', 'timeout'],
+        batchIncompleteReasons: ['detail', 'timeout'], requestId: 'synthetic-repeat-timeout',
+      } } })
+    }, { times: 1 })
+    const firstRow = section.locator('.travel-approval-row').first()
+    await retry.scrollIntoViewIfNeeded()
+    await retry.focus()
+    const retryTop = await elementTop(retry)
+    const firstRowTop = await elementTop(firstRow)
+    try {
+      await page.keyboard.press('Enter')
+      await retry.and(section.locator('[aria-busy="true"]')).waitFor()
+      assert(await retry.evaluate(button => button === document.activeElement))
+      assert(await section.getByText(/请求编号 synthetic-refresh-timeout/).isVisible())
+      assert(await section.getByTestId('general-approval-reused').isVisible())
+      assertStablePosition(await elementTop(retry), retryTop, 'Partial approval retry during loading')
+      assertStablePosition(await elementTop(firstRow), firstRowTop, 'First approval during a partial retry')
+    } finally { retryPending.resolve() }
+    await section.getByText(/请求编号 synthetic-repeat-timeout/).waitFor()
+    assert(await retry.evaluate(button => button === document.activeElement))
+    if (mobile) await retry.evaluate(button => {
+      window.scrollBy({ top: button.getBoundingClientRect().top - 115, behavior: 'instant' })
+    })
+    const recoveryRowTop = await elementTop(firstRow)
+    await page.keyboard.press('Enter')
     await section.getByTestId('general-approval-query-complete').waitFor()
+    await page.waitForFunction(() => Boolean(document.activeElement?.closest('[data-testid="general-approval-section"]')))
+    if (mobile) {
+      assertStablePosition(await elementTop(firstRow), recoveryRowTop, 'Approval reading position on recovery')
+      assert(await section.evaluate(element => {
+        const focus = document.activeElement
+        const box = (focus.closest('label.el-checkbox') ?? focus).getBoundingClientRect()
+        const navigation = element.closest('main').querySelector('.mobile-step-nav')
+        return box.top >= navigation.getBoundingClientRect().bottom && box.bottom <= innerHeight
+      }))
+    }
     assert.equal(reads[beforeRefresh + 1].refresh, null)
     assert(await section.getByText(firstTitle, { exact: true }).isVisible())
+    if (mobile) await page.setViewportSize(viewport)
 
     const approvalReads = async () => {
       const response = await page.request.get('/__browser_smoke__')
@@ -901,6 +1264,12 @@ async function travelApprovalFiltering(page, mobile) {
   await section.getByText(/默认最近 30 天，单次最多 30 天/).waitFor()
   const refresh = section.getByRole('button', { name: '刷新审批', exact: true })
   await refresh.waitFor()
+  const feedback = section.locator('.approval-query-feedback')
+  await feedback.locator('.travel-query-alert').waitFor()
+  assert(await feedback.evaluate(element => {
+    const lastNotice = element.lastElementChild?.getBoundingClientRect()
+    return lastNotice && Math.abs(element.getBoundingClientRect().bottom - lastNotice.bottom) <= 1
+  }), 'Approval feedback should have the height of its contents')
   const calls = []
   const isTravelQuery = request => new URL(request.url()).pathname === '/api/oa/travel-approvals'
   const onRequest = request => { if (isTravelQuery(request)) calls.push(new URL(request.url())) }
@@ -939,7 +1308,7 @@ async function travelApprovalFiltering(page, mobile) {
     assert.equal(await keyword.inputValue(), '没有匹配的合成关键词')
     await keyword.fill('')
     await assertTextContrast(section.locator('.approval-unavailable-reason')
-      .filter({ hasText: '所属公司与已选审批不同' }).first(), 'rgb(102, 112, 133)', 4.5)
+      .filter({ hasText: '所属公司与已选审批不同' }).first(), 'rgb(98, 108, 126)', 4.5)
 
     const picker = section.locator('.approval-query-range')
     const dates = picker.locator('input')
@@ -1008,23 +1377,33 @@ async function unknownRoute(page, mobile) {
   console.log(`PASS ${currentCase}`)
 }
 
-async function stableReimbursementHeader(page, mobile) {
+async function stableReimbursementHeader(page, mobile, draftPath) {
   currentCase = `reimbursement-header-stability-${page.viewportSize().width}`
   const readiness = '**/api/ready'
   let releaseCheck
   const holdCheck = new Promise(resolve => { releaseCheck = resolve })
+  const retryCheck = Promise.withResolvers()
+  const failCheckAgain = Promise.withResolvers()
+  const draftRead = Promise.withResolvers()
   let checks = 0
   const readinessRoute = localRoute(new URL(page.url()).origin, async route => {
-    if (++checks > 1) return route.continue()
-    await holdCheck
+    if (++checks > 2) {
+      await retryCheck.promise
+      return route.continue()
+    }
+    await (checks === 1 ? holdCheck : failCheckAgain.promise)
     return route.fulfill({ status: 503, json: {
       success: false, error: { code: 'SERVICE_UNAVAILABLE', message: '合成服务未就绪' },
     } })
   })
+  const draft = localRoute(new URL(page.url()).origin, async route => {
+    if (route.request().method() === 'GET') await draftRead.promise
+    return route.continue()
+  })
   await page.route(readiness, readinessRoute)
+  await page.route(draftPath, draft)
   try {
     await page.goto(mobile ? '/m' : '/')
-    await page.getByText('正在连接服务…', { exact: true }).waitFor()
     const actions = page.locator('.hero-links').filter({ hasText: '系统设置' })
     await actions.getByRole('button', { name: '报销记录', exact: true }).waitFor()
     const loading = await actions.boundingBox()
@@ -1037,15 +1416,332 @@ async function stableReimbursementHeader(page, mobile) {
     releaseCheck()
     await page.getByText('服务暂不可用', { exact: true }).waitFor()
     await assertStable('unavailable')
-    const retry = page.getByRole('button', { name: '重新检查服务', exact: true })
-    await retry.click()
+    const notice = mobile ? page.getByTestId('mobile-workspace-notice') : page.locator('.hero-service-status')
+    const retry = notice.getByRole('button', { name: '重新检查服务', exact: true })
+    const assertNoticeAlignment = async () => {
+      const toast = await notice.boundingBox()
+      const hero = await page.getByTestId('reimbursement-workspace-start').boundingBox()
+      assert(toast && hero)
+      assertStablePosition(toast.x, hero.x, 'Service notice left edge')
+      assertStablePosition(toast.x + toast.width, hero.x + hero.width, 'Service notice right edge')
+    }
+    if (mobile) await assertNoticeAlignment()
+    const retryTop = await elementTop(retry)
+    draftRead.resolve()
+    const basics = page.getByTestId('reimbursement-basics-card')
+    await basics.waitFor()
+    const loadingCardTop = await elementTop(basics)
+    if (mobile) {
+      await page.waitForFunction(() => Boolean(document.querySelector('main')?.style.getPropertyValue('--mobile-footer-height')))
+      await assertNoticeAlignment()
+      await page.waitForFunction(() => parseFloat(document.querySelector('main')?.style.getPropertyValue('--workspace-notice-clearance')) > 0)
+      const lastContentClearsNotice = await basics.evaluate(card => {
+        const savedScroll = window.scrollY
+        window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'instant' })
+        const visible = card.getBoundingClientRect().bottom <= document.querySelector('.attention-notice--mobile').getBoundingClientRect().top
+        window.scrollTo({ top: savedScroll, behavior: 'instant' })
+        return visible
+      })
+      assert(lastContentClearsNotice, 'The last content must scroll above an active mobile notice')
+    }
+    assertStablePosition(await elementTop(retry), retryTop, 'Service retry when the workspace and bottom actions arrive')
+    const pending = retry.and(notice.locator('[aria-busy="true"]'))
+    await retry.focus()
+    await page.keyboard.press('Enter')
+    await pending.waitFor()
+    assert(await retry.evaluate(button => button === document.activeElement))
+    assertStablePosition(await elementTop(retry), retryTop, 'Service retry during the connection check')
+    assertStablePosition(await elementTop(basics), loadingCardTop, 'Basic information while reconnecting')
+    failCheckAgain.resolve()
+    await pending.waitFor({ state: 'hidden' })
+    assert(await retry.evaluate(button => button === document.activeElement))
+    assertStablePosition(await elementTop(retry), retryTop, 'Service retry after failing again')
+    const originalScroll = await page.evaluate(() => window.scrollY)
+    await page.evaluate(() => window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'instant' }))
+    const readingPosition = await page.evaluate(() => window.scrollY)
+    await page.keyboard.press('Enter')
+    await pending.waitFor()
+    retryCheck.resolve()
     await retry.waitFor({ state: 'hidden' })
-    assert.equal(checks, 2)
+    assert.equal(checks, 3)
+    assertStablePosition(await page.evaluate(() => window.scrollY), readingPosition, 'Reading position when the service recovers')
+    await page.keyboard.press('Tab')
+    assert(await page.evaluate(previous => window.scrollY >= previous - 70, readingPosition), 'Tab stays near the reading position')
+    await page.evaluate(top => window.scrollTo({ top, behavior: 'instant' }), originalScroll)
     await assertStable('ready')
+    assertStablePosition(await elementTop(basics), loadingCardTop, 'Basic information after the connection check')
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
   } finally {
     releaseCheck()
+    failCheckAgain.resolve()
+    retryCheck.resolve()
+    draftRead.resolve()
     await page.unroute(readiness, readinessRoute)
+    await page.unroute(draftPath, draft)
+  }
+  console.log(`PASS ${currentCase}`)
+}
+
+async function concurrentWorkspaceNotices(page, draftPath, mobile = false) {
+  currentCase = `concurrent-service-and-save-notices-${page.viewportSize().width}`
+  const pathname = mobile ? '/m' : '/'
+  const readiness = '**/api/ready'
+  const saving = Promise.withResolvers()
+  const saveFailure = Promise.withResolvers()
+  const serviceFailure = Promise.withResolvers()
+  let checks = 0
+  if (!mobile) saveFailure.resolve()
+  await page.route(readiness, async route => {
+    if (++checks > 1) await serviceFailure.promise
+    return route.fulfill(failure(503, 'SERVICE_UNAVAILABLE', '合成服务不可用'))
+  })
+  await page.route(draftPath, async route => {
+    if (route.request().method() !== 'PUT') return route.fallback()
+    saving.resolve()
+    await saveFailure.promise
+    return route.fulfill(failure(503, 'SYNTHETIC_TIMEOUT', '合成草稿保存失败'))
+  })
+  try {
+    await page.goto(pathname)
+    await openKind(page, 'travel', mobile)
+    const retry = page.getByRole('button', { name: '重新检查服务', exact: true })
+    await retry.waitFor()
+    const top = await elementTop(retry)
+    await page.getByTestId('edit-expense-item').filter({ visible: true }).first().click()
+    const editor = page.getByRole('dialog', { name: '编辑费用明细' })
+    const amount = editor.getByLabel('金额（元）', { exact: true })
+    await amount.fill((Number(await amount.inputValue()) + 0.01).toFixed(2))
+    await editor.getByRole('button', { name: '保存', exact: true }).click()
+    await editor.waitFor({ state: 'hidden' })
+    await saving.promise
+    await page.evaluate(() => window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'instant' }))
+    const attention = page.getByTestId('reimbursement-attention').getByRole('button', { name: '查看并处理' })
+    if (mobile) {
+      await retry.focus()
+      await page.keyboard.press('Enter')
+      await retry.and(page.locator('[aria-busy="true"]')).waitFor()
+      saveFailure.resolve()
+      await attention.waitFor()
+      await page.waitForFunction(() => document.activeElement?.textContent.trim() === '查看并处理')
+      const failed = page.waitForResponse(response => new URL(response.url()).pathname === '/api/ready')
+      serviceFailure.resolve()
+      await failed
+      assert(await attention.evaluate(button => button === document.activeElement))
+    } else {
+      await attention.click({ trial: true })
+      await retry.click({ trial: true })
+      assertStablePosition(await elementTop(retry), top, 'Service retry next to an offscreen save error')
+    }
+  } finally {
+    saveFailure.resolve()
+    serviceFailure.resolve()
+    await page.unroute(readiness)
+    await page.unroute(draftPath)
+  }
+  await page.goto(pathname)
+  console.log(`PASS ${currentCase}`)
+}
+
+async function stableDelegationOnReload(page) {
+  currentCase = `delegation-on-reload-${page.viewportSize().width}`
+  const origin = new URL(page.url()).origin
+  const session = '**/api/me'
+  const workspace = '**/api/reimbursements/workspace'
+  const enableDelegation = localRoute(origin, sessionWithDelegation)
+  let releaseWorkspace
+  const held = new Promise(resolve => { releaseWorkspace = resolve })
+  const holdWorkspace = localRoute(origin, async route => {
+    await held
+    await route.continue()
+  })
+  await page.route(session, enableDelegation)
+  await page.route(workspace, holdWorkspace)
+  try {
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    const skeleton = page.locator('.content-card[aria-busy="true"]')
+    await skeleton.waitFor()
+    await page.getByText('正在连接服务…', { exact: true }).waitFor({ state: 'hidden' })
+    const selector = page.getByTestId('select-reimbursement-employee')
+    assert.equal(await selector.isDisabled(), true)
+    const status = page.getByTestId('autosave-status')
+    await status.getByText('加载中', { exact: true }).waitFor()
+    const headerPosition = async () => page.getByTestId('reimbursement-workspace-start').evaluate(element => {
+      const { bottom } = element.getBoundingClientRect()
+      const { top: panelTop } = element.querySelector('.reimbursement-subject__panel').getBoundingClientRect()
+      const { x: statusX, y: statusY, width: statusWidth } = element.querySelector('.save-indicator').getBoundingClientRect()
+      return { bottom, panelTop, statusX, statusY, statusWidth }
+    })
+    const loading = await headerPosition()
+    releaseWorkspace()
+    await status.getByText('已保存', { exact: true }).waitFor()
+    await page.getByTestId('reimbursement-basics-card').waitFor()
+    await page.locator('[data-testid="select-reimbursement-employee"]:enabled').waitFor()
+    const ready = await headerPosition()
+    assert(Object.keys(loading).every(key => Math.abs(loading[key] - ready[key]) <= 1),
+      `Delegation layout shifted on reload: ${JSON.stringify({ loading, ready })}`)
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
+  } finally {
+    releaseWorkspace()
+    await page.unroute(workspace, holdWorkspace)
+    await page.unroute(session, enableDelegation)
+  }
+  console.log(`PASS ${currentCase}`)
+}
+
+async function delegationSearchAndSwitchFailure(page, mobile) {
+  currentCase = `delegation-search-and-switch-failure-${page.viewportSize().width}`
+  const origin = new URL(page.url()).origin
+  const me = '**/api/me'
+  const employees = '**/api/me/reimbursement-employees?*'
+  const context = '**/api/me/reimbursement-context'
+  const workspace = '**/api/reimbursements/workspace'
+  const session = await data(await page.request.get('/api/me'))
+  const coworker = { ...session.user, userId: 'synthetic-other-staff', name: '合成代报员工' }
+  const delegated = { ...session, user: coworker, operator: session.user, reimbursementContext: 'synthetic-switch-context',
+    selectedDepartment: null, canDelegateReimbursements: true }
+  let searches = 0
+  let attempts = 0
+  const hasContext = route => route.request().headers()['x-reimbursement-context'] === delegated.reimbursementContext
+  await page.route(me, localRoute(origin, route => hasContext(route)
+    ? route.fulfill({ json: { data: delegated } }) : sessionWithDelegation(route)))
+  await page.route(workspace, localRoute(origin, route => hasContext(route)
+    ? route.fulfill({ json: { data: { items: [], total: 0 } } }) : route.fallback()))
+  await page.route(employees, localRoute(origin, route => ++searches === 2
+    ? route.fulfill(failure(503, 'SYNTHETIC_TIMEOUT', '合成员工查询超时', 'synthetic-stale-search'))
+    : route.fulfill({ json: { data: { items: [{ userId: 'synthetic-other-staff', name: '合成代报员工' }] } } })))
+  await page.route(context, localRoute(origin, route => ++attempts <= 2
+    ? route.fulfill(failure(503, 'SYNTHETIC_TIMEOUT', '合成切换报销人失败', `synthetic-current-switch-${attempts}`))
+    : route.fulfill({ json: { data: delegated } })))
+  try {
+    await page.goto(mobile ? '/m' : '/')
+    await page.getByTestId('select-reimbursement-employee').click()
+    const dialog = page.getByRole('dialog', { name: '为谁报销', exact: true })
+    await dialog.getByRole('textbox', { name: '员工姓名或 userId' }).fill('合成代报员工')
+    const search = dialog.getByRole('button', { name: '搜索', exact: true })
+    const employee = dialog.getByRole('button', { name: /合成代报员工/ })
+    await search.click()
+    await employee.waitFor()
+    await search.click()
+    await dialog.getByText('synthetic-stale-search', { exact: true }).waitFor()
+    await employee.focus()
+    await page.keyboard.press('Enter')
+    await dialog.getByText('synthetic-current-switch-1', { exact: true }).waitFor()
+    assert.equal(await dialog.getByText('synthetic-stale-search', { exact: true }).count(), 0)
+    assert.equal(await dialog.getByRole('button', { name: '重试查询', exact: true }).count(), 0)
+    assert(await employee.evaluate(button => button === document.activeElement))
+    await search.click()
+    await dialog.getByRole('alert').waitFor({ state: 'hidden' })
+    await employee.waitFor()
+    await employee.focus()
+    await page.keyboard.press('Enter')
+    await dialog.getByText('synthetic-current-switch-2', { exact: true }).waitFor()
+    assert(await employee.evaluate(button => button === document.activeElement))
+    await page.keyboard.press('Enter')
+    await dialog.waitFor({ state: 'hidden' })
+    await page.getByTestId('reimbursement-subject-name').getByText(coworker.name, { exact: false }).waitFor()
+    assert.equal(await page.locator('.reimbursement-switch-error, .reimbursement-switch-error--mobile').filter({ visible: true }).count(), 0)
+  } finally {
+    await page.evaluate(() => sessionStorage.removeItem('reimbursement.delegation'))
+    for (const pattern of [me, employees, context, workspace]) await page.unroute(pattern)
+  }
+  console.log(`PASS ${currentCase}`)
+}
+
+async function stableReturnToPersonal(page, mobile) {
+  currentCase = `return-to-personal-stability-${page.viewportSize().width}`
+  const origin = new URL(page.url()).origin
+  const sessionPath = '**/api/me'
+  const switchPath = '**/api/me/reimbursement-context'
+  const readinessPath = '**/api/ready'
+  const unavailable = localRoute(origin, route => route.fulfill({ status: 503, json: {
+    error: { code: 'SERVICE_UNAVAILABLE', message: '合成服务未就绪' },
+  } }))
+  const fail = Promise.withResolvers()
+  const recover = Promise.withResolvers()
+  let attempts = 0
+  let returned = false
+  const session = localRoute(origin, async route => {
+    const response = await route.fetch()
+    const envelope = await response.json()
+    const own = { ...envelope.data, canDelegateReimbursements: true }
+    const data = returned ? own : { ...own, operator: own.user, user: { ...own.user, name: '合成代报员工' } }
+    return route.fulfill({ response, json: { ...envelope, data } })
+  })
+  const change = localRoute(origin, async route => {
+    assert.equal(route.request().postDataJSON().userId, null)
+    if (++attempts === 1) {
+      await fail.promise
+      return route.fulfill({ status: 503, json: {
+        error: { code: 'SYNTHETIC_TIMEOUT', message: '合成切换超时' }, requestId: 'synthetic-switch-timeout',
+      } })
+    }
+    await recover.promise
+    const response = await route.fetch()
+    const envelope = await response.json()
+    assert(response.ok())
+    returned = true
+    return route.fulfill({ response, json: { ...envelope, data: { ...envelope.data, canDelegateReimbursements: true } } })
+  })
+  await page.route(sessionPath, session)
+  await page.route(switchPath, change)
+  if (mobile) await page.route(readinessPath, unavailable)
+  try {
+    await page.goto(mobile ? '/m' : '/')
+    const card = page.getByTestId('reimbursement-basics-card')
+    const returnButton = page.getByTestId('return-to-personal-reimbursement')
+    const oaNotice = page.getByTestId('oa-service-notice')
+    const floating = page.getByTestId('mobile-workspace-notice')
+    const serviceRetry = floating.getByRole('button', { name: '重新检查服务', exact: true })
+    await card.waitFor()
+    await oaNotice.waitFor({ state: 'attached' })
+    assert.equal(await oaNotice.isVisible(), !mobile)
+    if (mobile) await serviceRetry.waitFor()
+    const cardTop = () => card.evaluate(el => el.getBoundingClientRect().top + window.scrollY)
+    const before = await cardTop()
+    const retryTop = mobile ? await elementTop(serviceRetry) : 0
+    const footer = page.locator('.mobile-footer-actions button').last()
+    const footerTop = mobile ? await elementTop(footer) : 0
+    const switching = page.locator('.save-indicator').getByText('切换中', { exact: true })
+    await returnButton.click()
+    await switching.waitFor()
+    assertStablePosition(await cardTop(), before, 'Basic information while returning to personal')
+    fail.resolve()
+    const error = mobile ? floating.locator('.reimbursement-switch-error--mobile') : page.locator('.reimbursement-switch-error')
+    await error.getByText('合成切换超时', { exact: true }).waitFor()
+    assertStablePosition(await cardTop(), before, 'Basic information after a failed switch')
+    if (mobile) {
+      assert.equal(await floating.count(), 1)
+      assert.equal(await serviceRetry.isVisible(), false)
+      assertStablePosition(await elementTop(footer), footerTop, 'Mobile footer after a failed switch')
+    }
+    assert(await error.evaluate(el => {
+      const { left, width, bottom } = el.getBoundingClientRect()
+      return el.contains(document.elementFromPoint(left + width / 2, bottom - 2))
+    }), 'The lower edge of the switch failure must be visible')
+    await error.getByRole('button', { name: '收起提示' }).click()
+    if (mobile) {
+      await serviceRetry.waitFor()
+      assertStablePosition(await elementTop(serviceRetry), retryTop, 'Service retry after dismissing a failed switch')
+    }
+    await returnButton.click()
+    await switching.waitFor()
+    await error.waitFor({ state: 'hidden' })
+    assertStablePosition(await cardTop(), before, 'Basic information while retrying the switch')
+    recover.resolve()
+    await page.getByTestId('reimbursement-subject-name').getByText('为本人报销', { exact: true }).waitFor()
+    if (mobile) {
+      await page.locator('.mobile-step-nav').getByRole('button', { name: /核对提交/ }).click()
+      await oaNotice.waitFor({ state: 'visible' })
+      await oaNotice.getByRole('button', { name: '刷新服务状态', exact: true }).click({ trial: true })
+      assert(await page.locator('.mobile-footer-actions').getByRole('button', { name: '提交 OA', exact: true }).isDisabled())
+    }
+  } finally {
+    fail.resolve()
+    recover.resolve()
+    await page.unroute(sessionPath, session)
+    await page.unroute(switchPath, change)
+    if (mobile) await page.unroute(readinessPath, unavailable)
+    await page.goto(mobile ? '/m' : '/')
   }
   console.log(`PASS ${currentCase}`)
 }
@@ -1289,6 +1985,7 @@ async function attendanceSyncControls(page, mobile) {
     assert(panelBox && panelBox.x >= 0 && panelBox.x + panelBox.width <= page.viewportSize().width)
     await panel.getByText(String(alternate), { exact: true }).click()
     assert.equal(await year.inputValue(), String(alternate))
+    await panel.waitFor({ state: 'hidden' })
     await getYear.click()
     await calendar.getByText('保存节假日安排失败，可稍后重试或手动录入。', { exact: true }).waitFor()
     await calendar.getByText('browser-calendar-storage', { exact: true }).waitFor()
@@ -1310,11 +2007,12 @@ async function settingsErrors(page, mobile) {
   const settings = mobile ? '/m/settings' : '/admin/settings'
   const path = origin + '/api/admin/settings'
   const recoveryPath = '**/api/admin/oa/reimbursements/submissions/synthetic-recovery/recover'
-  const failure = (status, code, message, requestId) => ({ status, json: { error: { code, message }, requestId } })
+  const finishInitialRead = Promise.withResolvers()
+  const finishInitialRetry = Promise.withResolvers()
   let saves = 0
   let failInitialRead = true
   let failReload = false
-  await page.route(path, localRoute(origin, route => {
+  await page.route(path, localRoute(origin, async route => {
     if (route.request().method() === 'PUT') {
       saves += 1
       return saves === 1
@@ -1323,12 +2021,14 @@ async function settingsErrors(page, mobile) {
     }
     if (failInitialRead) {
       failInitialRead = false
+      await finishInitialRead.promise
       return route.fulfill(failure(503, 'SYNTHETIC_TIMEOUT', '合成系统设置读取失败', 'settings-initial-timeout'))
     }
     if (failReload) {
       failReload = false
       return route.fulfill(failure(504, 'SYNTHETIC_TIMEOUT', '合成冲突重新加载失败', 'settings-reload-timeout'))
     }
+    await finishInitialRetry.promise
     return route.continue()
   }))
   let recoveries = 0
@@ -1346,13 +2046,35 @@ async function settingsErrors(page, mobile) {
   }
   try {
     await page.goto(settings)
+    const app = page.locator('#app-display')
+    await app.getByText('正在读取设置…', { exact: true }).waitFor()
+    assert.equal(await app.locator('form').count(), 0)
+    for (const id of ['admin-permissions', 'subsidy-rates']) {
+      const unread = page.locator('#' + id)
+      await unread.getByText('正在读取设置…', { exact: true }).waitFor()
+      assert.equal(await unread.locator('input').count(), 0)
+    }
+    const appTop = await elementTop(app)
+    finishInitialRead.resolve()
     const initial = page.getByTestId('settings-load-error')
     await initial.getByText('合成系统设置读取失败', { exact: true }).waitFor()
+    for (const [id, heading] of [['admin-permissions', '管理员权限'], ['subsidy-rates', '补助标准']]) {
+      const unread = page.locator('#' + id)
+      await unread.getByRole('alert').getByText(`设置尚未读取，暂时无法查看${heading}`, { exact: true }).waitFor()
+      assert.equal(await unread.locator('input').count(), 0)
+    }
+    assertStablePosition(await elementTop(app), appTop, 'Application settings after the first read fails')
+    assert.equal(await app.getByRole('button', { name: '保存应用显示', exact: true }).count(), 0)
     assert.equal(await page.getByText('合成系统设置读取失败', { exact: true }).count(), 1)
     await copy(initial, 'settings-initial-timeout')
-    await initial.getByRole('button', { name: '重新加载设置', exact: true }).click()
+    const retryInitial = initial.getByRole('button', { name: '重新加载设置', exact: true })
+    const retryTop = await elementTop(retryInitial)
+    await retryInitial.click()
+    await initial.locator('button[aria-busy="true"]').waitFor()
+    assertStablePosition(await elementTop(retryInitial), retryTop, 'Initial settings retry while loading')
+    assertStablePosition(await elementTop(app), appTop, 'Application settings while retrying the first read')
+    finishInitialRetry.resolve()
     await initial.waitFor({ state: 'hidden' })
-    const app = page.locator('#app-display')
     const title = app.getByRole('textbox', { name: '页面标题', exact: true })
     const save = app.getByRole('button', { name: '保存应用显示', exact: true })
     await title.waitFor()
@@ -1370,17 +2092,26 @@ async function settingsErrors(page, mobile) {
       assert(await card.getByRole('button', { name: '保存' + label, exact: true }).isDisabled())
       await card.getByRole('button', { name: '查看版本冲突', exact: true }).click()
       assert(await conflict.evaluate(el => el === document.activeElement))
+      if (mobile) {
+        const directory = await page.locator('.settings-navigation-panel').boundingBox()
+        assert((await elementTop(conflict)) >= directory.y + directory.height)
+      }
     }
     const reload = conflict.getByRole('button', { name: '重新加载设置', exact: true })
     const confirmation = page.getByRole('dialog', { name: '重新加载设置', exact: true })
     await reload.click()
     await confirmation.getByRole('button', { name: '取消', exact: true }).click()
+    await confirmation.waitFor({ state: 'hidden' })
     assert.equal(await title.inputValue(), '合成未保存标题')
     failReload = true
+    const reloadOffset = () => reload.evaluate(button => button.getBoundingClientRect().top
+      - button.closest('#settings-version-conflict').getBoundingClientRect().top)
+    const reloadTop = await reloadOffset()
     await reload.click()
     await confirmation.getByRole('button', { name: '重新加载', exact: true }).click()
+    await conflict.getByText('合成冲突重新加载失败', { exact: true }).waitFor()
+    assertStablePosition(await reloadOffset(), reloadTop, 'Settings reload action within the notice after a recovery failure')
     await copy(conflict, 'settings-reload-timeout')
-    assert.equal(await page.getByText('合成冲突重新加载失败', { exact: true }).count(), 1)
     assert.equal(await title.inputValue(), '合成未保存标题')
     await reload.click()
     await confirmation.getByRole('button', { name: '重新加载', exact: true }).click()
@@ -1400,6 +2131,8 @@ async function settingsErrors(page, mobile) {
     assert.equal(await recovery.getByText('合成审批回读未确认', { exact: true }).count(), 0)
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
   } finally {
+    finishInitialRead.resolve()
+    finishInitialRetry.resolve()
     await page.unroute(path)
     await page.unroute(recoveryPath)
   }
@@ -1439,7 +2172,7 @@ async function assertStableLogRefresh(page, card, list, endpoint) {
     if (started) await routeFinished
     await page.unroute(path, handler)
   }
-  await card.locator('.diagnostic-browser__refresh.is-loading:visible').waitFor({ state: 'hidden' })
+  await card.locator('.diagnostic-browser__refresh[aria-busy="true"]').waitFor({ state: 'hidden' })
 }
 
 async function settingsReloadPosition(page, mobile) {
@@ -1646,20 +2379,119 @@ async function requestDiagnostics(page, context, mobile, csrfToken) {
   await page.getByRole('option', { name: '系统设置', exact: true }).click()
   await card.locator('.el-select:visible').filter({ has: page.getByRole('combobox', { name: '结果', exact: true }) }).click()
   await page.getByRole('option', { name: '全部结果', exact: true }).click()
-  await requestList.locator(`[data-request-id="${successId}"]`).getByText(/成功/u).waitFor()
+  const successfulRow = requestList.locator(`[data-request-id="${successId}"]`)
+  await successfulRow.getByText(/成功/u).waitFor()
+  const logListPath = '**/api/admin/diagnostics/request-logs/list'
+  const failLogRetry = Promise.withResolvers()
+  const finishLogRetry = Promise.withResolvers()
+  let listReads = 0
+  const readLogs = localRoute(new URL(page.url()).origin, async route => {
+    if (++listReads < 3) {
+      if (listReads === 2) await failLogRetry.promise
+      return route.fulfill(failure(504, 'SYNTHETIC_TIMEOUT', '合成日志刷新失败', `browser-list-timeout-${listReads}`))
+    }
+    await finishLogRetry.promise
+    return route.continue()
+  })
+  await page.route(logListPath, readLogs)
+  try {
+    const viewport = page.viewportSize()
+    if (viewport.width === 320) await page.setViewportSize({ ...viewport, height: 568 })
+    const refresh = card.getByRole('button', { name: '刷新列表', exact: true })
+    await refresh.scrollIntoViewIfNeeded()
+    const status = card.locator('.diagnostic-browser__feedback')
+    const idle = await status.boundingBox()
+    const idleText = await status.getByRole('status').boundingBox()
+    assert(idle.y + idle.height <= idleText.y + idleText.height + 1)
+    const refreshBox = await refresh.boundingBox()
+    await refresh.click()
+    const retry = card.getByRole('button', { name: '重试读取', exact: true })
+    await retry.waitFor()
+    const retryBox = await retry.boundingBox()
+    assert.deepEqual(retryBox, refreshBox)
+    assert(await retry.evaluate(button => {
+      const box = button.getBoundingClientRect()
+      return [box.top + 2, box.bottom - 2].every(y =>
+        button.contains(document.elementFromPoint(box.left + box.width / 2, y)))
+    }), 'The entire log retry action is reachable before scrolling')
+    await retry.focus()
+    await page.keyboard.press('Enter')
+    const pending = card.locator('.diagnostic-browser__refresh[aria-busy="true"]')
+    await pending.waitFor()
+    assert(await retry.evaluate(button => button === document.activeElement))
+    assert.deepEqual(await retry.boundingBox(), refreshBox)
+    await card.getByText('合成日志刷新失败', { exact: true }).waitFor()
+    failLogRetry.resolve()
+    await card.getByText('browser-list-timeout-2', { exact: true }).waitFor()
+    assert(await retry.evaluate(button => button === document.activeElement))
+    await page.keyboard.press('Enter')
+    await pending.waitFor()
+    finishLogRetry.resolve()
+    await retry.waitFor({ state: 'hidden' })
+    assert(await refresh.evaluate(button => button === document.activeElement))
+    assertStablePosition(await elementTop(refresh), refreshBox.y, 'Log refresh after recovering')
+    if (viewport.width === 320) await page.setViewportSize(viewport)
+  } finally {
+    failLogRetry.resolve()
+    finishLogRetry.resolve()
+    await page.unroute(logListPath, readLogs)
+  }
   const employeeFilter = card.getByRole('group', { name: '员工筛选', exact: true })
   const openEmployeePicker = employeeFilter.getByRole('button', { name: '选择员工', exact: true })
   await openEmployeePicker.click()
   const employeePicker = page.getByRole('dialog', { name: '选择员工', exact: true })
   await employeePicker.getByRole('textbox', { name: '员工姓名或 userId' }).fill('mock-user')
-  const employeeLookup = page.waitForResponse(response =>
-    response.url().endsWith('/api/admin/diagnostics/request-logs/employees'))
-  await employeePicker.getByRole('button', { name: '搜索', exact: true }).click()
-  assert.equal((await employeeLookup).status(), 200)
+  await waitForDialogAnimation(employeePicker)
+  const searchEmployees = employeePicker.getByRole('button', { name: '搜索', exact: true })
+  const cancelEmployeePicker = employeePicker.getByRole('button', { name: '取消', exact: true })
+  const employeeResult = employeePicker.getByRole('button', { name: /mock-user/u })
+  const searchInput = employeePicker.getByRole('textbox', { name: '员工姓名或 userId' })
+  await searchEmployees.click()
+  await employeeResult.waitFor()
+  const employeeResults = await employeePicker.locator('.employee-directory-results').boundingBox()
+  assert(employeeResults.height <= (await employeeResult.boundingBox()).height + 8)
+  const resultTop = await elementTop(employeeResult)
+  const inputWidth = (await searchInput.boundingBox()).width
+  const searchTop = await elementTop(searchEmployees)
+  const cancelTop = await elementTop(cancelEmployeePicker)
+  const employeePath = '**/api/admin/diagnostics/request-logs/employees'
+  await page.route(employeePath, localRoute(new URL(page.url()).origin, route =>
+    route.fulfill(failure(504, 'SYNTHETIC_TIMEOUT', '合成员工查询超时', 'browser-employee-timeout'))), { times: 1 })
+  await searchEmployees.click()
+  const employeeError = employeePicker.locator('.actionable-alert')
+  await employeeError.getByText('合成员工查询超时', { exact: true }).waitFor()
+  await assertTextContrast(employeeError.locator('.el-alert__title'), undefined, 4.5)
+  const retrySearch = employeeError.getByRole('button', { name: '重试查询', exact: true })
+  await assertTextContrast(retrySearch, undefined, 4.5)
+  const employeeRetryTop = await elementTop(retrySearch)
+  assertStablePosition(await elementTop(searchEmployees), searchTop, 'Employee search after failure')
+  assertStablePosition(await elementTop(employeeResult), resultTop, 'Employee result after failure')
+  const finishEmployeeRetry = Promise.withResolvers()
+  await page.route(employeePath, localRoute(new URL(page.url()).origin, async route => {
+    await finishEmployeeRetry.promise
+    await route.continue()
+  }), { times: 1 })
+  try {
+    await retrySearch.focus()
+    await retrySearch.press('Enter')
+    await employeeError.locator('button[aria-busy="true"]:focus').waitFor()
+    assertStablePosition(await elementTop(employeeResult), resultTop, 'Employee result while retrying')
+    assertStablePosition(await elementTop(retrySearch), employeeRetryTop, 'Employee retry while loading')
+    assertStablePosition((await searchInput.boundingBox()).width, inputWidth, 'Employee search width while retrying')
+    finishEmployeeRetry.resolve()
+    await employeeError.waitFor({ state: 'hidden' })
+    assert(await searchInput.evaluate(input => document.activeElement === input))
+  } finally {
+    finishEmployeeRetry.resolve()
+  }
   const filtered = page.waitForResponse(response =>
     response.url().endsWith('/api/admin/diagnostics/request-logs/list')
       && response.request().postDataJSON()?.employeeId === 'mock-user')
-  await employeePicker.getByRole('button', { name: /mock-user/u }).click()
+  await employeeResult.waitFor()
+  assertStablePosition(await elementTop(employeeResult), resultTop, 'Employee result after recovery')
+  assertStablePosition(await elementTop(searchEmployees), searchTop, 'Employee search after recovery')
+  assertStablePosition(await elementTop(cancelEmployeePicker), cancelTop, 'Employee cancel after recovery')
+  await employeeResult.click()
   assert.equal((await filtered).status(), 200)
   await requestList.locator(`[data-request-id="${successId}"]`).waitFor()
   await employeeFilter.getByRole('button', { name: '清除筛选', exact: true }).click()
@@ -1696,7 +2528,7 @@ async function requestDiagnostics(page, context, mobile, csrfToken) {
     assert(Math.abs(manualResultBox.x - block.x - block.width / 2) <= 1)
     assert(Math.abs(manualResultBox.x - resultX) <= 1)
   }
-  await assertTextContrast(timeline.locator('time').first(), 'rgb(102, 112, 133)', 4.5)
+  await assertTextContrast(timeline.locator('time').first(), 'rgb(98, 108, 126)', 4.5)
   assert.equal(await input.inputValue(), requestId)
   assert.equal(await card.getByRole('button', { name: '复制请求编号', exact: true }).count(), 0)
   await input.fill('synthetic-absent-reference')
@@ -1915,7 +2747,7 @@ async function longApprovalSummary(page, mobile) {
     const field = section.getByTestId('approval-summary-fields').locator('small').filter({ hasText: label }).first()
     await field.waitFor()
     assert((await field.textContent()).includes(longValue))
-    await assertTextContrast(field, 'rgb(102, 112, 133)', 4.5)
+    await assertTextContrast(field, 'rgb(98, 108, 126)', 4.5)
     assert(await field.evaluate(el => el.scrollWidth <= el.clientWidth + 1 && getComputedStyle(el).whiteSpace !== 'nowrap'))
     const number = section.locator('.travel-approval-row:not(.is-selected) .approval-business-id')
       .filter({ hasText: longValue }).first()
@@ -1970,6 +2802,15 @@ async function paymentProofCap(page, context, mobile, draft) {
 async function submissionNotices(page, mobile, draft) {
   currentCase = `${mobile ? 'mobile' : 'desktop'}-submission-notices-${page.viewportSize().width}`
   const origin = new URL(page.url()).origin
+  const viewport = page.viewportSize()
+  const lockedRead = Promise.withResolvers()
+  const configPath = '**/api/config/public'
+  const longTitle = localRoute(origin, async route => {
+    const response = await route.fetch()
+    const body = await response.json()
+    await route.fulfill({ response, json: { ...body, data: { ...body.data, appTitle: '智能差旅费用报销管理及申请' } } })
+  })
+  if (mobile && viewport.width === 320) await page.route(configPath, longTitle)
   const draftPath = origin + draft.path
   const discoveryPath = `**/api/oa/reimbursements/drafts/${draft.id}/submission`
   const submissionId = 'browser-synthetic-submission'
@@ -1987,6 +2828,7 @@ async function submissionNotices(page, mobile, draft) {
   let finalRecord
   await page.route(draftPath, localRoute(origin, async route => {
     assert.equal(route.request().method(), 'GET')
+    await lockedRead.promise
     const response = await route.fetch()
     const envelope = await response.json()
     envelope.data = { ...envelope.data, status: 'LOCKED', lockedAt: date }
@@ -2017,6 +2859,8 @@ async function submissionNotices(page, mobile, draft) {
     const iconBox = await notice.locator('.el-alert__icon').boundingBox()
     const titleBox = await notice.locator('.el-alert__title').boundingBox()
     assert(buttonBox && iconBox && titleBox)
+    await assertTextContrast(notice.locator('.el-alert__title'), undefined, 4.5)
+    await assertTextContrast(button, undefined, 4.5)
     assert(Math.abs(iconBox.y + iconBox.height / 2 - titleBox.y - titleBox.height / 2) <= 2)
     if (mobile) assert(buttonBox.y >= titleBox.y + titleBox.height)
     else assert(Math.abs(buttonBox.y + buttonBox.height / 2 - iconBox.y - iconBox.height / 2) <= 2)
@@ -2024,8 +2868,16 @@ async function submissionNotices(page, mobile, draft) {
     await button.click()
   }
   try {
+    if (!mobile) await page.setViewportSize({ ...viewport, width: 320 })
     await page.goto(mobile ? '/m' : '/')
+    await page.getByTestId('autosave-status').getByText('加载中', { exact: true }).waitFor()
+    const summary = page.getByTestId('reimbursement-workspace-start').locator('.summary')
+    const summaryTop = await elementTop(summary)
+    lockedRead.resolve()
     await notice.getByText('读取提交记录超时', { exact: true }).waitFor()
+    await page.getByTestId('workspace-status').getByText('已锁定', { exact: true }).waitFor()
+    assertStablePosition(await elementTop(summary), summaryTop, 'Workspace header after restoring a locked draft')
+    await page.setViewportSize(viewport)
     await assertTextContrast(notice.locator('.request-reference'), 'rgb(139, 140, 147)')
     await checkAction('重新查找提交记录', 'error')
     await notice.getByText('上传审批附件超时', { exact: true }).waitFor()
@@ -2082,6 +2934,9 @@ async function submissionNotices(page, mobile, draft) {
       await page.unroute(recoveryPath)
     }
   } finally {
+    lockedRead.resolve()
+    await page.setViewportSize(viewport)
+    await page.unroute(configPath, longTitle)
     await page.unroute(draftPath)
     await page.unroute(discoveryPath)
     await page.unroute(progressPath)
@@ -2102,6 +2957,9 @@ async function departmentPickerLayout(page, mobile) {
   const items = names.map((name, index) => ({
     id: String(101 + index), name, parentId: index === 0 ? '1' : String(100 + index),
   }))
+  items.push(...Array.from({ length: 20 }, (_, index) => ({
+    id: String(201 + index), name: `合成同级部门 ${index + 1}`, parentId: '103',
+  })))
   await page.goto(mobile ? '/m/settings' : '/admin/settings')
   const mock = localRoute(new URL(page.url()).origin, route => route.fulfill({
     json: { success: true, data: { items, version: 'synthetic-department-layout', syncing: false, error: null } },
@@ -2113,6 +2971,12 @@ async function departmentPickerLayout(page, mobile) {
       const field = page.locator(`#${section}`).getByRole('group', { name: '按部门授权', exact: true })
       await field.getByRole('button', { name: '选择部门', exact: true }).click()
       const dialog = page.getByRole('dialog', { name: '选择部门', exact: true })
+      if (mobile) {
+        const directory = dialog.locator('.department-picker-directory')
+        const rootRow = directory.getByText(names[0], { exact: true })
+        await rootRow.waitFor()
+        assert((await directory.boundingBox()).height < 140)
+      }
       for (const name of names.slice(0, -1)) {
         if (mobile) await dialog.getByRole('button', { name: `查看${name}的下级部门` }).click()
         else await dialog.getByText(name, { exact: true }).click()
@@ -2142,6 +3006,73 @@ async function departmentPickerLayout(page, mobile) {
         await assertInside()
         assert(await leaf.isChecked())
       }
+      const sync = dialog.getByRole('button', { name: '同步部门', exact: true })
+      const confirm = dialog.getByRole('button', { name: '确定', exact: true })
+      await sync.click({ trial: true })
+      const leafTop = await elementTop(leaf)
+      const confirmTop = await elementTop(confirm)
+      const syncTop = await elementTop(sync)
+      assert.equal(await dialog.locator('.settings-picker-feedback').count(), 0)
+      assert(await confirm.evaluate(button => button.getBoundingClientRect().bottom <= window.innerHeight))
+      const list = dialog.locator(mobile ? '.department-choices' : '.el-cascader-menu__wrap').last()
+      const lastDepartment = list.getByText('合成同级部门 20', { exact: true })
+      const heldSync = Promise.withResolvers()
+      const retrySync = Promise.withResolvers()
+      const syncPath = `${path}/sync`
+      let attempts = 0
+      const syncRoute = async route => {
+        if (++attempts === 1) {
+          await heldSync.promise
+          return route.fulfill({ status: 503, json: {
+            error: { code: 'SYNTHETIC_TIMEOUT', message: '合成部门同步超时' },
+          } })
+        }
+        await retrySync.promise
+        return mock(route)
+      }
+      await page.route(syncPath, syncRoute)
+      try {
+        await sync.focus()
+        await page.keyboard.press('Enter')
+        const syncingButton = dialog.getByRole('button', { name: '同步中', exact: true })
+        await syncingButton.waitFor()
+        assert(await syncingButton.evaluate(button => button === document.activeElement))
+        assertStablePosition(await elementTop(leaf), leafTop, 'Department list during sync')
+        assertStablePosition(await elementTop(confirm), confirmTop, 'Confirm button during department sync')
+        heldSync.resolve()
+        const error = dialog.getByText('合成部门同步超时', { exact: true })
+        await error.waitFor()
+        assert(await sync.evaluate(button => button === document.activeElement))
+        assertStablePosition(await elementTop(leaf), leafTop, 'Department list after sync failure')
+        assertStablePosition(await elementTop(sync), syncTop, 'Sync button after failure')
+        await confirm.click({ trial: true })
+        const failedConfirmTop = await elementTop(confirm)
+        const up = dialog.getByRole('button', { name: '上一级部门', exact: true })
+        const upTop = mobile ? await elementTop(up) : null
+        assert(await scrollListToEnd(list) > 0)
+        if (upTop !== null) assertStablePosition(await elementTop(up), upTop, 'Parent navigation while scrolling departments')
+        const endTop = await elementTop(lastDepartment)
+        await lastDepartment.click({ trial: true })
+        if (mobile) await up.click({ trial: true })
+        await sync.focus()
+        await page.keyboard.press('Enter')
+        await syncingButton.waitFor()
+        assert(await syncingButton.evaluate(button => button === document.activeElement))
+        assert(await error.isVisible())
+        assertStablePosition(await elementTop(lastDepartment), endTop, 'Last department during retry')
+        assertStablePosition(await elementTop(confirm), failedConfirmTop, 'Confirm button during department retry')
+        retrySync.resolve()
+        await sync.waitFor()
+        await error.waitFor({ state: 'hidden' })
+        assert(await sync.evaluate(button => button === document.activeElement))
+        assertStablePosition(await elementTop(lastDepartment), endTop, 'Last department after sync recovery')
+        assertStablePosition(await elementTop(confirm), confirmTop, 'Confirm button after department sync')
+        assert(await leaf.isChecked())
+      } finally {
+        heldSync.resolve()
+        retrySync.resolve()
+        await page.unroute(syncPath, syncRoute)
+      }
       await dialog.getByRole('button', { name: '取消', exact: true }).click()
       await dialog.waitFor({ state: 'hidden' })
     }
@@ -2150,6 +3081,92 @@ async function departmentPickerLayout(page, mobile) {
     await page.setViewportSize(viewport)
   }
   await page.goto(mobile ? '/m' : '/')
+  console.log(`PASS ${currentCase}`)
+}
+
+async function stableTemplatePicker(page, mobile) {
+  currentCase = `template-picker-stability-${page.viewportSize().width}`
+  const origin = new URL(page.url()).origin
+  const pattern = '**/api/admin/general-approval-query-templates*'
+  const first = Promise.withResolvers()
+  const failed = Promise.withResolvers()
+  const retry = Promise.withResolvers()
+  const messages = [first, failed, retry]
+  let reads = 0
+  const directory = localRoute(origin, async route => {
+    const index = reads++
+    await messages[index]?.promise
+    if (index === 1) return route.fulfill({ status: 503, json: {
+      error: { code: 'SYNTHETIC_TIMEOUT', message: '合成模板目录读取超时' },
+    } })
+    return route.fulfill({ json: { data: { complete: true, items: Array.from({ length: 24 }, (_, i) => ({
+      processCode: `SYNTHETIC-LAYOUT-${i}`, name: `合成排除模板 ${i + 1}`,
+    })) } } })
+  })
+  await page.route(pattern, directory)
+  try {
+    await page.goto(mobile ? '/m/settings' : '/admin/settings')
+    await page.getByTestId('choose-excluded-templates').click()
+    const dialog = page.getByRole('dialog', { name: '选择要排除的审批模板', exact: true })
+    await dialog.getByText('正在加载模板…', { exact: true }).waitFor()
+    await waitForDialogAnimation(dialog)
+    const search = dialog.getByRole('textbox', { name: '搜索审批模板', exact: true })
+    const save = dialog.getByTestId('save-template-exclusions')
+    const refresh = dialog.getByRole('button', { name: '刷新模板', exact: true })
+    const choice = dialog.getByText('合成排除模板 1', { exact: true })
+    const list = dialog.getByRole('group', { name: '企业审批模板' })
+    const searchTop = await elementTop(search)
+    const refreshTop = await elementTop(refresh)
+    const assertStable = async phase => {
+      assertStablePosition(await elementTop(search), searchTop, `Template search ${phase}`)
+      assertStablePosition(await elementTop(refresh), refreshTop, `Template refresh ${phase}`)
+      const bounds = await save.boundingBox()
+      assert(bounds.y >= 0 && bounds.y + bounds.height <= page.viewportSize().height + 1)
+    }
+    first.resolve()
+    await choice.waitFor()
+    await assertStable('after initial loading')
+    assert.equal(await dialog.locator('.settings-picker-feedback').count(), 0)
+    const initialHeight = (await list.boundingBox()).height
+    await search.fill('没有匹配结果')
+    await dialog.getByText('没有匹配的模板', { exact: true }).waitFor()
+    assert((await list.boundingBox()).height < initialHeight / 2)
+    await assertStable('with no matches')
+    await search.fill('')
+    await choice.waitFor()
+    await refresh.focus()
+    await page.keyboard.press('Enter')
+    const focusedRefresh = dialog.locator('.settings-picker-toolbar button[aria-busy="true"]:focus')
+    await focusedRefresh.waitFor()
+    await assertStable('while refreshing')
+    failed.resolve()
+    const error = dialog.getByText('合成模板目录读取超时', { exact: true })
+    await error.waitFor()
+    await assertStable('after refresh failure')
+    const failedSaveTop = await elementTop(save)
+    const lastTemplate = list.getByText('合成排除模板 24', { exact: true })
+    assert(await scrollListToEnd(list) > 0)
+    const endTop = await elementTop(lastTemplate)
+    await refresh.focus()
+    await page.keyboard.press('Enter')
+    await focusedRefresh.waitFor()
+    await assertStable('while retrying')
+    assertStablePosition(await elementTop(save), failedSaveTop, 'Template save control during directory retry')
+    assertStablePosition(await elementTop(lastTemplate), endTop, 'Last template during retry')
+    retry.resolve()
+    await error.waitFor({ state: 'hidden' })
+    await assertStable('after recovery')
+    assert(await lastTemplate.evaluate(row => {
+      const options = row.closest('.template-options').getBoundingClientRect()
+      const box = row.getBoundingClientRect()
+      return box.top >= options.top - 1 && box.bottom <= options.bottom + 1
+    }), 'The last template remains in view when the directory recovers')
+    await dialog.getByRole('button', { name: '取消', exact: true }).click()
+    await dialog.waitFor({ state: 'hidden' })
+  } finally {
+    for (const message of messages) message.resolve()
+    await page.unroute(pattern, directory)
+  }
   console.log(`PASS ${currentCase}`)
 }
 
@@ -2185,9 +3202,40 @@ async function templateExclusions(page, context, mobile, fixture, csrfToken) {
     }
     const box = await dialog.locator('.el-dialog').boundingBox()
     assert(box && box.width <= page.viewportSize().width && box.x >= 0)
+    const save = dialog.getByTestId('save-template-exclusions')
+    await waitForDialogAnimation(dialog)
+    const saveTop = await elementTop(save)
+    const finishRetry = Promise.withResolvers()
+    const policyUrl = new URL(policyPath, page.url()).href
+    let failures = 0
+    const failSave = localRoute(new URL(page.url()).origin, async route => {
+      if (route.request().method() !== 'PUT') return route.fallback()
+      if (++failures === 2) await finishRetry.promise
+      await route.fulfill(failure(503, 'SYNTHETIC_TIMEOUT', '排除设置保存超时', `browser-template-save-${failures}`))
+    })
+    await page.route(policyUrl, failSave)
+    try {
+      await save.focus()
+      await save.press('Enter')
+      const notice = dialog.getByRole('alert').filter({ hasText: '排除设置保存超时' })
+      await notice.getByText('browser-template-save-1', { exact: true }).waitFor()
+      assert(await save.evaluate(button => document.activeElement === button))
+      assertStablePosition(await elementTop(save), saveTop, 'Template save after failure')
+      await save.press('Enter')
+      await dialog.locator('[data-testid="save-template-exclusions"][aria-busy="true"]:focus').waitFor()
+      assert(await notice.getByText('browser-template-save-1', { exact: true }).isVisible())
+      assertStablePosition(await elementTop(save), saveTop, 'Template save while retrying')
+      finishRetry.resolve()
+      await notice.getByText('browser-template-save-2', { exact: true }).waitFor()
+      assertStablePosition(await elementTop(save), saveTop, 'Template save after a second failure')
+      assert(await save.evaluate(button => document.activeElement === button))
+    } finally {
+      finishRetry.resolve()
+      await page.unroute(policyUrl, failSave)
+    }
     const saved = page.waitForResponse(r => r.request().method() === 'PUT'
       && new URL(r.url()).pathname === policyPath)
-    await dialog.getByTestId('save-template-exclusions').click()
+    await save.press('Enter')
     assert((await saved).ok())
     await dialog.waitFor({ state: 'hidden' })
     assert.equal((await data(await context.request.get(policyPath))).excludedTemplates.length, 2)
@@ -2271,13 +3319,16 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
   }
   const choose = async dialog => {
     const search = dialog.getByRole('textbox', { name: '搜索付款凭证' })
+    await waitForDialogAnimation(dialog)
+    const searchTop = await elementTop(search)
     await search.fill('未匹配的合成文件名')
-    await assertTextContrast(dialog.getByText('未找到匹配的付款凭证', { exact: true }), 'rgb(102, 112, 133)', 4.5)
+    await assertTextContrast(dialog.getByText('未找到匹配的付款凭证', { exact: true }), 'rgb(98, 108, 126)', 4.5)
+    assertStablePosition(await elementTop(search), searchTop, 'Material search with one available file')
     await search.fill('合成付款')
     const proofRow = dialog.getByTestId('proof-material-list').locator('label').filter({ hasText: '合成付款凭证.png' })
     const checkbox = proofRow.getByRole('checkbox')
     assert.equal(await checkbox.isChecked(), false)
-    await assertTextContrast(proofRow.locator('.proof-list-meta'), 'rgb(102, 112, 133)', 4.5)
+    await assertTextContrast(proofRow.locator('.proof-list-meta'), 'rgb(98, 108, 126)', 4.5)
     const opener = dialog.getByRole('button', { name: '预览 合成付款凭证.png', exact: true })
     await opener.focus()
     await opener.press('Enter')
@@ -2290,7 +3341,7 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
     assert.equal(await checkbox.isChecked(), false)
     await proofRow.click()
     assert(await checkbox.isChecked())
-    await assertTextContrast(proofRow.locator('.proof-list-meta'), 'rgb(102, 112, 133)', 4.5)
+    await assertTextContrast(proofRow.locator('.proof-list-meta'), 'rgb(98, 108, 126)', 4.5)
   }
   const cancel = async dialog => {
     await dialog.getByRole('button', { name: '取消', exact: true }).click()
@@ -2362,6 +3413,15 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
   assert.equal(await list.getByRole('checkbox').count(), 25)
   assert(await list.evaluate(el => el.scrollHeight > el.clientHeight && el.scrollWidth <= el.clientWidth + 1))
   const search = dialog.getByRole('textbox', { name: '搜索付款凭证' })
+  await search.click({ trial: true })
+  const searchTop = await elementTop(search)
+  const manyResults = await list.boundingBox()
+  await search.fill('未匹配的合成文件名')
+  await dialog.getByText('未找到匹配的付款凭证', { exact: true }).waitFor()
+  assert((await list.boundingBox()).height < manyResults.height / 2)
+  assertStablePosition(await elementTop(search), searchTop, 'Material search with no results')
+  await search.fill('')
+  assertStablePosition(await elementTop(search), searchTop, 'Material search after clearing the filter')
   await search.fill('127.50')
   await page.waitForFunction(() => document.querySelectorAll('[data-testid="proof-material-list"] input[type=checkbox]').length === 24)
   await list.locator('label').last().click()
@@ -2421,6 +3481,30 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
   assert(validationBox && nextLabel && validationBox.y + validationBox.height <= nextLabel.y + 1)
   await proofAmount.fill(correctedAmount.replace(/0$/, ''))
   const patchPath = `${draft.path}/files/${draft.proofId}`
+  if (kind === 'travel') {
+    if (mobile) await materialEditor.getByRole('tab', { name: '原件', exact: true }).click()
+    const save = materialEditor.getByRole('button', { name: '保存', exact: true })
+    await waitForDialogAnimation(materialEditor)
+    await save.click({ trial: true })
+    const saveTop = await elementTop(save)
+    await page.route(new URL(patchPath, page.url()).href, localRoute(new URL(page.url()).origin, route => {
+      assert.equal(route.request().method(), 'PATCH')
+      return route.fulfill({ status: 503, json: {
+        error: { code: 'SYNTHETIC_TIMEOUT', message: '合成材料保存失败' }, requestId: 'synthetic-material-save',
+      } })
+    }), { times: 1 })
+    await save.focus()
+    await save.press('Enter')
+    const failure = materialEditor.getByRole('alert').filter({ hasText: '合成材料保存失败' })
+    await failure.waitFor()
+    assertStablePosition(await elementTop(save), saveTop, 'Material save control after a failed save')
+    assert(await save.evaluate(button => document.activeElement === button))
+    const errorBox = await failure.boundingBox()
+    assert(errorBox && errorBox.y >= 0 && errorBox.y + errorBox.height < saveTop)
+    const body = await materialEditor.locator('.material-review-dialog__body').boundingBox()
+    assert(body.y + body.height <= errorBox.y + 1, 'Saving errors leave the form unobscured')
+    await failure.getByRole('button', { name: '复制请求编号' }).click({ trial: true })
+  }
   if (!mobile && kind === 'travel') {
     await page.route(new URL(patchPath, page.url()).href, localRoute(new URL(page.url()).origin, async route => {
       assert.equal(route.request().method(), 'PATCH')
@@ -2463,6 +3547,16 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
   await openKind(page, kind, mobile)
 
   dialog = await open()
+  await waitForDialogAnimation(dialog)
+  const uploadSearch = dialog.getByTestId('proof-material-search')
+  const uploadConfirm = dialog.getByRole('button', { name: '确认关联', exact: true })
+  const uploadSearchTop = await elementTop(uploadSearch)
+  assert((await dialog.locator('.material-association-feedback').evaluate(el => el.offsetHeight)) === 0)
+  const assertUploadPosition = async phase => {
+    assertStablePosition(await elementTop(uploadSearch), uploadSearchTop, `Association search ${phase}`)
+    const confirmBox = await uploadConfirm.boundingBox()
+    assert(confirmBox.y >= 0 && confirmBox.y + confirmBox.height <= page.viewportSize().height)
+  }
   const image = await page.evaluate(() => {
     const canvas = document.createElement('canvas')
     canvas.width = 360
@@ -2477,24 +3571,45 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
     } })
   }), { times: 1 })
   const chooser = page.waitForEvent('filechooser')
-  await dialog.getByTestId('proof-picker-upload').click()
+  const upload = dialog.getByTestId('proof-picker-upload')
+  await upload.press('Enter')
   const name = '本笔费用的合成付款凭证.png'
   await (await chooser).setFiles({ name, mimeType: 'image/png', buffer: Buffer.from(image, 'base64') })
   const failure = dialog.locator('.association-upload-status').filter({ hasText: '文件检查超时' })
+  const retryUpload = failure.getByRole('button', { name: '重试上传', exact: true })
+  await retryUpload.waitFor()
+  assert(await upload.evaluate(button => button === document.activeElement))
+  assert(await retryUpload.evaluate(button => {
+    const feedback = button.closest('.material-association-feedback')
+    return button.getBoundingClientRect().bottom <= feedback.getBoundingClientRect().bottom + 1
+  }))
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'])
   await failure.getByRole('button', { name: '复制请求编号' }).click()
+  await assertUploadPosition('after upload failure')
   assert.equal(await page.evaluate(() => navigator.clipboard.readText()), 'browser-proof-timeout')
   assert.match(await failure.getByRole('button', { name: '移除', exact: true }).getAttribute('class'), /is-plain/)
   let committedFileId
+  const finishProofRetry = Promise.withResolvers()
   await page.route(`${filesPath}?*`, localRoute(new URL(page.url()).origin, async route => {
     if (route.request().method() !== 'POST') return route.fallback()
+    await finishProofRetry.promise
     const uploaded = await data(await route.fetch())
     committedFileId = uploaded.file.id
     return route.abort('failed')
   }), { times: 1 })
-  await failure.getByRole('button', { name: '重试上传', exact: true }).click()
+  const retryTop = await elementTop(retryUpload)
+  try {
+    await retryUpload.focus()
+    await retryUpload.press('Enter')
+    await failure.locator('button[aria-busy="true"]:focus').waitFor()
+    assertStablePosition(await elementTop(retryUpload), retryTop, 'Upload retry while loading')
+    assert(await failure.getByText('文件检查超时', { exact: true }).isVisible())
+  } finally { finishProofRetry.resolve() }
   const newRow = dialog.getByTestId('proof-material-list').locator('label').filter({ hasText: name })
   await newRow.waitFor()
+  await assertUploadPosition('after upload retry')
   assert(await newRow.getByRole('checkbox').isChecked())
+  await dialog.locator('.material-association-footer button.el-button--primary:focus').waitFor()
   await cancel(dialog)
   const afterCanceledUpload = await data(await context.request.get(draft.path))
   const allFiles = await data(await context.request.get(`${draft.path}/files`))
@@ -2596,6 +3711,58 @@ async function saveBeforeLeaving(page, context, mobile, kind, draft) {
   console.log(`PASS ${currentCase}`)
 }
 
+async function associatePendingWaybill(page, context, mobile, draft, csrfToken) {
+  currentCase = `courier-waybill-association-${page.viewportSize().width}`
+  const headers = { 'X-CSRF-Token': csrfToken }
+  const before = await data(await context.request.get(draft.path))
+  const [first, ...remaining] = before.input.items
+  const courier = { ...first, category: 'employee_welfare', welfareType: 'express', description: '已附发票的合成快递' }
+  assert(courier.receiptAttachmentFileIds?.length)
+  const invoiceMissing = { ...courier, receiptAttachmentFileIds: [], description: '缺少发票的合成快递' }
+  const save = (expectedRevision, input) => context.request.put(draft.path, {
+    headers, data: { expectedRevision, input },
+  }).then(data)
+  const formatted = await save(before.revision, { ...before.input, items: [courier, ...remaining, invoiceMissing] })
+  const image = await page.evaluate(() => {
+    const canvas = document.createElement('canvas')
+    canvas.width = 180
+    canvas.height = 100
+    canvas.getContext('2d').fillText('Synthetic courier attachment', 10, 20)
+    return canvas.toDataURL('image/png').split(',')[1]
+  })
+  const uploaded = await data(await context.request.post(draft.path + '/files', {
+    headers,
+    params: { expectedRevision: formatted.revision, role: 'ATTACHMENT_ONLY', attachmentKind: 'waybill' },
+    multipart: { 'files[]': { name: '合成快递运单.png', mimeType: 'image/png', buffer: Buffer.from(image, 'base64') } },
+  }))
+  try {
+    await page.reload()
+    await openKind(page, 'travel', mobile)
+    const pending = page.locator(`[data-material-file-id="${uploaded.file.id}"]`)
+    await pending.getByText(/运单明细须关联到已附对应发票的快递费用/).waitFor()
+    await pending.getByRole('button', { name: '关联费用', exact: true }).click()
+    const target = page.getByRole('menuitem').filter({ hasText: courier.description })
+    await target.waitFor()
+    assert.equal(await page.getByRole('menuitem').filter({ hasText: invoiceMissing.description }).count(), 0)
+    const saving = page.waitForResponse(response => response.request().method() === 'PUT'
+      && new URL(response.url()).pathname === draft.path)
+    void saving.catch(() => {})
+    await target.click()
+    assert((await saving).ok())
+    await pending.waitFor({ state: 'hidden' })
+    const after = await data(await context.request.get(draft.path))
+    assert.deepEqual(after.input.items.find(item => item.description === courier.description).waybillFileIds, [uploaded.file.id])
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
+  } finally {
+    const latest = await data(await context.request.get(draft.path))
+    const deleted = await data(await context.request.delete(
+      `${draft.path}/files/${uploaded.file.id}?expectedRevision=${latest.revision}`, { headers },
+    ))
+    await save(deleted.revision, before.input)
+  }
+  console.log(`PASS ${currentCase}`)
+}
+
 async function run() {
   const { origin, date } = await originWhenReady()
   const executablePath = process.env.BROWSER_SMOKE_EXECUTABLE_PATH
@@ -2614,13 +3781,17 @@ async function run() {
       return route.abort('blockedbyclient')
     })
     const page = await context.newPage()
+    let screenshotPage = page
     page.setDefaultTimeout(15_000)
     const errors = []
     page.on('pageerror', error => errors.push(error.message))
     try {
       const session = await data(await context.request.post('/api/auth/mock'))
       await unknownRoute(page, mobile)
-      await stableReimbursementHeader(page, mobile)
+      await stableReimbursementHeader(page, mobile, fixture.drafts.travel.path)
+      await stableDelegationOnReload(page)
+      if (!mobile) await concurrentWorkspaceNotices(page, fixture.drafts.travel.path)
+      await stableReturnToPersonal(page, mobile)
       for (const kind of ['travel', 'general']) await previewMaterials(page, mobile, kind, fixture.png)
       await reviewSourceReceipt(page, mobile)
       await resizeItineraryEditor(page, context, mobile, fixture.drafts.travel, session.csrfToken, fixture.png)
@@ -2636,6 +3807,7 @@ async function run() {
       await openTimelineNeighborWhileLoading(page, mobile)
       await attendanceSyncControls(page, mobile)
       await departmentPickerLayout(page, mobile)
+      await stableTemplatePicker(page, mobile)
       await templateExclusions(page, context, mobile, fixture, session.csrfToken)
       for (const kind of ['travel', 'general']) {
         await associatePaymentProof(page, context, mobile, kind, fixture.drafts[kind], session.csrfToken)
@@ -2644,33 +3816,48 @@ async function run() {
       await focusUploadIssue(page, mobile, fixture.png)
       await longApprovalSummary(page, mobile)
       await paymentProofCap(page, context, mobile, fixture.drafts.travel)
+      await associatePendingWaybill(page, context, mobile, fixture.drafts.travel, session.csrfToken)
       await submissionNotices(page, mobile, fixture.drafts.travel)
       if (mobile) {
         const narrow = await context.newPage()
+        screenshotPage = narrow
         narrow.on('pageerror', error => errors.push(error.message))
-        try {
-          await narrow.setViewportSize({ width: 320, height: 844 })
-          await unknownRoute(narrow, true)
-          await stableReimbursementHeader(narrow, true)
-          await settingsReloadPosition(narrow, true)
-          await loadVisibleRequestRecords(narrow, true)
-          await settingsErrors(narrow, true)
-          await requestDiagnostics(narrow, context, true, session.csrfToken)
-          await switchFromLongTimeline(narrow, true)
-          await openTimelineNeighborWhileLoading(narrow, true)
-          await departmentPickerLayout(narrow, true)
-          await associatePaymentProof(narrow, context, true, 'travel', fixture.drafts.travel, session.csrfToken)
-          await focusUploadIssue(narrow, true, fixture.png)
-          await longApprovalSummary(narrow, true)
-          await paymentProofCap(narrow, context, true, fixture.drafts.travel)
-          await submissionNotices(narrow, true, fixture.drafts.travel)
-          assert.equal(await narrow.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
-        } finally { await narrow.close() }
+        await narrow.setViewportSize({ width: 320, height: 568 })
+        await unknownRoute(narrow, true)
+        await stableReimbursementHeader(narrow, true, fixture.drafts.travel.path)
+        await delegationSearchAndSwitchFailure(narrow, true)
+        await concurrentWorkspaceNotices(narrow, fixture.drafts.travel.path, true)
+        await narrow.setViewportSize({ width: 320, height: 844 })
+        await stableDelegationOnReload(narrow)
+        await stableReturnToPersonal(narrow, true)
+        await settingsReloadPosition(narrow, true)
+        await loadVisibleRequestRecords(narrow, true)
+        await settingsErrors(narrow, true)
+        await requestDiagnostics(narrow, context, true, session.csrfToken)
+        await switchFromLongTimeline(narrow, true)
+        await openTimelineNeighborWhileLoading(narrow, true)
+        await departmentPickerLayout(narrow, true)
+        await stableTemplatePicker(narrow, true)
+        await narrow.setViewportSize({ width: 320, height: 568 })
+        await narrow.goto('/m')
+        await associatePaymentProof(narrow, context, true, 'travel', fixture.drafts.travel, session.csrfToken)
+        await focusUploadIssue(narrow, true, fixture.png)
+        await narrow.setViewportSize({ width: 320, height: 844 })
+        await longApprovalSummary(narrow, true)
+        await paymentProofCap(narrow, context, true, fixture.drafts.travel)
+        await narrow.setViewportSize({ width: 320, height: 568 })
+        await focusAfterLastUploadRetry(narrow, fixture.png)
+        await associatePendingWaybill(narrow, context, true, fixture.drafts.travel, session.csrfToken)
+        await narrow.setViewportSize({ width: 320, height: 844 })
+        await submissionNotices(narrow, true, fixture.drafts.travel)
+        assert.equal(await narrow.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
+        await narrow.close()
+        screenshotPage = page
       }
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
       assert.deepEqual(errors, [])
     } catch (error) {
-      await page.screenshot({ path: join(root, `${currentCase}.private.png`), animations: 'disabled' }).catch(() => {})
+      await screenshotPage.screenshot({ path: join(root, `${currentCase}.private.png`), animations: 'disabled' }).catch(() => {})
       throw error
     } finally { await context.close() }
   }

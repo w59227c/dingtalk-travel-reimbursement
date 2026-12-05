@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { inputSignature } from '@/utils/reimbursementInput'
 import axios from 'axios'
-import { ArrowLeft, InfoFilled, User } from '@element-plus/icons-vue'
+import { ArrowLeft, Close, InfoFilled, User } from '@element-plus/icons-vue'
 import { ElDialog, ElDrawer, ElMessage, ElMessageBox } from 'element-plus'
 import 'element-plus/theme-chalk/el-drawer.css'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
@@ -9,6 +9,7 @@ import { onBeforeRouteLeave, useRouter } from 'vue-router'
 
 import ActionableAlert from '@/components/ActionableAlert.vue'
 import CopyableReference from '@/components/CopyableReference.vue'
+import PendingActionButton from '@/components/PendingActionButton.vue'
 import MaterialStatusRow from '@/components/reimbursement/MaterialStatusRow.vue'
 import RequestErrorMessage from '@/components/RequestErrorMessage.vue'
 import ExpenseItemsCard from '@/components/reimbursement/ExpenseItemsCard.vue'
@@ -19,6 +20,7 @@ import ApprovalAccountingLine from '@/components/reimbursement/ApprovalAccountin
 import ReimbursementEmployeePicker from '@/components/reimbursement/ReimbursementEmployeePicker.vue'
 import ReimbursementReviewOverview from '@/components/reimbursement/ReimbursementReviewOverview.vue'
 import ExpenseSummaryCard from '@/components/reimbursement/ExpenseSummaryCard.vue'
+import SubmissionServiceNotice from '@/components/reimbursement/SubmissionServiceNotice.vue'
 import ReimbursementAttentionNotice from '@/components/reimbursement/ReimbursementAttentionNotice.vue'
 import OaSubmissionSteps from '@/components/reimbursement/OaSubmissionSteps.vue'
 import TravelApprovalSelector from '@/components/reimbursement/TravelApprovalSelector.vue'
@@ -54,12 +56,14 @@ import type {
 } from '@/types/reimbursements'
 import {
   isActiveProof,
+  hasCourierInvoice,
   materialSubmissionBlockReason,
   missingExpenseMaterials,
   requiresPaymentProof,
 } from '@/utils/expenseProofs'
 import { groupOverlappingSubsidyTrips } from '@/utils/subsidyTripGroups'
 import { showRequestError } from '@/utils/requestErrorToast'
+import { firstVisibleWorkspaceAction } from '@/utils/visibleAction'
 import {
   mappedTravelTypeOption,
   subsidyTripTypeForProfile,
@@ -86,6 +90,8 @@ const approvalSelector = ref<InstanceType<typeof TravelApprovalSelector> | null>
 const departmentWorkspaceReady = ref(false)
 const mobileFooterDock = ref<HTMLElement | null>(null)
 const mobileFooterHeight = ref(0)
+const noticeClearance = ref(0)
+let requiredNoticeClearance = 0
 const mobileStep = ref(0)
 const isGeneral = computed(() => (historyOrigin.value ? drafts.currentDraft?.kind : drafts.reimbursementKind) === 'general')
 const mobileSteps = computed(() => isGeneral.value
@@ -118,9 +124,11 @@ const initializationError = ref('')
 const departmentBindingError = ref('')
 const employeePickerOpen = ref(false)
 const reimbursementSwitchError = ref('')
+const mobileSwitchError = computed(() => props.mobile && !employeePickerOpen.value ? reimbursementSwitchError.value : '')
 const switchingReimbursement = ref(false)
 const deniedDelegationScope = ref('')
 let reimbursementSwitchRequest: AbortController | undefined
+let reimbursementSwitchTarget: string | null = null
 const bindingApprovalDepartment = ref(false)
 const pendingDepartmentApproval = ref<ReimbursementRelatedApprovalSelection | null>(null)
 const retryDepartmentApproval = ref<ReimbursementRelatedApprovalSelection | null>(null)
@@ -161,6 +169,39 @@ const recoveringReimbursement = ref(false)
 let recoveryGeneration = 0
 const historyRecords = ref<ReimbursementSubmissionHistoryEntry[]>([])
 const historyError = ref('')
+const historyBody = ref<HTMLElement>()
+const reimbursementPage = ref<HTMLElement>()
+const workspaceEnd = ref<HTMLElement>()
+
+function updateNoticeClearance(): void {
+  const previous = noticeClearance.value
+  if (requiredNoticeClearance >= previous) {
+    noticeClearance.value = requiredNoticeClearance
+    return
+  }
+  const page = reimbursementPage.value
+  const scroller = document.scrollingElement
+  if (!page || !scroller) { noticeClearance.value = requiredNoticeClearance; return }
+  const base = parseFloat(getComputedStyle(page).getPropertyValue('--workspace-base-bottom')) || 0
+  const spare = Math.max(0, scroller.scrollHeight - scroller.clientHeight - Math.ceil(scroller.scrollTop))
+  // Release only the padding that can disappear without clamping the current scroll position.
+  noticeClearance.value = previous - spare > Math.max(base, requiredNoticeClearance)
+    ? previous - spare : requiredNoticeClearance
+}
+
+function setNoticeClearance(height: number): void {
+  requiredNoticeClearance = height
+  updateNoticeClearance()
+}
+
+function restoreWorkspaceFocus(): void {
+  const page = reimbursementPage.value
+  if (!page) return
+  const target = firstVisibleWorkspaceAction(page, true)
+    ?? page.querySelector<HTMLElement>('.mobile-footer-actions button:not(:disabled):not([aria-disabled="true"])')
+    ?? workspaceEnd.value
+  target?.focus({ preventScroll: true })
+}
 const historyLoading = ref(false)
 const historyDetailError = ref('')
 const historyOpeningId = ref('')
@@ -470,22 +511,39 @@ const relatedApprovalVerificationPending = computed(() => Boolean(
 ))
 const saveState = computed(() => saving.value || verifyingRelatedApprovals.value ? 'saving'
   : formDirty.value ? 'pending' : 'saved')
-const saveLabels = { saving: '正在保存…', pending: '等待保存…', saved: '已保存' }
-const mobileShellStyle = computed(() => props.mobile && mobileFooterHeight.value > 0
-  ? { '--mobile-footer-height': `${mobileFooterHeight.value}px` }
-  : undefined)
+const workspaceStatus = computed(() => {
+  if (initializingWorkspace.value) return 'loading'
+  if (initializationError.value) return 'loadFailed'
+  if (switchingReimbursement.value) return 'switching'
+  if (saveError.value) return 'saveFailed'
+  if (drafts.currentDraft?.status === 'LOCKED') return 'locked'
+  if (formReadOnly.value) return 'readonly'
+  return saveState.value
+})
+const workspaceStatusLabels = {
+  loading: '加载中', loadFailed: '未载入', saveFailed: '未保存', locked: '已锁定', readonly: '仅查看',
+  switching: '切换中', saving: '保存中', pending: '待保存', saved: '已保存',
+}
+const workspaceStyle = computed(() => ({
+  '--mobile-footer-height': props.mobile && mobileFooterHeight.value ? `${mobileFooterHeight.value}px` : undefined,
+  '--workspace-notice-clearance': `${noticeClearance.value}px`,
+}))
 const submissionServiceReason = computed(() => submission.oaSubmissionEnabled === false
   ? (trackedSubmission.value || drafts.currentDraft?.status === 'LOCKED'
       ? 'OA 提交服务未开启，请保留本次提交并稍后核对' : 'OA 提交服务未开启，可继续填写')
   : submission.oaSubmissionEnabled === null ? '正在确认 OA 提交服务状态' : '')
+const showSubmissionServiceInWorkspace = computed(() => trackedSubmission.value || drafts.currentDraft?.status === 'LOCKED')
+const submissionServiceMessage = computed(() => canReplaceOutdatedForm.value && submission.oaSubmissionEnabled === false
+  ? 'OA 提交服务未开启' : submissionServiceReason.value)
 const materialSubmissionIssues = computed(() => drafts.files
   .map((file) => ({
     file,
-    reason: materialSubmissionBlockReason(file, expense.items, expense.dismissedOcrFileIds),
+    reason: materialSubmissionBlockReason(file, expense.items, expense.dismissedOcrFileIds, drafts.files),
     itemId: expense.items.find((item) => item.sourceFileId === file.id
       || item.itineraryFileIds?.includes(file.id)
       || item.paymentProofFileIds?.includes(file.id)
-      || item.hotelBillFileIds?.includes(file.id))?.id,
+      || item.hotelBillFileIds?.includes(file.id)
+      || (item.waybillFileIds?.includes(file.id) && !hasCourierInvoice(item, drafts.files)))?.id,
   }))
   .filter((issue) => Boolean(issue.reason)))
 const subsidyInputError = computed(() => formReadOnly.value ? '' : expense.policyInputError)
@@ -501,6 +559,9 @@ const reimbursementSubject = computed(() => JSON.stringify([
 ]))
 const localUploadFailureReason = computed(() => expenseItemsCard.value?.hasUnpersistedFailedUploads
   ? '请先重试或移除尚未上传成功的文件' : '')
+const delegationMaterialStatus = computed(() => drafts.processingFiles ? '材料处理中'
+  : localUploadFailureReason.value ? '材料待处理'
+    : awaitingMaterialUpload.value || drafts.runningOcrFiles.length ? '材料处理中' : '')
 const workspaceAvailability = computed(() => reimbursementWorkspaceAvailability(operationState.value, editingAvailability.value, {
   departmentUnconfirmed: generalDepartmentUnconfirmed.value || (changingDepartment.value && changingDepartmentUnconfirmed.value),
   failedUploadReason: localUploadFailureReason.value,
@@ -1302,6 +1363,7 @@ async function switchReimbursementEmployee(userId: string | null): Promise<void>
   const recheckReason = reimbursementSwitchRecheck.value
   if (!returningToPersonal && (delegationRevoked.value || recheckReason)) return
   if (userId === origin.user.userId || (userId === null && !origin.operator)) {
+    reimbursementSwitchError.value = ''
     employeePickerOpen.value = false
     return
   }
@@ -1312,7 +1374,8 @@ async function switchReimbursementEmployee(userId: string | null): Promise<void>
   const accepts = () => !disposed && !request.signal.aborted && auth.session === origin
     && oldScope === sessionScope() && draftId === drafts.currentDraft?.id
   reimbursementSwitchRequest = request
-  reimbursementSwitchError.value = ''
+  if (!employeePickerOpen.value || reimbursementSwitchTarget !== userId) reimbursementSwitchError.value = ''
+  reimbursementSwitchTarget = userId
   switchingReimbursement.value = true
   saveCoordinator.cancelScheduled()
   let discardDeniedEdits = false
@@ -1362,6 +1425,7 @@ async function switchReimbursementEmployee(userId: string | null): Promise<void>
       throw new Error('当前报销还有未保存的内容，请确认保存后再切换')
     }
     auth.applyReimbursementContext(target)
+    reimbursementSwitchError.value = ''
     employeePickerOpen.value = false
     mobileStep.value = 0
     if (workspace) {
@@ -1988,15 +2052,14 @@ function historyScope(): string {
     sessionGeneration.value, session.operator?.userId ?? session.user.userId, session.csrfToken,
   ]) : ''
 }
-async function loadHistory(): Promise<void> {
+async function loadHistory(event?: Event): Promise<void> {
+  const trigger = event?.currentTarget
   if (!historyVisible.value || historyLoading.value) return
   const scope = historyScope()
   if (!scope) return
   const request = new AbortController()
   historyRequest = request
-  historyRecords.value = []
   historyLoading.value = true
-  historyError.value = ''
   historyDetailError.value = ''
   try {
     const records = await listReimbursementSubmissionHistory({
@@ -2004,6 +2067,10 @@ async function loadHistory(): Promise<void> {
     })
     if (request.signal.aborted || scope !== historyScope()) return
     historyRecords.value = records
+    if (historyError.value && trigger && document.activeElement === trigger) {
+      historyBody.value?.focus({ preventScroll: true })
+    }
+    historyError.value = ''
   } catch (error) {
     if (!request.signal.aborted && scope === historyScope()) {
       historyError.value = apiErrorMessage(error, '报销记录加载失败，请重试')
@@ -2466,6 +2533,7 @@ watch(historyVisible, (visible) => {
   historyOpeningId.value = ''
   historyLoading.value = false
   historyRecords.value = []
+  historyError.value = ''
 }, { flush: 'sync' })
 watch(() => drafts.revisionConflict, (conflict) => {
   if (conflict && drafts.currentDraft && !trackedSubmission.value) saveRequiresReload.value = true
@@ -2550,6 +2618,7 @@ watch(mobileFooterDock, (footer) => {
 onMounted(() => {
   window.addEventListener('beforeunload', warnBeforeUnload)
   window.addEventListener('focus', refreshOnForeground)
+  window.addEventListener('scroll', updateNoticeClearance, { passive: true })
   document.addEventListener('visibilitychange', refreshOnForeground)
 })
 onBeforeUnmount(() => {
@@ -2563,6 +2632,7 @@ onBeforeUnmount(() => {
   mobileFooterResizeObserver?.disconnect()
   window.removeEventListener('beforeunload', warnBeforeUnload)
   window.removeEventListener('focus', refreshOnForeground)
+  window.removeEventListener('scroll', updateNoticeClearance)
   document.removeEventListener('visibilitychange', refreshOnForeground)
   submission.abort()
 })
@@ -2570,9 +2640,10 @@ onBeforeUnmount(() => {
 
 <template>
   <main
+    ref="reimbursementPage"
     class="page-shell reimbursement-page"
     :class="{ 'page-shell--mobile': props.mobile, 'page-shell--submitted': submittedResult }"
-    :style="mobileShellStyle"
+    :style="workspaceStyle"
   >
     <section
       class="hero"
@@ -2663,13 +2734,14 @@ onBeforeUnmount(() => {
             {{ isGeneral ? '普通费用报销申请' : auth.appTitle }}
           </h1>
           <span
-            v-if="auth.status === 'authenticated' && !needsReimbursementDepartment && !initializingWorkspace && !formReadOnly && !saveError"
+            v-if="auth.status === 'authenticated' && !needsReimbursementDepartment
+              && !historyOrigin"
             class="save-indicator"
-            :data-state="saveState"
-            data-testid="autosave-status"
+            :data-state="workspaceStatus"
+            :data-testid="initializingWorkspace || (!formReadOnly && !saveError) ? 'autosave-status' : 'workspace-status'"
             role="status"
           >
-            {{ saveLabels[saveState] }}
+            {{ workspaceStatusLabels[workspaceStatus] }}
           </span>
         </div>
         <p
@@ -2703,15 +2775,18 @@ onBeforeUnmount(() => {
                 type="primary"
                 plain
                 :disabled="Boolean(reimbursementSwitchBlock || reimbursementSwitchRecheck) || delegationRevoked"
+                :aria-busy="delegationMaterialStatus === '材料处理中'"
+                :title="localUploadFailureReason || undefined"
                 data-testid="select-reimbursement-employee"
                 @click="openReimbursementEmployeePicker"
               >
-                {{ auth.session.operator ? '更换报销人' : '帮同事报销' }}
+                {{ delegationMaterialStatus || (auth.session.operator ? '更换报销人' : '帮同事报销') }}
               </el-button>
               <el-button
                 v-if="auth.session?.operator"
                 link
                 :disabled="Boolean(reimbursementSwitchBlock)"
+                :aria-busy="switchingReimbursement"
                 data-testid="return-to-personal-reimbursement"
                 @click="switchReimbursementEmployee(null)"
               >
@@ -2720,41 +2795,39 @@ onBeforeUnmount(() => {
             </div>
           </div>
           <small
-            v-if="reimbursementSwitchBlock || (!delegationRevoked && reimbursementSwitchRecheck)"
+            v-if="!initializingWorkspace && !switchingReimbursement && !saving && !delegationMaterialStatus
+              && (reimbursementSwitchBlock || (!delegationRevoked && reimbursementSwitchRecheck))"
             class="reimbursement-switch-note"
             role="status"
-          >{{ switchingReimbursement ? '正在切换报销人…' : reimbursementSwitchBlock || reimbursementSwitchRecheck }}</small>
+          >{{ reimbursementSwitchBlock || reimbursementSwitchRecheck }}</small>
+          <ActionableAlert
+            v-if="!props.mobile && !employeePickerOpen && reimbursementSwitchError"
+            class="reimbursement-switch-error workspace-notice-inline-action"
+            :message="reimbursementSwitchError"
+            omit-retry-hint
+          >
+            <template #actions>
+              <el-button
+                link
+                class="reimbursement-switch-dismiss"
+                :icon="Close"
+                aria-label="收起提示"
+                title="收起提示"
+                @click="reimbursementSwitchError = ''"
+              />
+            </template>
+          </ActionableAlert>
         </div>
         <p
-          v-if="auth.reimbursementContextNotice || (!employeePickerOpen && reimbursementSwitchError)"
+          v-if="auth.reimbursementContextNotice"
           class="reimbursement-switch-note"
           role="alert"
         >
           <RequestErrorMessage
-            :message="reimbursementSwitchError || auth.reimbursementContextNotice"
+            :message="auth.reimbursementContextNotice"
             inline
           />
         </p>
-      </div>
-      <div
-        v-if="health.available !== true"
-        class="hero-service-status"
-      >
-        <el-tag
-          :type="health.available === false ? 'danger' : 'info'"
-          round
-        >
-          {{ health.label }}
-        </el-tag>
-        <el-button
-          v-if="health.available === false"
-          link
-          type="primary"
-          :loading="health.loading"
-          @click="health.check()"
-        >
-          重新检查服务
-        </el-button>
       </div>
     </section>
     <el-card
@@ -3022,20 +3095,23 @@ onBeforeUnmount(() => {
               </el-button>
             </template>
           </ActionableAlert>
-          <el-alert
+          <ActionableAlert
             v-if="!drafts.currentDraft && !initializationError"
-            title="当前报销记录已不可用"
+            message="当前报销记录已不可用"
             type="warning"
-            :closable="false"
+            omit-retry-hint
             class="workspace-alert"
           >
-            <el-button
-              type="primary"
-              @click="retryWorkspaceInitialization"
-            >
-              重新加载报销
-            </el-button>
-          </el-alert>
+            <template #actions>
+              <el-button
+                type="primary"
+                link
+                @click="retryWorkspaceInitialization"
+              >
+                重新加载报销
+              </el-button>
+            </template>
+          </ActionableAlert>
           <ActionableAlert
             v-if="drafts.currentDraft && reimbursementOptionsUnavailable && !historyOrigin"
             data-attention-target="options"
@@ -3065,28 +3141,36 @@ onBeforeUnmount(() => {
               </el-button>
             </template>
           </ActionableAlert>
-          <section
+          <ActionableAlert
             v-if="accountingOptionsChanged || needsApprovalReconfirmation"
-            class="accounting-verification-alert"
+            :message="accountingOptionsChanged ? '所属公司或预算选项已变化，请刷新并重新关联出差审批。' : '此报销需重新核验关联审批的所属公司和预算代码。'"
+            type="warning"
+            omit-retry-hint
+            class="workspace-alert"
             data-testid="accounting-options-recovery"
           >
-            <p>{{ accountingOptionsChanged ? '所属公司或预算选项已变化，请刷新并重新关联出差审批。' : '此报销需重新核验关联审批的所属公司和预算代码。' }}</p>
-            <el-button
-              v-if="accountingOptionsChanged"
-              :disabled="drafts.busy || saving"
-              @click="recoverAccountingOptions"
-            >
-              刷新表单与审批
-            </el-button>
-            <el-button
-              v-else
-              :loading="verifyingRelatedApprovals"
-              :disabled="drafts.busy || saving"
-              @click="reconfirmRelatedApprovals"
-            >
-              重新确认出差审批
-            </el-button>
-          </section>
+            <template #actions>
+              <el-button
+                v-if="accountingOptionsChanged"
+                type="primary"
+                link
+                :disabled="drafts.busy || saving"
+                @click="recoverAccountingOptions"
+              >
+                刷新表单与审批
+              </el-button>
+              <el-button
+                v-else
+                type="primary"
+                link
+                :loading="verifyingRelatedApprovals"
+                :disabled="drafts.busy || saving"
+                @click="reconfirmRelatedApprovals"
+              >
+                重新确认出差审批
+              </el-button>
+            </template>
+          </ActionableAlert>
           <template v-if="drafts.currentDraft">
             <el-alert
               v-if="draftUnavailable"
@@ -3097,40 +3181,45 @@ onBeforeUnmount(() => {
               class="workspace-alert"
               data-attention-target="workspace"
             />
-            <el-alert
+            <ActionableAlert
               v-if="drafts.currentDraft.workspaceRetired && !historyOrigin"
-              title="已新开另一笔报销"
+              message="已新开另一笔报销"
               type="info"
-              :closable="false"
+              omit-retry-hint
               class="workspace-alert"
               data-attention-target="workspace"
             >
-              <el-button
-                :disabled="drafts.busy || saving || confirmingDraftReload"
-                @click="openCurrentWorkspace"
-              >
-                打开当前报销
-              </el-button>
-            </el-alert>
-            <el-alert
-              v-if="activeMaterialRecovery"
-              title="报销内容已保留，材料尚在恢复"
-              type="info"
-              :closable="false"
-              class="workspace-alert"
-            >
-              <p>请等待原材料恢复完成后再编辑；中断后可以继续恢复。</p>
-              <div class="submission-feedback-actions">
+              <template #actions>
                 <el-button
                   type="primary"
+                  link
+                  :disabled="drafts.busy || saving || confirmingDraftReload"
+                  @click="openCurrentWorkspace"
+                >
+                  打开当前报销
+                </el-button>
+              </template>
+            </ActionableAlert>
+            <ActionableAlert
+              v-if="activeMaterialRecovery"
+              message="报销内容已保留，材料尚在恢复"
+              type="info"
+              omit-retry-hint
+              class="workspace-alert"
+            >
+              <span class="save-recovery-detail">材料恢复后即可编辑。</span>
+              <template #actions>
+                <el-button
+                  type="primary"
+                  link
                   :loading="recoveringReimbursement"
                   :disabled="workspaceConfirmationRequired || drafts.busy"
                   @click="recoverFailedReimbursement"
                 >
                   继续恢复材料
                 </el-button>
-              </div>
-            </el-alert>
+              </template>
+            </ActionableAlert>
             <el-alert
               v-if="draftExpired && !trackedSubmission"
               title="本次填写内容已过期"
@@ -3164,23 +3253,6 @@ onBeforeUnmount(() => {
                   @click="replaceOutdatedForm"
                 >
                   按新表单重新填写
-                </el-button>
-              </template>
-            </ActionableAlert>
-            <ActionableAlert
-              v-if="!submittedResult && submissionServiceReason"
-              :message="canReplaceOutdatedForm && submission.oaSubmissionEnabled === false ? 'OA 提交服务未开启' : submissionServiceReason"
-              type="warning"
-              class="submission-status"
-            >
-              <template #actions>
-                <el-button
-                  link
-                  type="primary"
-                  :loading="refreshingServiceStatus"
-                  @click="refreshSubmissionService()"
-                >
-                  刷新服务状态
                 </el-button>
               </template>
             </ActionableAlert>
@@ -3602,23 +3674,31 @@ onBeforeUnmount(() => {
                 </el-button>
               </div>
             </section>
-            <el-alert
+            <ActionableAlert
               v-else-if="drafts.currentDraft.status === 'LOCKED'"
-              title="这笔报销已锁定，暂未读取到提交记录"
-              type="warning"
-              :closable="false"
+              :message="submission.polling ? '正在查找提交记录' : '这笔报销已锁定，暂未读取到提交记录'"
+              :type="submission.polling ? 'info' : 'warning'"
+              omit-retry-hint
               class="workspace-alert"
             >
-              <div class="submission-feedback-actions">
+              <template #actions>
                 <el-button
                   type="primary"
+                  link
                   :loading="submission.polling"
                   @click="retrySubmissionRecovery"
                 >
                   重新查找提交记录
                 </el-button>
-              </div>
-            </el-alert>
+              </template>
+            </ActionableAlert>
+            <SubmissionServiceNotice
+              v-if="!submittedResult && showSubmissionServiceInWorkspace && submissionServiceMessage"
+              :message="submissionServiceMessage"
+              :loading="refreshingServiceStatus"
+              :checking="submission.oaSubmissionEnabled === null"
+              @refresh="refreshSubmissionService()"
+            />
             <template v-if="submittedReimbursement">
               <ExpenseItemsCard
                 v-if="expense.items.length || drafts.files.length"
@@ -3864,7 +3944,7 @@ onBeforeUnmount(() => {
               v-if="!submittedResult"
               v-show="!props.mobile || mobileStep === materialStep || (!isGeneral && mobileStep === 1)"
               class="editor-fieldset"
-              :disabled="formReadOnly || drafts.processingFiles"
+              :disabled="formReadOnly"
             >
               <section
                 v-if="!isGeneral"
@@ -3884,7 +3964,7 @@ onBeforeUnmount(() => {
                 </header>
                 <TripSubsidyCard
                   :mobile="props.mobile"
-                  :readonly="formReadOnly"
+                  :readonly="formReadOnly || drafts.processingFiles"
                   :approvals="selectedSubsidyApprovals"
                   :approval-trip-type="selectedSubsidyTripType"
                 />
@@ -3911,6 +3991,7 @@ onBeforeUnmount(() => {
                   ref="expenseItemsCard"
                   :mobile="props.mobile"
                   :readonly="formReadOnly"
+                  :dialog-container="reimbursementPage"
                   :refreshing-material-status="refreshingMaterialStatus"
                   :save-error="saveError"
                   @refresh-draft="openSavedReimbursement(drafts.currentDraft.id)"
@@ -4039,35 +4120,45 @@ onBeforeUnmount(() => {
                       </template>
                     </MaterialStatusRow>
                   </div>
-                  <div class="submission-actions">
-                    <div
-                      class="submission-attachments"
-                      data-testid="submission-attachments"
-                    >
-                      <strong>{{ drafts.currentDraft.status === 'LOCKED' ? 'OA 附件' : '预计 OA 附件' }}</strong>
-                      <ul v-if="attachmentNames.length">
-                        <li
-                          v-for="name in attachmentNames"
-                          :key="name"
-                        >
-                          {{ name }}
-                        </li>
-                      </ul>
-                      <p v-else>
-                        {{ attachmentPendingHint }}
-                      </p>
+                  <div class="review-submission-controls">
+                    <div class="submission-actions">
+                      <div
+                        class="submission-attachments"
+                        data-testid="submission-attachments"
+                      >
+                        <strong>{{ drafts.currentDraft.status === 'LOCKED' ? 'OA 附件' : '预计 OA 附件' }}</strong>
+                        <ul v-if="attachmentNames.length">
+                          <li
+                            v-for="name in attachmentNames"
+                            :key="name"
+                          >
+                            {{ name }}
+                          </li>
+                        </ul>
+                        <p v-else>
+                          {{ attachmentPendingHint }}
+                        </p>
+                      </div>
+                      <el-button
+                        v-if="!props.mobile"
+                        type="primary"
+                        size="large"
+                        :loading="submitFlowPending || submission.submitting"
+                        :disabled="Boolean(submissionButtonReason)"
+                        :title="submissionButtonReason"
+                        @click="confirmAndSubmit"
+                      >
+                        提交 OA
+                      </el-button>
                     </div>
-                    <el-button
-                      v-if="!props.mobile"
-                      type="primary"
-                      size="large"
-                      :loading="submitFlowPending || submission.submitting"
-                      :disabled="Boolean(submissionButtonReason)"
-                      :title="submissionButtonReason"
-                      @click="confirmAndSubmit"
-                    >
-                      提交 OA
-                    </el-button>
+                    <SubmissionServiceNotice
+                      v-if="!showSubmissionServiceInWorkspace && submissionServiceMessage"
+                      class="submission-service-notice--review"
+                      :message="submissionServiceMessage"
+                      :loading="refreshingServiceStatus"
+                      :checking="submission.oaSubmissionEnabled === null"
+                      @refresh="refreshSubmissionService()"
+                    />
                   </div>
                 </template>
               </ExpenseSummaryCard>
@@ -4137,13 +4228,65 @@ onBeforeUnmount(() => {
         </template>
       </el-result>
     </el-card>
+    <span
+      ref="workspaceEnd"
+      class="visually-hidden"
+      tabindex="-1"
+    >报销内容</span>
     <ReimbursementAttentionNotice
       :notice="pageAttention"
       :mobile="props.mobile"
       :footer-height="props.mobile && !submittedResult ? mobileFooterHeight || 116 : 0"
-      :suspended="attentionSuspended"
+      :suspended="attentionSuspended || (props.mobile && employeePickerOpen)"
+      :switch-failed="Boolean(mobileSwitchError)"
+      :service-unavailable="health.available === false"
+      @clearance="setNoticeClearance"
+      @restore-focus="restoreWorkspaceFocus"
       @reveal="revealAttention(undefined, true)"
-    />
+    >
+      <template #switch-error>
+        <ActionableAlert
+          class="reimbursement-switch-error--mobile workspace-notice-inline-action"
+          :message="mobileSwitchError"
+          omit-retry-hint
+        >
+          <template #context>
+            <strong class="mobile-switch-error-title">切换报销人失败</strong>
+          </template>
+          <template #actions>
+            <el-button
+              link
+              class="reimbursement-switch-dismiss"
+              :icon="Close"
+              aria-label="收起提示"
+              title="收起提示"
+              data-workspace-notice-action
+              @click="reimbursementSwitchError = ''"
+            />
+          </template>
+        </ActionableAlert>
+      </template>
+      <template #service-error>
+        <ActionableAlert
+          class="workspace-service-status"
+          :class="props.mobile ? 'hero-service-status--mobile workspace-notice-inline-action' : 'hero-service-status'"
+          message="服务暂不可用"
+          omit-retry-hint
+        >
+          <template #actions>
+            <PendingActionButton
+              link
+              type="primary"
+              :busy="health.loading"
+              data-workspace-notice-action
+              @click="health.check()"
+            >
+              重新检查服务
+            </PendingActionButton>
+          </template>
+        </ActionableAlert>
+      </template>
+    </ReimbursementAttentionNotice>
     <component
       :is="props.mobile ? ElDrawer : ElDialog"
       v-model="historyVisible"
@@ -4156,81 +4299,88 @@ onBeforeUnmount(() => {
       <p class="history-caption">
         本人最近 10 笔成功提交的报销
       </p>
-      <el-skeleton
-        v-if="historyLoading"
-        :rows="3"
-        animated
-        aria-label="正在加载报销记录"
-      />
-      <ActionableAlert
-        v-else-if="historyError"
-        :message="historyError"
-        omit-retry-hint
+      <div
+        ref="historyBody"
+        class="history-body"
+        tabindex="-1"
       >
-        <template #actions>
-          <el-button
-            type="primary"
-            link
-            @click="loadHistory()"
-          >
-            重新加载记录
-          </el-button>
-        </template>
-      </ActionableAlert>
-      <p
-        v-else-if="!historyRecords.length"
-        class="history-state"
-      >
-        暂无成功提交 OA 的报销记录。
-      </p>
-      <ul
-        v-else
-        class="record-list"
-        data-testid="reimbursement-history"
-      >
-        <li
-          v-for="draft in historyRecords"
-          :key="draft.id"
-          class="record-row"
+        <el-skeleton
+          v-if="historyLoading && !historyError"
+          :rows="3"
+          animated
+          aria-label="正在加载报销记录"
+        />
+        <ActionableAlert
+          v-else-if="historyError"
+          :message="historyError"
+          omit-retry-hint
         >
-          <div class="record-description">
-            <div class="record-mainline">
-              <strong
-                v-if="draft.totalAmount !== undefined"
-                class="record-amount"
-              >¥{{ draft.totalAmount }}</strong>
-              <strong class="record-budget">{{ draft.budgetLabel || '报销明细' }}</strong>
-            </div>
-            <small>
-              <template v-if="draft.kind">{{ draft.kind === 'general' ? '普通费用报销' : '差旅报销' }} · </template>
-              <template v-if="draft.beneficiaryName">代报 {{ draft.beneficiaryName }} · </template>
-              <template v-if="draft.department">{{ draft.department.name }} · </template>
-              <time :datetime="draft.lockedAt">{{ formatRecordTime(draft.lockedAt) }}</time>
-              <template v-if="draft.relatedApprovalCount"> · {{ draft.relatedApprovalCount }} 张审批</template>
-            </small>
-          </div>
-          <span
-            v-if="draft.id === drafts.currentDraft?.id"
-            class="record-action record-current"
-          >当前记录</span>
-          <el-button
-            v-else
-            class="record-action"
-            link
-            type="primary"
-            :disabled="drafts.busy || saving || Boolean(historyOpeningId)"
-            :loading="historyOpeningId === draft.id"
-            @click="chooseHistoryRecord(draft.id)"
+          <template #actions>
+            <PendingActionButton
+              type="primary"
+              link
+              :busy="historyLoading"
+              @click="loadHistory"
+            >
+              重新加载记录
+            </PendingActionButton>
+          </template>
+        </ActionableAlert>
+        <p
+          v-else-if="!historyRecords.length"
+          class="history-state"
+        >
+          暂无成功提交 OA 的报销记录。
+        </p>
+        <ul
+          v-else
+          class="record-list"
+          data-testid="reimbursement-history"
+        >
+          <li
+            v-for="draft in historyRecords"
+            :key="draft.id"
+            class="record-row"
           >
-            查看明细
-          </el-button>
-        </li>
-      </ul>
-      <ActionableAlert
-        v-if="historyDetailError"
-        :message="historyDetailError"
-        class="history-detail-error"
-      />
+            <div class="record-description">
+              <div class="record-mainline">
+                <strong
+                  v-if="draft.totalAmount !== undefined"
+                  class="record-amount"
+                >¥{{ draft.totalAmount }}</strong>
+                <strong class="record-budget">{{ draft.budgetLabel || '报销明细' }}</strong>
+              </div>
+              <small>
+                <template v-if="draft.kind">{{ draft.kind === 'general' ? '普通费用报销' : '差旅报销' }} · </template>
+                <template v-if="draft.beneficiaryName">代报 {{ draft.beneficiaryName }} · </template>
+                <template v-if="draft.department">{{ draft.department.name }} · </template>
+                <time :datetime="draft.lockedAt">{{ formatRecordTime(draft.lockedAt) }}</time>
+                <template v-if="draft.relatedApprovalCount"> · {{ draft.relatedApprovalCount }} 张审批</template>
+              </small>
+            </div>
+            <span
+              v-if="draft.id === drafts.currentDraft?.id"
+              class="record-action record-current"
+            >当前记录</span>
+            <el-button
+              v-else
+              class="record-action"
+              link
+              type="primary"
+              :disabled="drafts.busy || saving || Boolean(historyOpeningId)"
+              :loading="historyOpeningId === draft.id"
+              @click="chooseHistoryRecord(draft.id)"
+            >
+              查看明细
+            </el-button>
+          </li>
+        </ul>
+        <ActionableAlert
+          v-if="historyDetailError"
+          :message="historyDetailError"
+          class="history-detail-error"
+        />
+      </div>
     </component>
     <el-dialog
       :model-value="Boolean(pendingDepartmentApproval)"
@@ -4280,6 +4430,7 @@ onBeforeUnmount(() => {
       :switch-error="reimbursementSwitchError"
       :mobile="mobile"
       @choose="chooseReimbursementEmployee"
+      @search-start="reimbursementSwitchError = ''"
     />
   </main>
 </template>
@@ -4308,11 +4459,15 @@ onBeforeUnmount(() => {
 }
 .reimbursement-kind-buttons .el-button:disabled { color: var(--el-text-color-placeholder); }
 .general-accounting-form { margin-top: 20px; }
-.hero-service-status { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin-top: 12px; }
+.hero-service-status {
+  width: min(272px, 100%);
+  box-shadow: var(--el-box-shadow-light);
+}
+:is(.hero-service-status, .hero-service-status--mobile) :deep(.el-button) { min-width: 108px; }
 .hero-meta { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .hero-links { display: flex; justify-content: flex-end; align-items: center; flex-wrap: wrap; gap: 4px 12px; }
 .hero-links .el-button { margin: 0; }
-.reimbursement-subject { display: grid; justify-items: start; gap: 6px; margin-top: 16px; }
+.reimbursement-subject { position: relative; display: grid; justify-items: start; gap: 6px; margin-top: 16px; }
 .reimbursement-subject__panel {
   display: flex;
   flex-wrap: wrap;
@@ -4337,6 +4492,29 @@ onBeforeUnmount(() => {
 .reimbursement-subject__actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
 .reimbursement-subject__actions > .el-button { margin: 0; }
 .reimbursement-switch-note { color: var(--el-text-color-secondary); margin: 0; }
+.reimbursement-switch-error {
+  position: absolute;
+  z-index: 11;
+  inset-inline-start: 0;
+  top: calc(100% + 8px);
+  width: min(360px, 100%);
+  max-block-size: var(--switch-error-space, none);
+  overflow: auto;
+  box-shadow: var(--el-box-shadow-light);
+}
+.mobile-switch-error-title { display: block; }
+.reimbursement-switch-error--mobile { max-block-size: min(180px, 40dvh); overflow: auto; }
+@media (min-width: 360px) {
+  .reimbursement-page .workspace-notice-inline-action :deep(.el-alert__title) { grid-column: 2; }
+  .reimbursement-page .workspace-notice-inline-action :deep(.el-alert__description) {
+    grid-area: 1 / 3;
+    margin: 0;
+    margin-inline-start: 4px;
+  }
+}
+.reimbursement-switch-dismiss { width: 36px; min-height: 36px; }
+.review-submission-controls { display: flex; flex-direction: column; }
+.submission-service-notice--review { margin-top: 12px; }
 p.reimbursement-switch-note {
   --expense-reference-color: var(--expense-reference-on-tint);
   margin: 8px 0 0;
@@ -4362,6 +4540,7 @@ p.reimbursement-switch-note {
 .hero-title h1 { margin: 0; }
 .save-indicator {
   display: inline-flex;
+  flex: 0 0 64px;
   align-items: center;
   gap: 6px;
   padding: 2px 8px;
@@ -4374,7 +4553,8 @@ p.reimbursement-switch-note {
 }
 .save-indicator::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: #69778b; }
 .save-indicator[data-state='saved']::before { background: #21845a; }
-.save-indicator[data-state='saving']::before { background: var(--el-color-primary); }
+.save-indicator:is([data-state='saving'], [data-state='switching'])::before { background: var(--el-color-primary); }
+.save-indicator:is([data-state='saveFailed'], [data-state='loadFailed'])::before { background: var(--el-color-danger); }
 .eyebrow { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .current-user-id {
   color: var(--el-text-color-secondary);
@@ -4385,10 +4565,12 @@ p.reimbursement-switch-note {
 }
 .reimbursement-page {
   --workspace-gap: 18px;
+  --workspace-base-bottom: 48px;
   display: flex;
   flex-direction: column;
   gap: var(--workspace-gap);
   padding-top: 24px;
+  padding-bottom: max(var(--workspace-base-bottom), var(--workspace-notice-clearance));
 }
 .reimbursement-page > .hero,
 .reimbursement-page :is(.reimbursement-card, .summary-card) { margin-block: 0; }
@@ -4409,11 +4591,10 @@ p.reimbursement-switch-note {
 :global(.reimbursement-history-drawer .el-drawer__header) { margin-bottom: 8px; }
 :global(.reimbursement-history-drawer .el-drawer__body) { padding-bottom: max(16px, env(safe-area-inset-bottom)); overscroll-behavior: contain; }
 .history-caption { margin: 0 0 12px; color: var(--el-text-color-secondary); font-size: 13px; }
+.history-body { block-size: min(280px, 45dvh); overflow: auto; }
 .history-detail-error { margin-top: 12px; }
 .history-state { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin: 0; color: var(--el-text-color-secondary); }
 .record-list {
-  max-height: min(62dvh, 460px);
-  overflow-y: auto;
   padding: 0;
   margin: 0;
   list-style: none;
@@ -4510,20 +4691,6 @@ p.reimbursement-switch-note {
 .identity-grid { margin-bottom: 0; }
 .plain-fieldset, .editor-fieldset { min-width: 0; padding: 0; margin: 0; border: 0; }
 .editor-fieldset { display: flex; flex-direction: column; gap: var(--workspace-gap); }
-.accounting-verification-alert {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px 16px;
-  margin-top: 18px;
-  padding: 12px 14px;
-  border: 1px solid var(--el-color-warning-light-7);
-  border-radius: 8px;
-  background: var(--el-color-warning-light-9);
-}
-.accounting-verification-alert p { flex: 1 1 240px; margin: 0; color: var(--el-text-color-regular); font-size: 13px; line-height: 1.6; }
-.accounting-verification-alert .el-button { margin-left: auto; }
-.reimbursement-page > .accounting-verification-alert { margin: 0; }
 .derived-accounting-section { container: derived-accounting / inline-size; margin-top: 22px; padding-top: 22px; border-top: 1px solid var(--el-border-color-lighter); }
 .derived-accounting-heading h2 { margin: 0; color: var(--el-text-color-primary); font-size: 16px; }
 .derived-accounting-heading p { margin: 6px 0 14px; color: var(--el-text-color-secondary); font-size: 13px; }
@@ -4665,10 +4832,13 @@ p.reimbursement-switch-note {
 .page-shell--mobile {
   --workspace-gap: 14px;
   --workspace-card-padding: 16px;
+  --workspace-inline-padding: 12px;
+  --workspace-max-width: 560px;
+  --workspace-base-bottom: var(--mobile-footer-height, 116px);
   min-height: 100vh;
   min-height: 100dvh;
-  width: min(100%, 560px);
-  padding: 16px 12px var(--mobile-footer-height, 116px);
+  width: min(100%, var(--workspace-max-width));
+  padding: 16px var(--workspace-inline-padding) max(var(--workspace-base-bottom), var(--workspace-notice-clearance));
 }
 .page-shell--mobile :is(.submitted-receipt, .submission-feedback-panel) { padding: var(--workspace-card-padding); }
 .page-shell--mobile .hero-meta { gap: 8px; }
@@ -4678,7 +4848,7 @@ p.reimbursement-switch-note {
 .page-shell--mobile .submission-feedback-actions { gap: 8px; margin-top: 16px; padding-top: 14px; }
 .page-shell--mobile .submission-feedback-actions .el-button { flex: 1; min-width: 0; min-height: 44px; padding: 10px 12px; white-space: normal; height: auto; }
 .page-shell--mobile .submission-feedback-actions .el-button--primary { flex: 1.9; }
-.page-shell--mobile.page-shell--submitted { padding-bottom: 24px; }
+.page-shell--mobile.page-shell--submitted { --workspace-base-bottom: 24px; }
 .page-shell--mobile .receipt-heading { align-items: flex-start; flex-direction: column; gap: 12px; }
 .page-shell--mobile .receipt-heading h2 { font-size: 19px; }
 .page-shell--mobile .receipt-amount { text-align: left; }
@@ -4731,8 +4901,8 @@ p.reimbursement-switch-note {
 .mobile-step-nav button small { display: block; overflow: hidden; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 .mobile-step-nav button.is-active { color: var(--el-color-primary); background: var(--el-color-primary-light-9); }
 .mobile-step-nav button.is-active span { border-color: var(--el-color-primary); color: #fff; background: var(--el-color-primary); }
-.mobile-step-nav button.is-done { color: var(--el-color-success); }
-.mobile-step-nav button.is-done span { border-color: var(--el-color-success); color: #fff; background: var(--el-color-success); }
+.mobile-step-nav button.is-done { color: var(--expense-success-text-color); }
+.mobile-step-nav button.is-done span { border-color: var(--expense-success-text-color); color: #fff; background: var(--expense-success-text-color); }
 .mobile-step-panel { min-width: 0; }
 .mobile-step-heading { padding: 2px 2px 12px; scroll-margin-block-start: 76px; }
 .mobile-step-heading h2 { margin: 0; font-size: 20px; }
@@ -4764,7 +4934,7 @@ p.reimbursement-switch-note {
 .mobile-footer-actions .el-button { width: 100%; min-height: 46px; margin: 0; }
 .mobile-footer-actions .el-button:only-child { grid-column: 1 / -1; }
 @media (max-width: 420px) {
-  .page-shell--mobile { width: 100%; padding-inline: 8px; }
+  .page-shell--mobile { --workspace-inline-padding: 8px; }
   .mobile-step-nav button small { font-size: 12px; }
 }
 </style>

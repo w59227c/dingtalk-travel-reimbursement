@@ -594,8 +594,6 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     const context = requestContext()
     activeTravelApprovalsController = context.controller
     loadingTravelApprovals.value = true
-    travelApprovalsError.value = ''
-    travelApprovalsErrorCode.value = ''
     try {
       const result = await listOaTravelApprovals({
         ...query,
@@ -627,6 +625,8 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
       travelApprovals.value = result.items
       travelApprovalQueryWindow.value = result.queryWindow
       travelApprovalTemplateConfigVersion.value = result.templateConfigVersion
+      travelApprovalsError.value = ''
+      travelApprovalsErrorCode.value = ''
     } catch (error) {
       if (
         accepts(context)

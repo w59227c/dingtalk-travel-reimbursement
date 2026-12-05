@@ -51,7 +51,8 @@
   max-width: 100%;
 }
 
-:slotted(.travel-query-alert),
+.approval-query-feedback:not(:empty) { margin-top: 8px; }
+.approval-query-feedback :slotted(.travel-query-alert) { margin-top: 4px; }
 .travel-result-loading {
   margin-top: 14px;
 }

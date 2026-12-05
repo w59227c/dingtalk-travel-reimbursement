@@ -187,6 +187,44 @@ describe('SettingsAdminView receipt keywords', () => {
     } finally { wrapper.unmount(); refresh.mockRestore() }
   })
 
+  it.each([false, true])('retains the selected employees when search fails and is retried, mobile=%s', async (mobile) => {
+    const wrapper = mount(SettingsAdminView, {
+      props: { mobile }, global: { plugins: [adminPinia(), ElementPlus], stubs: { RouterLink: true } },
+    })
+    try {
+      await flushPromises()
+      const field = wrapper.get('#reimbursement-delegation [aria-label="按员工授权"]')
+      await field.findAll('button').find(button => button.text() === '选择员工')!.trigger('click')
+      const dialog = activeDirectoryDialog()
+      const search = dialog.findAll('button').find(button => button.text() === '搜索')!
+      await dialog.get('input[aria-label="员工姓名或 userId"]').setValue('合成员工')
+      await search.trigger('click')
+      await flushPromises()
+      const checkbox = dialog.get<HTMLInputElement>('.employee-picker-options input[type="checkbox"]')
+      await checkbox.setValue(true)
+      vi.mocked(searchAdminEmployees).mockRejectedValueOnce(new Error('合成搜索失败'))
+      await search.trigger('click')
+      await flushPromises()
+      expect(dialog.text()).toContain('合成搜索失败')
+      expect(dialog.text()).toContain('上次查询')
+      expect(checkbox.element.checked).toBe(true)
+      let finish!: (employees: Awaited<ReturnType<typeof searchAdminEmployees>>) => void
+      vi.mocked(searchAdminEmployees).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+      const retry = dialog.findAll('button').find(button => button.text() === '重试查询')!
+      retry.element.focus()
+      await retry.trigger('click')
+      expect(document.activeElement).toBe(retry.element)
+      expect(retry.attributes('aria-busy')).toBe('true')
+      expect(dialog.text()).toContain('合成搜索失败')
+      finish([{ id: 'synthetic-user', name: '合成员工' }])
+      await flushPromises()
+      expect(dialog.text()).not.toContain('合成搜索失败')
+      expect(document.activeElement).toBe(dialog.get('input[aria-label="员工姓名或 userId"]').element)
+      expect(checkbox.element.checked).toBe(true)
+      expect(dialog.get('.settings-picker-count').text()).toBe('已选 1 项')
+    } finally { wrapper.unmount() }
+  })
+
   it.each([false, true])('shows copyable references for directory and delegation save errors, mobile=%s', async (mobile) => {
     function timeout(message: string, requestId: string) {
       return Object.assign(new Error(message), {
@@ -245,6 +283,13 @@ describe('SettingsAdminView receipt keywords', () => {
       await dialog.get('input[aria-label="搜索部门名称或路径"]').setValue('人事部 / 合成行政组')
       expect(dialog.findAll('.department-choices li')).toHaveLength(1)
       await dialog.get('input[type="checkbox"]').setValue(true)
+      expect(dialog.find('.settings-picker-feedback').exists()).toBe(false)
+      vi.mocked(syncAdminDepartmentDirectory).mockRejectedValueOnce(new Error('合成同步失败'))
+      await dialog.findAll('button').find(button => button.text() === '同步部门')!.trigger('click')
+      await flushPromises()
+      const feedback = dialog.get('.settings-picker-feedback')
+      expect(feedback.text()).toContain('合成同步失败')
+      expect(dialog.get<HTMLInputElement>('input[type="checkbox"]').element.checked).toBe(true)
       const refreshed = {
         ...departmentsSnapshot, version: 'synthetic-departments-v2',
         items: departmentsSnapshot.items.map(item => item.id === '302' ? { ...item, name: '合成行政组新名' } : item),
@@ -255,9 +300,12 @@ describe('SettingsAdminView receipt keywords', () => {
       await dialog.findAll('button').find(button => button.text() === '同步部门')!.trigger('click')
       await flushPromises()
       expect(syncAdminDepartmentDirectory).toHaveBeenLastCalledWith(false, expect.any(AbortSignal))
-      expect(dialog.text()).toContain('正在同步部门')
+      expect(dialog.get('button[aria-busy="true"]').text()).toBe('同步中')
+      expect(feedback.text()).toContain('合成同步失败')
+      expect(dialog.find('.department-picker-status').exists()).toBe(false)
       expect(dialog.get<HTMLInputElement>('input[type="checkbox"]').element.checked).toBe(true)
       await vi.advanceTimersByTimeAsync(1500)
+      expect(dialog.find('.settings-picker-feedback').exists()).toBe(false)
       expect(dialog.get('[aria-label="已选部门"]').text()).toContain('合成行政组新名')
       await dialog.findAll('button').find(button => button.text() === '确定')!.trigger('click')
       expect(field.get('.el-tag').text()).toContain('合成行政组新名')
@@ -270,7 +318,7 @@ describe('SettingsAdminView receipt keywords', () => {
       await adminDialog.get('input[aria-label="搜索部门名称或路径"]').setValue('新名')
       expect(adminDialog.get('.department-choices li').text()).toContain('合成行政组新名')
       expect(adminDialog.get<HTMLInputElement>('input[type="checkbox"]').element.checked).toBe(false)
-      expect(syncAdminDepartmentDirectory).toHaveBeenCalledTimes(2)
+      expect(syncAdminDepartmentDirectory).toHaveBeenCalledTimes(3)
     } finally { vi.useRealTimers(); wrapper.unmount() }
   })
 
@@ -617,6 +665,69 @@ describe('SettingsAdminView receipt keywords', () => {
     } finally { wrapper.unmount() }
   })
 
+  it.each([false, true])('shows settings only after the first successful read, mobile=%s', async (mobile) => {
+    const reads = vi.mocked(getAdminExpenseSettings)
+    let failRead!: (reason: Error) => void
+    reads.mockReturnValueOnce(new Promise((_, reject) => { failRead = reject }))
+    const wrapper = mount(SettingsAdminView, { props: { mobile }, global: { plugins: [adminPinia(), ElementPlus], stubs: { RouterLink: true } } })
+    try {
+      const card = wrapper.get('#app-display')
+      expect(card.get('[role="status"]').text()).toBe('正在读取设置…')
+      expect(card.find('form').exists()).toBe(false)
+      failRead(new Error('合成设置读取失败'))
+      await flushPromises()
+      const notice = card.get('[data-testid="settings-load-error"]')
+      expect(notice.text()).toContain('合成设置读取失败')
+      expect(card.find('form').exists()).toBe(false)
+      expect(card.text()).not.toContain('保存应用显示')
+      const permissions = wrapper.get('#admin-permissions')
+      const subsidy = wrapper.get('#subsidy-rates')
+      expect(permissions.text()).not.toContain('未配置')
+      expect(subsidy.find('input').exists()).toBe(false)
+      await subsidy.findAll('button').find(button => button.text() === '重新加载设置')!.trigger('click')
+      await flushPromises()
+      expect(card.find('[data-testid="settings-load-error"]').exists()).toBe(false)
+      expect(card.get<HTMLInputElement>('input').element.disabled).toBe(false)
+      expect(permissions.find('form').exists()).toBe(true)
+      expect(subsidy.get<HTMLInputElement>('#rate-business').element.disabled).toBe(false)
+    } finally { wrapper.unmount() }
+  })
+
+  it.each([false, true])('keeps the settings save action and previous error during retry, mobile=%s', async (mobile) => {
+    const updates = vi.mocked(updateExpenseSettings)
+    updates.mockRejectedValueOnce(new ReportedApiError('SETTINGS_TIMEOUT', '合成保存失败', 'fixture-save-1'))
+    const wrapper = mount(SettingsAdminView, {
+      props: { mobile }, attachTo: document.body,
+      global: { plugins: [adminPinia(), ElementPlus], stubs: { RouterLink: true } },
+    })
+    try {
+      await flushPromises()
+      const card = wrapper.get('#app-display')
+      const input = card.get<HTMLInputElement>('input')
+      const save = card.get<HTMLButtonElement>('button')
+      await input.setValue('合成修改后的标题')
+      save.element.focus()
+      await save.trigger('click')
+      await flushPromises()
+      const error = card.get('[data-testid="settings-save-error"]')
+      expect(error.text()).toContain('fixture-save-1')
+      expect(save.element.compareDocumentPosition(error.element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+      let rejectRetry!: (error: Error) => void
+      updates.mockReturnValueOnce(new Promise((_, reject) => { rejectRetry = reject }))
+      await save.trigger('click')
+      expect(save.attributes('aria-busy')).toBe('true')
+      expect(document.activeElement).toBe(save.element)
+      expect(error.text()).toContain('fixture-save-1')
+      await save.trigger('click')
+      expect(updates).toHaveBeenCalledTimes(2)
+      rejectRetry(new ReportedApiError('SETTINGS_TIMEOUT', '合成再次失败', 'fixture-save-2'))
+      await flushPromises()
+      expect(error.text()).toContain('fixture-save-2')
+      expect(document.activeElement).toBe(save.element)
+      expect(input.element.value).toBe('合成修改后的标题')
+    } finally { wrapper.unmount() }
+  })
+
   it.each([false, true])('keeps a stale settings form until the administrator confirms reloading, mobile=%s', async (mobile) => {
     const wrapper = mount(SettingsAdminView, { props: { mobile }, global: { plugins: [adminPinia(), ElementPlus], stubs: { RouterLink: true } } })
     const confirm = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValue('cancel')
@@ -642,6 +753,8 @@ describe('SettingsAdminView receipt keywords', () => {
       await reload.trigger('click'); await flushPromises()
       expect(wrapper.findAll('[data-testid="settings-save-error"]')).toHaveLength(1)
       expect(wrapper.get('#settings-version-conflict [role="alert"]').text()).toContain('合成加载失败')
+      const reloadFailure = wrapper.get('.settings-conflict-reload-error')
+      expect(reload.element.compareDocumentPosition(reloadFailure.element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
       expect(wrapper.find('#subsidy-rates [role="alert"]').exists()).toBe(false)
       expect(wrapper.get<HTMLButtonElement>('#app-display button.el-button--primary:not(.is-link)').element.disabled).toBe(true)
       const retry = wrapper.get('#settings-version-conflict').findAll('button').find(x => x.text() === '重新加载设置')!

@@ -1,7 +1,11 @@
 :root {
   --expense-amount-color: #166adb;
-  --expense-supporting-text-color: #667085;
+  --expense-action-color: #1768cd;
+  --expense-action-hover-color: #1359b3;
+  --expense-supporting-text-color: #626c7e;
   --expense-error-text-color: #b42318;
+  --expense-warning-text-color: #8b5600;
+  --expense-success-text-color: #157451;
   --expense-reference-on-white: #92959b;
   --expense-reference-on-tint: #8c8d94;
   --expense-reference-on-error: #8b8c93;
@@ -12,6 +16,11 @@
     "Segoe UI", sans-serif;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
+}
+
+html:root {
+  --el-color-primary: var(--expense-action-color);
+  --el-text-color-secondary: var(--expense-supporting-text-color);
 }
 
 * {
@@ -64,7 +73,7 @@ select {
 
 .eyebrow {
   margin: 0;
-  color: #1677ff;
+  color: var(--expense-action-color);
   font-size: 14px;
   font-weight: 700;
   letter-spacing: 0.08em;
@@ -73,7 +82,7 @@ select {
 .summary {
   max-width: 620px;
   margin: 0;
-  color: #667085;
+  color: var(--expense-supporting-text-color);
   line-height: 1.7;
 }
 
@@ -82,7 +91,7 @@ select {
 }
 
 a {
-  color: #1677ff;
+  color: var(--expense-action-color);
   text-decoration: none;
 }
 
@@ -94,10 +103,71 @@ a {
 .el-alert--error.is-light,
 .el-message--error { --expense-reference-color: var(--expense-reference-on-error); }
 
+.el-alert--error, .el-message--error, .el-tag.el-tag--danger {
+  --expense-status-color: var(--expense-error-text-color);
+}
+.el-alert--warning, .el-message--warning, .el-tag.el-tag--warning {
+  --expense-status-color: var(--expense-warning-text-color);
+}
+.el-alert--success, .el-message--success, .el-tag.el-tag--success {
+  --expense-status-color: var(--expense-success-text-color);
+}
+.el-alert--info, .el-message--info, .el-tag.el-tag--info {
+  --expense-status-color: var(--expense-supporting-text-color);
+}
+.el-alert--primary, .el-message--primary, .el-tag.el-tag--primary {
+  --expense-status-color: var(--expense-action-color);
+}
+.el-alert.el-alert--info.is-light {
+  --el-alert-bg-color: var(--el-color-primary-light-9);
+  --expense-status-color: var(--expense-action-color);
+}
+html .el-alert.is-light,
+.el-alert.is-light > .el-alert__content .el-alert__description,
+html .el-message .el-message__content {
+  color: var(--expense-status-color, var(--el-text-color-regular));
+}
+html .el-tag:not(.el-tag--dark) {
+  --el-tag-text-color: var(--expense-status-color, var(--el-text-color-regular));
+}
+.el-button.el-button--primary:not(.is-link, .is-text, .is-plain, .is-dashed) {
+  --el-button-bg-color: var(--expense-action-color);
+  --el-button-border-color: var(--expense-action-color);
+  --el-button-hover-bg-color: var(--expense-action-hover-color);
+  --el-button-hover-border-color: var(--expense-action-hover-color);
+}
+.el-button.el-button--primary:is(.is-link, .is-text, .is-plain, .is-dashed) {
+  --el-button-text-color: var(--expense-action-color);
+  --el-button-hover-link-text-color: var(--expense-action-hover-color);
+  --el-button-hover-bg-color: var(--expense-action-color);
+  --el-button-hover-border-color: var(--expense-action-color);
+}
+.el-button.el-button--primary.is-dashed {
+  --el-button-hover-text-color: var(--expense-action-hover-color);
+  --el-button-hover-bg-color: var(--el-color-primary-light-9);
+}
+.el-button.el-button--danger.is-plain {
+  --el-button-text-color: var(--expense-error-text-color);
+  --el-button-hover-bg-color: var(--expense-error-text-color);
+  --el-button-hover-border-color: var(--expense-error-text-color);
+}
+
 .content-card { min-width: 0; border-radius: 16px; }
 .content-card .el-card__body { min-width: 0; }
 .narrow-card, .narrow-page { max-width: 640px; }
 .full-width { width: 100%; }
+.employee-directory-dialog.el-dialog {
+  --el-dialog-margin-top: min(10dvh, 64px);
+  display: flex;
+  flex-direction: column;
+  max-block-size: calc(100dvh - var(--el-dialog-margin-top) - 12px);
+  margin-block-end: 0;
+}
+.employee-directory-dialog > .el-dialog__body { min-block-size: 0; overflow: auto; }
+.employee-directory-dialog > .el-dialog__footer { flex: none; }
+.employee-directory-results { max-block-size: min(180px, 35dvh); overflow: auto; }
+.employee-directory-results:not(:empty),
+.employee-directory-feedback:not(:empty) { margin-block-start: 8px; }
 .block-action { width: 100%; margin-top: 16px; }
 .muted-copy, .field-help { color: var(--expense-supporting-text-color); line-height: 1.6; }
 .field-help { margin: 8px 0 0; font-size: 13px; }
@@ -144,7 +214,7 @@ a {
   color: #475467;
 }
 .subsidy-preview strong { margin-left: auto; color: var(--expense-amount-color); }
-.section-note { margin-left: 10px; color: #98a2b3; font-size: 13px; }
+.section-note { margin-left: 10px; color: var(--expense-supporting-text-color); font-size: 13px; }
 .visually-hidden {
   position: absolute;
   width: 1px;
@@ -169,7 +239,7 @@ a {
 .receipt-main { min-width: 0; flex: 1; }
 .receipt-name-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .receipt-name-line strong { overflow-wrap: anywhere; }
-.receipt-meta { color: #98a2b3; font-size: 12px; }
+.receipt-meta { color: var(--expense-supporting-text-color); font-size: 12px; }
 .receipt-file-preview-link {
   max-width: 100%;
   padding: 0;
@@ -186,6 +256,19 @@ a {
 .receipt-file-preview-link.receipt-meta { font-size: 12px; font-weight: 400; }
 .receipt-error { margin-top: 6px; }
 .receipt-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; }
+.material-review-dialog {
+  display: flex;
+  flex-direction: column;
+  height: min(880px, 92dvh);
+}
+.receipt-preview-dialog { margin-bottom: 0; }
+.material-review-dialog__body {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
 .receipt-preview-surface {
   display: flex;
   align-items: center;
@@ -213,7 +296,7 @@ a {
   gap: 8px 16px;
 }
 .expense-category-cell { display: grid; justify-items: start; gap: 4px; }
-.ocr-warning { color: var(--el-color-warning-dark-2); font-size: 12px; }
+.ocr-warning { color: var(--expense-warning-text-color); font-size: 12px; }
 .category-load-error {
   display: flex;
   align-items: center;
@@ -296,7 +379,7 @@ a {
 .settings-keyword-group + .settings-keyword-group { border-top: 1px solid #ebeef5; }
 .settings-keyword-group > strong { color: #344054; font-size: 14px; }
 .settings-keyword-tags { display: flex; flex-wrap: wrap; gap: 8px; min-width: 0; }
-.settings-keyword-empty { color: #98a2b3; font-size: 13px; line-height: 1.5; }
+.settings-keyword-empty { color: var(--expense-supporting-text-color); font-size: 13px; line-height: 1.5; }
 .admin-table-scroll {
   width: 100%;
   overflow-x: auto;

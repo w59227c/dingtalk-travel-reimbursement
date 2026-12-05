@@ -14,6 +14,8 @@ export const expenseProofFields = {
 } as const satisfies Record<ReimbursementAttachmentKind, keyof ExpenseItem>
 
 type ExpenseProofReferences = Pick<ExpenseItem, typeof expenseProofFields[ReimbursementAttachmentKind]>
+type LinkedProofReferences = Pick<ExpenseItem, 'itineraryFileIds' | 'paymentProofFileIds' | 'hotelBillFileIds' | 'waybillFileIds'>
+type CourierInvoiceFields = Pick<ExpenseItem, 'category' | 'welfareType' | 'sourceFileId' | 'receiptAttachmentFileIds'>
 
 export function isRailExpense(
   item: Pick<ExpenseItem, 'category'> & Partial<Pick<ExpenseItem, 'transportType'>>,
@@ -75,8 +77,9 @@ export function isUnresolvedExpenseSourceFile(
 
 export function materialSubmissionBlockReason(
   file: ReimbursementDraftFile,
-  items: ReadonlyArray<Pick<ExpenseItem, 'sourceFileId' | 'itineraryFileIds' | 'paymentProofFileIds' | 'hotelBillFileIds'>>,
+  items: ReadonlyArray<LinkedProofReferences & CourierInvoiceFields>,
   dismissedOcrFileIds: readonly string[],
+  files: readonly ReimbursementDraftFile[],
 ): string {
   if (file.status === 'RESERVED') return '文件等待上传'
   if (file.status === 'WRITING') return '文件仍在上传'
@@ -89,13 +92,17 @@ export function materialSubmissionBlockReason(
   if (file.role === 'EXPENSE_SOURCE' && file.ocrStatus === 'NOT_REQUESTED') return '票据尚未识别'
   if (isUnresolvedExpenseSourceFile(file, items, dismissedOcrFileIds)) return '票据尚未加入费用明细'
   const proof = unlinkedProofLabel(file, items)
+  if (isActiveProof(file, 'waybill')
+    && (proof || items.some(item => item.waybillFileIds?.includes(file.id) && !hasCourierInvoice(item, files)))) {
+    return '运单明细须关联到已附对应发票的快递费用'
+  }
   if (proof) return `${proof}尚未关联费用`
   return ''
 }
 
 export function unlinkedProofLabel(
   file: ReimbursementDraftFile,
-  items: ReadonlyArray<Pick<ExpenseItem, 'itineraryFileIds' | 'paymentProofFileIds' | 'hotelBillFileIds'>>,
+  items: readonly LinkedProofReferences[],
 ): string {
   if (file.status !== 'ACTIVE' || file.role !== 'ATTACHMENT_ONLY'
     || file.ocrStatus === 'RUNNING' || needsMaterialConfirmation(file)) return ''
@@ -103,6 +110,7 @@ export function unlinkedProofLabel(
     ['itinerary', '行程单'],
     ['payment_proof', '付款凭证'],
     ['hotel_bill', '住宿明细'],
+    ['waybill', '运单明细'],
   ] as const) {
     const field = expenseProofFields[kind]
     if (file.attachmentKind === kind && !items.some(item => item[field]?.includes(file.id))) return label
@@ -141,4 +149,11 @@ export function hasKnownNonRailEvidence(evidence: OcrReceiptCandidate | null): b
 
 export function isCourierExpense(item: Pick<ExpenseItem, 'category' | 'welfareType'>): boolean {
   return item.category === 'express' || (item.category === 'employee_welfare' && item.welfareType === 'express')
+}
+
+export function hasCourierInvoice(item: CourierInvoiceFields, files: readonly ReimbursementDraftFile[]): boolean {
+  return isCourierExpense(item) && files.some(file =>
+    (file.id === item.sourceFileId && file.role === 'EXPENSE_SOURCE'
+      && file.status === 'ACTIVE' && !needsMaterialConfirmation(file))
+    || (item.receiptAttachmentFileIds?.includes(file.id) && isActiveProof(file, 'other')))
 }

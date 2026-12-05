@@ -66,7 +66,6 @@ export function useMaterialPreview(options: MaterialPreviewOptions) {
     const controller = new AbortController()
     activeRequest = controller
     state.loading = true
-    state.error = ''
     return controller
   }
 
@@ -103,12 +102,17 @@ export function useMaterialPreview(options: MaterialPreviewOptions) {
     state.name = file.name
     state.kind = file.mediaType === 'application/pdf' ? 'pdf' : 'image'
     state.visible = true
+    await loadOriginal(draftId, file.id)
+  }
+
+  async function loadOriginal(draftId: string, id: string): Promise<void> {
     const controller = beginRequest()
     try {
-      const blob = await getReimbursementFileContent(draftId, file.id, { signal: controller.signal })
+      const blob = await getReimbursementFileContent(draftId, id, { signal: controller.signal })
       if (!isCurrent(controller, 'direct')) return
       if (state.kind === 'pdf') state.blob = blob
       else replaceUrl(blob)
+      state.error = ''
     } catch (error) {
       if (isCurrent(controller, 'direct')) showError(error, '材料预览失败，请重试')
     } finally {
@@ -134,6 +138,7 @@ export function useMaterialPreview(options: MaterialPreviewOptions) {
           replaceUrl(preview.blob)
           state.page = preview.pageNumber
           state.pageCount = preview.pageCount
+          state.error = ''
           return
         } catch (error) {
           if (!isCurrent(controller, 'compatible')) return
@@ -157,6 +162,7 @@ export function useMaterialPreview(options: MaterialPreviewOptions) {
     cancelRequest()
     releaseContent()
     state.mode = 'compatible'
+    state.error = ''
     state.page = 1
     state.pageCount = 1
     failedPage = 1
@@ -164,9 +170,9 @@ export function useMaterialPreview(options: MaterialPreviewOptions) {
   }
 
   async function retry(): Promise<void> {
-    if (state.loading || !state.visible) return
+    if (state.loading || !state.visible || !previewDraftId || !currentFile()) return
     if (state.mode === 'compatible') await goToPage(failedPage)
-    else await open(currentFile())
+    else await loadOriginal(previewDraftId, fileId.value)
   }
 
   watch(

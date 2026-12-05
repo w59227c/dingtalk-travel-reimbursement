@@ -14,6 +14,7 @@ const props = defineProps<{
   disabled?: boolean
   clearSelection?: boolean
   previewLoading?: boolean
+  keepSearchHeight?: boolean
   itineraryOptions?: readonly ItineraryFileOption[]
 }>()
 const emit = defineEmits<{ preview: [file: ReimbursementDraftFile] }>()
@@ -21,7 +22,13 @@ const selected = defineModel<string[]>({ required: true })
 const search = defineModel<string>('search', { default: '' })
 const revealedMatch = defineModel<string>('revealedMatch', { default: '' })
 const list = ref<{ $el: HTMLElement }>()
-watch(search, () => { revealedMatch.value = '' }, { flush: 'sync' })
+const unfilteredHeight = ref(0)
+watch(search, (query, previous) => {
+  revealedMatch.value = ''
+  if (!props.keepSearchHeight) return
+  if (!query.trim()) unfilteredHeight.value = 0
+  else if (!previous.trim()) unfilteredHeight.value = list.value?.$el.offsetHeight ?? 0
+}, { flush: 'sync' })
 const rows = computed(() => {
   const itineraryOptions = new Map(props.itineraryOptions?.map(option => [option.file.id, option]))
   return props.files.map(file => {
@@ -33,7 +40,10 @@ const rows = computed(() => {
     const date = payment?.date || waybill?.invoiceDate || [hotel?.checkIn, hotel?.checkOut].filter(Boolean).join(' 至 ')
     const total = payment?.amount ?? hotel?.total ?? waybill?.total
     const amount = proofAmountText(total)
-    const summary = itinerary?.summary || payment?.description || (waybill?.shipments?.length ? `${waybill.shipments.length} 条运单` : '')
+    const summary = itinerary?.summary || payment?.description || [
+      waybill?.invoiceNumber && `发票号 ${waybill.invoiceNumber}`,
+      waybill?.shipments?.length && `${waybill.shipments.length} 条运单`,
+    ].filter(Boolean).join(' · ')
     const route = itinerary?.route || ''
     const searchText = [file.name, date, amount, summary, route, itinerary?.searchText, waybill?.invoiceNumber,
       ...(waybill?.shipments ?? []).flatMap(shipment => [
@@ -91,6 +101,7 @@ defineExpose({ revealMatch })
     :max="MAX_EXPENSE_MATERIALS_PER_KIND"
     :disabled="disabled"
     class="proof-list"
+    :style="unfilteredHeight ? { minHeight: `min(${unfilteredHeight}px, var(--proof-list-max-height, 244px))` } : undefined"
     :aria-label="`可关联的${label}`"
     data-testid="proof-material-list"
   >

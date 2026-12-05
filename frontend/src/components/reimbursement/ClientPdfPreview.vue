@@ -3,7 +3,7 @@ import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import pdfWorkerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url'
 import { ensurePromiseWithResolvers } from '@/utils/pdfRuntime'
-import ActionableAlert from '@/components/ActionableAlert.vue'
+import MaterialPreviewError from './MaterialPreviewError.vue'
 import MaterialPreviewToolbar from './MaterialPreviewToolbar.vue'
 
 const props = defineProps<{
@@ -96,7 +96,6 @@ async function renderPage(nextPage = pageNumber.value, nextZoom = zoom.value): P
   renderTask?.cancel()
   renderTask = null
   rendering.value = true
-  failedRender.value = null
   try {
     const page = await pdf.getPage(nextPage)
     if (generation !== renderGeneration) return
@@ -125,11 +124,11 @@ async function renderPage(nextPage = pageNumber.value, nextZoom = zoom.value): P
     currentCanvas.width = nextCanvas.width
     currentCanvas.height = nextCanvas.height
     currentCanvas.style.width = `${Math.ceil(baseViewport.width * cssScale)}px`
-    currentCanvas.style.height = `${Math.ceil(baseViewport.height * cssScale)}px`
     visibleContext.drawImage(nextCanvas, 0, 0)
     pageNumber.value = nextPage
     zoom.value = nextZoom
     hasRenderedPage.value = true
+    failedRender.value = null
   } catch (error) {
     if (generation === renderGeneration && !isCancelledRender(error)) {
       if (hasRenderedPage.value) failedRender.value = { page: nextPage, zoom: nextZoom }
@@ -194,6 +193,14 @@ function changeZoom(value: number): void {
   void renderPage(pageNumber.value, value)
 }
 
+async function retryRender(): Promise<void> {
+  if (failedRender.value) await renderPage(failedRender.value.page, failedRender.value.zoom)
+}
+
+function focusPreview(): void {
+  surface.value?.focus({ preventScroll: true })
+}
+
 onMounted(() => {
   if (typeof ResizeObserver === 'undefined' || !surface.value) return
   let previousWidth = surface.value.clientWidth
@@ -219,46 +226,46 @@ onBeforeUnmount(() => {
     class="client-pdf-preview"
     data-testid="client-pdf-preview"
   >
-    <ActionableAlert
-      v-if="failedRender"
-      message="无法显示请求的 PDF 页面，当前页面已保留"
-    >
-      <template #actions>
-        <el-button
-          type="primary"
-          link
-          @click="renderPage(failedRender.page, failedRender.zoom)"
-        >
-          重试预览
-        </el-button>
-      </template>
-    </ActionableAlert>
     <MaterialPreviewToolbar
       v-if="hasRenderedPage && !loading"
       :zoom="zoom"
       :page="pageCount > 1 ? pageNumber : undefined"
       :page-count="pageCount"
       :busy="rendering"
+      @focus-preview="focusPreview"
       @zoom="changeZoom"
       @page="changePage"
     />
-    <div
-      ref="surface"
-      class="client-pdf-preview__surface"
-      :class="{ 'client-pdf-preview__surface--zoomed': zoom > 100 }"
-      :aria-busy="!hasRenderedPage || loading || rendering"
-    >
+    <div class="client-pdf-preview__frame">
       <div
-        v-if="!hasRenderedPage"
-        class="client-pdf-preview__state"
+        ref="surface"
+        class="client-pdf-preview__surface"
+        :class="{ 'client-pdf-preview__surface--zoomed': zoom > 100 }"
+        :aria-busy="!hasRenderedPage || loading || rendering"
+        tabindex="0"
+        role="region"
+        aria-label="PDF 票面"
       >
-        正在加载 PDF…
+        <div
+          v-if="!hasRenderedPage"
+          class="client-pdf-preview__state"
+        >
+          正在加载 PDF…
+        </div>
+        <canvas
+          ref="canvas"
+          class="client-pdf-preview__canvas"
+          :class="{ 'client-pdf-preview__canvas--hidden': !hasRenderedPage }"
+          aria-label="PDF 页面"
+        />
       </div>
-      <canvas
-        ref="canvas"
-        class="client-pdf-preview__canvas"
-        :class="{ 'client-pdf-preview__canvas--hidden': !hasRenderedPage }"
-        aria-label="PDF 页面"
+      <MaterialPreviewError
+        v-if="failedRender"
+        class="client-pdf-preview__error"
+        message="无法显示请求的 PDF 页面，当前页面已保留"
+        :loading="rendering"
+        :retry="retryRender"
+        :focus-preview="focusPreview"
       />
     </div>
   </div>
@@ -274,19 +281,23 @@ onBeforeUnmount(() => {
   overflow: hidden;
   background: #f2f4f7;
 }
+.client-pdf-preview__frame { display: flex; flex: 1; flex-direction: column; min-block-size: 0; }
+.client-pdf-preview__error { margin: 8px; }
 .client-pdf-preview__surface {
   position: relative;
   display: flex;
-  min-height: 240px;
+  min-height: 0;
   flex: 1;
   align-items: flex-start;
   justify-content: center;
   overflow: auto;
+  scrollbar-gutter: stable;
   padding: 12px;
 }
 .client-pdf-preview__canvas {
   display: block;
   max-width: 100%;
+  height: auto;
   background: #fff;
   box-shadow: 0 2px 10px rgb(16 24 40 / 12%);
 }

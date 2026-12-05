@@ -7,6 +7,7 @@ import ActionableAlert from '@/components/ActionableAlert.vue'
 import RequestErrorMessage from '@/components/RequestErrorMessage.vue'
 import MaterialStatusRow from './MaterialStatusRow.vue'
 import UploadFailureRow from './UploadFailureRow.vue'
+import PendingActionButton from '@/components/PendingActionButton.vue'
 import MaterialPreviewContent from './MaterialPreviewContent.vue'
 import ExpenseReceiptReviewLayout from './ExpenseReceiptReviewLayout.vue'
 import ExpenseFileSelect from './ExpenseFileSelect.vue'
@@ -42,6 +43,7 @@ import {
   MAX_EXPENSE_MATERIALS_PER_KIND,
   evidenceRailType,
   expenseProofFields,
+  hasCourierInvoice,
   hasKnownNonRailEvidence,
   isActiveProof,
   isCourierExpense,
@@ -55,6 +57,7 @@ import {
 } from '@/utils/expenseProofs'
 import { itineraryConfirmationWarnings, recognizedItinerarySource, suggestItineraries } from '@/utils/itineraryMatching'
 import { itineraryOptionPresentation } from '@/utils/itineraryPresentation'
+import { keepActionVisible } from '@/utils/visibleAction'
 import { centsToMoney, moneyToCents } from '@/utils/money'
 import { showRequestError } from '@/utils/requestErrorToast'
 
@@ -62,12 +65,14 @@ const props = withDefaults(defineProps<{
   mobile?: boolean
   readonly?: boolean
   submitted?: boolean
+  dialogContainer?: HTMLElement
   refreshingMaterialStatus?: boolean
   saveError?: string
 }>(), {
   mobile: false,
   readonly: false,
   submitted: false,
+  dialogContainer: undefined,
   refreshingMaterialStatus: false,
   saveError: '',
 })
@@ -89,6 +94,7 @@ const materialEditorFile = ref<ReimbursementDraftFile | null>(null)
 const materialEditorItemId = ref('')
 const materialEditorError = ref('')
 const durableOperating = ref(false)
+const materialEditorSaving = ref(false)
 const retryingRecognition = ref<{
   fileId: string
   fileName: string
@@ -127,6 +133,7 @@ interface PendingRecognition {
 const pendingRecognitions = new Map<string, PendingRecognition>()
 const batchFiles = ref<BatchFile[]>([])
 const batchPhase = ref<'processing' | 'uploading' | 'recognizing' | 'done' | null>(null)
+const retryingBatchFile = ref<string>()
 const batchNeedsOcr = ref(false)
 type EditorUploadRejection = { name: string; reason: string }
 let editorUploadRejectionMessage: ReturnType<typeof ElMessage.error> | undefined
@@ -147,17 +154,21 @@ const visibleMutationError = computed(() => {
   return batchFiles.value.some(file => matchesUploadFailure(message, file)) ? '' : message
 })
 function matchesUploadFailure(message: string, file: BatchFile): boolean {
-  if (!message || !file.error || !file.source || file.status !== 'failed' || file.uploaded) return false
+  if (!message || !file.error || !file.source || !showsUploadFailure(file)) return false
   const failure = splitRequestError(message)
   const reported = splitRequestError(file.error)
   return failure.reason.replace(/；已同步报销内容最新状态$/u, '') === reported.reason
     && failure.requestId === reported.requestId
 }
+function showsUploadFailure(file: BatchFile): boolean {
+  return !file.uploaded && (file.status === 'failed' || (file.status === 'uploading' && Boolean(file.error)))
+}
 const uploadOperationActive = computed(() => batchActive.value && batchFiles.value.some((file) =>
   ['queued', 'uploading'].includes(file.status)))
-const visibleBatchFiles = computed(() => batchActive.value
+const visibleBatchFiles = computed(() => batchActive.value && !retryingBatchFile.value
   ? batchFiles.value.filter(file => file.status !== 'rejected')
-  : batchFiles.value.filter((file) => ['recognizing', 'failed', 'skipped'].includes(file.status)))
+  : batchFiles.value.filter(file => file.key === retryingBatchFile.value
+    || ['recognizing', 'failed', 'skipped'].includes(file.status)))
 const batchProgress = computed(() => {
   const stages = batchNeedsOcr.value ? 2 : 1
   const completed = batchFiles.value.reduce((sum, file) => sum
@@ -384,8 +395,7 @@ const uploadFailureHint = '处理完失败文件后可继续上传。'
 const uploadFailureTooltip = '请先重试或移除失败文件'
 const editorItineraryUploads = computed(() => batchFiles.value.filter(entry =>
   entry.itineraryEditorRevision === editorRevision.value))
-const failedItineraryUploads = computed(() => editorItineraryUploads.value.filter(entry =>
-  entry.status === 'failed' && !entry.uploaded))
+const failedItineraryUploads = computed(() => editorItineraryUploads.value.filter(showsUploadFailure))
 const uploadingEditorItinerary = computed(() => batchActive.value && editorItineraryUploads.value.some(entry =>
   ['queued', 'uploading', 'uploaded', 'recognizing'].includes(entry.status)))
 const proofPickerBatchEntries = computed(() => batchFiles.value.filter(entry =>
@@ -399,6 +409,27 @@ const associationVisible = computed({
     else proofPickerVisible.value = false
   },
 })
+let associationOpener: HTMLElement | null = null
+watch(associationVisible, (visible) => {
+  if (visible) {
+    const opener = document.activeElement
+    associationOpener = opener instanceof HTMLButtonElement ? opener : null
+  }
+}, { flush: 'sync' })
+
+function restoreAssociationFocus(): void {
+  if (associationVisible.value) return
+  const opener = associationOpener
+  associationOpener = null
+  const focused = document.activeElement
+  if (!opener?.isConnected || !opener.getClientRects().length
+    || (focused !== document.body && !focused?.closest('.material-association-dialog'))) return
+  const target = opener.matches(':disabled')
+    ? opener.closest<HTMLElement>('[data-expense-material-id]')
+      ?? opener.closest('.expense-mobile-card, tr')?.querySelector<HTMLElement>('[data-expense-focus-id]')
+    : opener
+  target?.focus({ preventScroll: true })
+}
 const associationKind = computed(() => associationItinerary.value ? 'itinerary' : proofPickerKind.value)
 const associationSelection = computed({
   get: () => associationItinerary.value ? editor.itineraryFileIds : proofPickerSelection.value,
@@ -450,11 +481,15 @@ const editorNeedsPaymentProof = computed(() => requiresPaymentProof({
 const unresolvedDurableOcrFiles = computed(() => durableFiles.value.filter(
   (file) => (!batchActive.value || batchOriginalFileIds.has(file.id)) && isUnresolvedDurableOcrFile(file),
 ))
-const durableBusy = computed(() => durableOperating.value || drafts.busy)
+const durableBusy = computed(() => durableOperating.value || drafts.busy || drafts.processingFiles)
+const previewActionReasonId = useId()
+const previewActionReason = computed(() => !props.mobile && !props.submitted && drafts.downloadingPreview
+  ? { text: 'Excel 预览生成中', id: previewActionReasonId }
+  : undefined)
 const receiptOperationStatus = computed(() => {
   if (activeRecognitionStatus.value) return activeRecognitionStatus.value.title
   if (uploadOperationActive.value) return `正在上传本批 ${batchFiles.value.length} 个文件`
-  return durableBusy.value ? '请等待当前文件操作完成' : ''
+  return previewActionReason.value?.text || (durableBusy.value ? '请等待当前文件操作完成' : '')
 })
 const durableMutationDisabledReason = computed(() => {
   const current = drafts.currentDraft
@@ -484,6 +519,7 @@ const canAddExpenseItem = computed(
   () =>
     !props.readonly
     && !batchActive.value
+    && !drafts.processingFiles
     && expense.items.length < expense.maxExpenseItems
     && expenseCategoryOptions.value.length > 0
     && !categoryOptionsError.value,
@@ -645,8 +681,10 @@ watch(
     activeDurableOperation = null
     retryingRecognition.value = null
     durableOperating.value = false
+    materialEditorSaving.value = false
     batchFiles.value = []
     batchPhase.value = null
+    retryingBatchFile.value = undefined
     drafts.processingFiles = false
   },
   { flush: 'sync' },
@@ -705,6 +743,7 @@ function finishDurableOperation(scope: DurableOperationScope): void {
   if (retryingRecognition.value?.generation === scope.generation) retryingRecognition.value = null
   activeDurableOperation = null
   durableOperating.value = false
+  materialEditorSaving.value = false
 }
 
 function openNewItem(): void {
@@ -994,7 +1033,7 @@ async function saveMaterialKind(values: { purpose: MaterialPurpose; materialEdit
   const shouldRecognize = changesPurpose && (['itinerary', 'hotel_bill', 'waybill'].includes(kind)
     || (kind === 'expense' && !preservesExistingExpense))
   durableOperating.value = true
-  materialEditorError.value = ''
+  materialEditorSaving.value = true
   try {
     const result = await drafts.updateFile(file.id, change)
     if (!acceptsDurableOperation(scope)) return
@@ -1115,7 +1154,7 @@ function hasUnrecognizedReceiptFailure(file: ReimbursementDraftFile | null): boo
 }
 
 function durableSubmissionBlockReason(file: ReimbursementDraftFile): string {
-  return materialSubmissionBlockReason(file, expense.items, expense.dismissedOcrFileIds)
+  return materialSubmissionBlockReason(file, expense.items, expense.dismissedOcrFileIds, durableFiles.value)
 }
 
 function proofAssociationCandidates(file: ReimbursementDraftFile): ExpenseItem[] {
@@ -1124,22 +1163,19 @@ function proofAssociationCandidates(file: ReimbursementDraftFile): ExpenseItem[]
   const field = expenseProofFields[kind]
   return expense.sortedItems.filter(item => (item[field]?.length ?? 0) < MAX_EXPENSE_MATERIALS_PER_KIND
     && (kind !== 'itinerary' || item.transportType === 'ride_hailing')
-    && (kind !== 'hotel_bill' || item.category === 'lodging'))
+    && (kind !== 'hotel_bill' || item.category === 'lodging')
+    && (kind !== 'waybill' || hasCourierInvoice(item, durableFiles.value)))
 }
 
 function associateUnlinkedProof(file: ReimbursementDraftFile, itemId: unknown): void {
   if (durableActionDisabledReason.value || !isDurableDraftEditable() || typeof itemId !== 'string') return
   const current = durableFiles.value.find(entry => entry.id === file.id)
-  if (!current || !proofAssociationCandidates(current).some(item => item.id === itemId)) return
-  const item = expense.items.find(entry => entry.id === itemId)!
-  if (current.attachmentKind === 'itinerary') {
-    item.itineraryFileIds = [...(item.itineraryFileIds ?? []), current.id]
-    item.itineraryAutoMatchDisabled = true
-  } else if (current.attachmentKind === 'hotel_bill') {
-    item.hotelBillFileIds = [...(item.hotelBillFileIds ?? []), current.id]
-  } else {
-    item.paymentProofFileIds = [...(item.paymentProofFileIds ?? []), current.id]
-  }
+  if (!current?.attachmentKind) return
+  const item = proofAssociationCandidates(current).find(entry => entry.id === itemId)
+  if (!item) return
+  const field = expenseProofFields[current.attachmentKind]
+  item[field] = [...(item[field] ?? []), current.id]
+  if (current.attachmentKind === 'itinerary') item.itineraryAutoMatchDisabled = true
 }
 
 function hasDurableFileFailure(file: ReimbursementDraftFile): boolean {
@@ -1416,6 +1452,7 @@ function discardRejectedEditorUpload(entry: BatchFile, error: unknown): EditorUp
 
   entry.status = 'rejected'
   entry.source = undefined
+  entry.error = undefined
   const message = apiErrorMessage(error, '')
   if (!drafts.revisionConflict && message && drafts.mutationError.replace(/；已同步报销内容最新状态$/u, '') === message) {
     drafts.mutationError = ''
@@ -1434,7 +1471,6 @@ async function uploadBatchEntry(
 ): Promise<ReimbursementDraftFile | null> {
   if (!entry.source) return null
   entry.status = 'uploading'
-  entry.error = undefined
   const { file, draftId } = await drafts.uploadFile(
     entry.source, entry.role, entry.attachmentKind, entry.autoClassify, pipelineId,
     entry.manualItineraryAssociation, entry.uploadOperationId,
@@ -1442,6 +1478,7 @@ async function uploadBatchEntry(
   if (!acceptsDurableOperation(scope) || draftId !== scope.draftId
     || (pipelineId !== undefined && !drafts.isFilePipelineActive(pipelineId))) return null
   delete durableErrors[file.id]
+  entry.error = undefined
   entry.uploaded = file
   entry.source = undefined
   entry.status = materialUploadNeedsOcr(entry) ? 'uploaded' : 'done'
@@ -1454,6 +1491,7 @@ function recordBatchUploadFailure(entry: BatchFile, error: unknown): EditorUploa
   if (apiErrorCode(error) === 'REIMBURSEMENT_FILE_DUPLICATE') {
     entry.status = 'skipped'
     entry.source = undefined
+    entry.error = undefined
     ElMessage.info(`${entry.name} · ${batchStatusLabels.skipped}`)
   } else {
     entry.status = 'failed'
@@ -1796,10 +1834,16 @@ function removeFailedBatchFile(entry: BatchFile): void {
   if (!batchFiles.value.length) batchPhase.value = null
 }
 
-async function retryFailedBatchUpload(entry: BatchFile): Promise<void> {
+async function retryFailedBatchUpload(entry: BatchFile, event?: MouseEvent): Promise<void> {
   if (props.readonly || durableBusy.value || entry.status !== 'failed' || entry.uploaded || !entry.source) return
   const target = entry.target
   const manualTarget = entry.manualReceiptTarget
+  const button = event?.currentTarget
+  const wasFocused = button instanceof HTMLElement && document.activeElement === button
+  const association = button instanceof HTMLElement && button.closest('.material-association-dialog')
+  const batchRow = button instanceof HTMLElement && button.closest('.batch-progress')
+    ? button.closest('.batch-file--upload-failed') : null
+  const keepRetryVisible = keepActionVisible(event, '.material-association-feedback')
   if (manualTarget && manualTarget.draftId !== drafts.currentDraft?.id) {
     entry.error = '报销表单已变化，请在当前手工费用中重新选择文件'
     return
@@ -1839,6 +1883,13 @@ async function retryFailedBatchUpload(entry: BatchFile): Promise<void> {
   batchPipelineId = pipelineId ?? null
   batchOriginalFileIds = new Set(drafts.files.map((file) => file.id))
   batchPhase.value = pipelineId === undefined ? 'uploading' : 'processing'
+  const stopFocusTransfer = batchRow ? watch(() => showsUploadFailure(entry), (visible) => {
+    if (visible || document.activeElement !== button) return
+    // Continue from this file's place in the tab order before Vue removes its retry button.
+    const next = batchRow.nextElementSibling
+    if (next instanceof HTMLElement) next.focus({ preventScroll: true })
+  }, { flush: 'sync' }) : undefined
+  retryingBatchFile.value = entry.key
   try {
     const uploaded = await uploadBatchEntry(entry, scope, pipelineId)
     if (!uploaded) return
@@ -1865,14 +1916,24 @@ async function retryFailedBatchUpload(entry: BatchFile): Promise<void> {
       showEditorUploadRejection(uploadLabel, [rejection], true, entry)
     }
   } finally {
+    stopFocusTransfer?.()
     if (scope.generation === durableOperationGeneration) {
       if (pipelineId !== undefined) drafts.cancelFilePipeline(pipelineId)
       batchPipelineId = null
       batchPhase.value = batchFiles.value.length ? 'done' : null
+      retryingBatchFile.value = undefined
       drafts.processingFiles = false
       batchScope = null
     }
     finishDurableOperation(scope)
+    if (association && acceptsDurableOperation(scope) && associationVisible.value) {
+      keepRetryVisible()
+      await nextTick()
+      if (wasFocused && !button.isConnected && document.activeElement === document.body
+        && acceptsDurableOperation(scope) && associationVisible.value && association.getClientRects().length) {
+        associationDialog.value?.focusConfirm()
+      }
+    }
   }
 }
 
@@ -2411,7 +2472,12 @@ async function retryItemRecognition(id: string): Promise<void> {
         <span class="upload-guidance-heading">
           <span>批量上传，自动识别材料</span>
           <span
-            v-if="showFileDrop"
+            v-if="previewActionReason"
+            :id="previewActionReason.id"
+            class="receipt-drop-tip"
+          >{{ previewActionReason.text }}</span>
+          <span
+            v-else-if="showFileDrop"
             class="receipt-drop-tip"
           >
             <span aria-hidden="true">↓</span>
@@ -2474,7 +2540,7 @@ async function retryItemRecognition(id: string): Promise<void> {
         <template v-if="batchNeedsOcr">
           · 已识别 {{ batchRecognizedCount }}/{{ batchFiles.length }}
         </template>
-        <template v-if="batchFailedCount && (batchPhase !== 'done' || batchWaitingForOcr)">
+        <template v-if="batchFailedCount && !retryingBatchFile && (batchPhase !== 'done' || batchWaitingForOcr)">
           · 需要处理 {{ batchFailedCount }}
         </template>
         <template v-if="batchSkippedCount">
@@ -2485,7 +2551,7 @@ async function retryItemRecognition(id: string): Promise<void> {
         </template>
       </p>
       <el-progress
-        v-if="batchPhase !== 'done' || batchWaitingForOcr || !(batchFailedCount || batchSkippedCount || batchRejectedCount)"
+        v-if="!retryingBatchFile && (batchPhase !== 'done' || batchWaitingForOcr || !(batchFailedCount || batchSkippedCount || batchRejectedCount))"
         :percentage="batchProgress"
       />
       <template
@@ -2493,18 +2559,21 @@ async function retryItemRecognition(id: string): Promise<void> {
         :key="file.key"
       >
         <UploadFailureRow
-          v-if="file.status === 'failed' && !file.uploaded"
+          v-if="showsUploadFailure(file)"
           :name="file.name"
           :message="file.error"
           :disabled="durableBusy"
+          :retrying="file.status === 'uploading'"
           data-testid="batch-file"
-          @retry="retryFailedBatchUpload(file)"
+          tabindex="-1"
+          @retry="retryFailedBatchUpload(file, $event)"
           @remove="removeFailedBatchFile(file)"
         />
         <div
           v-else
           class="batch-file"
           data-testid="batch-file"
+          tabindex="-1"
         >
           <span>{{ file.name }}</span>
           <span class="batch-file-status">{{ batchStatusLabel(file) }}</span>
@@ -2519,6 +2588,11 @@ async function retryItemRecognition(id: string): Promise<void> {
           </p>
         </div>
       </template>
+      <span
+        class="visually-hidden"
+        data-testid="batch-end"
+        tabindex="-1"
+      >本批文件列表结束</span>
     </div>
     <template
       v-for="group in unlinkedMaterialGroups"
@@ -2644,7 +2718,9 @@ async function retryItemRecognition(id: string): Promise<void> {
             >
               {{ file.attachmentKind === 'payment_proof' && expense.items.length
                 ? `现有费用均已关联 ${MAX_EXPENSE_MATERIALS_PER_KIND} 份付款凭证，请先解除一份或添加费用。`
-                : '暂无可关联费用，请先添加或编辑对应费用，或修改材料用途。' }}
+                : file.attachmentKind === 'waybill'
+                  ? '暂无可关联的快递费用，请添加对应发票或调整已有的运单关联。'
+                  : '暂无可关联费用，请先添加或编辑对应费用，或修改材料用途。' }}
             </p>
           </div>
           <div
@@ -2857,6 +2933,7 @@ async function retryItemRecognition(id: string): Promise<void> {
           />
           <ExpenseItemMaterials
             :edit-disabled-reason="materialEditDisabledReason"
+            :shared-action-reason="previewActionReason"
             :proof-recognition="linkedProofRecognition"
             :item="scope.row"
             :files="durableFiles"
@@ -3003,6 +3080,7 @@ async function retryItemRecognition(id: string): Promise<void> {
         />
         <ExpenseItemMaterials
           :edit-disabled-reason="materialEditDisabledReason"
+          :shared-action-reason="previewActionReason"
           :proof-recognition="linkedProofRecognition"
           :item="item"
           :files="durableFiles"
@@ -3046,6 +3124,8 @@ async function retryItemRecognition(id: string): Promise<void> {
     :title="`票据预览：${preview.name}`"
     width="min(960px, calc(100% - 24px))"
     top="4vh"
+    class="material-review-dialog receipt-preview-dialog"
+    body-class="material-review-dialog__body"
     destroy-on-close
     @close="materialPreview.close"
     @closed="restoreMaterialPreviewFocus"
@@ -3066,6 +3146,7 @@ async function retryItemRecognition(id: string): Promise<void> {
     v-model:selected="associationSelection"
     :label="attachmentKindLabels[associationKind]"
     :item="associationItinerary ? itineraryPickerItem : proofPickerItem"
+    :append-to="props.dialogContainer"
     :files="associationItinerary ? editorItineraryFiles : currentProofOptions"
     :mobile="props.mobile"
     :disabled="Boolean(durableActionDisabledReason)"
@@ -3079,6 +3160,7 @@ async function retryItemRecognition(id: string): Promise<void> {
     @upload="associationItinerary ? chooseItineraryFiles() : chooseProofFiles()"
     @confirm="associationItinerary ? saveItineraryPicker() : saveProofSelection()"
     @preview="openMaterialPreview"
+    @close-auto-focus="nextTick(restoreAssociationFocus)"
   >
     <template #before-upload>
       <el-button
@@ -3111,11 +3193,12 @@ async function retryItemRecognition(id: string): Promise<void> {
           :key="entry.key"
         >
           <UploadFailureRow
-            v-if="entry.status === 'failed' && !entry.uploaded"
+            v-if="showsUploadFailure(entry)"
             :name="entry.name"
             :message="entry.error"
             :disabled="durableBusy"
-            @retry="retryFailedBatchUpload(entry)"
+            :retrying="entry.status === 'uploading'"
+            @retry="retryFailedBatchUpload(entry, $event)"
             @remove="removeFailedBatchFile(entry)"
           />
           <p
@@ -3139,9 +3222,11 @@ async function retryItemRecognition(id: string): Promise<void> {
     :file="materialEditorFile"
     :mobile="props.mobile"
     :disabled="Boolean(durableActionDisabledReason)"
+    :saving="materialEditorSaving"
     :linked-count="materialEditorLinkedCount"
     :unlinkable="Boolean(materialEditorLink)"
     :error="materialEditorError"
+    @dismiss-error="materialEditorError = ''"
     @save="saveMaterialKind"
     @unlink="unlinkEditedMaterial"
     @closed="nextTick(restoreMaterialEditorFocus)"
@@ -3339,7 +3424,7 @@ async function retryItemRecognition(id: string): Promise<void> {
                 class="full-width"
               />
               <p class="field-help">
-                {{ paymentExpenseContext ? '本笔默认按 1 张报销凭据计数，关联的付款文件不再额外计数。' : '合拍按票据张数计，证明材料不计入。' }}
+                {{ paymentExpenseContext ? '本笔默认按 1 张报销凭据计数，关联的付款文件不再额外计数。' : '按实际票据张数填写，证明材料不计入。' }}
               </p>
             </el-form-item>
           </div>
@@ -3410,7 +3495,7 @@ async function retryItemRecognition(id: string): Promise<void> {
               @remove="removeFailedBatchFile"
             />
             <p class="field-help">
-              多张小票可合拍，金额需手填。
+              请分别上传票据原件，金额需手填。
             </p>
           </el-form-item>
         </template>
@@ -3471,6 +3556,7 @@ async function retryItemRecognition(id: string): Promise<void> {
                 :preview-loading="previewLoading"
                 label="行程单"
                 clear-selection
+                keep-search-height
                 @update:model-value="chooseEditorItineraries"
                 @preview="openMaterialPreview"
               />
@@ -3508,16 +3594,17 @@ async function retryItemRecognition(id: string): Promise<void> {
                   <span class="itinerary-upload-error__filename">{{ entry.name }}</span>
                 </template>
                 <template #actions>
-                  <el-button
+                  <PendingActionButton
                     class="upload-failure-action"
                     type="primary"
                     plain
                     size="small"
+                    :busy="entry.status === 'uploading'"
                     :disabled="durableBusy"
-                    @click="retryFailedBatchUpload(entry)"
+                    @click="retryFailedBatchUpload(entry, $event)"
                   >
                     重试上传
-                  </el-button>
+                  </PendingActionButton>
                   <el-button
                     class="upload-failure-action"
                     type="danger"
@@ -3553,7 +3640,7 @@ async function retryItemRecognition(id: string): Promise<void> {
             />
           </el-select>
           <p class="field-help">
-            可以在材料列表中将附件用途设为「运单明细」后再选择。
+            关联运单后，请在本笔费用附上对应发票。
           </p>
         </el-form-item>
         <el-form-item
@@ -3710,7 +3797,7 @@ async function retryItemRecognition(id: string): Promise<void> {
 .material-workbench__heading + .receipt-list .receipt-row { background: #fff; }
 .receipt-tags { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
 .receipt-submit-impact { color: var(--expense-supporting-text-color); font-size: 13px; }
-.receipt-submit-impact--blocking { color: var(--el-color-warning-dark-2); }
+.receipt-submit-impact--blocking { color: var(--expense-warning-text-color); }
 .receipt-submit-impact--error { color: var(--expense-error-text-color); }
 .expense-items-group__heading {
   margin-top: 20px;
@@ -3814,7 +3901,7 @@ async function retryItemRecognition(id: string): Promise<void> {
   padding: 9px 11px;
   border-radius: 8px;
   background: var(--el-color-warning-light-9);
-  color: var(--el-color-warning-dark-2);
+  color: var(--expense-warning-text-color);
   font-size: 13px;
 }
 .expense-mobile-list .expense-item-card__materials {
@@ -3874,7 +3961,7 @@ async function retryItemRecognition(id: string): Promise<void> {
   padding: 10px 12px;
   border-radius: 8px;
   background: var(--el-color-warning-light-9);
-  color: var(--el-color-warning-dark-2);
+  color: var(--expense-warning-text-color);
 }
 .receipt-list--mobile .receipt-actions {
   display: flex;
@@ -3920,7 +4007,6 @@ async function retryItemRecognition(id: string): Promise<void> {
 }
 .expense-editor-form--mobile .trip-grid { grid-template-columns: minmax(0, 1fr); gap: 0; }
 .expense-editor-form--mobile :deep(.el-input-number) { width: 100%; }
-.association-upload-status { margin-top: 12px; }
 .card-header--mobile {
   display: grid;
   grid-template-areas:
@@ -3979,6 +4065,16 @@ async function retryItemRecognition(id: string): Promise<void> {
 .upload-guidance--mobile :deep(.el-alert__content) { min-width: 0; }
 .upload-guidance--mobile :deep(.el-alert__title) { font-size: 14px; }
 .upload-guidance--mobile :deep(.el-alert__description) { margin-top: 2px; line-height: 1.5; }
+:global(.receipt-preview-dialog .material-review-dialog__body > .receipt-preview-page) {
+  flex: 1 0 0;
+  min-height: min(280px, 40dvh);
+}
+:global(.receipt-preview-dialog .receipt-preview-page > .receipt-preview-surface) {
+  flex: 1;
+  min-height: 0;
+  height: auto;
+}
+:global(.receipt-preview-dialog .material-review-dialog__body > .receipt-preview-loading) { margin: auto; }
 .batch-progress { margin-top: 16px; padding: 16px; border: 1px solid var(--el-border-color-light); border-radius: 8px; }
 .batch-file { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 8px 12px; padding-top: 12px; }
 .batch-file > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

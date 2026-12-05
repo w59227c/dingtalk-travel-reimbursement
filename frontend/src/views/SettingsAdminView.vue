@@ -356,7 +356,10 @@ watch(activeSection, async () => {
   border-radius: 8px;
 }
 
-.settings-content > :deep([id]) { scroll-margin-top: calc(var(--settings-nav-height, 0px) + 24px); }
+.settings-content > :deep([id]),
+.settings-content :deep(#settings-version-conflict) {
+  scroll-margin-top: calc(var(--settings-nav-height, 0px) + 24px);
+}
 .settings-content > :deep(.settings-config-card:focus) { outline: none; }
 .settings-content :deep(.settings-card-heading) {
   display: flex;
@@ -474,6 +477,7 @@ watch(activeSection, async () => {
 }
 :global(.settings-picker-toolbar .el-button) { min-width: 108px; }
 :global(.settings-dialog--mobile .settings-picker-toolbar .el-button) { min-height: 44px; }
+:global(.settings-picker-feedback > .el-alert + .el-alert) { margin-block-start: 8px; }
 :global(.settings-picker-footer) {
   display: flex;
   flex-wrap: wrap;

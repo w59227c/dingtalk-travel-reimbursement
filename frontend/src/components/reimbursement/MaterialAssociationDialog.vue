@@ -2,6 +2,7 @@
 import type { ButtonInstance } from 'element-plus'
 import { ref, useId } from 'vue'
 import ActionableAlert from '@/components/ActionableAlert.vue'
+import PendingActionButton from '@/components/PendingActionButton.vue'
 import type { ExpenseItem } from '@/types/expenses'
 import type { ReimbursementDraftFile } from '@/types/reimbursements'
 import type { ItineraryFileOption } from '@/utils/itineraryPresentation'
@@ -10,6 +11,7 @@ import ProofMaterialList from './ProofMaterialList.vue'
 defineProps<{
   label: string
   item?: ExpenseItem
+  appendTo?: HTMLElement
   files: ReimbursementDraftFile[]
   mobile: boolean
   disabled: boolean
@@ -21,7 +23,7 @@ defineProps<{
   itineraryOptions?: readonly ItineraryFileOption[]
   error?: string
 }>()
-const emit = defineEmits<{ upload: []; confirm: []; preview: [file: ReimbursementDraftFile] }>()
+const emit = defineEmits<{ upload: []; confirm: []; preview: [file: ReimbursementDraftFile]; closeAutoFocus: [] }>()
 const visible = defineModel<boolean>({ required: true })
 const selected = defineModel<string[]>('selected', { required: true })
 const uploadHintId = useId()
@@ -37,25 +39,24 @@ defineExpose({
   <el-dialog
     v-model="visible"
     class="material-association-dialog"
+    body-class="material-association-body"
     :title="`关联${label}`"
     width="min(560px, calc(100% - 24px))"
-    align-center
+    top="max(12px, (100dvh - 560px) / 2)"
+    :append-to="appendTo"
     data-testid="proof-association-dialog"
+    @close-auto-focus="emit('closeAutoFocus')"
   >
-    <div
-      v-if="item"
-      class="material-association-summary"
-      :data-testid="itineraryOptions ? 'itinerary-picker-summary' : 'proof-picker-summary'"
-    >
-      <span>{{ item.displayDate || '日期待补充' }}</span>
-      <strong>{{ item.description || '本笔费用' }}</strong>
-      <b>{{ item.amount ? `¥${item.amount}` : '金额待补充' }}</b>
-    </div>
-    <el-form
-      class="material-association-form"
-      :disabled="disabled"
-      @submit.prevent
-    >
+    <div class="material-association-content">
+      <div
+        v-if="item"
+        class="material-association-summary"
+        :data-testid="itineraryOptions ? 'itinerary-picker-summary' : 'proof-picker-summary'"
+      >
+        <span>{{ item.displayDate || '日期待补充' }}</span>
+        <strong>{{ item.description || '本笔费用' }}</strong>
+        <b>{{ item.amount ? `¥${item.amount}` : '金额待补充' }}</b>
+      </div>
       <div
         class="material-association-heading"
         :class="{ 'material-association-heading--mobile': mobile }"
@@ -63,50 +64,61 @@ defineExpose({
         <span>对应{{ label }}</span>
         <div>
           <slot name="before-upload" />
-          <el-button
+          <PendingActionButton
             plain
             type="primary"
-            :disabled="Boolean(uploadReason)"
-            :loading="uploading"
-            :aria-describedby="uploadReason ? uploadHintId : undefined"
+            :disabled="disabled || Boolean(uploadReason)"
+            :busy="uploading"
+            :aria-describedby="uploadReason && !uploading ? uploadHintId : undefined"
             :data-testid="uploadTestId"
             @click="emit('upload')"
           >
             上传{{ label }}
-          </el-button>
+          </PendingActionButton>
         </div>
       </div>
-      <ProofMaterialList
-        v-if="visible && (files.length || selected.length)"
-        ref="list"
-        v-model="selected"
-        :files="files"
-        :label="label"
-        :mobile="mobile"
-        :preview-loading="previewLoading"
-        :itinerary-options="itineraryOptions"
-        @preview="emit('preview', $event)"
+      <el-form
+        class="material-association-form"
+        :disabled="disabled"
+        @submit.prevent
+      >
+        <ProofMaterialList
+          v-if="visible && (files.length || selected.length)"
+          ref="list"
+          v-model="selected"
+          :files="files"
+          :label="label"
+          :mobile="mobile"
+          :preview-loading="previewLoading"
+          :itinerary-options="itineraryOptions"
+          @preview="emit('preview', $event)"
+        />
+        <p
+          v-if="uploadReason && !uploading"
+          :id="uploadHintId"
+          class="field-help"
+        >
+          {{ uploadReason }}
+        </p>
+        <p
+          v-else-if="!files.length && !uploading"
+          class="field-help"
+        >
+          还没有可关联的{{ label }}，请先上传。
+        </p>
+      </el-form>
+    </div>
+    <div
+      class="material-association-feedback"
+      role="group"
+      aria-label="材料操作结果"
+    >
+      <ActionableAlert
+        v-if="error"
+        :message="error"
       />
-      <p
-        v-if="uploadReason"
-        :id="uploadHintId"
-        class="field-help"
-      >
-        {{ uploadReason }}
-      </p>
-      <p
-        v-else-if="!files.length"
-        class="field-help"
-      >
-        还没有可关联的{{ label }}，请先上传。
-      </p>
-    </el-form>
-    <slot name="status" />
-    <ActionableAlert
-      v-if="error"
-      class="material-association-error"
-      :message="error"
-    />
+      <slot name="status" />
+    </div>
     <template #footer>
       <div class="material-association-footer">
         <span
@@ -132,6 +144,33 @@ defineExpose({
 </template>
 
 <style scoped>
+:global(.material-association-dialog) {
+  display: flex;
+  flex-direction: column;
+  max-height: min(560px, calc(100dvh - 24px));
+  margin-bottom: 0;
+}
+:global(.material-association-dialog > :is(.el-dialog__header, .el-dialog__footer)) { flex: none; }
+:global(.material-association-body) {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+.material-association-content {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  --proof-list-overscroll-y: auto;
+}
+.material-association-feedback {
+  flex: none;
+  max-block-size: min(160px, 28dvh);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.material-association-feedback:not(:empty) { margin-block-start: 8px; }
 .material-association-summary {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
@@ -154,7 +193,6 @@ defineExpose({
 .material-association-footer > div { margin-inline-start: auto; }
 .material-association-heading :deep(.el-button) { margin-inline-start: 0; }
 .material-association-heading--mobile :deep(.el-button) { min-height: 44px; }
-.material-association-error { margin-top: 8px; }
 .material-association-footer { justify-content: space-between; }
 .material-association-footer .field-help { margin: 0; }
 </style>

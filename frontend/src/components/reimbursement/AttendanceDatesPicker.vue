@@ -172,12 +172,12 @@ function toggle(day: string): void {
 .attendance-day { position: relative; min-width: 0; min-height: 36px; padding: 8px 0 4px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--el-text-color-primary); cursor: pointer; font-size: 13px; }
 .attendance-day--weekend, .attendance-day--muted { color: var(--el-text-color-secondary); }
 .attendance-day--selected { background: var(--el-color-primary); color: white; }
-.attendance-day--outside { background: var(--el-color-danger-light-9); border-color: var(--el-color-danger); color: var(--el-color-danger); }
+.attendance-day--outside { background: var(--el-color-danger-light-9); border-color: var(--el-color-danger); color: var(--expense-error-text-color); }
 .attendance-day__schedule { position: absolute; top: 0; right: 2px; font-size: 9px; line-height: 12px; color: var(--el-color-primary); }
-.attendance-day__schedule--rest { color: var(--el-color-danger); }
+.attendance-day__schedule--rest { color: var(--expense-error-text-color); }
 .attendance-day--selected .attendance-day__schedule { color: white; }
 .attendance-day:disabled { cursor: default; opacity: .45; }
-.attendance-outside { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; color: var(--el-color-danger); font-size: 13px; }
+.attendance-outside { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; color: var(--expense-error-text-color); font-size: 13px; }
 .attendance-outside .el-button { margin: 0; }
-.attendance-legacy { font-size: 13px; color: var(--el-color-warning); }
+.attendance-legacy { font-size: 13px; color: var(--expense-warning-text-color); }
 </style>

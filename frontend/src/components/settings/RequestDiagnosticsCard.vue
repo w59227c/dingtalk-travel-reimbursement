@@ -97,7 +97,6 @@ async function loadTimeline(
   if (lookup.controller) return
   const pending = new AbortController()
   lookup.controller = pending
-  lookup.error = ''
   const previousEnd = keepPrevious ? lookup.result?.events.at(-1) : undefined
   if (afterId === undefined && !keepPrevious) lookup.result = undefined
   try {
@@ -115,6 +114,7 @@ async function loadTimeline(
       events: [...(afterId === undefined ? [] : lookup.result?.events ?? []), ...events],
     }
     lookup.stale = false
+    lookup.error = ''
   } catch (failure) {
     if (lookup.controller !== pending) return
     if (!keepPrevious && apiErrorCode(failure) === 'REQUEST_LOG_CURSOR_EXPIRED') lookup.result = undefined
@@ -206,7 +206,6 @@ function startListRefresh(): void {
   for (const lookup of inlineLookups.values()) {
     if (!lookup.result) continue
     cancelLookup(lookup)
-    lookup.error = ''
     lookup.stale = true
     lookup.listRefresh = 'loading'
   }

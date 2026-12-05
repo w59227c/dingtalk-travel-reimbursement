@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ArrowDown, ArrowUp } from '@element-plus/icons-vue'
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 import { apiErrorCode, apiErrorMessage } from '@/api/errors'
 import {
   listRequestLogs, listSystemEvents, type DiagnosticExportSelection,
@@ -9,6 +9,7 @@ import {
 } from '@/api/requestDiagnostics'
 import type { DirectoryEntry } from '@/api/settings'
 import ActionableAlert from '@/components/ActionableAlert.vue'
+import PendingActionButton from '@/components/PendingActionButton.vue'
 import { useAuthStore } from '@/stores/auth'
 import DiagnosticExportButton from './DiagnosticExportButton.vue'
 import RequestLogEmployeeFilter from './RequestLogEmployeeFilter.vue'
@@ -45,6 +46,8 @@ const systemCursor = ref<number | null>(null)
 const loading = ref(false)
 const loaded = ref(false)
 const error = ref('')
+const feedbackId = useId()
+const feedback = ref<HTMLElement>()
 const browser = ref<HTMLElement>()
 const visibleList = ref<HTMLElement>()
 const collapseSpace = ref(0)
@@ -93,13 +96,12 @@ function reset(): void {
 }
 
 async function load(more = false, refresh = false): Promise<boolean> {
-  if (!auth.isAdmin || (more && loading.value)) return false
+  if (!auth.isAdmin || ((more || refresh) && loading.value)) return false
   if (!more && !refresh) reset()
   else controller?.abort()
   const pending = new AbortController()
   controller = pending
   loading.value = true
-  error.value = ''
   const replaceSnapshot = refresh && !more
   const refreshOpenDetails = replaceSnapshot && props.view === 'requests'
   if (refreshOpenDetails) emit('refreshStart')
@@ -147,6 +149,7 @@ async function load(more = false, refresh = false): Promise<boolean> {
       systemCursor.value = page.nextBeforeId
     }
     loaded.value = true
+    error.value = ''
     return true
   } catch (failure) {
     if (controller !== pending) return false
@@ -161,6 +164,11 @@ async function load(more = false, refresh = false): Promise<boolean> {
       loading.value = false
     }
   }
+}
+
+async function refreshOrRetry(): Promise<void> {
+  const more = Boolean(error.value) && retryMore
+  await load(more, !more)
 }
 
 async function loadMore(event: MouseEvent): Promise<void> {
@@ -252,11 +260,12 @@ watch([() => auth.isAdmin, () => auth.session?.csrfToken], () => {
   reset()
   if (auth.isAdmin) void load()
 }, { immediate: true, flush: 'sync' })
-watch(visibleList, list => {
+watch([visibleList, feedback], ([list, status]) => {
   listResizeObserver?.disconnect()
   if (props.view !== 'requests' || !list || typeof ResizeObserver === 'undefined') return
   listResizeObserver ??= new ResizeObserver(stabilizeDisclosure)
   listResizeObserver.observe(list)
+  if (status) listResizeObserver.observe(status)
 })
 const userMovement = ['pointerdown', 'wheel', 'touchmove', 'keydown', 'resize'] as const
 onMounted(() => {
@@ -333,14 +342,16 @@ onBeforeUnmount(() => {
         </template>
       </div>
       <div class="diagnostic-browser__actions">
-        <el-button
+        <PendingActionButton
           plain
           class="diagnostic-browser__refresh"
-          :loading="loading"
-          @click="load(false, true)"
+          :type="error ? 'primary' : undefined"
+          :busy="loading"
+          :aria-describedby="error ? feedbackId : undefined"
+          @click="refreshOrRetry"
         >
-          刷新列表
-        </el-button>
+          {{ error ? '重试读取' : '刷新列表' }}
+        </PendingActionButton>
         <DiagnosticExportButton :selection="exportSelection" />
       </div>
     </div>
@@ -351,35 +362,28 @@ onBeforeUnmount(() => {
       :mobile="mobile"
       @update:model-value="filterEmployee"
     />
-    <ActionableAlert
-      v-if="error"
-      :message="error"
-      omit-retry-hint
+    <div
+      ref="feedback"
+      class="diagnostic-browser__feedback"
     >
-      <template #actions>
-        <el-button
-          type="primary"
-          link
-          @click="load(retryMore, loaded)"
-        >
-          重试读取
-        </el-button>
-      </template>
-    </ActionableAlert>
-    <p
-      v-if="loading && !loaded"
-      class="field-help"
-      role="status"
-    >
-      正在读取记录…
-    </p>
-    <p
-      v-else-if="loaded && !requests.length && !incidents.length"
-      class="field-help"
-      role="status"
-    >
-      {{ view === 'system' ? '所选时间内暂无系统事件。' : '当前筛选条件下暂无请求记录。' }}
-    </p>
+      <ActionableAlert
+        v-if="error"
+        :message="error"
+        :message-id="feedbackId"
+        omit-retry-hint
+      >
+        <span v-if="loaded && (requests.length || incidents.length)"> · 显示上次查询</span>
+      </ActionableAlert>
+      <p
+        v-else-if="loading || loaded"
+        class="field-help"
+        role="status"
+      >
+        {{ loading ? (loaded ? '正在更新，上次查询结果仍保留。' : '正在读取记录…')
+          : requests.length || incidents.length ? `已读取 ${requests.length || incidents.length} 条记录`
+            : view === 'system' ? '所选时间内暂无系统事件。' : '当前筛选条件下暂无请求记录。' }}
+      </p>
+    </div>
     <ul
       v-if="view === 'requests' && requests.length"
       ref="visibleList"
@@ -504,8 +508,9 @@ onBeforeUnmount(() => {
   margin-inline-start: auto;
 }
 .diagnostic-browser__actions :deep(.el-button + .el-button) { margin-inline-start: 0; }
-.diagnostic-browser__refresh { min-inline-size: 110px; }
+.diagnostic-browser__refresh { inline-size: 110px; }
 .diagnostic-browser__employee { margin-block-end: 12px; }
+.diagnostic-browser__feedback:not(:empty) { margin-block-end: 8px; }
 .diagnostic-browser__list { margin: 0; padding: 0; list-style: none; }
 .diagnostic-browser__row {
   display: grid;

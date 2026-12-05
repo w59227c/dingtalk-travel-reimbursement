@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import ActionableAlert from '@/components/ActionableAlert.vue'
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { ElMessage } from 'element-plus'
+import PendingActionButton from '@/components/PendingActionButton.vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { ElMessage, type ButtonInstance, type InputInstance } from 'element-plus'
 import { apiErrorCode, apiErrorMessage, withRequestId } from '@/api/errors'
 import {
   getGeneralApprovalQueryPolicy, getGeneralApprovalQueryTemplates, updateGeneralApprovalQueryPolicy,
   type GeneralApprovalQueryPolicy,
 } from '@/api/generalApprovalQueryPolicy'
 import type { GeneralApprovalTemplate } from '@/types/reimbursements'
+import { keepActionVisible } from '@/utils/visibleAction'
 
 const props = withDefaults(defineProps<{ mobile?: boolean }>(), { mobile: false })
 const policy = ref<GeneralApprovalQueryPolicy | null>(null)
@@ -15,6 +17,7 @@ const loading = ref(false)
 const saving = ref(false)
 const loadError = ref('')
 const saveError = ref('')
+const saveDialogHeight = ref<number>()
 const conflict = ref(false)
 const dialogOpen = ref(false)
 const directory = ref<GeneralApprovalTemplate[]>([])
@@ -24,11 +27,15 @@ const directoryError = ref('')
 const directoryNotice = ref('')
 const selected = ref<string[]>([])
 const keyword = ref('')
+const templateSearch = ref<InputInstance>()
+const chooseButton = ref<ButtonInstance>()
 let active = true
 let completeDirectory: GeneralApprovalTemplate[] = []
 let directoryRequest: AbortController | undefined
 let settingsRequest: AbortController | undefined
 const originalCodes = computed(() => policy.value?.excludedTemplates.map(item => item.processCode) ?? [])
+const hasPickerFeedback = computed(() => Boolean(saveError.value || directoryError.value
+  || directoryNotice.value || policy.value?.valid === false))
 const signature = (codes: string[]) => JSON.stringify([...codes].sort())
 const dirty = computed(() => signature(selected.value) !== signature(originalCodes.value) || policy.value?.valid === false)
 const hasUnsavedChanges = computed(() => dialogOpen.value && signature(selected.value) !== signature(originalCodes.value))
@@ -36,6 +43,7 @@ defineExpose({ hasUnsavedChanges, isSaving: saving })
 const additions = computed(() => selected.value.some(code => !originalCodes.value.includes(code)))
 const canSave = computed(() => !!policy.value && !saving.value && !conflict.value && dirty.value
   && (!additions.value || directoryComplete.value))
+watch([keyword, selected], () => { if (!saving.value) saveDialogHeight.value = undefined })
 const rows = computed(() => {
   const present = new Set(directory.value.map(item => item.processCode))
   const all = new Map([...(policy.value?.excludedTemplates ?? []), ...directory.value]
@@ -45,23 +53,41 @@ const rows = computed(() => {
     .map(item => ({ ...item, unavailable: directoryComplete.value && !present.has(item.processCode) }))
 })
 
-async function loadPolicy(): Promise<void> {
+async function loadPolicy(event?: MouseEvent): Promise<void> {
   if (saving.value || loading.value) return
+  const retry = event?.currentTarget
+  const reloadingConflict = dialogOpen.value && conflict.value
+  const keepRetryVisible = keepActionVisible(event, '.el-dialog__body')
   const controller = new AbortController()
   settingsRequest?.abort()
   settingsRequest = controller
   loading.value = true
-  loadError.value = ''
+  let restoreFocus = false
   try {
     const result = await getGeneralApprovalQueryPolicy(controller.signal)
     if (!active || controller.signal.aborted) return
     policy.value = result
     selected.value = result.excludedTemplates.map(item => item.processCode)
+    restoreFocus = retry instanceof HTMLElement && document.activeElement === retry
+    loadError.value = ''
     saveError.value = ''; conflict.value = false
   } catch (error) {
-    if (active && !controller.signal.aborted) loadError.value = apiErrorMessage(error, '审批查询范围加载失败，请重试')
+    if (active && !controller.signal.aborted) {
+      const message = apiErrorMessage(error, '审批查询范围加载失败，请重试')
+      if (reloadingConflict && dialogOpen.value) {
+        saveError.value = message
+        keepRetryVisible()
+      } else loadError.value = message
+    }
   } finally {
     if (settingsRequest === controller) loading.value = false
+  }
+  if (restoreFocus) {
+    await nextTick()
+    if (document.activeElement === document.body) {
+      if (reloadingConflict && dialogOpen.value) templateSearch.value?.input?.focus({ preventScroll: true })
+      else chooseButton.value?.ref?.focus({ preventScroll: true })
+    }
   }
 }
 
@@ -70,11 +96,12 @@ async function loadDirectory(refresh = false): Promise<void> {
   const controller = new AbortController()
   directoryRequest = controller
   directoryLoading.value = true
-  directoryError.value = ''; directoryNotice.value = ''; directoryComplete.value = false
+  directoryComplete.value = false
   try {
     const result = await getGeneralApprovalQueryTemplates(controller.signal, refresh)
     if (!active || !dialogOpen.value || controller.signal.aborted) return
     directoryComplete.value = result.complete
+    directoryError.value = ''; directoryNotice.value = ''
     if (result.complete) {
       completeDirectory = result.items
       directory.value = result.items
@@ -106,6 +133,8 @@ function open(): void {
   if (!policy.value || loading.value || saving.value) return
   selected.value = [...originalCodes.value]
   keyword.value = ''; saveError.value = ''; conflict.value = false
+  saveDialogHeight.value = undefined
+  directoryError.value = ''; directoryNotice.value = ''
   directory.value = completeDirectory
   directoryComplete.value = false
   dialogOpen.value = true
@@ -127,10 +156,16 @@ function toggle(code: string, checked: boolean): void {
   selected.value = checked ? [...new Set([...selected.value, code])] : selected.value.filter(value => value !== code)
 }
 
-async function save(): Promise<void> {
+async function save(event: MouseEvent): Promise<void> {
   if (!canSave.value || !policy.value) return
+  const button = event.currentTarget as HTMLElement | null
+  const dialog = button?.closest<HTMLElement>('.approval-exclusions-dialog')
+  const body = dialog?.querySelector<HTMLElement>('.el-dialog__body')
+  const scrollTop = body?.scrollTop
+  const focused = document.activeElement
+  // Use the space already available while saving or showing a save failure.
+  if (dialog) saveDialogHeight.value = dialog.getBoundingClientRect().height
   saving.value = true
-  saveError.value = ''
   const sent = [...selected.value]
   const controller = new AbortController()
   settingsRequest = controller
@@ -146,7 +181,20 @@ async function save(): Promise<void> {
         if (readback.valid && signature(readback.excludedTemplates.map(item => item.processCode)) === signature(sent)) updated = readback
       } catch { /* Keep the selection when a lost save response cannot be verified. */ }
     }
-    if (!updated) saveError.value = apiErrorMessage(error, '审批查询范围保存失败，请重试')
+    if (!updated) {
+      saveError.value = apiErrorMessage(error, '审批查询范围保存失败，请重试')
+      await nextTick()
+      const conflictRetry = body?.querySelector<HTMLElement>('[data-testid="reload-template-policy-conflict"]')
+      const stillFocused = document.activeElement === focused
+      if (body?.isConnected && stillFocused && body.scrollTop === scrollTop) {
+        const failure = body.querySelector('.template-save-error')?.getBoundingClientRect()
+        if (failure) {
+          const viewport = body.getBoundingClientRect()
+          body.scrollTop += Math.max(0, Math.min(failure.top - viewport.top, failure.bottom - viewport.bottom))
+        }
+      }
+      if (stillFocused && focused === button) conflictRetry?.focus({ preventScroll: true })
+    }
   } finally {
     if (active) saving.value = false
   }
@@ -194,14 +242,15 @@ onBeforeUnmount(() => {
       class="settings-card-feedback"
     >
       <template #actions>
-        <el-button
+        <PendingActionButton
           link
           type="primary"
+          :busy="loading"
           class="settings-card-action"
           @click="loadPolicy"
         >
           重新加载
-        </el-button>
+        </PendingActionButton>
       </template>
     </ActionableAlert>
     <el-alert
@@ -226,8 +275,9 @@ onBeforeUnmount(() => {
         </p>
       </div>
       <el-button
-        :loading="loading"
-        :disabled="!policy || !!loadError"
+        ref="chooseButton"
+        :loading="loading && !loadError && !dialogOpen"
+        :disabled="!policy || !!loadError || loading"
         class="settings-card-action"
         data-testid="choose-excluded-templates"
         @click="open"
@@ -259,41 +309,26 @@ onBeforeUnmount(() => {
       append-to-body
       class="approval-exclusions-dialog"
       :class="{ 'settings-dialog--mobile': props.mobile }"
+      :style="saveDialogHeight ? { height: `${saveDialogHeight}px` } : undefined"
       @update:model-value="onDialogChange"
     >
-      <el-alert
-        v-if="policy?.valid === false"
-        title="当前配置无效。清空排除项并保存后，将按员工在钉钉可见的类别查询。"
-        type="error"
-        :closable="false"
-      />
       <div class="settings-picker-toolbar">
         <el-input
+          ref="templateSearch"
           v-model="keyword"
           placeholder="模板名称或代码"
           aria-label="搜索审批模板"
           clearable
           :disabled="saving"
         />
-        <el-button
-          :loading="directoryLoading"
+        <PendingActionButton
+          :busy="directoryLoading"
           :disabled="saving"
           @click="loadDirectory(true)"
         >
           刷新模板
-        </el-button>
+        </PendingActionButton>
       </div>
-      <ActionableAlert
-        v-if="directoryError"
-        :message="directoryError"
-        type="warning"
-      />
-      <el-alert
-        v-else-if="directoryNotice"
-        :title="directoryNotice"
-        type="info"
-        :closable="false"
-      />
       <div
         class="template-options"
         :aria-busy="directoryLoading"
@@ -323,25 +358,52 @@ onBeforeUnmount(() => {
           {{ directoryLoading ? '正在加载模板…' : keyword ? '没有匹配的模板' : '暂无可显示的模板' }}
         </p>
       </div>
-      <ActionableAlert
-        v-if="saveError"
-        :message="saveError"
-        omit-retry-hint
+      <div
+        v-if="hasPickerFeedback"
+        class="settings-picker-feedback"
+        role="region"
+        tabindex="0"
+        aria-label="模板操作结果"
       >
-        <template
-          v-if="conflict"
-          #actions
+        <ActionableAlert
+          v-if="saveError"
+          class="template-save-error"
+          :message="saveError"
+          omit-retry-hint
         >
-          <el-button
-            link
-            type="primary"
-            :loading="loading"
-            @click="loadPolicy"
+          <template
+            v-if="conflict"
+            #actions
           >
-            重新加载设置并重选
-          </el-button>
-        </template>
-      </ActionableAlert>
+            <PendingActionButton
+              link
+              type="primary"
+              :busy="loading"
+              data-testid="reload-template-policy-conflict"
+              @click="loadPolicy"
+            >
+              重新加载设置并重选
+            </PendingActionButton>
+          </template>
+        </ActionableAlert>
+        <ActionableAlert
+          v-if="directoryError"
+          :message="directoryError"
+          type="warning"
+        />
+        <el-alert
+          v-else-if="directoryNotice"
+          :title="directoryNotice"
+          type="info"
+          :closable="false"
+        />
+        <el-alert
+          v-if="policy?.valid === false"
+          title="当前配置无效。清空排除项并保存后，将按员工在钉钉可见的类别查询。"
+          type="error"
+          :closable="false"
+        />
+      </div>
       <template #footer>
         <div class="settings-picker-footer exclusions-footer">
           <el-button
@@ -363,15 +425,15 @@ onBeforeUnmount(() => {
             >
               取消
             </el-button>
-            <el-button
+            <PendingActionButton
               type="primary"
-              :loading="saving"
+              :busy="saving"
               :disabled="!canSave"
               data-testid="save-template-exclusions"
               @click="save"
             >
               保存排除设置
-            </el-button>
+            </PendingActionButton>
           </div>
         </div>
       </template>
@@ -410,13 +472,14 @@ onBeforeUnmount(() => {
   .exclusions-footer .settings-picker-actions { grid-column: 1 / -1; justify-self: end; }
 }
 .template-options {
-  max-height: 46dvh;
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: min(440px, 50dvh);
   overflow-y: auto;
   overscroll-behavior-y: contain;
   border: 1px solid var(--el-border-color);
   border-radius: var(--el-border-radius-base);
 }
-.template-options[aria-busy="true"] { min-height: 56px; }
 .template-option {
   width: 100%;
   height: auto;
@@ -439,7 +502,8 @@ onBeforeUnmount(() => {
 .approval-exclusions-dialog {
   display: flex;
   flex-direction: column;
-  max-height: calc(100dvh - var(--el-dialog-margin-top, 12vh) - 16px);
+  max-height: min(660px, calc(100dvh - var(--el-dialog-margin-top, 12vh) - 16px));
+  margin-bottom: 0;
 }
 .approval-exclusions-dialog > .el-dialog__header,
 .approval-exclusions-dialog > .el-dialog__footer { flex-shrink: 0; }
@@ -447,9 +511,14 @@ onBeforeUnmount(() => {
 .approval-exclusions-dialog > .el-dialog__body {
   display: flex;
   flex-direction: column;
+  flex: 1 1 auto;
   gap: 10px;
   min-height: 0;
   overflow-y: auto;
 }
 .approval-exclusions-dialog > .el-dialog__body > :not(.template-options) { flex-shrink: 0; }
+.approval-exclusions-dialog:has(.template-save-error) .template-options:has(.template-option) {
+  min-height: 44px;
+  overscroll-behavior-y: auto;
+}
 </style>

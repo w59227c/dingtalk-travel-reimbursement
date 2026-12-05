@@ -1,4 +1,4 @@
-# GitHub Actions 镜像构建与发布
+# CI 与镜像发布
 
 `.github/workflows/docker-publish.yml` 负责测试、构建、验证并发布前后端镜像。工作流不会连接服务器，也不会读取或生成生产 `.env`。
 

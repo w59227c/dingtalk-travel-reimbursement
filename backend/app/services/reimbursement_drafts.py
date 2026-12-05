@@ -1360,6 +1360,11 @@ def _validate_linked_support_files(
     draft_input: ReimbursementDraftInput,
     files: Sequence[ReimbursementDraftFile],
 ) -> None:
+    active_files = {
+        file.id: file
+        for file in files
+        if file.file_status == ReimbursementDraftFileStatus.ACTIVE.value
+    }
     for kind, field, label in (
         ("itinerary", "itinerary_file_ids", "行程单"),
         ("payment_proof", "payment_proof_file_ids", "付款凭证"),
@@ -1367,15 +1372,44 @@ def _validate_linked_support_files(
     ):
         linked = {file_id for item in draft_input.items for file_id in getattr(item, field)}
         if any(
-            file.file_status == ReimbursementDraftFileStatus.ACTIVE.value
-            and file.processing_role == ReimbursementDraftFileRole.ATTACHMENT_ONLY.value
+            file.processing_role == ReimbursementDraftFileRole.ATTACHMENT_ONLY.value
             and file.attachment_kind == kind
             and file.id not in linked
-            for file in files
+            for file in active_files.values()
         ):
             raise _not_ready_error(
                 f"还有未关联费用的{label}，请关联费用、修改用途或删除后再预览和提交"
             )
+
+    waybill_ids = {
+        file.id for file in active_files.values()
+        if file.processing_role == ReimbursementDraftFileRole.ATTACHMENT_ONLY.value
+        and file.attachment_kind == "waybill"
+    }
+    if not waybill_ids:
+        return
+    linked_waybills: set[str] = set()
+    for item in draft_input.items:
+        attached = waybill_ids.intersection(item.waybill_file_ids)
+        if not attached:
+            continue
+        source = active_files.get(item.source_file_id or "")
+        has_invoice = bool(
+            source and source.processing_role == ReimbursementDraftFileRole.EXPENSE_SOURCE.value
+        ) or any(
+            file.processing_role == ReimbursementDraftFileRole.ATTACHMENT_ONLY.value
+            and file.attachment_kind == "other"
+            for file_id in item.receipt_attachment_file_ids
+            if (file := active_files.get(file_id)) is not None
+        )
+        courier = item.category == ExpenseCategory.EXPRESS or (
+            item.category == ExpenseCategory.EMPLOYEE_WELFARE and item.welfare_type == "express"
+        )
+        if not courier or not has_invoice:
+            raise _not_ready_error("运单明细须关联到已附对应发票的快递费用")
+        linked_waybills.update(attached)
+    if waybill_ids - linked_waybills:
+        raise _not_ready_error("还有未关联费用的运单明细，请关联到已附对应发票的快递费用")
 
 
 def validate_submission_evidence(

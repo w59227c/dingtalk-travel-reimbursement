@@ -4,7 +4,7 @@ import ExpenseMaterialGroup from './ExpenseMaterialGroup.vue'
 import ExpenseMaterialFile from './ExpenseMaterialFile.vue'
 import type { ExpenseItem } from '@/types/expenses'
 import type { ReimbursementDraftFile } from '@/types/reimbursements'
-import { isCourierExpense, linkedExpenseProofs, missingExpenseMaterials } from '@/utils/expenseProofs'
+import { hasCourierInvoice, isCourierExpense, linkedExpenseProofs, missingExpenseMaterials } from '@/utils/expenseProofs'
 import { effectiveMaterialDetails } from '@/utils/materialDetails'
 import { durableOcrSummary, proofAmountText, type MaterialRecognitionStatus } from '@/utils/receiptFiles'
 
@@ -13,6 +13,7 @@ const props = withDefaults(defineProps<{
   files: ReimbursementDraftFile[]
   disabled: boolean
   editDisabledReason: (file: ReimbursementDraftFile) => string
+  sharedActionReason?: { id: string; text: string }
   proofRecognition: (file: ReimbursementDraftFile) => MaterialRecognitionStatus | undefined
   previewLoading: boolean
   mobile?: boolean
@@ -20,7 +21,7 @@ const props = withDefaults(defineProps<{
   allowPurged?: boolean
   allowPreview?: boolean
   canAddOptionalPaymentProof?: boolean
-}>(), { allowPreview: true })
+}>(), { allowPreview: true, sharedActionReason: undefined })
 const emit = defineEmits<{
   preview: [file: ReimbursementDraftFile]
   retry: [file: ReimbursementDraftFile]
@@ -73,7 +74,13 @@ function hotelSummary(file: ReimbursementDraftFile): string {
         </el-button>
       </template>
       <p
-        v-if="canLinkWaybill && !waybills.length"
+        v-if="canLinkWaybill && waybills.length && !hasCourierInvoice(item, files)"
+        class="field-help"
+      >
+        请在本笔快递费用添加对应发票，或解除运单关联后重新选择费用。
+      </p>
+      <p
+        v-else-if="canLinkWaybill && !waybills.length"
         class="field-help"
       >
         运单明细可选。
@@ -87,6 +94,7 @@ function hotelSummary(file: ReimbursementDraftFile): string {
         :mobile="mobile"
         :preview-available="allowPreview && file.status !== 'PURGED'"
         :preview-loading="previewLoading"
+        :shared-action-reason="sharedActionReason"
         :action-reason="canLinkWaybill ? editDisabledReason(file) : ''"
         :recognition="canLinkWaybill ? proofRecognition(file) : undefined"
         @preview="emit('preview', file)"
@@ -125,6 +133,7 @@ function hotelSummary(file: ReimbursementDraftFile): string {
         data-testid="manual-receipt-attached"
         :inline-actions="allowPreview"
         :mobile="mobile"
+        :shared-action-reason="sharedActionReason"
         :action-reason="allowPreview ? editDisabledReason(file) : ''"
         @preview="emit('preview', file)"
       >
@@ -186,6 +195,7 @@ function hotelSummary(file: ReimbursementDraftFile): string {
         :inline-actions="allowPreview"
         :mobile="mobile"
         data-testid="hotel-bill-attached"
+        :shared-action-reason="sharedActionReason"
         :action-reason="allowPreview ? editDisabledReason(file) : ''"
         :recognition="allowPreview ? proofRecognition(file) : undefined"
         @preview="emit('preview', file)"
@@ -272,6 +282,7 @@ function hotelSummary(file: ReimbursementDraftFile): string {
         :inline-actions="allowPreview"
         :mobile="mobile"
         data-testid="payment-proof-attached"
+        :shared-action-reason="sharedActionReason"
         :action-reason="allowPreview ? editDisabledReason(file) : ''"
         @preview="emit('preview', file)"
       >

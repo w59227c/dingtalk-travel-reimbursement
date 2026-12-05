@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import ActionableAlert from '@/components/ActionableAlert.vue'
+import PendingActionButton from '@/components/PendingActionButton.vue'
 import RequestErrorMessage from '@/components/RequestErrorMessage.vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { computed, onMounted, reactive, ref, shallowRef } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref, shallowRef } from 'vue'
 
 import { apiErrorCode, apiErrorMessage, splitRequestError, withRequestId } from '@/api/errors'
 import {
@@ -32,15 +33,15 @@ const loading = ref(false)
 const savingSection = ref<SectionId>()
 const loadError = ref('')
 const conflictError = ref('')
-const conflictNotice = ref<HTMLElement>()
 const sharedConflictMessage = computed(() => withRequestId(
   '设置版本已更新，应用显示、管理员权限和补助标准暂不能保存。',
   splitRequestError(conflictError.value).requestId,
 ))
 
 function showConflictNotice(): void {
-  conflictNotice.value?.focus({ preventScroll: true })
-  conflictNotice.value?.scrollIntoView({ block: 'start' })
+  const notice = document.getElementById('settings-version-conflict')
+  notice?.focus({ preventScroll: true })
+  notice?.scrollIntoView({ block: 'start' })
 }
 const saveErrors = reactive<Partial<Record<SectionId, string>>>({})
 const unsavedAfterSave = reactive<Partial<Record<SectionId, boolean>>>({})
@@ -81,7 +82,6 @@ onMounted(load)
 async function load(): Promise<void> {
   if (loading.value || savingSection.value) return
   loading.value = true
-  loadError.value = ''
   try {
     const settings = await getAdminExpenseSettings()
     savedSettings.value = settings
@@ -91,6 +91,7 @@ async function load(): Promise<void> {
       delete unsavedAfterSave[id]
     }
     conflictError.value = ''
+    loadError.value = ''
   } catch (error) {
     loadError.value = apiErrorMessage(error, '系统设置加载失败，请重试')
   } finally {
@@ -98,8 +99,11 @@ async function load(): Promise<void> {
   }
 }
 
-async function reloadSettings(): Promise<void> {
+async function reloadSettings(event: MouseEvent): Promise<void> {
   if (loading.value || savingSection.value) return
+  const button = event.currentTarget
+  const returnFocus = button instanceof HTMLElement && document.activeElement === button
+    ? button.closest<HTMLElement>('.settings-config-card') : null
   if (hasUnsavedChanges.value) {
     try {
       await ElMessageBox.confirm('重新加载会替换应用显示、管理员权限和补助标准中尚未保存的修改，是否继续？', '重新加载设置', {
@@ -114,6 +118,10 @@ async function reloadSettings(): Promise<void> {
     }
   }
   await load()
+  if (returnFocus?.isConnected && savedSettings.value && !loadError.value) {
+    await nextTick()
+    if (document.activeElement === document.body) returnFocus.focus({ preventScroll: true })
+  }
 }
 
 function sectionValues(id: SectionId, settings: EditableSettings): Partial<EditableSettings> {
@@ -177,7 +185,7 @@ function validateSection(id: SectionId): string {
   return ''
 }
 
-async function save(section: SettingsSection): Promise<void> {
+async function save(section: SettingsSection, event: MouseEvent): Promise<void> {
   const current = savedSettings.value
   if (!current || unavailable.value || savingSection.value || conflictError.value) return
   const id = section.id
@@ -188,8 +196,8 @@ async function save(section: SettingsSection): Promise<void> {
   }
   // Keep unsubmitted cards out of this request while using the current server revision.
   const sent = { ...current, ...sectionValues(id, form) }
+  const button = event.currentTarget as HTMLElement | null
   savingSection.value = id
-  delete saveErrors[id]
   try {
     acceptSaved(section, await updateExpenseSettings(sent), sent)
   } catch (error) {
@@ -208,6 +216,10 @@ async function save(section: SettingsSection): Promise<void> {
     const message = apiErrorMessage(error, `${section.title}保存失败，请重试`)
     if (code === 'SETTINGS_REVISION_CONFLICT') {
       conflictError.value = message
+      await nextTick()
+      if (document.activeElement === button) {
+        document.getElementById(`${id}-save-paused`)?.querySelector('button')?.focus({ preventScroll: true })
+      }
     } else saveErrors[id] = message
   } finally {
     savingSection.value = undefined
@@ -216,35 +228,6 @@ async function save(section: SettingsSection): Promise<void> {
 </script>
 
 <template>
-  <div
-    v-if="conflictError || loadError"
-    :id="conflictError ? 'settings-version-conflict' : 'settings-load-error'"
-    ref="conflictNotice"
-    tabindex="-1"
-  >
-    <ActionableAlert
-      :message="conflictError ? sharedConflictMessage : loadError"
-      :data-testid="conflictError ? 'settings-save-error' : 'settings-load-error'"
-      omit-retry-hint
-    >
-      <RequestErrorMessage
-        v-if="conflictError && loadError"
-        class="settings-conflict-reload-error"
-        :message="loadError"
-        omit-retry-hint
-      />
-      <template #actions>
-        <el-button
-          link
-          type="primary"
-          :loading="loading"
-          @click="reloadSettings"
-        >
-          重新加载设置
-        </el-button>
-      </template>
-    </ActionableAlert>
-  </div>
   <template
     v-for="section in sections"
     :key="section.id"
@@ -256,7 +239,7 @@ async function save(section: SettingsSection): Promise<void> {
 
     <el-card
       :id="section.id"
-      v-loading="loading"
+      v-loading="loading && Boolean(savedSettings) && section.id !== 'app-display'"
       shadow="never"
       role="region"
       :aria-labelledby="`${section.id}-heading`"
@@ -273,7 +256,47 @@ async function save(section: SettingsSection): Promise<void> {
         </div>
       </template>
 
+      <div
+        v-if="(section.id === 'app-display' || !savedSettings) && (conflictError || loadError)"
+        :id="section.id === 'app-display' ? (conflictError ? 'settings-version-conflict' : 'settings-load-error') : undefined"
+        tabindex="-1"
+      >
+        <ActionableAlert
+          :message="section.id === 'app-display'
+            ? (conflictError ? sharedConflictMessage : loadError)
+            : `设置尚未读取，暂时无法查看${section.title}`"
+          :data-testid="section.id === 'app-display' ? (conflictError ? 'settings-save-error' : 'settings-load-error') : undefined"
+          :class="{ 'settings-conflict-notice': conflictError }"
+          omit-retry-hint
+        >
+          <template #actions>
+            <PendingActionButton
+              link
+              type="primary"
+              :busy="loading"
+              @click="reloadSettings"
+            >
+              重新加载设置
+            </PendingActionButton>
+            <RequestErrorMessage
+              v-if="conflictError && loadError"
+              class="settings-conflict-reload-error"
+              :message="loadError"
+              omit-retry-hint
+            />
+          </template>
+        </ActionableAlert>
+      </div>
+      <p
+        v-else-if="!savedSettings"
+        class="field-help settings-initial-loading"
+        role="status"
+      >
+        正在读取设置…
+      </p>
+
       <el-form
+        v-if="savedSettings"
         label-position="top"
         :disabled="unavailable || savingSection === section.id"
         @submit.prevent
@@ -381,54 +404,69 @@ async function save(section: SettingsSection): Promise<void> {
         </template>
       </el-form>
 
+      <div
+        v-if="savedSettings"
+        class="settings-card-actions"
+      >
+        <PendingActionButton
+          type="primary"
+          :busy="savingSection === section.id"
+          :disabled="unavailable || !!savingSection || !!conflictError"
+          :aria-describedby="conflictError ? `${section.id}-save-paused` : saveErrors[section.id] ? `${section.id}-save-error` : undefined"
+          @click="save(section, $event)"
+        >
+          保存{{ section.title }}
+        </PendingActionButton>
+      </div>
       <ActionableAlert
         v-if="!conflictError && !loadError && saveErrors[section.id]"
+        :id="`${section.id}-save-error`"
         :message="saveErrors[section.id] || ''"
         omit-retry-hint
         data-testid="settings-save-error"
         class="settings-card-feedback"
       />
-      <div class="settings-card-actions">
-        <p
-          v-if="conflictError"
-          :id="`${section.id}-save-paused`"
-          class="field-help"
-        >
-          保存已暂停。
-          <el-button
-            link
-            type="primary"
-            @click="showConflictNotice"
-          >
-            查看版本冲突
-          </el-button>
-        </p>
-        <p
-          v-else-if="unsavedAfterSave[section.id]"
-          class="field-help"
-          role="status"
-        >
-          此处还有修改未保存，请再次保存。
-        </p>
+      <p
+        v-if="conflictError"
+        :id="`${section.id}-save-paused`"
+        class="field-help"
+      >
+        保存已暂停。
         <el-button
+          link
           type="primary"
-          :loading="savingSection === section.id"
-          :disabled="unavailable || !!savingSection || !!conflictError"
-          :aria-describedby="conflictError ? `${section.id}-save-paused` : undefined"
-          @click="save(section)"
+          @click="showConflictNotice"
         >
-          保存{{ section.title }}
+          查看版本冲突
         </el-button>
-      </div>
+      </p>
+      <p
+        v-else-if="unsavedAfterSave[section.id]"
+        class="field-help"
+        role="status"
+      >
+        此处还有修改未保存，请再次保存。
+      </p>
     </el-card>
   </template>
 </template>
 
 <style scoped>
+.settings-initial-loading { margin: 0; }
+.settings-conflict-notice :deep(.el-alert__description) { display: contents; }
+.settings-conflict-notice :deep(.el-alert__description > .el-button) {
+  grid-area: 1 / 3;
+  justify-self: end;
+}
 .settings-conflict-reload-error {
-  display: block;
+  grid-area: 3 / 2 / auto / -1;
   margin-top: 4px;
   color: var(--el-text-color-regular);
+}
+@container actionable-alert (width < 360px) {
+  .settings-conflict-notice :deep(.el-alert__description > .el-button) {
+    grid-area: 2 / 2 / auto / -1;
+  }
 }
 .settings-card-heading span, .settings-card-label-note { color: #667085; font-size: 13px; }
 .settings-card-label-note { margin-inline-end: auto; font-weight: 400; white-space: nowrap; }

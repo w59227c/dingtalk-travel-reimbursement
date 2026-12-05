@@ -102,7 +102,7 @@
 }
 
 .oa-template-save-reason {
-  color: var(--el-color-warning-dark-2);
+  color: var(--expense-warning-text-color);
 }
 
 @media (max-width: 720px) {

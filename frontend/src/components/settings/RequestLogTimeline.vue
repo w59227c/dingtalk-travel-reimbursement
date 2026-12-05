@@ -149,6 +149,7 @@ function copyEventDetails(event: RequestLogEvent): string[] {
         <el-button
           type="primary"
           link
+          :loading="loading"
           @click="emit('retry')"
         >
           重试查询
@@ -156,7 +157,7 @@ function copyEventDetails(event: RequestLogEvent): string[] {
       </template>
     </ActionableAlert>
     <p
-      v-if="loading && !result"
+      v-if="loading && !result && !error"
       class="field-help"
       role="status"
     >
@@ -443,7 +444,7 @@ function copyEventDetails(event: RequestLogEvent): string[] {
 }
 .request-diagnostics__stages > div { display: flex; flex-wrap: wrap; gap: 2px 6px; }
 .request-diagnostics__stages dd { margin: 0; }
-.request-diagnostics__stage-failed { color: var(--el-color-danger-dark-2); }
+.request-diagnostics__stage-failed { color: var(--expense-error-text-color); }
 .request-diagnostics--mobile .request-diagnostics__event { grid-template-columns: minmax(0, 1fr); gap: 4px; }
 @container request-timeline (width < 540px) {
   .request-diagnostics__event { grid-template-columns: minmax(0, 1fr); gap: 4px; }

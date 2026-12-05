@@ -1,8 +1,11 @@
 <script setup lang="ts">
+import type { InputInstance } from 'element-plus'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { apiErrorMessage } from '@/api/errors'
 import type { DirectoryEntry } from '@/api/settings'
 import ActionableAlert from '@/components/ActionableAlert.vue'
+import PendingActionButton from '@/components/PendingActionButton.vue'
+import { keepActionVisible } from '@/utils/visibleAction'
 
 const open = defineModel<boolean>({ required: true })
 const props = withDefaults(defineProps<{
@@ -18,6 +21,7 @@ const chosen = ref<DirectoryEntry[]>([])
 const chosenIds = computed(() => new Set(chosen.value.map(entry => entry.id)))
 const entries = ref<DirectoryEntry[]>([])
 const query = ref('')
+const searchInput = ref<InputInstance>()
 const searched = ref(false)
 const error = ref('')
 const loading = ref(false)
@@ -47,10 +51,11 @@ watch(open, visible => {
 }, { flush: 'sync' })
 onBeforeUnmount(stopSearch)
 
-async function lookup(): Promise<void> {
+async function lookup(event?: Event): Promise<void> {
+  const trigger = event?.currentTarget
   const keyword = query.value.trim()
-  if (!keyword || !open.value || props.disabled) return
-  resetSearch()
+  if (!keyword || !open.value || props.disabled || loading.value) return
+  const keepRetryVisible = keepActionVisible(event, '.el-dialog__body')
   const pending = new AbortController()
   controller = pending
   loading.value = true
@@ -59,9 +64,15 @@ async function lookup(): Promise<void> {
     if (controller === pending) {
       entries.value = found
       searched.value = true
+      if (error.value && trigger instanceof HTMLElement && trigger.closest('.employee-directory-feedback')
+        && document.activeElement === trigger) searchInput.value?.input?.focus({ preventScroll: true })
+      error.value = ''
     }
   } catch (failure) {
-    if (controller === pending) error.value = apiErrorMessage(failure, '暂时无法查找员工，请重试')
+    if (controller === pending) {
+      error.value = apiErrorMessage(failure, '暂时无法查找员工，请重试')
+      keepRetryVisible()
+    }
   } finally {
     if (controller === pending) {
       controller = undefined
@@ -97,12 +108,13 @@ function confirm(): void {
     v-model="open"
     title="选择员工"
     width="min(520px, calc(100vw - 32px))"
-    class="employee-picker-dialog"
+    class="employee-directory-dialog employee-picker-dialog"
     :class="{ 'settings-dialog--mobile': mobile }"
     append-to-body
   >
     <div class="employee-picker-search">
       <el-input
+        ref="searchInput"
         v-model="query"
         aria-label="员工姓名或 userId"
         placeholder="输入员工姓名或 userId"
@@ -111,50 +123,77 @@ function confirm(): void {
         @input="resetSearch"
         @keyup.enter="lookup"
       />
-      <el-button
+      <PendingActionButton
         type="primary"
         :disabled="disabled || !query.trim()"
-        :loading="loading"
+        :busy="loading"
         @click="lookup"
       >
         搜索
-      </el-button>
+      </PendingActionButton>
     </div>
-    <ActionableAlert
-      v-if="error"
-      class="employee-picker-status"
-      :message="error"
-      omit-retry-hint
-    />
-    <p
-      v-else-if="loading || (searched && !entries.length)"
-      class="employee-picker-status field-help"
-      role="status"
-    >
-      {{ loading ? '正在查找员工…' : '没有匹配的员工' }}
-    </p>
     <div
-      v-if="entries.length"
-      class="employee-picker-options"
-      role="group"
-      aria-label="员工搜索结果"
+      class="employee-directory-results"
+      :aria-busy="loading"
     >
-      <label
-        v-for="entry in entries"
-        :key="entry.id"
+      <div
+        v-if="entries.length"
+        class="employee-picker-options"
+        role="group"
+        aria-label="员工搜索结果"
       >
-        <input
-          type="checkbox"
-          :checked="chosenIds.has(entry.id)"
-          :disabled="limit > 1 && chosen.length >= limit && !chosenIds.has(entry.id)"
-          @change="toggle(entry)"
+        <label
+          v-for="entry in entries"
+          :key="entry.id"
         >
-        <span>
-          {{ displayName(entry) }}
-          <small v-if="entry.departmentNames?.length">{{ entry.departmentNames.join('、') }}</small>
-          <small v-if="displayName(entry) !== entry.id">{{ entry.id }}</small>
-        </span>
-      </label>
+          <input
+            type="checkbox"
+            :checked="chosenIds.has(entry.id)"
+            :disabled="disabled || (limit > 1 && chosen.length >= limit && !chosenIds.has(entry.id))"
+            @change="toggle(entry)"
+          >
+          <span>
+            {{ displayName(entry) }}
+            <small v-if="entry.departmentNames?.length">{{ entry.departmentNames.join('、') }}</small>
+            <small
+              v-if="displayName(entry) !== entry.id"
+              class="reference-number"
+            >{{ entry.id }}</small>
+          </span>
+        </label>
+      </div>
+    </div>
+    <div class="employee-directory-feedback">
+      <ActionableAlert
+        v-if="error"
+        :message="error"
+        omit-retry-hint
+      >
+        <template #actions>
+          <PendingActionButton
+            type="primary"
+            link
+            :busy="loading"
+            :disabled="disabled"
+            @click="lookup"
+          >
+            重试查询
+          </PendingActionButton>
+        </template>
+      </ActionableAlert>
+      <p
+        v-else-if="loading || (searched && !entries.length)"
+        class="field-help"
+        role="status"
+      >
+        {{ loading ? (entries.length ? '上次查询 · 更新中' : '正在查找员工…') : '没有匹配的员工' }}
+      </p>
+      <p
+        v-if="error && entries.length"
+        class="field-help"
+      >
+        上次查询
+      </p>
     </div>
     <template #footer>
       <div class="settings-picker-footer">
@@ -198,9 +237,8 @@ function confirm(): void {
 
 <style scoped>
 .employee-picker-search { display: flex; gap: 8px; }
-.employee-picker-search .el-button { flex-shrink: 0; }
-.employee-picker-status { margin-block: 8px 0; }
-.employee-picker-options { display: grid; margin-block-start: 8px; max-height: 45vh; overflow: auto; }
+.employee-picker-search .el-button { flex: 0 0 88px; }
+.employee-picker-options { display: grid; }
 .employee-picker-options label {
   display: flex;
   align-items: center;
@@ -211,7 +249,8 @@ function confirm(): void {
 }
 .employee-picker-options input { flex-shrink: 0; margin: 0; }
 .employee-picker-options span { min-width: 0; overflow-wrap: anywhere; }
-.employee-picker-options small { display: block; color: var(--expense-supporting-text-color); }
+.employee-picker-options small { display: block; }
+.employee-picker-options small:not(.reference-number) { color: var(--expense-supporting-text-color); }
 .employee-picker-chosen {
   display: flex;
   flex-wrap: wrap;

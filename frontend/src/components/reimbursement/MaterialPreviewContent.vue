@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import ActionableAlert from '@/components/ActionableAlert.vue'
+import MaterialPreviewError from './MaterialPreviewError.vue'
 import MaterialPreviewToolbar from './MaterialPreviewToolbar.vue'
 import ClientPdfPreview from './ClientPdfPreview.vue'
 import type { useMaterialPreview } from './useMaterialPreview'
@@ -26,14 +26,16 @@ const fittedWidth = computed(() => {
 const zoomed = computed(() => hasPageImage.value && zoom.value !== 100 && fittedWidth.value > 0)
 watch([() => preview.name, () => preview.mode], () => { zoom.value = 100 })
 watch(() => preview.url, () => { imageSize.value = { width: 0, height: 0 } })
-watch(surface, (element, _, onCleanup) => {
+watch([surface, () => Boolean(preview.url && preview.error)], ([element, keepScale], _, onCleanup) => {
   if (!element) return
   const measure = () => {
     const css = getComputedStyle(element)
     // A zoomed receipt can introduce scrollbars. Keep the fit baseline stable.
     surfaceSize.value = {
       width: Math.max(0, element.offsetWidth - parseFloat(css.borderLeftWidth) - parseFloat(css.borderRightWidth)),
-      height: Math.max(0, element.offsetHeight - parseFloat(css.borderTopWidth) - parseFloat(css.borderBottomWidth)),
+      // Ignore height taken by the error, but continue to fit the available width.
+      height: keepScale ? surfaceSize.value.height
+        : Math.max(0, element.offsetHeight - parseFloat(css.borderTopWidth) - parseFloat(css.borderBottomWidth)),
     }
   }
   measure()
@@ -51,61 +53,72 @@ function measureImage(event: Event) {
   const image = event.currentTarget as HTMLImageElement
   imageSize.value = { width: image.naturalWidth, height: image.naturalHeight }
 }
+
+function focusPreview(): void {
+  surface.value?.focus({ preventScroll: true })
+}
 </script>
 
 <template>
-  <ActionableAlert
-    v-if="preview.error"
-    class="receipt-preview-error"
+  <MaterialPreviewError
+    v-if="preview.error && !hasContent"
     :message="preview.error"
-    omit-retry-hint
-  >
-    <template #actions>
-      <el-button
-        type="primary"
-        link
-        :loading="previewLoading"
-        @click="materialPreview.retry"
-      >
-        重试预览
-      </el-button>
-    </template>
-  </ActionableAlert>
+    :loading="previewLoading"
+    :retry="materialPreview.retry"
+    :focus-preview="focusPreview"
+  />
   <MaterialPreviewToolbar
     v-if="hasToolbar && (!preview.error || hasPageImage)"
     :zoom="zoom"
     :page="pdfImage ? preview.page : undefined"
     :page-count="pdfImage ? preview.pageCount : undefined"
     :busy="previewLoading"
+    @focus-preview="focusPreview"
     @zoom="zoom = $event"
     @page="materialPreview.goToPage"
   />
   <div
     v-if="hasContent"
-    ref="surface"
-    v-loading="previewLoading"
-    class="receipt-preview-surface"
-    :class="{ 'receipt-preview-surface--zoomed': zoomed }"
+    class="receipt-preview-page"
   >
-    <img
-      v-if="hasPageImage"
-      data-testid="receipt-preview-page"
-      :src="preview.url"
-      :style="zoomed ? { width: fittedWidth * zoom / 100 + 'px' } : undefined"
-      :alt="`${preview.name} 预览`"
-      @load="measureImage"
+    <div
+      ref="surface"
+      v-loading="previewLoading"
+      class="receipt-preview-surface"
+      :class="{ 'receipt-preview-surface--zoomed': zoomed }"
+      :tabindex="hasPageImage ? 0 : -1"
+      role="region"
+      aria-label="票面预览"
     >
-    <ClientPdfPreview
-      v-else-if="preview.kind === 'pdf'
-        && preview.mode === 'direct'
-        && preview.blob"
-      :source="preview.blob"
-      @failed="materialPreview.setMode('compatible')"
+      <img
+        v-if="hasPageImage"
+        data-testid="receipt-preview-page"
+        :src="preview.url"
+        :class="{ 'receipt-preview-image--fitted': fittedWidth }"
+        :style="fittedWidth ? { width: fittedWidth * zoom / 100 + 'px' } : undefined"
+        :alt="`${preview.name} 预览`"
+        @load="measureImage"
+      >
+      <ClientPdfPreview
+        v-else-if="preview.kind === 'pdf'
+          && preview.mode === 'direct'
+          && preview.blob"
+        :source="preview.blob"
+        @failed="materialPreview.setMode('compatible')"
+      />
+    </div>
+    <MaterialPreviewError
+      v-if="preview.error"
+      class="receipt-preview-page-error"
+      :message="preview.error"
+      :loading="previewLoading"
+      :retry="materialPreview.retry"
+      :focus-preview="focusPreview"
     />
   </div>
   <p
-    v-else-if="previewLoading"
-    class="field-help"
+    v-else-if="previewLoading && !preview.error"
+    class="field-help receipt-preview-loading"
     role="status"
   >
     正在读取票据…
@@ -116,35 +129,32 @@ function measureImage(event: Event) {
   >
     <span v-if="hasContent">预览本次报销的原始材料，请核对金额、日期和票面内容。</span>
     <el-button
-      v-if="preview.kind === 'pdf' && preview.mode === 'direct'"
-      data-testid="use-compatible-pdf-preview"
+      v-if="preview.kind === 'pdf'"
+      :data-testid="pdfImage ? undefined : 'use-compatible-pdf-preview'"
       type="primary"
       plain
       size="small"
-      @click="materialPreview.setMode('compatible')"
+      @click="materialPreview.setMode(pdfImage ? 'direct' : 'compatible')"
     >
-      用图片预览
-    </el-button>
-    <el-button
-      v-else-if="preview.kind === 'pdf'"
-      type="primary"
-      plain
-      size="small"
-      @click="materialPreview.setMode('direct')"
-    >
-      用 PDF 预览
+      {{ pdfImage ? '用 PDF 预览' : '用图片预览' }}
     </el-button>
   </p>
 </template>
 
 <style scoped>
-.receipt-preview-error:not(:last-child) { margin-bottom: 8px; }
+.receipt-preview-page { display: flex; flex-direction: column; min-inline-size: 0; }
+.receipt-preview-page-error { margin-block-start: 8px; }
+.receipt-preview-surface {
+  isolation: isolate;
+  justify-content: safe center;
+  align-items: safe center;
+}
 .receipt-preview-surface--zoomed {
   overflow: auto;
   justify-content: flex-start;
   align-items: flex-start;
 }
-.receipt-preview-surface--zoomed img {
+.receipt-preview-surface img.receipt-preview-image--fitted {
   flex: none;
   max-width: none;
   max-height: none;

@@ -20,31 +20,27 @@
 - 后端已使用 uv 生成并提交 `uv.lock`；本地安装、检查与容器构建统一使用 `--frozen`，确保声明与锁文件不一致时立即失败。
 - OCR 锁定 PaddleOCR 3.7.0、PaddleX 3.7.2 和 `opencv-contrib-python==4.10.0.84`。ONNX Runtime 不取消这条依赖链的版本约束，依据见 [PaddleOCR 打包配置](https://github.com/PaddlePaddle/PaddleOCR/blob/v3.7.0/pyproject.toml)和 [PaddleX 打包配置](https://github.com/PaddlePaddle/PaddleX/blob/v3.7.2/setup.py)。不要单独升级 OpenCV 或绕过约束；升级须成套更新兼容依赖和锁文件，并重跑二维码测试、支持平台的 OCR 运行时检查及镜像离线冒烟。
 
-## 本地普通浏览器联调
+## 选择本地运行模式
 
-先安装已锁定依赖：
+三种入口都在本机运行，使用各自的数据库。默认前端为 `http://127.0.0.1:5173`，后端为 `http://127.0.0.1:8000`，Vite 同源代理 `/api`。启动前先释放占用这些端口的服务。
+
+| 用途 | 命令 | 配置与数据库 |
+| --- | --- | --- |
+| 普通浏览器 | `make dev` | 固定合成管理员，`backend/data/dev.db` |
+| 钉钉测试组织 | `make dev-dingtalk` | 测试应用变量或 `.env.dingtalk-dev`，`backend/data/dev-dingtalk.db` |
+| 本机联调正式公司 | `make dev-dingtalk-prod` | 读取根目录 `.env`，`backend/data/dev-dingtalk-prod.db` |
+
+真实联调的 OA 开关取自对应配置。首次验证免登时先关闭，启用后提交会创建目标组织的真实审批。
+
+安装锁定依赖，首次运行按[模型目录说明](../backend/models/README.md)准备模型后进行校验。
 
 ```bash
 make backend-install
 make frontend-install
+make ocr-models-check
 ```
 
-首次运行先准备本地 ONNX 模型，并运行 `make ocr-models-check`。[下载和目录说明](../backend/models/README.md)
-
-然后在仓库根目录运行：
-
-```bash
-make dev
-```
-
-需要把日志分开时，仍可在两个终端分别执行 `make dev-backend` 和 `make dev-frontend`。
-
-后端脚本先对 `backend/data/dev.db` 执行 Alembic migration，再监听
-`http://127.0.0.1:8000`；前端监听 `http://127.0.0.1:5173` 并将 `/api`
-同源代理到后端。打开前端地址后点击“使用固定测试身份”。脚本会强制使用合成的
-`local-dev-user / 本地开发用户 / 本地开发部门`，该身份同时是本地管理员；请求不能覆盖它。
-`make backend-install` 已包含锁定的 OCR 依赖。`make dev-backend` 默认校验本地模型并启用
-PP-OCRv6 small 模型与 ONNX Runtime CPU；依赖或模型缺失时直接拒绝启动，不会静默关闭 OCR。
+运行 `make dev` 后打开前端，点击「使用固定测试身份」。合成身份为 `local-dev-user / 本地开发用户 / 本地开发部门`。后端启动时执行迁移并核对锁定的 OCR 依赖和模型。需要分开看日志时，分别运行 `make dev-backend` 和 `make dev-frontend`。
 
 ### 交互测试数据
 
@@ -82,44 +78,14 @@ OA worker 和审批创建。合成后端仍需加载行程单 PDF 解析，因�
 
 ### macOS arm64 本地 OCR 联调
 
-当前 Apple Silicon Mac 可以使用官方 macOS arm64 CPU wheel 做开发测试；不启用 GPU 或 HPI，
-也不改变“生产 OCR 必须运行在 Linux x86_64/amd64”的部署边界。本地开发默认启用真实本地 OCR：
-
-1. 按 [模型目录说明](../backend/models/README.md) 从官方地址取得两个推理模型，记录原始归档
-   SHA-256，并解压到指定的两个目录。模型文件不提交仓库。
-2. 安装锁定的 macOS arm64 OCR 依赖，先核对模型固定 SHA 清单，再用 ONNX Runtime 识别合成出租车票据和扫描行程单：
-
-   ```bash
-   make backend-install
-   make ocr-models-check
-   make ocr-runtime-check
-   ```
-
-3. 启动默认的本地 OCR 后端和前端：
-
-   ```bash
-   make dev
-   ```
-
-4. 访问 `http://127.0.0.1:8000/api/ready`，确认 HTTP 200 且响应的 `data.checks.ocr` 为 `configured`。随后只用脱敏、独立单票据
-   JPG/PNG/单页 PDF 做 smoke test，核对日期、金额、类型和路线，而不是只看是否返回文字。
-
-`dev-backend` 固定使用合成管理员身份、本地 CPU、显式模型目录以及
-`PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK=1`，不会回退到云服务或在运行时下载模型。它会先拒绝
-缺失、被修改或与固定 SHA 清单不一致的模型目录。
-
-不要复制这组开发值到生产配置。`APP_ENV=production` 时，Mock、空或占位
-钉钉配置、短 Session Secret、Fake OCR 都会使配置校验直接失败。
+Apple Silicon 可用锁定的 macOS arm64 CPU 依赖做本地测试。按普通浏览器步骤准备依赖和模型，再运行 `make ocr-runtime-check`。启动后访问 `http://127.0.0.1:8000/api/ready`，确认 HTTP 200 且 `data.checks.ocr` 为 `configured`。用脱敏独立票据核对日期、金额、类型和路线。生产资源和镜像检查按运维步骤执行。[OCR 制品检查](OPERATIONS.md#本地-ocr-制品上架步骤)
 
 ## 钉钉免登配置
 
 后端使用固定的组织应用配置完成免登，浏览器只会读取 `DINGTALK_CLIENT_ID` 和
 `DINGTALK_CORP_ID`；`DINGTALK_CLIENT_SECRET`、`DINGTALK_AGENT_ID` 与 `SESSION_SECRET`
 只存在后端环境变量中。
-钉钉应用需要具备免登码换用户、读取用户详情和读取部门详情的权限，并将实际部署的
-HTTP 或 HTTPS 地址按钉钉开放平台要求配置到应用中。首次部署使用 `ADMIN_USER_IDS` 配置至少一个初始管理员
-钉钉 userId，多个值用英文逗号分隔。该列表始终生效且不能从页面移除；初始管理员登录后
-可在系统设置中新增或撤销其他管理员，避免因误操作失去管理入口。配置文件中的全部管理员和页面新增管理员具有同等管理功能；所有管理员接口按当前配置逐请求鉴权，写操作要求 CSRF。普通员工不显示设置入口，直接访问桌面或移动设置路由时返回对应报销页；设置页进入前重新核对登录角色，前端获知撤权后隐藏管理组件。普通员工仅能读取用于报销计算的标准配置，不能读取管理员列表或修改设置。
+联调应用需具备免登码换用户、读取员工及部门的权限，并配置实际访问地址。需要调试设置页时，在本机联调配置的 `ADMIN_USER_IDS` 中填写测试管理员的钉钉 userId，多个值用英文逗号分隔。生产权限和接单预检见[服务器部署](deployment/README.md#上线前检查)。
 
 本地普通浏览器调试可以显式设置 `APP_ENV=development`、
 `AUTH_MOCK_ENABLED=true` 和固定的 `AUTH_MOCK_USER_ID`、
@@ -128,7 +94,7 @@ HTTP 或 HTTPS 地址按钉钉开放平台要求配置到应用中。首次部�
 `SESSION_COOKIE_SECURE=false`；只有确保所有用户入口都是 HTTPS 时才设为 `true`。生产环境仍需配置至少 32 字符的随机
 `SESSION_SECRET`。
 
-联调按公开配置、免登码换取 Session、读取当前身份的顺序检查。当前身份还提供同一 Session 内稳定的 CSRF token，前端保存在内存中，认证后的写操作通过 `X-CSRF-Token` 发送。开发环境用 Vite 同源代理 `/api`，生产环境由 Nginx 代理。免登、代报、部门和已有报销的接口见[身份接口](DINGTALK_OA_INTEGRATION_DESIGN.md#111-身份) · [草稿接口](DINGTALK_OA_INTEGRATION_DESIGN.md#113-自动保存和持久文件)。
+联调按公开配置、免登码换取 Session、读取当前身份的顺序检查。身份、CSRF、代报及草稿接口见 API 参考。[身份接口](API_REFERENCE.md#身份) · [草稿接口](API_REFERENCE.md#自动保存和持久文件)
 
 ### 从钉钉测试真实 dev 免登
 
@@ -148,31 +114,11 @@ cp .env.dingtalk-dev.example .env.dingtalk-dev
 
 #### 测试组织
 
-同时启动前后端：
-
-```bash
-make dev-dingtalk
-```
-
-也可以分开运行 `make dev-dingtalk-backend` 和 `make dev-dingtalk-frontend`。数据库为
-`backend/data/dev-dingtalk.db`，上传临时目录为 `/tmp/dingtalk-travel-reimbursement-dingtalk-dev`。
-持久材料默认放在 `backend/data/reimbursement-staging`，可在测试配置中指定 `REIMBURSEMENT_STAGING_DIR`。
+运行 `make dev-dingtalk`，或分开运行 `make dev-dingtalk-backend` 和 `make dev-dingtalk-frontend`。上传临时目录为 `/tmp/dingtalk-travel-reimbursement-dingtalk-dev`，持久材料默认在 `backend/data/reimbursement-staging`，可通过 `REIMBURSEMENT_STAGING_DIR` 指定。
 
 #### 使用正式公司配置在本机联调
 
-```bash
-make dev-dingtalk-prod
-```
-
-读取根目录现有 `.env`，以开发运行模式启动真实免登及 OCR：前端 5173，后端 8000。
-启动前先停止占用这些端口的开发服务或 Docker 服务。
-数据库使用 `backend/data/dev-dingtalk-prod.db`，附件使用
-`backend/data/reimbursement-staging-prod`，与测试公司及 Docker 数据隔离。
-OA 开关沿用 `.env`，开启后提交会创建正式公司的审批。
-新数据库仍需管理员确认模板目录；此命令不会自动导入待确认 JSON 或绕过关联验收。
-将来 Docker 部署仍使用其自身数据卷，不会自动迁移本地联调的配置和记录。
-
-也可以分开运行 `make dev-dingtalk-prod-backend` 和 `make dev-dingtalk-prod-frontend`。
+运行 `make dev-dingtalk-prod`，或分开运行 `make dev-dingtalk-prod-backend` 和 `make dev-dingtalk-prod-frontend`。附件保存在 `backend/data/reimbursement-staging-prod`。本机数据库和附件与测试组织及 Docker 数据隔离，新库仍需管理员确认模板目录。
 
 #### 调试入口
 

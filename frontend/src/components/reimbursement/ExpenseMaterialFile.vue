@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { useId } from 'vue'
+import { computed, useId } from 'vue'
 import RequestErrorMessage from '@/components/RequestErrorMessage.vue'
 import type { MaterialRecognitionStatus } from '@/utils/receiptFiles'
 
-withDefaults(defineProps<{
+const props = withDefaults(defineProps<{
   name: string
   previewAvailable: boolean
   previewLoading: boolean
@@ -12,10 +12,15 @@ withDefaults(defineProps<{
   inlineActions?: boolean
   mobile?: boolean
   actionReason?: string
+  sharedActionReason?: { id: string; text: string }
   recognition?: MaterialRecognitionStatus
-}>(), { summary: '', previewLabel: undefined, actionReason: '', recognition: undefined })
+}>(), { summary: '', previewLabel: undefined, actionReason: '', sharedActionReason: undefined, recognition: undefined })
 defineEmits<{ preview: []; retry: [] }>()
 const reasonId = useId()
+const describedBy = computed(() => {
+  if (!props.actionReason) return undefined
+  return props.actionReason === props.sharedActionReason?.text ? props.sharedActionReason.id : reasonId
+})
 </script>
 
 <template>
@@ -52,7 +57,7 @@ const reasonId = useId()
     >
       <slot
         name="actions"
-        :described-by="actionReason ? reasonId : undefined"
+        :described-by="describedBy"
       />
       <el-button
         v-if="recognition"
@@ -61,7 +66,7 @@ const reasonId = useId()
         size="small"
         :loading="recognition.retrying"
         :disabled="Boolean(actionReason)"
-        :aria-describedby="actionReason ? reasonId : undefined"
+        :aria-describedby="describedBy"
         @click="$emit('retry')"
       >
         重新识别
@@ -77,7 +82,7 @@ const reasonId = useId()
       />
     </p>
     <p
-      v-if="actionReason"
+      v-if="describedBy === reasonId"
       :id="reasonId"
       class="expense-material-file__action-reason"
     >

@@ -1,34 +1,33 @@
 # 文档索引
 
-## 项目入口
+项目介绍和启动见[项目 README](../README.md)，改动边界与检查要求见[项目协作说明](../AGENTS.md)。
 
-| 要做什么 | 从这里开始 |
+## 业务与界面
+
+| 要查什么 | 文档 |
 | --- | --- |
-| 了解工具用途、启动本地服务 | [项目 README](../README.md) |
-| 修改功能或评审代码 | [项目协作说明](../AGENTS.md) |
+| 报销和代报行为、补助计算、材料要求、Excel 输出 | [报销业务规则](PRODUCT_CONTRACT.md) |
+| 交互、文案、双端布局和窄屏验收 | [前端界面规范](FRONTEND_UI_GUIDELINES.md) |
 
-## 开发与验证
+## 开发与技术
 
-| 要核对什么 | 文档 |
+| 要查什么 | 文档 |
 | --- | --- |
-| 当前业务规则、补助、Excel 输出和材料限制 | [产品与业务契约](PRODUCT_CONTRACT.md) |
-| API、草稿与提交状态机、迁移、恢复和清理 | [OA 集成设计](DINGTALK_OA_INTEGRATION_DESIGN.md) |
-| 布局、交互、文案、桌面／手机和窄屏验收 | [前端界面规范](FRONTEND_UI_GUIDELINES.md) |
-| 依赖安装、本地服务、浏览器回归和真实钉钉联调 | [本地开发与联调](DEVELOPMENT.md) |
-| OCR 模型目录、下载及来源 | [本地模型说明](../backend/models/README.md) · [模型出处及许可](../backend/licenses/OCR-MODELS.md) |
-| 历史兼容测试样本 | [提交快照](../backend/tests/fixtures/reimbursement_snapshots/README.md) · [年度 JSON](../backend/tests/fixtures/holiday_json/README.md) · [年度放假通知](../backend/tests/fixtures/holiday_notices/README.md) |
+| 本地启动、真钉钉联调和浏览器回归 | [本地开发与联调](DEVELOPMENT.md) |
+| 报销流程、工作区一致性与实现约束 | [报销与钉钉 OA 技术参考](TECHNICAL_REFERENCE.md) |
+| 提交回查、文件清理和历史兼容 | [状态机与恢复](TECHNICAL_REFERENCE.md#状态机重试和崩溃恢复) · [文件生命周期](TECHNICAL_REFERENCE.md#文件保留和清理规则) · [数据库版本](TECHNICAL_REFERENCE.md#数据库版本与历史兼容) |
+| 本系统接口、钉钉调用和计量 | [API 参考](API_REFERENCE.md) |
+| 钉钉应用及权限 | [权限和应用配置](TECHNICAL_REFERENCE.md#权限和应用配置) |
+| OCR 模型与票面依据 | [模型目录](../backend/models/README.md) · [模型出处及许可](../backend/licenses/OCR-MODELS.md) · [旅客运输票面依据](TECHNICAL_REFERENCE.md#旅客运输票面依据) |
+| 历史兼容样本 | [提交快照](../backend/tests/fixtures/reimbursement_snapshots/README.md) · [年度 JSON](../backend/tests/fixtures/holiday_json/README.md) · [年度放假通知](../backend/tests/fixtures/holiday_notices/README.md) |
 
-## 发布与运维
+## 部署与运维
 
 | 要做什么 | 文档 |
 | --- | --- |
-| 在服务器拉取镜像、更新或回滚 | [服务器部署](deployment/README.md) |
-| 排查服务就绪和诊断日志、备份恢复或用源码部署 | [运行与运维](OPERATIONS.md) |
-| 配置钉钉、节假日和镜像拉取的网络出口 | [出口放行清单](deployment/NETWORK_EGRESS.md) |
-| 核对 CI 门禁、镜像标签、digest 和发布清单 | [GitHub Actions 镜像构建与发布](GITHUB_ACTIONS_SETUP.md) |
-
-## 外部接口与票据依据
-
-- 钉钉 API、日志计量及授权配置。[接口调用清单](DINGTALK_OA_INTEGRATION_DESIGN.md#10-钉钉接口调用清单) · [权限和应用配置](DINGTALK_OA_INTEGRATION_DESIGN.md#15-权限和应用配置)
-- 审批附件的归属、引用和清理边界。[文件保留和清理规则](DINGTALK_OA_INTEGRATION_DESIGN.md#13-文件保留和清理规则)
-- 旅客运输票面字段和分类判断依据。[旅客运输发票字段与多行程关系](research/PASSENGER_INVOICE_FIELDS_AND_MULTI_TRIP_RESEARCH.md)
+| 安装、更新、回滚或备用源码部署 | [服务器部署](deployment/README.md) |
+| 打开接单开关、验收一次真实 OA | [正式 OA 验收](deployment/README.md#正式-oa-验收) |
+| 查服务故障和运行业务日志、备份恢复 | [运行、排障与恢复](OPERATIONS.md) |
+| 人工核对 OA 结果或恢复异常任务 | [OA 异常人工核对](OPERATIONS.md#oa-异常人工核对) |
+| 配置钉钉、节假日及镜像拉取的网络出口 | [出口放行清单](deployment/NETWORK_EGRESS.md) |
+| 核对 CI 门禁、镜像标签、digest 和发布清单 | [CI 与镜像发布](CI_AND_RELEASE.md) |

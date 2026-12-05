@@ -163,7 +163,7 @@ function dayTitle(cell: { date: string; otherMonth: boolean }): string {
 .weekday { text-align: center; padding: 4px 0; font-size: 12px; color: var(--el-text-color-secondary); }
 .arrangement-day { min-height: 40px; display: flex; align-items: center; justify-content: center; position: relative; border-radius: 4px; font-size: 14px; }
 .arrangement-day small { position: absolute; font-size: 9px; top: 1px; right: 3px; }
-.muted { color: var(--el-text-color-placeholder); }
+.muted { color: var(--el-text-color-secondary); }
 .rest { background: #fff0ef; color: #b44942; }.work { background: #eaf3ff; color: #2469bc; }
 .arrangement-ranges { min-width: 0; color: var(--el-text-color-regular); }
 .arrangement-ranges-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin: 8px 0 12px; }.arrangement-ranges-heading > span { font-size: 12px; color: var(--el-text-color-secondary); }

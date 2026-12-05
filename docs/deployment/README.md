@@ -4,6 +4,8 @@
 
 受限网络部署前，请按[生产服务器出口放行清单](NETWORK_EGRESS.md)分别开放应用运行与 Docker 拉取镜像所需的域名和端口。
 
+[首次部署](#首次部署) · [更新](#更新) · [回滚](#回滚) · [正式 OA 验收](#正式-oa-验收) · [备用源码部署](#备用源码部署)
+
 ## 首次部署
 
 把本目录的 `compose.yaml` 和服务器的私密 `.env` 放在同一目录。
@@ -20,7 +22,7 @@ OCR 单槽使用 8 个 CPU 线程并限制为 8 GiB，Web 限制 1 核、256 MiB
 30 GiB；剩余资源保留给宿主系统、Docker、页缓存、备份和突发任务。当前程序只允许一个 OCR
 执行槽，不要把 `OCR_CONCURRENCY` 改成大于 1。低资源测试服务器可参考 `compose.dev.yaml`。
 
-启动前，在私密 `.env` 中填写同一个钉钉企业内部应用的 `DINGTALK_CLIENT_ID`、`DINGTALK_CLIENT_SECRET`、`DINGTALK_CORP_ID` 和 `DINGTALK_AGENT_ID`，配置至少一个初始管理员 `ADMIN_USER_IDS`，并用 `openssl rand -hex 32` 生成 `SESSION_SECRET`。首次部署保持 `DINGTALK_OA_WORKER_ENABLED=false`。[权限和应用配置](../DINGTALK_OA_INTEGRATION_DESIGN.md#15-权限和应用配置)
+启动前，在私密 `.env` 中填写同一个钉钉企业内部应用的 `DINGTALK_CLIENT_ID`、`DINGTALK_CLIENT_SECRET`、`DINGTALK_CORP_ID` 和 `DINGTALK_AGENT_ID`，配置至少一个初始管理员 `ADMIN_USER_IDS`，并用 `openssl rand -hex 32` 生成 `SESSION_SECRET`。首次部署保持 `DINGTALK_OA_WORKER_ENABLED=false`。[权限和应用配置](../TECHNICAL_REFERENCE.md#权限和应用配置)
 
 从目标成功发布的 `release.json` 取得 `image_tag`。拉取和启动使用同一个标签，确保前后端来自同一次发布。
 
@@ -43,7 +45,7 @@ docker compose logs --tail=100 backend web
 
 ### 启用 OA 提交
 
-完成迁移、模板映射与权限预检，并核对待处理任务后，在实际传给后端的环境文件中设置 `DINGTALK_OA_WORKER_ENABLED=true`。默认使用 `.env`，设置 `APP_ENV_FILE` 时使用其指定文件。沿用当前已部署的标签重建容器，使后端读取新配置、Web 重新连接后端。[上线前检查](../DINGTALK_OA_INTEGRATION_DESIGN.md#201-上线前检查)
+使用发布镜像时，完成迁移、模板映射与权限预检，并核对待处理任务后，在实际传给后端的环境文件中设置 `DINGTALK_OA_WORKER_ENABLED=true`。默认使用 `.env`，设置 `APP_ENV_FILE` 时使用其指定文件。沿用当前已部署的标签重建容器，使后端读取新配置、Web 重新连接后端。[上线前检查](#上线前检查)
 
 ```bash
 release_tag='<当前部署的 image_tag>'
@@ -67,9 +69,9 @@ cd /opt/dingtalk-travel-reimbursement &&
 
 ### 迁移故障
 
-早期 0029 升级中断后若重启报 `duplicate column name: kind`，先保留并一致性备份现状。包含恢复补丁的镜像会核验已有列定义再安全续跑，结构不一致时停止启动。新版 0029 失败时整体回滚。持续出现 I/O 错误时先排查存储，保留现场和原 `alembic_version`。[迁移修复与兼容细节](../DINGTALK_OA_INTEGRATION_DESIGN.md#数据库版本与历史兼容)
+遇到旧库升级错误时先保留现场并一致性备份，记录原 `alembic_version`。包含修复的镜像可核验并续跑早期 0029 留下的匹配结构。持续出现 I/O 错误时先排查存储。[迁移修复与兼容细节](../TECHNICAL_REFERENCE.md#数据库版本与历史兼容)
 
-镜像入口在迁移前准备 `TEMP_DIR/.spool` 私有目录，并把它传给 SQLite 作为临时目录。只读根文件系统下，`/tmp/expense` 的 tmpfs 挂载会遮住镜像内预建的 `.spool`；有数据的材料表重建可能需要磁盘临时文件，因此不能等应用启动时再创建。旧镜像因 `SQLITE_IOERR_GETTEMPPATH`（6410，表面报 `disk I/O error`）失败时，使用本目录 `env_file` 配置可暂在 `.env` 设置 `TMPDIR=/tmp/expense` 后重新创建容器；只用于 Compose 插值、没有传入容器的变量不会生效。新镜像自动准备目录，无需这项临时设置。
+旧镜像报 `SQLITE_IOERR_GETTEMPPATH`（6410）时，可在实际传给后端的环境文件中暂设 `TMPDIR=/tmp/expense` 后重建容器。当前镜像在迁移前自动准备临时目录。
 
 ### OCR 配置兼容
 
@@ -93,9 +95,9 @@ IMAGE_TAG="$release_tag" docker compose config --quiet &&
 
 先停止接单及 worker，记录当前数据库 revision，并核对目标后端镜像的 `alembic heads`、数据库约束和快照格式兼容性。**不能仅改镜像标签就跨数据库版本回滚**：旧镜像无法识别新 revision，启动时的 `alembic upgrade head` 会失败；部分降级还会因业务记录或审计证据而被明确拒绝。
 
-即使数据库 revision 相同，也须核对目标镜像能读取现有快照、模板映射、普通费用科目、材料和跨部门工作区。版本 13 的编号快照会阻止降到 0029 或更早版本。保留现有数据时，目标镜像须支持已写入的全部格式。[当前 revision、降级限制和快照格式](../DINGTALK_OA_INTEGRATION_DESIGN.md#数据库版本与历史兼容)
+数据库 revision 相同时仍需核对快照、模板映射、普通费用科目、材料和跨部门工作区的兼容性。[当前 revision、降级限制和快照格式](../TECHNICAL_REFERENCE.md#数据库版本与历史兼容)
 
-确认目标镜像支持当前数据库和已保存快照后，从目标发布的 `release.json` 或部署备份中取得 `image_tag`，代入上方更新命令。新发布的标签包含本次执行编号，同一提交重新发布时仍能选回原来通过验证的那一对镜像。Actions 发布清单保留 90 天，长期回滚以部署备份保存的标签和 digest 为准。
+确认兼容后，从目标发布的 `release.json` 或部署备份取得 `image_tag`，代入上方更新命令。长期回滚使用部署备份里的标签和 digest。[发布标签和清单](../CI_AND_RELEASE.md#发布标签和清单)
 
 历史发布可能只有版本标签或 `sha-<完整 commit>`。如果拉取的 digest 与备份或发布清单不符，可把已记录的两个完整 `仓库@sha256:…` 引用填入下面的变量并执行。两次拉取与打标都成功后，将 `.env` 的 `IMAGE_TAG` 设为 `local-rollback`，通过现有 Compose 启动本机刚拉取的镜像。
 
@@ -122,3 +124,78 @@ docker compose up -d --pull never --no-build --wait --wait-timeout 300
 `sqlite_data` 保存数据库，`reimbursement_staging` 保存报销附件和生成文件。升级或重建容器不会删除它们；不要执行 `docker compose down -v`。这两个 volume 应在同一时间点一起备份。
 
 完整恢复演练、就绪检查和提交核对步骤见[运行与运维](../OPERATIONS.md#备份与恢复)。
+
+## 正式 OA 验收
+
+### 上线前检查
+
+- [ ] 已轮换所有曾在对话、日志或临时脚本中出现过的测试 Secret；
+- [ ] 生产配置只通过受控环境变量或密钥系统注入，仓库没有真实凭证；
+- [ ] 已按实际启用的接口开通相应权限，包括启用姓名查询时所需的通讯录搜索权限。应用可见范围和可信域名正确。[权限和应用配置](../TECHNICAL_REFERENCE.md#权限和应用配置)
+- [ ] 生产 `processCode`、AgentId、CorpId 确认属于同一企业应用；
+- [ ] 已确认生产报销模板可通过钉钉普通 OA API 发起。管理员已完成 inspect、报销基础字段、代报的报销人和报销部门、出差公司和预算来源的映射，以及 Schema 指纹确认。
+- [ ] 每个出差模板的日期字段、出差类别选项和关联控件允许范围已经确认；
+- [ ] 钉钉模板的审批人、条件分支和抄送已经由业务负责人检查；
+- [ ] 已核对各出差模板返回的实际抄送操作和接收人，正反样本验证只有实际接收人能代报。授权与草稿切换已分别在桌面和移动端验收。
+- [ ] Excel 正式模板已用 Microsoft Excel 验证打开与打印。预算代码、补助规则和费用类别通过业务验收。[业务验收依赖](../PRODUCT_CONTRACT.md#业务验收依赖)
+- [ ] 已向员工说明统一上传的用途确认、行程自动匹配与人工确认、单张票据超过 500 元的付款凭证规则、铁路豁免及金额按人民币填写的口径。
+- [ ] SQLite 已迁移到[当前 head](../TECHNICAL_REFERENCE.md#数据库版本与历史兼容)，SQLite 与 staging 持久卷均可备份恢复；
+- [ ] 部署文件仍保持 `DINGTALK_OA_WORKER_ENABLED=false`，未在预检前消费正式任务；
+- [ ] 已列出所有非终态 submission，没有任何未经确认便会在 worker 开启后被处理的历史任务；
+- [ ] 在原生 Linux/amd64 目标机核对断网启动、持久卷恢复和实际 HTTP/HTTPS 入口。用脱敏独立票据验证 OCR 与可用资源，`/api/ready` 正常。
+- [ ] 完整自动测试、类型检查、Lint、构建、Compose 和 Nginx 门禁通过；
+- [ ] 请求日志可按请求 ID 检索；业务任务及恢复依据通过受权访问的任务状态和恢复审计定位，不要求普通日志输出 `submissionId`。`MANUAL_REVIEW` 有明确值班责任人；
+- [ ] 若配置详情 URL，已分别在实际使用的 PC 和移动端钉钉验证；否则保留通用审批入口。
+- [ ] 准备单次真实综合验收时，再显式设置 `DINGTALK_OA_WORKER_ENABLED=true`，并确认租约覆盖单次远端超时和检查点余量。
+
+### 一次真实提交演练
+
+真实 OA 验收只发起一次经确认的正式提交。执行前由业务负责人确认：
+
+- 测试员工和当前部门；
+- 报销模板和出差模板；
+- 至少一张属于该员工、状态为已完成且同意的出差审批；
+- 至少两份脱敏原始文件，覆盖票据/发票和只附加材料；
+- 所属公司、预算代码、日期、金额和补助；
+- 本次会真正启动测试模板的审批流，审批人已知情。
+
+验收步骤：
+
+1. 从钉钉工作台进入 H5 并免登；
+2. 页面自动恢复或准备报销，选择或重新确认本人已通过的出差审批，确认公司/预算只读带入且项目标签正确；检查多选限制；
+3. 统一上传多份原件，核对阶段进度、用途分类、单列表预览和编辑；确认不明确用途，核对行程候选元信息和推荐；验证网约车缺行程单、住宿缺住宿明细文件、需要付款凭证的单张票据未关联凭证均阻止提交，按费用定位补齐后解除限制；
+4. 填写一部分内容并等待“已保存”，刷新确认费用、材料引用、关联审批及补助恢复；
+5. 预览 Excel，核对姓名、部门、预算代码项目、费用行、补助、合计和文件名；境外样本核对管理员设置的每日标准及自动计算总额。用快照重新生成 Excel 时，核对关键单元格，工作簿的时间元数据可能导致整体哈希变化。
+6. 点击一次正式提交，等待最新内容保存和确认，不在处理中另建报销；
+7. 观察状态经过校验、生成、上传、创建和回读，最终成为 `SUBMITTED`；
+8. 打开钉钉 OA，人工确认 10 个表单字段；
+9. 确认关联审批可打开正确出差实例；
+10. 确认附件恰好为票据汇总 PDF、最终 Excel，并逐个预览/下载；检查汇总页数、发票与关联材料顺序、图像完整性和实际打印可读性；
+11. 使用同一键、不同键、刷新页面和另一浏览器只做读取恢复，确认都返回同一 `submissionId/processInstanceId`，钉钉只有一张 OA；
+12. 确认服务器本地副本随后被安全清理，OA 中远端附件仍可正常访问；
+13. 记录审批业务编号、实例 ID、模板指纹、测试时间和检查结果，不记录 Secret 或票据敏感正文。
+
+只有这一项综合验收和全部代码门禁都通过后，才能把当前集成标记为可投入生产使用。
+
+## 备用源码部署
+
+源码部署使用仓库根目录的 Compose 配置和已校验的宿主模型。以下命令在仓库根目录执行。[模型目录](../../backend/models/README.md)
+
+目标服务器使用 Linux x86_64/amd64。Apple Silicon Mac 上的 Docker Compose 会通过
+`TARGET_PLATFORM=linux/amd64` 将前后端统一构建为目标架构；本机运行时使用模拟架构，适合
+构建和联调，不建议承担正式 OCR：
+
+```bash
+cp .env.production.example .env
+chmod 600 .env
+# 填写钉钉应用凭据和 AgentId、管理员 userId，并用 `openssl rand -hex 32` 生成 SESSION_SECRET
+make deploy
+```
+
+`make deploy` 会先检查 Compose 展开、Nginx 安全策略和本地 OCR 模型，再构建并等待容器
+健康检查通过；可用 `make logs` 查看日志。只想预检而不启动时执行 `make deploy-check`。随后验证
+`http://127.0.0.1:8080/api/ready`。如需其他设备直接使用 HTTP，还需在 `.env` 中设置合适的
+`APP_BIND_ADDRESS`；如需反向代理，可选用 HTTP 或 HTTPS 入口。发布前可执行
+`make verify`，一次完成后端测试/Lint、前端测试/类型检查/Lint/构建和部署静态检查。
+
+首次启动保持 `DINGTALK_OA_WORKER_ENABLED=false`。通过上线前检查并确认接单时，在仓库根目录的 `.env` 中将其设为 `true`，重新运行 `make deploy`，再核对实际入口的 `/api/config/public` 中 `data.oaSubmissionEnabled`。[上线前检查](#上线前检查) · [worker 行为](../TECHNICAL_REFERENCE.md#运行方式)

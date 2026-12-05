@@ -1,7 +1,10 @@
 <script setup lang="ts" generic="Employee extends { name: string; departmentNames?: string[] }">
+import type { InputInstance } from 'element-plus'
 import { onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { apiErrorMessage } from '@/api/errors'
 import ActionableAlert from '@/components/ActionableAlert.vue'
+import PendingActionButton from '@/components/PendingActionButton.vue'
+import { keepActionVisible } from '@/utils/visibleAction'
 
 const open = defineModel<boolean>({ required: true })
 const props = defineProps<{
@@ -15,9 +18,10 @@ const props = defineProps<{
   mobile?: boolean
   appendToBody?: boolean
 }>()
-const emit = defineEmits<{ choose: [employee: Employee] }>()
+const emit = defineEmits<{ choose: [employee: Employee]; 'search-start': [] }>()
 
 const query = ref('')
+const searchInput = ref<InputInstance>()
 const loading = ref(false)
 const searched = ref(false)
 const error = ref('')
@@ -39,22 +43,28 @@ watch(open, () => {
 }, { flush: 'sync' })
 onBeforeUnmount(resetResults)
 
-async function lookup(): Promise<void> {
+async function lookup(event?: Event): Promise<void> {
+  const trigger = event?.currentTarget
   const text = query.value.trim()
-  if (!open.value || !text || props.busy) return
-  resetResults()
+  if (!open.value || !text || props.busy || loading.value) return
+  const keepRetryVisible = keepActionVisible(event, '.el-dialog__body')
   const request = new AbortController()
   pendingSearch = request
+  emit('search-start')
   loading.value = true
   try {
     const result = await props.search(text, request.signal)
     if (pendingSearch === request && open.value) {
       matches.value = result
       searched.value = true
+      if (error.value && trigger instanceof HTMLElement && trigger.closest('.employee-directory-feedback')
+        && document.activeElement === trigger) searchInput.value?.input?.focus({ preventScroll: true })
+      error.value = ''
     }
   } catch (cause) {
     if (pendingSearch === request && open.value) {
       error.value = props.formatSearchError?.(cause) ?? apiErrorMessage(cause, '员工查询失败，请重试')
+      keepRetryVisible()
     }
   } finally {
     if (pendingSearch === request) {
@@ -63,6 +73,14 @@ async function lookup(): Promise<void> {
     }
   }
 }
+
+function choose(employee: Employee): void {
+  if (props.busy) return
+  pendingSearch?.abort()
+  pendingSearch = undefined
+  loading.value = false
+  emit('choose', employee)
+}
 </script>
 
 <template>
@@ -70,7 +88,7 @@ async function lookup(): Promise<void> {
     v-model="open"
     :title="title"
     width="min(480px, calc(100vw - 32px))"
-    class="employee-search-dialog"
+    class="employee-directory-dialog employee-search-dialog"
     :class="{ 'employee-search-dialog--mobile': mobile }"
     :append-to-body="appendToBody"
     :close-on-click-modal="!busy"
@@ -82,6 +100,7 @@ async function lookup(): Promise<void> {
       @submit.prevent="lookup"
     >
       <el-input
+        ref="searchInput"
         v-model="query"
         aria-label="员工姓名或 userId"
         placeholder="输入员工姓名或 userId"
@@ -89,14 +108,14 @@ async function lookup(): Promise<void> {
         :disabled="busy"
         @input="resetResults"
       />
-      <el-button
+      <PendingActionButton
         native-type="submit"
         type="primary"
         :disabled="!query.trim() || busy"
-        :loading="loading"
+        :busy="loading"
       >
         搜索
-      </el-button>
+      </PendingActionButton>
     </form>
     <p
       v-if="help"
@@ -104,38 +123,70 @@ async function lookup(): Promise<void> {
     >
       {{ help }}
     </p>
-    <ActionableAlert
-      v-if="error || selectionError"
-      :message="error || selectionError || ''"
-      :omit-retry-hint="Boolean(error)"
-    />
-    <p
-      v-if="searched && !matches.length"
-      role="status"
+    <div
+      class="employee-directory-results"
+      :aria-busy="loading"
     >
-      未找到可选择的员工
-    </p>
-    <ul
-      v-if="matches.length"
-      class="employee-matches"
-      aria-label="匹配的员工"
-    >
-      <li
-        v-for="employee in matches"
-        :key="employeeId(employee)"
+      <ul
+        v-if="matches.length"
+        class="employee-matches"
+        aria-label="匹配的员工"
       >
-        <button
-          type="button"
-          class="employee-match"
-          :disabled="busy"
-          @click="emit('choose', employee)"
+        <li
+          v-for="employee in matches"
+          :key="employeeId(employee)"
         >
-          <strong>{{ employee.name }}</strong>
-          <span v-if="employee.departmentNames?.length">{{ employee.departmentNames.join('、') }}</span>
-          <span v-if="employeeId(employee) !== employee.name">{{ employeeId(employee) }}</span>
-        </button>
-      </li>
-    </ul>
+          <button
+            type="button"
+            class="employee-match"
+            :aria-disabled="busy || undefined"
+            @click="choose(employee)"
+          >
+            <strong>{{ employee.name }}</strong>
+            <span v-if="employee.departmentNames?.length">{{ employee.departmentNames.join('、') }}</span>
+            <span
+              v-if="employeeId(employee) !== employee.name"
+              class="reference-number"
+            >{{ employeeId(employee) }}</span>
+          </button>
+        </li>
+      </ul>
+    </div>
+    <div class="employee-directory-feedback">
+      <ActionableAlert
+        v-if="error || selectionError"
+        :message="selectionError || error"
+        :omit-retry-hint="Boolean(error && !selectionError)"
+      >
+        <template
+          v-if="error && !selectionError"
+          #actions
+        >
+          <PendingActionButton
+            type="primary"
+            link
+            :busy="loading"
+            :disabled="busy"
+            @click="lookup"
+          >
+            重试查询
+          </PendingActionButton>
+        </template>
+      </ActionableAlert>
+      <p
+        v-else-if="loading || (searched && !matches.length)"
+        class="field-help employee-search-status"
+        role="status"
+      >
+        {{ loading ? (matches.length ? '上次查询 · 更新中' : '正在查找员工…') : '未找到可选择的员工' }}
+      </p>
+      <p
+        v-if="error && matches.length"
+        class="field-help employee-search-status"
+      >
+        上次查询
+      </p>
+    </div>
     <template #footer>
       <el-button
         :disabled="busy"
@@ -149,17 +200,15 @@ async function lookup(): Promise<void> {
 
 <style scoped>
 .employee-search { display: flex; gap: 8px; }
-.employee-search .el-button { flex-shrink: 0; }
+.employee-search .el-button { flex: 0 0 88px; }
 
 .employee-matches {
   padding: 0;
-  margin: 12px 0 0;
+  margin: 0;
   list-style: none;
-  max-height: min(48vh, 320px);
-  overflow-y: auto;
 }
 
-.employee-search-help { color: var(--el-text-color-secondary); margin: 8px 0 0; }
+.employee-search-help, .employee-search-status { color: var(--el-text-color-secondary); margin: 8px 0 0; }
 
 .employee-match {
   display: flex;
@@ -176,7 +225,8 @@ async function lookup(): Promise<void> {
   cursor: pointer;
 }
 
-.employee-match:hover:not(:disabled) { background: var(--el-fill-color-light); }
+.employee-match:hover:not([aria-disabled='true']) { background: var(--el-fill-color-light); }
+.employee-match[aria-disabled='true'] { cursor: wait; }
 .employee-match strong, .employee-match span { overflow-wrap: anywhere; min-inline-size: 0; }
 .employee-match span { font-size: 12px; }
 :global(.employee-search-dialog--mobile .el-input__wrapper),

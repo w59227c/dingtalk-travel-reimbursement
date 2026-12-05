@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
 import ActionableAlert from '@/components/ActionableAlert.vue'
+import PendingActionButton from '@/components/PendingActionButton.vue'
 import type { MaterialEdits } from '@/types/materialDetails'
 import type { ReimbursementDraftFile } from '@/types/reimbursements'
 import { attachmentKindLabels } from '@/utils/receiptFiles'
@@ -12,6 +13,7 @@ const props = defineProps<{
   file: ReimbursementDraftFile | null
   mobile: boolean
   disabled: boolean
+  saving: boolean
   linkedCount: number
   unlinkable: boolean
   error?: string
@@ -19,6 +21,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   save: [value: { purpose: MaterialPurpose; materialEdits?: MaterialEdits }]
   unlink: []
+  dismissError: []
   closed: []
 }>()
 const visible = defineModel<boolean>({ required: true })
@@ -28,6 +31,7 @@ const attemptedSave = ref(false)
 const activeWaybillRow = ref<number | null>(null)
 const content = ref<HTMLElement>()
 const layout = ref<InstanceType<typeof ExpenseReceiptReviewLayout>>()
+const saveButton = ref<InstanceType<typeof PendingActionButton>>()
 let baseline: MaterialForm = { fields: {}, rows: [] }
 const schema = computed(() => purpose.value === 'other' ? undefined : materialForms[purpose.value])
 const edits = computed(() => materialFormEdits(purpose.value, form.value, baseline))
@@ -110,6 +114,11 @@ function save(): void {
   }
   emit('save', { purpose: purpose.value, materialEdits: edits.value })
 }
+
+function dismissError(event: MouseEvent): void {
+  if (document.activeElement === event.currentTarget) saveButton.value?.focus()
+  emit('dismissError')
+}
 </script>
 
 <template>
@@ -118,6 +127,8 @@ function save(): void {
     title="编辑"
     width="min(960px, calc(100% - 24px))"
     align-center
+    class="material-review-dialog"
+    body-class="material-review-dialog__body"
     data-testid="material-edit-dialog"
     @closed="emit('closed')"
   >
@@ -246,12 +257,23 @@ function save(): void {
         </el-form>
       </ExpenseReceiptReviewLayout>
     </div>
-    <ActionableAlert
-      v-if="error"
-      class="material-edit-error"
-      :message="error"
-    />
     <template #footer>
+      <ActionableAlert
+        v-if="error"
+        class="material-edit-error"
+        :message="error"
+        omit-retry-hint
+      >
+        <template #actions>
+          <el-button
+            link
+            type="primary"
+            @click="dismissError"
+          >
+            收起提示
+          </el-button>
+        </template>
+      </ActionableAlert>
       <div class="material-edit-footer">
         <el-button
           v-if="unlinkable"
@@ -265,13 +287,15 @@ function save(): void {
           <el-button @click="visible = false">
             取消
           </el-button>
-          <el-button
+          <PendingActionButton
+            ref="saveButton"
             type="primary"
             :disabled="disabled"
+            :busy="saving"
             @click="save"
           >
             保存
-          </el-button>
+          </PendingActionButton>
         </div>
       </div>
     </template>
@@ -279,7 +303,7 @@ function save(): void {
 </template>
 
 <style scoped>
-.material-edit-content { max-height: 68dvh; overflow: auto; overscroll-behavior: contain; }
+.material-edit-content { flex: none; }
 .material-edit-filename { margin: 0 0 12px; color: var(--el-text-color-primary); font-weight: 600; overflow-wrap: anywhere; }
 .material-edit-form { container: material-edit / inline-size; }
 .material-edit-form > p { margin-top: 0; }
@@ -302,7 +326,12 @@ function save(): void {
   cursor: pointer;
 }
 .material-edit-row-toggle__action { margin-inline-start: auto; }
-.material-edit-error { margin-top: 8px; }
+.material-edit-error {
+  margin-block-end: 8px;
+  max-block-size: min(160px, 28dvh);
+  overflow: auto;
+  text-align: start;
+}
 .material-edit-footer { display: flex; flex-wrap: wrap; gap: 8px; }
 .material-edit-footer > div { margin-inline-start: auto; }
 </style>

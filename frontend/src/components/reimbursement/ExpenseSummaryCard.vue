@@ -135,13 +135,6 @@ async function downloadExcel(): Promise<void> {
         </el-button>
       </template>
     </ActionableAlert>
-    <ActionableAlert
-      v-if="previewFailure"
-      :message="previewFailure"
-      :message-id="previewFailureId"
-      omit-retry-hint
-      class="summary-calculation-error excel-preview-failure"
-    />
     <div class="excel-download-action">
       <el-button
         :loading="preparingPreview || drafts.downloadingPreview"
@@ -171,6 +164,13 @@ async function downloadExcel(): Promise<void> {
         点击后由钉钉下载并打开报销单。
       </p>
     </div>
+    <ActionableAlert
+      v-if="previewFailure"
+      :message="previewFailure"
+      :message-id="previewFailureId"
+      omit-retry-hint
+      class="summary-calculation-error excel-preview-failure"
+    />
     <slot name="submission" />
   </el-card>
 </template>
@@ -188,8 +188,7 @@ async function downloadExcel(): Promise<void> {
 .summary-card--preview-only { margin: 0; border: 0; border-radius: 0; background: transparent; overflow: visible; }
 .summary-card.summary-card--preview-only :deep(.el-card__body) { padding: 0; }
 .summary-card--preview-only .excel-download-action { margin: 0; justify-items: start; }
-.summary-card--preview-only .excel-preview-failure + .excel-download-action { margin-top: 12px; }
-.summary-card--preview-only .excel-download-action :deep(.el-button) { min-width: 0; width: auto; }
+.summary-card--preview-only .excel-download-action :deep(.el-button) { min-width: 132px; width: auto; }
 .summary-card--preview-only .field-error { margin: 6px 0 0; }
 .excel-preview-help {
   max-width: 520px;

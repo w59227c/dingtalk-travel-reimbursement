@@ -143,6 +143,8 @@ watch(() => props.disabled, value => { if (value) open.value = false })
       v-model="open"
       title="选择部门"
       :width="mobile ? 'min(520px, calc(100vw - 32px))' : 'min(680px, calc(100vw - 32px))'"
+      :top="mobile ? '4vh' : undefined"
+      class="department-directory-dialog"
       :class="{ 'settings-dialog--mobile': mobile }"
       append-to-body
     >
@@ -216,4 +218,15 @@ watch(() => props.disabled, value => { if (value) open.value = false })
 .directory-picked { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
 .directory-picked .el-tag { max-width: 100%; height: auto; min-height: 24px; white-space: normal; }
 .directory-picked :deep(.el-tag__content) { min-width: 0; overflow-wrap: anywhere; }
+:global(.department-directory-dialog) {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100dvh - var(--el-dialog-margin-top, 15vh) - 16px);
+  margin-bottom: 0;
+}
+:global(.department-directory-dialog > .el-dialog__body) {
+  min-height: 0;
+  overflow-y: auto;
+}
+:global(.department-directory-dialog > :is(.el-dialog__header, .el-dialog__footer)) { flex-shrink: 0; }
 </style>

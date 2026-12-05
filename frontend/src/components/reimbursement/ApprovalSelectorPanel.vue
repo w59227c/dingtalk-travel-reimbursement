@@ -47,11 +47,6 @@ const maxReached = computed(() => props.maxSelections !== undefined && props.sel
 watch(() => props.queryNeedsAdjustment, (value) => { if (value) filtersOpen.value = true }, { immediate: true })
 watch(() => props.resultScope, () => { page.value = 1 })
 watch(pageCount, (count) => { page.value = Math.min(page.value, count) })
-
-function search() {
-  page.value = 1
-  emit('search')
-}
 </script>
 
 <template>
@@ -61,6 +56,7 @@ function search() {
     :data-testid="`${kind}-approval-section`"
     :aria-labelledby="headingId"
     :aria-busy="busy || loading"
+    :tabindex="general ? -1 : undefined"
   >
     <div
       class="travel-approval-heading"
@@ -152,7 +148,7 @@ function search() {
           <el-button
             class="travel-query-button"
             :loading="loading"
-            @click="search"
+            @click="emit('search')"
           >
             {{ searchLabel || '查询审批' }}
           </el-button>
@@ -162,7 +158,9 @@ function search() {
         </p>
       </fieldset>
 
-      <slot name="notifications" />
+      <div class="approval-query-feedback">
+        <slot name="notifications" />
+      </div>
 
       <el-skeleton
         v-if="loading && rows.length === 0"
@@ -174,12 +172,14 @@ function search() {
         v-else-if="rows.length === 0"
         :description="emptyDescription"
         :image-size="72"
+        :tabindex="general ? -1 : undefined"
       >
         <slot name="empty-actions" />
       </el-empty>
       <div
         v-else
         class="travel-approval-list"
+        :tabindex="general ? -1 : undefined"
         :aria-label="general ? '可关联的本人审批' : '可关联的出差审批'"
         aria-live="polite"
       >

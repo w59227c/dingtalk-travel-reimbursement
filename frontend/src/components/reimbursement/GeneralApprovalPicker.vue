@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import ActionableAlert from '@/components/ActionableAlert.vue'
+import PendingActionButton from '@/components/PendingActionButton.vue'
 import RequestErrorMessage from '@/components/RequestErrorMessage.vue'
-import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue'
 import { apiErrorCode, apiErrorMessage, withRequestId } from '@/api/errors'
 import { getGeneralApprovalTemplates, getSavedGeneralApprovals, listGeneralApprovals } from '@/api/reimbursements'
 import type { GeneralApproval, GeneralApprovalIncompleteReason, GeneralApprovalTemplate, GeneralApprovalSearchResult } from '@/types/reimbursements'
 import { APPROVAL_QUERY_UPSTREAM_DATE_ERROR, approvalQueryDateError, shanghaiToday, type ApprovalQueryRange } from '@/utils/approvalQueryDates'
+import { firstVisibleWorkspaceAction, workspaceViewport } from '@/utils/visibleAction'
 import ApprovalSelectorPanel from './ApprovalSelectorPanel.vue'
 
 const props = defineProps<{
@@ -88,6 +90,50 @@ const failureDescriptions: Record<GeneralApprovalIncompleteReason, string> = {
 const failedBatchDescriptions = computed(() => failedBatches.value.map(({ reasons, requestId }) =>
   withRequestId(reasons.map(reason => failureDescriptions[reason]).join(''), requestId),
 ))
+const queryFeedback = computed(() => {
+  if (!dateError.value && (rangeChanged.value || (!error.value && !incomplete.value))) return null
+  return {
+    message: dateError.value || error.value || (processCode.value ? '审批查询未完成' : '审批类别加载未完成。'),
+    type: dateError.value || error.value ? 'error' as const : 'warning' as const,
+    details: dateError.value ? [] : failedBatchDescriptions.value,
+    partial: !dateError.value && (incomplete.value || failedBatchDescriptions.value.length > 0),
+    reused: reusedResults.value,
+    retry: !props.readonly && !queryNeedsAdjustment.value && !directoryLimitOnly.value,
+    retryLabel: quotaExceeded.value ? '额度恢复后重试' : rateLimited.value ? '稍后重试'
+      : processCode.value && !templateInvalid.value ? '重试查询' : '重新加载',
+  }
+})
+// Show the last completed attempt while the same search builds a new result.
+const previousQueryFeedback = shallowRef<typeof queryFeedback.value>(null)
+const displayedQueryFeedback = computed(() => previousQueryFeedback.value ?? queryFeedback.value)
+const queryStatus = ref<HTMLElement>()
+watch(() => displayedQueryFeedback.value?.retry, async (retry) => {
+  const focused = document.activeElement
+  if (retry || !focused?.matches('[data-general-approval-retry]')) return
+  const section = focused.closest<HTMLElement>('.travel-approval-section')
+  if (!section) return
+  const { top, bottom } = workspaceViewport(section)
+  const button = focused.getBoundingClientRect()
+  const anchor = button.bottom > top && button.top < bottom
+    ? [...section.querySelectorAll('.travel-approval-row')].find(row => {
+      const box = row.getBoundingClientRect()
+      return box.bottom > top && box.top < bottom
+    }) : undefined
+  const anchorTop = anchor?.getBoundingClientRect().top
+
+  await nextTick()
+  if (focused.isConnected || document.activeElement !== document.body || !section.getClientRects().length) return
+  if (anchor?.isConnected && anchorTop !== undefined) {
+    window.scrollBy({ top: anchor.getBoundingClientRect().top - anchorTop, behavior: 'instant' })
+  }
+  const viewport = workspaceViewport(section)
+  const statusBox = queryStatus.value?.getBoundingClientRect()
+  const visibleStatus = statusBox?.height && statusBox.top >= viewport.top && statusBox.bottom <= viewport.bottom
+  const results = section.querySelector<HTMLElement>('.travel-approval-list, .el-empty')
+  const resultAction = results && firstVisibleWorkspaceAction(results)
+  const target = visibleStatus ? queryStatus.value : resultAction ?? firstVisibleWorkspaceAction(section) ?? results
+  target?.focus({ preventScroll: true })
+})
 const nextCursor = ref('')
 const items = ref<GeneralApproval[]>([])
 const queryItemIds = new Set<string>()
@@ -150,21 +196,25 @@ function cancelSearch(): void {
   request = undefined
   previous?.abort()
   loading.value = false
+  previousQueryFeedback.value = null
 }
 function cancelTemplateLoad(): void {
   templateRequest?.abort()
   templateRequest = undefined
   loadingTemplates.value = false
+  previousQueryFeedback.value = null
 }
 
-function resetResults(): void {
+function resetResults(keepError = false): void {
   cancelSearch()
   activeRange.value = null
   nextCursor.value = ''
   complete.value = false
   reusedResults.value = false
-  error.value = ''
-  errorCode.value = ''
+  if (!keepError) {
+    error.value = ''
+    errorCode.value = ''
+  }
   incomplete.value = false
   incompleteReasons.value = []
   failedBatches.value = []
@@ -181,15 +231,17 @@ function recordQueryFailures(response: GeneralApprovalSearchResult): void {
 
 async function loadTemplates(refresh = false): Promise<void> {
   if (!queryAvailable.value || props.busy || templateRequest) return
-  if (refresh) resetResults()
-  error.value = ''
-  errorCode.value = ''
+  const feedback = displayedQueryFeedback.value
+  if (refresh) resetResults(true)
   const controller = new AbortController()
   templateRequest = controller
+  previousQueryFeedback.value = feedback
   loadingTemplates.value = true
   try {
     const response = await getGeneralApprovalTemplates(controller.signal, refresh)
     if (templateRequest !== controller) return
+    error.value = ''
+    errorCode.value = ''
     if (response.complete && !response.templates?.some(item => item.processCode === processCode.value)) {
       processCode.value = ''
     }
@@ -208,6 +260,7 @@ async function loadTemplates(refresh = false): Promise<void> {
     if (templateRequest === controller) {
       templateRequest = undefined
       loadingTemplates.value = false
+      previousQueryFeedback.value = null
     }
   }
   if (refresh && processCode.value && !error.value && templates.value.some(
@@ -245,14 +298,16 @@ async function search(cursor?: string, refresh = false, recoverExpiredCursor = t
     const rangeError = approvalQueryDateError(visible.from, visible.to)
     if (rangeError) { errorCode.value = ''; error.value = rangeError; return }
   }
+  const feedback = rangeChanged.value ? null : displayedQueryFeedback.value
   cancelSearch()
+  previousQueryFeedback.value = feedback
   if (!resumeCursor) {
     if (!activeRange.value || rangeChanged.value || defaultRangeRolled) {
       items.value = []
       queryPolicy.value = undefined
+      querySequence.value += 1
     }
     activeRange.value = { ...visible, defaultRangeEnd }
-    querySequence.value += 1
     nextCursor.value = ''
     queryItemIds.clear()
     incompleteReasons.value = []
@@ -269,9 +324,6 @@ async function search(cursor?: string, refresh = false, recoverExpiredCursor = t
   const defaultRangeExpired = () => Boolean(range.defaultRangeEnd && shanghaiToday() !== range.defaultRangeEnd)
   loading.value = true
   complete.value = false
-  error.value = ''
-  errorCode.value = ''
-  incomplete.value = false
   let pageCursor = resumeCursor
   try {
     const seenCursors = new Set<string>()
@@ -291,6 +343,8 @@ async function search(cursor?: string, refresh = false, recoverExpiredCursor = t
         ...(refresh && !pageCursor ? { refresh: true } : {}),
       }, controller.signal)
       if (!acceptsResponse()) return
+      error.value = ''
+      errorCode.value = ''
       reusedResults.value ||= Boolean(response.reused)
       if (response.queryPolicy) queryPolicy.value = response.queryPolicy
       if (response.templates) templates.value = response.templates
@@ -329,6 +383,7 @@ async function search(cursor?: string, refresh = false, recoverExpiredCursor = t
     if (request === controller) {
       request = undefined
       loading.value = false
+      previousQueryFeedback.value = null
     }
   }
 }
@@ -469,34 +524,26 @@ onBeforeUnmount(() => { cancelSearch(); cancelTemplateLoad() })
         按管理员设置的模板范围查询，部分审批类型已排除；已有审批关联保留。
       </p>
       <p
-        v-if="reusedResults && !rangeChanged && !readonly"
+        v-if="(previousQueryFeedback?.reused ?? reusedResults) && !rangeChanged && !readonly"
         class="field-help"
         data-testid="general-approval-reused"
       >
         已复用近 5 分钟内的审批目录或结果，点击「刷新审批」可获取最新信息。
       </p>
       <p
-        v-if="loading"
+        v-if="loading || (activeRange && !rangeChanged)"
+        ref="queryStatus"
+        class="field-help"
         role="status"
-        class="field-help"
-        data-testid="general-approval-query-progress"
+        tabindex="-1"
+        :data-testid="loading ? 'general-approval-query-progress' : complete && !error ? 'general-approval-query-complete' : 'general-approval-query-count'"
       >
-        正在查询审批，已找到 {{ items.length }} 张，当前筛选 {{ filteredItems.length }} 张；结果仍在补充。
-      </p>
-      <p
-        v-else-if="complete && !rangeChanged && !error"
-        role="status"
-        class="field-help"
-        data-testid="general-approval-query-complete"
-      >
-        当前范围已查完，共查到 {{ items.length }} 张审批，当前筛选 {{ filteredItems.length }} 张。
-      </p>
-      <p
-        v-else-if="activeRange && !rangeChanged"
-        class="field-help"
-        data-testid="general-approval-query-count"
-      >
-        已查到 {{ items.length }} 张审批，当前筛选 {{ filteredItems.length }} 张。
+        <template v-if="loading && !previousQueryFeedback">
+          正在查询审批，已找到 {{ items.length }} 张，当前筛选 {{ filteredItems.length }} 张；结果仍在补充。
+        </template>
+        <template v-else>
+          {{ complete && !loading && !error ? '当前范围已查完，共查到' : '已查到' }} {{ items.length }} 张审批，当前筛选 {{ filteredItems.length }} 张。
+        </template>
       </p>
       <ActionableAlert
         v-if="defaultRangeChanged && !selectionRangeChanged"
@@ -523,22 +570,22 @@ onBeforeUnmount(() => { cancelSearch(); cancelTemplateLoad() })
         class="travel-query-alert"
       />
       <ActionableAlert
-        v-if="dateError || ((error || incomplete) && !rangeChanged)"
-        :message="dateError || error || (processCode ? '审批查询未完成' : '审批类别加载未完成。')"
-        :omit-retry-hint="!dateError && !readonly && !queryNeedsAdjustment && !directoryLimitOnly"
-        :type="dateError || error ? 'error' : 'warning'"
+        v-if="displayedQueryFeedback"
+        :message="displayedQueryFeedback.message"
+        :omit-retry-hint="displayedQueryFeedback.retry"
+        :type="displayedQueryFeedback.type"
         class="travel-query-alert"
       >
         <div
-          v-if="!dateError && (incomplete || failedBatchDescriptions.length)"
+          v-if="displayedQueryFeedback.partial"
           class="approval-query-feedback-details"
         >
           <div
-            v-if="failedBatchDescriptions.length"
+            v-if="displayedQueryFeedback.details.length"
             class="approval-query-failures"
           >
             <p
-              v-for="(description, index) in failedBatchDescriptions"
+              v-for="(description, index) in displayedQueryFeedback.details"
               :key="index"
             >
               <RequestErrorMessage :message="description" />
@@ -549,18 +596,19 @@ onBeforeUnmount(() => { cancelSearch(); cancelTemplateLoad() })
           </p>
         </div>
         <template
-          v-if="!readonly && !queryNeedsAdjustment && !directoryLimitOnly"
+          v-if="displayedQueryFeedback.retry"
           #actions
         >
-          <el-button
+          <PendingActionButton
             link
             type="primary"
             :disabled="busy"
-            :loading="loading || loadingTemplates"
+            :busy="loading || loadingTemplates"
+            data-general-approval-retry
             @click="retryQuery"
           >
-            {{ quotaExceeded ? '额度恢复后重试' : rateLimited ? '稍后重试' : processCode && !templateInvalid ? '重试查询' : '重新加载' }}
-          </el-button>
+            {{ displayedQueryFeedback.retryLabel }}
+          </PendingActionButton>
         </template>
       </ActionableAlert>
       <ActionableAlert

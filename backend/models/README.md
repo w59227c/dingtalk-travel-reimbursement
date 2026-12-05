@@ -1,7 +1,7 @@
 # 本地 OCR 模型挂载点
 
 正式发布镜像在构建阶段自动下载并校验模型，无需宿主模型目录，见
-[GitHub Actions 镜像构建说明](../../docs/GITHUB_ACTIONS_SETUP.md)。下面的目录布局仍用于本机
+[GitHub Actions 镜像构建说明](../../docs/CI_AND_RELEASE.md)。下面的目录布局仍用于本机
 开发和 `docker-compose.yml` 的显式模型挂载。
 
 本机准备或切换模型后，按开发文档核对实际推理和就绪状态。[本地 OCR 联调](../../docs/DEVELOPMENT.md#macos-arm64-本地-ocr-联调)

@@ -10,7 +10,7 @@ defineProps<{
   switchError: string
   mobile?: boolean
 }>()
-const emit = defineEmits<{ choose: [employee: ReimbursementEmployee] }>()
+const emit = defineEmits<{ choose: [employee: ReimbursementEmployee]; 'search-start': [] }>()
 
 function formatSearchError(cause: unknown): string {
   if (['REIMBURSEMENT_EMPLOYEE_SEARCH_UNAVAILABLE', 'DINGTALK_PERMISSION_MISSING'].includes(apiErrorCode(cause) ?? '')) {
@@ -32,5 +32,6 @@ function formatSearchError(cause: unknown): string {
     help="姓名搜索不可用时，可以用准确的员工 userId 搜索。"
     :format-search-error="formatSearchError"
     @choose="emit('choose', $event)"
+    @search-start="emit('search-start')"
   />
 </template>

@@ -1,6 +1,7 @@
 import ElementPlus from 'element-plus'
 import { DOMWrapper, flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ReportedApiError } from '@/api/errors'
 import {
   getGeneralApprovalQueryPolicy, getGeneralApprovalQueryTemplates, updateGeneralApprovalQueryPolicy,
   type GeneralApprovalQueryPolicy,
@@ -225,6 +226,39 @@ describe.each([false, true])('approval template exclusions, mobile=%s', mobile =
     await flushPromises()
     expect(checkbox('PROC-A').element.checked).toBe(true)
     expect(wrapper.getComponent({ name: 'ElDialog' }).props('modelValue')).toBe(true)
+  })
+
+  it('shows conflict reload failures in the picker and keeps the recovery action focused', async () => {
+    vi.mocked(updateGeneralApprovalQueryPolicy).mockRejectedValueOnce(
+      new ReportedApiError('SETTINGS_REVISION_CONFLICT', '设置版本已更新', 'fixture-conflict'),
+    )
+    const wrapper = await open(mobile)
+    await checkbox('PROC-A').setValue(true)
+    const save = dialogButton('save-template-exclusions')
+    save.element.focus()
+    await save.trigger('click')
+    await flushPromises()
+
+    const retry = dialogButton('reload-template-policy-conflict')
+    expect(document.activeElement).toBe(retry.element)
+    let rejectReload!: (error: Error) => void
+    vi.mocked(getGeneralApprovalQueryPolicy).mockReturnValueOnce(new Promise((_, reject) => { rejectReload = reject }))
+    await retry.trigger('click')
+    expect(retry.attributes('aria-busy')).toBe('true')
+    expect(document.activeElement).toBe(retry.element)
+    expect(retry.element.closest('.template-save-error')?.textContent).toContain('fixture-conflict')
+    rejectReload(new ReportedApiError('SETTINGS_TIMEOUT', '合成重新加载超时', 'fixture-reload'))
+    await flushPromises()
+    expect(retry.element.closest('.template-save-error')?.textContent).toContain('fixture-reload')
+    expect(document.activeElement).toBe(retry.element)
+    expect(checkbox('PROC-A').element.checked).toBe(true)
+    expect(wrapper.find('[data-testid="approval-exclusions-card"] [role="alert"]').exists()).toBe(false)
+
+    vi.mocked(getGeneralApprovalQueryPolicy).mockResolvedValueOnce(empty)
+    await retry.trigger('click')
+    await flushPromises()
+    expect(document.activeElement).toBe(document.querySelector('input[aria-label="搜索审批模板"]'))
+    expect(checkbox('PROC-A').element.checked).toBe(false)
   })
 
   it('can reset invalid persisted settings even if no directory can be read', async () => {

@@ -1009,7 +1009,8 @@ async function remove(item: AttendanceCalendarYear): Promise<void> {
 .calendar-years li { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; padding: 12px 0; border-top: 1px solid var(--el-border-color-lighter); }
 .calendar-year-info { min-width: 0; }.calendar-year-info strong { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }.calendar-year-info small { display: block; color: var(--el-text-color-secondary); margin-top: 6px; }
 .calendar-year-actions { display: flex; flex-shrink: 0; gap: 14px; }.calendar-year-actions :deep(.el-button + .el-button) { margin-left: 0; }
-.calendar-error { color: var(--el-color-danger); line-height: 1.6; }.calendar-success { color: var(--el-color-success); }
+.calendar-error { color: var(--expense-error-text-color); line-height: 1.6; }
+.calendar-success { color: var(--expense-success-text-color); }
 .notice-steps {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1028,7 +1029,10 @@ async function remove(item: AttendanceCalendarYear): Promise<void> {
 .notice-review-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 16px; flex-wrap: wrap; }.notice-review-heading h3 { margin: 0 0 8px; font-size: 20px; }.notice-review-heading p { margin: 0; color: var(--el-text-color-secondary); font-size: 13px; }
 .notice-review-actions { display: flex; gap: 8px; flex-wrap: wrap; }.notice-review-actions :deep(.el-button + .el-button) { margin-left: 0; }
 .notice-correction-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 16px; }.notice-correction-heading p { margin: 0; color: var(--el-text-color-secondary); }
-.notice-callout, .notice-warning, .notice-issues { padding: 12px 16px; border-radius: 4px; line-height: 1.7; margin: 12px 0 20px; }.notice-callout { background: var(--el-fill-color-light); }.notice-warning { background: var(--el-color-warning-light-9); color: var(--el-color-warning-dark-2); }.notice-issues { background: var(--el-color-danger-light-9); color: var(--el-color-danger); }
+.notice-callout, .notice-warning, .notice-issues { padding: 12px 16px; border-radius: 4px; line-height: 1.7; margin: 12px 0 20px; }
+.notice-callout { background: var(--el-fill-color-light); }
+.notice-warning { background: var(--el-color-warning-light-9); color: var(--expense-warning-text-color); }
+.notice-issues { background: var(--el-color-danger-light-9); color: var(--expense-error-text-color); }
 .notice-issues ul { padding-left: 18px; }.notice-issues li { margin: 8px 0; }
 .notice-review-grid { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); gap: 28px; }.notice-review-grid.is-mobile { grid-template-columns: minmax(0,1fr); gap: 20px; }
 .notice-sections article { padding: 10px 0; border-bottom: 1px solid var(--el-border-color-lighter); }.notice-sections article:first-child { padding-top: 0; }.notice-sections p { margin: 4px 0; line-height: 1.6; font-size: 13px; }.rest-text { color: #b44942; }.work-text { color: #2469bc; }

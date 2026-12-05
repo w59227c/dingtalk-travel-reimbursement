@@ -599,7 +599,7 @@ describe('ExpenseItemsCard durable files', () => {
     const uploadButton = wrapper.get('[data-testid="manual-receipt-upload"]')
     expect(uploadButton.text()).toBe('上传票据')
     const receiptField = uploadButton.element.closest('.el-form-item')
-    expect(receiptField?.textContent).toContain('多张小票可合拍，金额需手填。')
+    expect(receiptField?.textContent).toContain('请分别上传票据原件，金额需手填。')
     expect(receiptField?.textContent).not.toContain('已上传的文件会保留在材料区')
     await uploadButton.trigger('click')
     await selectFiles(wrapper, 'manual-receipt-input', [new File(['failed'], '合成失败票据.jpg', { type: 'image/jpeg' })])
@@ -1063,6 +1063,41 @@ describe('ExpenseItemsCard durable files', () => {
     await flushPromises()
     expect(wrapper.find('[data-material-group="association"]').exists()).toBe(false)
     expect(wrapper.get('[data-material-group="other"]').text()).toContain('其他报销材料')
+    wrapper.unmount()
+  })
+
+  it.each([false, true])('offers pending waybills only to courier expenses with invoices (mobile=%s)', async (mobile) => {
+    const expense = useExpenseStore()
+    const drafts = useReimbursementDraftStore()
+    drafts.currentDraft = draft(8)
+    drafts.files = [
+      serverFile('waybill', '合成运单.pdf', 'ATTACHMENT_ONLY', { attachmentKind: 'waybill', ocrStatus: 'FAILED' }),
+      serverFile('invoice', '合成快递发票.pdf', 'ATTACHMENT_ONLY'),
+    ]
+    expense.categories = [
+      { id: 'employee_welfare', name: '福利费', order: 1, manualSelectable: true },
+      { id: 'office', name: '办公费', order: 2, manualSelectable: true },
+    ]
+    const original = { category: 'employee_welfare', welfareType: 'express' as const, date: '2026-09-01',
+      displayDate: '2026-09-01', amount: '60.00', receiptCount: 1 }
+    expense.upsertManualItem({ ...original, description: '缺少发票' })
+    expense.upsertManualItem({ ...original, category: 'office', welfareType: undefined, description: '其他费用' })
+    expense.upsertManualItem({ ...original, description: '已附发票', receiptAttachmentFileIds: ['invoice'] })
+    const wrapper = mount(ExpenseItemsCard, { props: { mobile }, global: { plugins: [pinia, ElementPlus] } })
+    await flushPromises()
+    expect(wrapper.get('[data-material-group="association"]').text()).toContain('待关联材料')
+    const waybill = wrapper.get('[data-material-file-id="waybill"]')
+    expect(waybill.text()).toContain('运单明细须关联到已附对应发票的快递费用')
+    const menu = waybill.findComponent({ name: 'ElDropdown' })
+    for (const item of expense.items.slice(0, 2)) menu.vm.$emit('command', item.id)
+    expect(expense.items.every(item => !item.waybillFileIds?.length)).toBe(true)
+    menu.vm.$emit('command', expense.items[2]!.id)
+    await flushPromises()
+    expect(expense.items[2]!.waybillFileIds).toEqual(['waybill'])
+    expect(wrapper.find('[data-material-group="association"]').exists()).toBe(false)
+    expense.items[2]!.receiptAttachmentFileIds = []
+    await flushPromises()
+    expect(wrapper.text()).toContain('请在本笔快递费用添加对应发票')
     wrapper.unmount()
   })
 
@@ -2188,6 +2223,34 @@ describe('ExpenseItemsCard durable files', () => {
       expect(wrapper.get('[data-material-file-id="pending-hotel"]').get(button).attributes('disabled')).toBeUndefined()
       expect(row.get('[data-testid="hotel-bill-attached"]').get(button).attributes('disabled')).toBeUndefined()
       expect(attached.find('.expense-material-file__action-reason').exists()).toBe(false)
+    } finally { wrapper.unmount() }
+  })
+
+  it.each([false, true])('keeps edits disabled while generating an Excel preview, mobile=%s', async mobile => {
+    const expense = useExpenseStore()
+    const drafts = useReimbursementDraftStore()
+    drafts.currentDraft = draft()
+    expense.categories = [{ id: 'other', name: '其他', order: 1, manualSelectable: true }]
+    const file = serverFile('excel-material', '合成材料.pdf', 'ATTACHMENT_ONLY')
+    drafts.files = [file]
+    expense.upsertManualItem({ category: 'other', description: '合成费用',
+      date: '2026-11-10', displayDate: '2026-11-10', amount: '21.00', receiptCount: 1,
+      receiptAttachmentFileIds: [file.id] })
+    const wrapper = mount(ExpenseItemsCard, { props: { mobile }, global: { plugins: [pinia, ElementPlus] } })
+    try {
+      await flushPromises()
+      const row = wrapper.get(mobile ? '.expense-mobile-card' : '.el-table__row')
+      const edit = row.get('[data-testid="edit-reimbursement-material"]')
+      expect(edit.attributes('disabled')).toBeUndefined()
+      drafts.downloadingPreview = true
+      await flushPromises()
+      expect(edit.attributes('disabled')).toBeDefined()
+      const reason = wrapper.get(`[id="${edit.attributes('aria-describedby')}"]`)
+      expect(reason.text()).toBe(mobile ? '请等待当前文件操作完成' : 'Excel 预览生成中')
+      expect(row.find('.expense-material-file__action-reason').exists()).toBe(mobile)
+      drafts.downloadingPreview = false
+      await flushPromises()
+      expect(edit.attributes('disabled')).toBeUndefined()
     } finally { wrapper.unmount() }
   })
 
@@ -4004,7 +4067,7 @@ describe('ExpenseItemsCard durable files', () => {
     await flushPromises()
     expect(wrapper.findAllComponents({ name: 'ElInputNumber' })).toHaveLength(1)
     expect(wrapper.findAllComponents({ name: 'ElFormItem' }).find((item) => item.props('label') === '票据张数')!.text())
-      .toContain('合拍按票据张数计，证明材料不计入。')
+      .toContain('按实际票据张数填写，证明材料不计入。')
     wrapper.unmount()
   })
 
@@ -4048,7 +4111,7 @@ describe('ExpenseItemsCard durable files', () => {
     wrapper.unmount()
   })
 
-  it('continues the batch after individual upload and OCR failures without replaying either request', async () => {
+  it.each([false, true])('continues the batch after individual upload and OCR failures without replaying either request, mobile=%s', async (mobile) => {
     const expense = useExpenseStore()
     expense.categories = [{ id: 'rail_fare', name: '火车票', order: 1, manualSelectable: true }]
     const drafts = useReimbursementDraftStore()
@@ -4073,7 +4136,7 @@ describe('ExpenseItemsCard durable files', () => {
       retained[retained.indexOf(uploaded)] = result
       return { draftId, revision, file: result }
     })
-    const wrapper = mount(ExpenseItemsCard, { global: { plugins: [pinia, ElementPlus] } })
+    const wrapper = mount(ExpenseItemsCard, { attachTo: document.body, props: { mobile }, global: { plugins: [pinia, ElementPlus] } })
     await selectFiles(wrapper, 'durable-expense-input', ['上传失败.pdf', '识别失败.pdf', '成功一.pdf', '成功二.pdf'].map((name) =>
       new File(['pdf'], name, { type: 'application/pdf' }),
     ))
@@ -4088,13 +4151,17 @@ describe('ExpenseItemsCard durable files', () => {
     expect(failedUploadRow).toBeDefined()
     expect(failedUploadRow!.text()).toContain('重试上传')
     expect(failedUploadRow!.text()).toContain('移除')
-    await failedUploadRow!.findAll('button').find((button) => button.text() === '重试上传')!.trigger('click')
+    const retry = failedUploadRow!.findAll('button').find((button) => button.text() === '重试上传')!
+    retry.element.focus()
+    await retry.trigger('click')
     await flushPromises()
     expect(uploadReimbursementDraftFile).toHaveBeenCalledTimes(5)
     expect(expense.items.map((item) => item.description)).toContain('上传失败.pdf 的行程')
     expect(wrapper.findAll('[data-testid="batch-file"]')
       .some((row) => row.text().includes('上传失败.pdf'))).toBe(false)
     expect(drafts.processingFiles).toBe(false)
+    const nextFile = wrapper.findAll('[data-testid="batch-file"]').find(row => row.text().includes('识别失败.pdf'))
+    expect(document.activeElement).toBe(nextFile?.element)
     wrapper.unmount()
   })
 

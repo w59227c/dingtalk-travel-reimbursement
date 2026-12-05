@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import RequestErrorMessage from '@/components/RequestErrorMessage.vue'
+import PendingActionButton from '@/components/PendingActionButton.vue'
 
 withDefaults(defineProps<{
   name: string
   message?: string
   disabled?: boolean
+  retrying?: boolean
   showStatus?: boolean
 }>(), { message: '', disabled: false, showStatus: true })
-defineEmits<{ retry: []; remove: [] }>()
+defineEmits<{ retry: [event: MouseEvent]; remove: [] }>()
 </script>
 
 <template>
@@ -22,7 +24,7 @@ defineEmits<{ retry: []; remove: [] }>()
         size="small"
         type="danger"
       >
-        上传失败
+        {{ retrying ? '重试中' : '上传失败' }}
       </el-tag>
     </div>
     <p
@@ -35,16 +37,17 @@ defineEmits<{ retry: []; remove: [] }>()
       />
     </p>
     <div class="batch-file-actions">
-      <el-button
+      <PendingActionButton
         class="upload-failure-action"
         type="primary"
         size="small"
         plain
+        :busy="Boolean(retrying)"
         :disabled="disabled"
-        @click="$emit('retry')"
+        @click="$emit('retry', $event)"
       >
         重试上传
-      </el-button>
+      </PendingActionButton>
       <el-button
         class="upload-failure-action"
         type="danger"

@@ -40,7 +40,8 @@ export function durableOcrSummary(file: ReimbursementDraftFile): string {
     return [details.date, details.description, details.amount && `¥${details.amount}`].filter(Boolean).join(' · ')
   }
   if (details?.kind === 'waybill') {
-    return [details.invoiceDate, details.shipments?.length && `${details.shipments.length} 条运单`,
+    return [details.invoiceNumber && `发票号 ${details.invoiceNumber}`, details.invoiceDate,
+      details.shipments?.length && `${details.shipments.length} 条运单`,
       proofAmountText(details.total)].filter(Boolean).join(' · ')
   }
   return ''
