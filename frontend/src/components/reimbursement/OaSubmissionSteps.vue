@@ -41,8 +41,16 @@ const active = computed(() => activeSteps[props.status] ?? -1)
 
 <style scoped>
 .oa-submission-steps { margin: 14px 0; width: 100%; }
-.oa-submission-steps :deep(.el-step__title) { font-size: 13px; line-height: 1.5; }
-.oa-submission-steps--mobile :deep(.el-step__title) { font-size: 12px; }
-.oa-submission-steps--mobile :deep(.el-step__icon) { width: 21px; height: 21px; font-size: 12px; }
+.oa-submission-steps :deep(.el-step__title) { font-size: var(--expense-font-size-supporting); line-height: 1.5; }
+.oa-submission-steps :deep(.el-step__title.is-wait) { color: var(--expense-supporting-text-color); }
+.oa-submission-steps :deep(.el-step__title.is-process) { color: var(--expense-info-text-color); }
+.oa-submission-steps :deep(.el-step__head.is-wait .el-step__icon-inner) { color: var(--expense-supporting-text-color); }
+.oa-submission-steps :deep(.el-step__head.is-process .el-step__icon) {
+  border-color: var(--expense-action-color);
+  background: var(--el-color-primary-light-9);
+  color: var(--expense-info-text-color);
+}
+.oa-submission-steps--mobile :deep(.el-step__title) { font-size: var(--expense-font-size-meta); }
+.oa-submission-steps--mobile :deep(.el-step__icon) { width: 21px; height: 21px; font-size: var(--expense-font-size-meta); }
 .oa-submission-steps--mobile :deep(.el-step__line) { top: 10px; }
 </style>

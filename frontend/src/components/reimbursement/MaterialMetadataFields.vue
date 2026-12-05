@@ -49,7 +49,7 @@ const errorId = (key: string) => `${fieldId}-${key}`
   min-height: 18px;
   padding: 2px 0 4px;
   color: var(--expense-error-text-color);
-  font-size: 12px;
+  font-size: var(--expense-font-size-meta);
   line-height: 1;
   overflow-wrap: anywhere;
 }

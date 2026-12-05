@@ -1,26 +1,14 @@
+@import './theme.css';
+
 :root {
-  --expense-amount-color: #166adb;
-  --expense-action-color: #1768cd;
-  --expense-action-hover-color: #1359b3;
-  --expense-supporting-text-color: #626c7e;
-  --expense-error-text-color: #b42318;
-  --expense-warning-text-color: #8b5600;
-  --expense-success-text-color: #157451;
-  --expense-reference-on-white: #92959b;
-  --expense-reference-on-tint: #8c8d94;
-  --expense-reference-on-error: #8b8c93;
-  color: #172033;
-  background: #f4f7fb;
+  color: var(--expense-heading-text-color);
+  background: var(--expense-page-background);
+  accent-color: var(--expense-action-color);
   font-family:
     Inter, "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, BlinkMacSystemFont,
     "Segoe UI", sans-serif;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
-}
-
-html:root {
-  --el-color-primary: var(--expense-action-color);
-  --el-text-color-secondary: var(--expense-supporting-text-color);
 }
 
 * {
@@ -39,7 +27,7 @@ body {
 }
 
 :where(a, button, input, textarea, select, [tabindex]):focus-visible {
-  outline: 3px solid rgb(22 119 255 / 45%);
+  outline: 3px solid var(--expense-info-text-color);
   outline-offset: 2px;
 }
 
@@ -73,8 +61,8 @@ select {
 
 .eyebrow {
   margin: 0;
-  color: var(--expense-action-color);
-  font-size: 14px;
+  color: var(--expense-info-text-color);
+  font-size: var(--expense-font-size-body);
   font-weight: 700;
   letter-spacing: 0.08em;
 }
@@ -94,9 +82,75 @@ a {
   color: var(--expense-action-color);
   text-decoration: none;
 }
+a:hover { color: var(--expense-action-hover-color); }
+.text-action { color: var(--expense-action-color); cursor: pointer; }
+.text-action:enabled:hover { color: var(--expense-action-hover-color); text-decoration: underline; }
+.text-action:disabled { color: var(--expense-action-disabled-color); cursor: not-allowed; }
+.text-action:disabled .text-action-label { color: var(--expense-supporting-text-color); }
+
+/* Element Plus uses its primary color for both selection marks and their labels. */
+html :is(.el-checkbox__input.is-checked + .el-checkbox__label, .el-radio__input.is-checked + .el-radio__label) {
+  color: var(--el-text-color-primary);
+}
+html .el-checkbox {
+  --el-checkbox-disabled-checked-input-fill: var(--el-color-primary-light-9);
+  --el-checkbox-disabled-checked-input-border-color: var(--expense-action-color);
+  --el-checkbox-disabled-checked-icon-color: var(--expense-info-text-color);
+}
+html .el-radio__input.is-disabled.is-checked .el-radio__inner {
+  background-color: var(--el-color-primary-light-9);
+  border-color: var(--expense-action-color);
+}
+html .el-radio__input.is-disabled.is-checked .el-radio__inner::after {
+  background-color: var(--expense-info-text-color);
+}
+html .el-radio-button {
+  --el-radio-button-checked-bg-color: var(--el-color-primary-light-9);
+  --el-radio-button-checked-text-color: var(--expense-info-text-color);
+  --el-radio-button-disabled-checked-fill: var(--el-color-primary-light-9);
+}
+html .el-radio-button__original-radio:disabled:checked + .el-radio-button__inner {
+  color: var(--expense-info-text-color);
+  border-color: var(--expense-action-color);
+}
+html .el-switch__label.is-active { color: var(--expense-info-text-color); }
+html .el-cascader-panel {
+  --el-cascader-menu-selected-text-color: var(--expense-info-text-color);
+}
+html .el-select-dropdown__item.is-selected {
+  color: var(--expense-info-text-color);
+  background: var(--el-color-primary-light-9);
+  box-shadow: inset 2px 0 var(--expense-action-color);
+}
+html .el-tabs__item.is-active { color: var(--expense-info-text-color); }
+html .el-tabs__item:hover:not(.is-active, .is-disabled) { color: var(--expense-action-hover-color); }
+html .el-pager li.is-active {
+  color: var(--expense-info-text-color);
+  background: var(--el-color-primary-light-9);
+  box-shadow: inset 0 0 0 1px var(--expense-action-color);
+}
+html :is(.el-date-table, .el-month-table, .el-year-table) td.today .el-date-table-cell__text {
+  color: var(--expense-info-text-color);
+}
+html :is(.el-date-table, .el-month-table, .el-year-table) td:is(.current, .start-date, .end-date):not(.disabled) .el-date-table-cell__text {
+  color: var(--expense-info-text-color);
+  background: var(--el-color-primary-light-9);
+  box-shadow: inset 0 0 0 1px var(--expense-action-color);
+}
+
+/* A disabled field still displays its saved value. */
+html :is(.el-input.is-disabled .el-input__inner, .el-range-editor.is-disabled .el-range-input, .el-textarea.is-disabled .el-textarea__inner):not(:placeholder-shown) {
+  color: var(--el-text-color-regular);
+  -webkit-text-fill-color: var(--el-text-color-regular);
+}
+html .el-range-editor.is-disabled .el-range-separator,
+html .el-select__wrapper.is-disabled .el-select__selected-item:not(.is-transparent) {
+  color: var(--el-text-color-regular);
+}
 
 .reference-number {
   color: var(--expense-reference-color, var(--expense-reference-on-white));
+  font-size: var(--expense-font-size-meta);
   overflow-wrap: anywhere;
 }
 .el-alert.is-light { --expense-reference-color: var(--expense-reference-on-tint); }
@@ -116,11 +170,11 @@ a {
   --expense-status-color: var(--expense-supporting-text-color);
 }
 .el-alert--primary, .el-message--primary, .el-tag.el-tag--primary {
-  --expense-status-color: var(--expense-action-color);
+  --expense-status-color: var(--expense-info-text-color);
 }
 .el-alert.el-alert--info.is-light {
   --el-alert-bg-color: var(--el-color-primary-light-9);
-  --expense-status-color: var(--expense-action-color);
+  --expense-status-color: var(--expense-info-text-color);
 }
 html .el-alert.is-light,
 .el-alert.is-light > .el-alert__content .el-alert__description,
@@ -130,26 +184,44 @@ html .el-message .el-message__content {
 html .el-tag:not(.el-tag--dark) {
   --el-tag-text-color: var(--expense-status-color, var(--el-text-color-regular));
 }
-.el-button.el-button--primary:not(.is-link, .is-text, .is-plain, .is-dashed) {
-  --el-button-bg-color: var(--expense-action-color);
-  --el-button-border-color: var(--expense-action-color);
+.el-button.el-button--primary {
+  --el-button-outline-color: var(--expense-info-text-color);
+}
+.el-button.el-button--primary:not(.is-link, .is-text, .is-dashed) {
   --el-button-hover-bg-color: var(--expense-action-hover-color);
   --el-button-hover-border-color: var(--expense-action-hover-color);
 }
-.el-button.el-button--primary:is(.is-link, .is-text, .is-plain, .is-dashed) {
-  --el-button-text-color: var(--expense-action-color);
+.el-button.el-button--primary.is-link {
   --el-button-hover-link-text-color: var(--expense-action-hover-color);
-  --el-button-hover-bg-color: var(--expense-action-color);
-  --el-button-hover-border-color: var(--expense-action-color);
+}
+.el-button.el-button--danger.is-link {
+  --el-button-hover-link-text-color: var(--el-color-danger-dark-2);
+}
+.el-button.el-button--primary.is-text {
+  --el-button-hover-text-color: var(--expense-action-hover-color);
+  --el-button-active-text-color: var(--expense-action-hover-color);
 }
 .el-button.el-button--primary.is-dashed {
   --el-button-hover-text-color: var(--expense-action-hover-color);
   --el-button-hover-bg-color: var(--el-color-primary-light-9);
+  --el-button-hover-border-color: var(--expense-action-hover-color);
 }
-.el-button.el-button--danger.is-plain {
-  --el-button-text-color: var(--expense-error-text-color);
-  --el-button-hover-bg-color: var(--expense-error-text-color);
-  --el-button-hover-border-color: var(--expense-error-text-color);
+/* A pending button can also carry Element Plus's more specific disabled variant styles. */
+html .el-button.is-loading,
+html .el-button.is-loading.is-disabled:is(.is-plain, .is-dashed, .is-link, .is-text) {
+  color: var(--el-button-text-color);
+}
+html .el-button.is-loading.is-link {
+  --el-button-hover-link-text-color: var(--el-button-text-color);
+  --el-button-active-color: var(--el-button-text-color);
+}
+html .el-button.is-loading:not(.is-link, .is-text),
+html .el-button.is-loading.is-disabled:is(.is-plain, .is-dashed) {
+  background-color: var(--el-button-bg-color);
+  border-color: var(--el-button-border-color);
+}
+.el-button.is-loading:is(.is-link, .is-text)::before {
+  background-color: transparent;
 }
 
 .content-card { min-width: 0; border-radius: 16px; }
@@ -170,7 +242,7 @@ html .el-tag:not(.el-tag--dark) {
 .employee-directory-feedback:not(:empty) { margin-block-start: 8px; }
 .block-action { width: 100%; margin-top: 16px; }
 .muted-copy, .field-help { color: var(--expense-supporting-text-color); line-height: 1.6; }
-.field-help { margin: 8px 0 0; font-size: 13px; }
+.field-help { margin: 8px 0 0; font-size: var(--expense-font-size-supporting); }
 .action-help { flex-basis: 100%; margin: 0; text-align: right; }
 .card-header, .section-heading, .toolbar {
   display: flex;
@@ -187,7 +259,7 @@ html .el-tag:not(.el-tag--dark) {
 .form-section { margin-bottom: 28px; }
 .section-heading { align-items: flex-start; margin-bottom: 12px; }
 .section-heading h2 { margin: 0 0 6px; font-size: 18px; }
-.section-heading p { margin: 0; color: #667085; font-size: 14px; }
+.section-heading p { margin: 0; color: var(--expense-supporting-text-color); font-size: var(--expense-font-size-body); }
 .toolbar { justify-content: flex-start; margin-bottom: 16px; }
 .toolbar .el-input { max-width: 360px; }
 .reimbursement-card { margin-bottom: 18px; }
@@ -197,7 +269,7 @@ html .el-tag:not(.el-tag--dark) {
   gap: 0 16px;
 }
 .policy-confirmation { display: grid; gap: 14px; }
-.field-error { margin: 0; color: var(--expense-error-text-color); font-size: 13px; }
+.field-error { margin: 0; color: var(--expense-error-text-color); font-size: var(--expense-font-size-supporting); }
 .el-form-item__error { color: var(--expense-error-text-color); }
 .policy-fields { margin-bottom: -14px; }
 .el-alert:has(> .el-alert__icon) { --el-alert-icon-size: 24px; }
@@ -210,11 +282,11 @@ html .el-tag:not(.el-tag--dark) {
   margin-top: 16px;
   padding: 14px 16px;
   border-radius: 10px;
-  background: #f0f7ff;
-  color: #475467;
+  background: var(--el-color-primary-light-9);
+  color: var(--expense-emphasis-text-color);
 }
 .subsidy-preview strong { margin-left: auto; color: var(--expense-amount-color); }
-.section-note { margin-left: 10px; color: var(--expense-supporting-text-color); font-size: 13px; }
+.section-note { margin-left: 10px; color: var(--expense-supporting-text-color); font-size: var(--expense-font-size-supporting); }
 .visually-hidden {
   position: absolute;
   width: 1px;
@@ -233,27 +305,24 @@ html .el-tag:not(.el-tag--dark) {
   justify-content: space-between;
   gap: 16px;
   padding: 12px 14px;
-  border: 1px solid #e4e7ed;
+  border: 1px solid var(--el-border-color-light);
   border-radius: 10px;
 }
 .receipt-main { min-width: 0; flex: 1; }
 .receipt-name-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .receipt-name-line strong { overflow-wrap: anywhere; }
-.receipt-meta { color: var(--expense-supporting-text-color); font-size: 12px; }
+.receipt-meta { color: var(--expense-supporting-text-color); font-size: var(--expense-font-size-meta); }
 .receipt-file-preview-link {
   max-width: 100%;
   padding: 0;
   border: 0;
   background: none;
-  color: var(--el-color-primary);
-  cursor: pointer;
   font: inherit;
   font-weight: 600;
   overflow-wrap: anywhere;
   text-align: left;
 }
-.receipt-file-preview-link:hover { text-decoration: underline; }
-.receipt-file-preview-link.receipt-meta { font-size: 12px; font-weight: 400; }
+.receipt-file-preview-link.receipt-meta { font-size: var(--expense-font-size-meta); font-weight: 400; }
 .receipt-error { margin-top: 6px; }
 .receipt-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; }
 .material-review-dialog {
@@ -276,9 +345,9 @@ html .el-tag:not(.el-tag--dark) {
   min-height: 360px;
   height: min(70vh, 760px);
   overflow: auto;
-  border: 1px solid #e4e7ed;
+  border: 1px solid var(--el-border-color-light);
   border-radius: 10px;
-  background: #f7f9fc;
+  background: var(--expense-panel-background);
 }
 .receipt-preview-surface img { max-width: 100%; max-height: 100%; object-fit: contain; }
 .receipt-preview-pagination {
@@ -296,7 +365,7 @@ html .el-tag:not(.el-tag--dark) {
   gap: 8px 16px;
 }
 .expense-category-cell { display: grid; justify-items: start; gap: 4px; }
-.ocr-warning { color: var(--expense-warning-text-color); font-size: 12px; }
+.ocr-warning { color: var(--expense-warning-text-color); font-size: var(--expense-font-size-meta); }
 .category-load-error {
   display: flex;
   align-items: center;
@@ -332,7 +401,7 @@ html .el-tag:not(.el-tag--dark) {
   padding: 12px 16px max(12px, env(safe-area-inset-bottom));
   border-top: 1px solid var(--el-border-color-lighter);
   background: var(--el-bg-color);
-  box-shadow: 0 -8px 24px rgb(23 32 51 / 8%);
+  box-shadow: 0 -8px 24px rgba(var(--expense-ink-rgb), 0.08);
 }
 .expense-editor-dialog__footer--mobile .el-button {
   width: 100%;
@@ -350,11 +419,11 @@ html .el-tag:not(.el-tag--dark) {
   gap: 8px;
   padding: 14px;
   border-radius: 10px;
-  background: #f7f9fc;
+  background: var(--expense-panel-background);
 }
-.totals-grid span { color: #667085; font-size: 13px; }
+.totals-grid span { color: var(--expense-supporting-text-color); font-size: var(--expense-font-size-supporting); }
 .totals-grid strong { font-size: 18px; }
-.totals-grid .grand-total { background: #eaf3ff; color: var(--expense-amount-color); }
+.totals-grid .grand-total { background: var(--el-color-primary-light-9); color: var(--expense-amount-color); }
 .excel-download-action {
   display: grid;
   justify-items: end;
@@ -365,7 +434,7 @@ html .el-tag:not(.el-tag--dark) {
 .admin-load-error { margin-bottom: 16px; }
 .settings-keyword-groups {
   overflow: hidden;
-  border: 1px solid #e4e7ed;
+  border: 1px solid var(--el-border-color-light);
   border-radius: 10px;
 }
 .settings-keyword-group {
@@ -376,10 +445,10 @@ html .el-tag:not(.el-tag--dark) {
   min-height: 54px;
   padding: 10px 14px;
 }
-.settings-keyword-group + .settings-keyword-group { border-top: 1px solid #ebeef5; }
-.settings-keyword-group > strong { color: #344054; font-size: 14px; }
+.settings-keyword-group + .settings-keyword-group { border-top: 1px solid var(--el-border-color-lighter); }
+.settings-keyword-group > strong { color: var(--expense-emphasis-text-color); font-size: var(--expense-font-size-body); }
 .settings-keyword-tags { display: flex; flex-wrap: wrap; gap: 8px; min-width: 0; }
-.settings-keyword-empty { color: var(--expense-supporting-text-color); font-size: 13px; line-height: 1.5; }
+.settings-keyword-empty { color: var(--expense-supporting-text-color); font-size: var(--expense-font-size-supporting); line-height: 1.5; }
 .admin-table-scroll {
   width: 100%;
   overflow-x: auto;

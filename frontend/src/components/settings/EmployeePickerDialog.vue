@@ -250,7 +250,10 @@ function confirm(): void {
 .employee-picker-options input { flex-shrink: 0; margin: 0; }
 .employee-picker-options span { min-width: 0; overflow-wrap: anywhere; }
 .employee-picker-options small { display: block; }
-.employee-picker-options small:not(.reference-number) { color: var(--expense-supporting-text-color); }
+.employee-picker-options small:not(.reference-number) {
+  color: var(--expense-supporting-text-color);
+  font-size: var(--expense-font-size-supporting);
+}
 .employee-picker-chosen {
   display: flex;
   flex-wrap: wrap;
@@ -261,7 +264,7 @@ function confirm(): void {
   text-align: start;
 }
 .employee-picker-actions { flex-shrink: 0; align-items: center; }
-.employee-picker-actions .settings-picker-count { font-size: 14px; }
+.employee-picker-actions .settings-picker-count { font-size: var(--expense-font-size-body); }
 .employee-picker-chosen .el-tag { max-width: 100%; height: auto; min-height: 24px; white-space: normal; }
 .employee-picker-chosen .el-tag :deep(.el-tag__content) { min-width: 0; overflow-wrap: anywhere; }
 :global(.settings-dialog--mobile .employee-picker-search-input .el-input__wrapper),

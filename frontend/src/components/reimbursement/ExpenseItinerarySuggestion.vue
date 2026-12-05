@@ -27,11 +27,11 @@ const fillLabels = computed(() => [
     </template>
     <button
       type="button"
-      class="suggestion-preview"
+      class="suggestion-preview text-action"
       :disabled="previewLoading"
       @click="emit('preview')"
     >
-      {{ fileName }} · 预览
+      <span class="text-action-label">{{ fileName }}</span>{{ ' · 预览' }}
     </button>
     <span
       v-if="suggestion.basis === 'amount_only'"
@@ -64,11 +64,11 @@ const fillLabels = computed(() => [
 </template>
 
 <style scoped>
-.itinerary-suggestion { display: grid; gap: 6px; padding: 12px; margin-top: 8px; border: 1px solid #d9e9ff; border-radius: 8px; background: #f0f7ff; color: #475467; font-size: 12px; line-height: 1.6; }
+.itinerary-suggestion { display: grid; gap: 6px; padding: 12px; margin-top: 8px; border: 1px solid var(--el-color-primary-light-8); border-radius: 8px; background: var(--el-color-primary-light-9); color: var(--expense-emphasis-text-color); font-size: var(--expense-font-size-meta); line-height: 1.6; }
 .itinerary-suggestion strong { font-weight: 600; }
-.suggestion-preview { width: fit-content; max-width: 100%; padding: 0; border: 0; background: none; color: #337ecc; text-align: left; overflow-wrap: anywhere; font: inherit; cursor: pointer; }
-.suggestion-preview:disabled { cursor: wait; opacity: 0.6; }
-.suggestion-hint { color: #667085; }
+.suggestion-preview { width: fit-content; max-width: 100%; padding: 0; border: 0; background: none; text-align: left; overflow-wrap: anywhere; font: inherit; }
+.suggestion-preview:disabled { cursor: wait; }
+.suggestion-hint { color: var(--expense-supporting-text-color); }
 .suggestion-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 2px; }
 .suggestion-actions .el-button + .el-button { margin-left: 0; }
 </style>

@@ -483,11 +483,13 @@ async function remove(mapping: ReceiptKeywordMapping): Promise<void> {
   cursor: pointer;
 }
 .keyword-edit { min-width: 0; min-height: 22px; padding: 2px 6px; text-align: start; overflow-wrap: anywhere; }
-.keyword-remove { display: grid; place-items: center; min-width: 22px; padding: 0 4px; }
+.keyword-remove { display: grid; place-items: center; min-width: 22px; padding: 0 4px; color: var(--expense-error-text-color); }
 .keyword-remove-icon { width: 14px; height: 14px; }
-.keyword-edit:enabled:hover, .keyword-remove:enabled:hover { background: var(--el-color-primary-light-8); }
+.keyword-edit:enabled:hover { background: var(--el-color-primary-light-8); }
+.keyword-remove:enabled:hover { background: var(--el-color-danger-light-9); }
 .keyword-edit:focus-visible, .keyword-remove:focus-visible { outline: 2px solid var(--el-color-primary); outline-offset: -2px; }
-.keyword-edit:disabled, .keyword-remove:disabled { cursor: default; opacity: 0.65; }
+.keyword-edit:disabled, .keyword-remove:disabled { cursor: not-allowed; }
+.keyword-remove:disabled { color: var(--el-disabled-text-color); }
 :global(.page-shell--mobile) .keyword-remove { min-width: 44px; }
 .settings-keyword-subgroups { min-width: 0; grid-column: 2 / -1; }
 .settings-keyword-subgroup { display: flex; align-items: center; gap: 12px; }

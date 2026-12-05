@@ -61,9 +61,9 @@ const emit = defineEmits<{ approvals: [] }>()
 </template>
 
 <style scoped>
-.review-overview { margin-bottom: 16px; padding: 14px 16px; border: 1px solid var(--el-border-color-light); border-radius: 12px; background: #fff; }
+.review-overview { margin-bottom: 16px; padding: 14px 16px; border: 1px solid var(--el-border-color-light); border-radius: 12px; background: var(--el-color-white); }
 header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-h3 { margin: 0; font-size: 16px; }
+h3 { margin: 0; font-size: var(--expense-font-size-emphasis); }
 dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 32px; margin: 12px 0 0; }
 dl > div { min-width: 0; }
 dt { margin-bottom: 4px; color: var(--el-text-color-secondary); line-height: 1.6; }
@@ -71,7 +71,7 @@ dd { margin: 0; min-width: 0; overflow-wrap: anywhere; line-height: 1.6; }
 .review-overview__period { display: block; }
 .review-overview__period + .review-overview__period { margin-top: 4px; }
 .review-overview__date { white-space: nowrap; }
-small { display: block; margin-top: 4px; color: var(--el-text-color-secondary); font-size: 12px; }
+small { display: block; margin-top: 4px; color: var(--el-text-color-secondary); font-size: var(--expense-font-size-meta); }
 .review-overview--mobile dl { grid-template-columns: minmax(0, 1fr); gap: 10px; }
 .review-overview--mobile dl > div { display: grid; grid-template-columns: 5.5em minmax(0, 1fr); gap: 8px; }
 .review-overview--mobile dt { margin-bottom: 0; }

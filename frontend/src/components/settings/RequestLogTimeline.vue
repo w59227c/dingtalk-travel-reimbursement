@@ -380,7 +380,7 @@ function copyEventDetails(event: RequestLogEvent): string[] {
   gap: 2px 12px;
   min-width: 0;
   color: var(--expense-supporting-text-color);
-  font-size: 13px;
+  font-size: var(--expense-font-size-supporting);
 }
 .request-diagnostics__latest-header {
   display: flex;
@@ -399,10 +399,10 @@ function copyEventDetails(event: RequestLogEvent): string[] {
 }
 .request-diagnostics--mobile .request-diagnostics__summary-actions :deep(.el-button) { width: 44px; }
 .request-diagnostics__summary-actions :deep(.el-button:focus-visible) { outline: 2px solid currentColor; outline-offset: 2px; }
-.request-diagnostics__timeline-heading { font-size: 14px; margin: 12px 0 8px; }
+.request-diagnostics__timeline-heading { font-size: var(--expense-font-size-body); margin: 12px 0 8px; }
 .request-diagnostics__technical { border-block-start: 1px solid var(--el-border-color-light); margin-block-start: 6px; padding-block-start: 8px; }
 .request-diagnostics__technical > dl { margin: 0; }
-.request-diagnostics__prior-issue { display: grid; gap: 3px; font-size: 13px; }
+.request-diagnostics__prior-issue { display: grid; gap: 3px; font-size: var(--expense-font-size-supporting); }
 .request-diagnostics__prior-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; }
 .request-diagnostics__prior-heading time { color: var(--expense-supporting-text-color); }
 .request-diagnostics__technical > dl + .request-diagnostics__prior-issue { margin-block-start: 8px; }
@@ -413,7 +413,7 @@ function copyEventDetails(event: RequestLogEvent): string[] {
 .request-diagnostics__event-time {
   display: block;
   margin-block-end: 4px;
-  font-size: 12px;
+  font-size: var(--expense-font-size-meta);
   color: var(--expense-supporting-text-color);
 }
 .request-diagnostics__event {
@@ -439,7 +439,7 @@ function copyEventDetails(event: RequestLogEvent): string[] {
   flex-wrap: wrap;
   gap: 4px 16px;
   margin: 6px 0 0;
-  font-size: 13px;
+  font-size: var(--expense-font-size-supporting);
   color: var(--expense-supporting-text-color);
 }
 .request-diagnostics__stages > div { display: flex; flex-wrap: wrap; gap: 2px 6px; }

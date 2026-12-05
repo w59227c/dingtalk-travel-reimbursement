@@ -324,7 +324,7 @@ async function run(): Promise<void> {
 .receipt-diagnostic-upload { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 12px; margin-top: 12px; }
 .receipt-diagnostic-upload :deep(.el-button) { margin: 0; }
 .receipt-diagnostic-upload--mobile :deep(.el-button) { min-height: 44px; }
-.receipt-diagnostic-file-status { min-width: 0; font-size: 13px; line-height: 1.5; }
+.receipt-diagnostic-file-status { min-width: 0; font-size: var(--expense-font-size-supporting); line-height: 1.5; }
 .receipt-diagnostic-filename { color: var(--el-text-color-regular); }
 .receipt-diagnostic-upload-help { color: var(--el-text-color-secondary); }
 .receipt-diagnostic-preview { display: block; max-width: 100%; max-height: 240px; object-fit: contain; margin: 12px 0; }

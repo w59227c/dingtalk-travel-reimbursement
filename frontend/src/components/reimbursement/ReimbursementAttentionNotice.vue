@@ -126,7 +126,7 @@ watch([noticeElement, () => props.mobile, () => props.footerHeight], ([element],
   border: 1px solid var(--el-color-danger-light-7);
   border-radius: 12px;
   background: var(--el-bg-color);
-  box-shadow: 0 6px 24px rgb(23 32 51 / 14%);
+  box-shadow: 0 6px 24px rgba(var(--expense-ink-rgb), 0.14);
   box-sizing: border-box;
 }
 .attention-notice-content { display: flex; align-items: center; gap: 10px; }
@@ -139,11 +139,11 @@ watch([noticeElement, () => props.mobile, () => props.footerHeight], ([element],
   border: 1px solid var(--el-color-danger-light-7);
   border-radius: 12px;
   background: var(--el-bg-color);
-  box-shadow: 0 6px 24px rgb(23 32 51 / 14%);
+  box-shadow: 0 6px 24px rgba(var(--expense-ink-rgb), 0.14);
 }
 .attention-notice--desktop.attention-notice--warning .attention-notice-content { border-color: var(--el-color-warning-light-7); }
 .attention-notice-content > .el-icon { flex: none; color: var(--expense-error-text-color); font-size: 18px; }
-.attention-notice-content > span { display: -webkit-box; min-width: 0; flex: 1; overflow: hidden; color: var(--el-text-color-primary); font-size: 13px; line-height: 1.5; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow-wrap: anywhere; }
+.attention-notice-content > span { display: -webkit-box; min-width: 0; flex: 1; overflow: hidden; color: var(--el-text-color-primary); font-size: var(--expense-font-size-supporting); line-height: 1.5; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow-wrap: anywhere; }
 .attention-notice .el-button { flex: none; margin: 0; min-height: 32px; }
 .attention-notice--warning { border-color: var(--el-color-warning-light-7); }
 .attention-notice--warning .el-icon { color: var(--expense-warning-text-color); }

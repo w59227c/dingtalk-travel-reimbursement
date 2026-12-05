@@ -225,10 +225,13 @@ function choose(employee: Employee): void {
   cursor: pointer;
 }
 
-.employee-match:hover:not([aria-disabled='true']) { background: var(--el-fill-color-light); }
+.employee-match:hover:not([aria-disabled='true']) {
+  --expense-reference-color: var(--expense-reference-on-tint);
+  background: var(--el-fill-color-light);
+}
 .employee-match[aria-disabled='true'] { cursor: wait; }
 .employee-match strong, .employee-match span { overflow-wrap: anywhere; min-inline-size: 0; }
-.employee-match span { font-size: 12px; }
+.employee-match span:not(.reference-number) { font-size: var(--expense-font-size-supporting); }
 :global(.employee-search-dialog--mobile .el-input__wrapper),
 :global(.employee-search-dialog--mobile .el-button),
 :global(.employee-search-dialog--mobile .employee-match) { min-height: 44px; }

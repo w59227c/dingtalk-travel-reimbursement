@@ -113,9 +113,9 @@ drafts.updateFile = async (fileId, change) => {
 }
 const app = createApp({ render: () => h('main', { style: 'max-width:1200px;margin:24px auto;padding:0 16px' }, [
   h('h1', { style: 'font-size:24px' }, '智能差旅报销 · 材料交互验收'),
-  h('p', { style: 'color:#667085;font-size:13px' }, '隔离内存数据，不免登、不保存到服务器、不创建 OA。上传与关联只影响本页。'),
+  h('p', { class: 'field-help' }, '隔离内存数据，不免登、不保存到服务器、不创建 OA。上传与关联只影响本页。'),
   ...(new URLSearchParams(location.search).get('scenario') === 'payment-expense'
-    ? [h('p', { 'data-testid': 'payment-expense-state', style: 'color:#667085;font-size:13px' },
+    ? [h('p', { 'data-testid': 'payment-expense-state', class: 'field-help' },
       `已录入 ${expense.items.length} 笔费用；${expense.items.map((item) => `¥${item.amount} · ${item.source} · 发票来源 ${item.sourceFileId || '无'} · 已附凭证 ${item.paymentProofFileIds?.length ?? 0}`).join('；')}`)] : []),
   ...(scenario === 'pipeline' ? [
     h('button', { 'data-testid': 'start-pipeline', class: 'el-button el-button--primary', disabled: drafts.processingFiles,

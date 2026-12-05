@@ -54,6 +54,7 @@ function toggle(day: string): void {
 <template>
   <section
     class="attendance-picker"
+    :class="{ 'attendance-picker--readonly': props.readonly }"
     :aria-label="props.label"
   >
     <div class="attendance-heading">
@@ -127,7 +128,7 @@ function toggle(day: string): void {
           :disabled="props.readonly || !!missingYears.length || (!selected.has(cell.day) && (cell.day < props.startDate || cell.day > props.endDate))"
           @click="toggle(cell.day)"
         >
-          {{ cell.number }}
+          <span>{{ cell.number }}</span>
           <small
             v-if="cell.schedule"
             class="attendance-day__schedule"
@@ -162,22 +163,24 @@ function toggle(day: string): void {
 <style scoped>
 .attendance-picker { max-width: 446px; min-width: 0; margin-top: 12px; }
 .attendance-heading, .attendance-navigation { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
-.attendance-heading > span, .attendance-help { color: var(--el-text-color-secondary); font-size: 13px; }
+.attendance-heading > span, .attendance-help { color: var(--el-text-color-secondary); font-size: var(--expense-font-size-supporting); }
 .attendance-help { margin: 6px 0 12px; line-height: 1.5; }
 .attendance-calendar { max-width: 420px; padding: 12px; border: 1px solid var(--el-border-color-light); border-radius: 8px; background: var(--el-bg-color); }
 .attendance-navigation { margin-bottom: 10px; }
 .attendance-navigation .el-button { margin: 0; padding-inline: 10px; }
 .attendance-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 4px; }
-.attendance-weekday { text-align: center; font-size: 12px; color: var(--el-text-color-secondary); padding-bottom: 5px; }
-.attendance-day { position: relative; min-width: 0; min-height: 36px; padding: 8px 0 4px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--el-text-color-primary); cursor: pointer; font-size: 13px; }
+.attendance-weekday { text-align: center; font-size: var(--expense-font-size-meta); color: var(--el-text-color-secondary); padding-bottom: 5px; }
+.attendance-day { position: relative; min-width: 0; min-height: 36px; padding: 8px 0 4px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--el-text-color-primary); cursor: pointer; font-size: var(--expense-font-size-supporting); }
 .attendance-day--weekend, .attendance-day--muted { color: var(--el-text-color-secondary); }
-.attendance-day--selected { background: var(--el-color-primary); color: white; }
+.attendance-day--selected { background: var(--el-color-primary-light-9); border-color: var(--expense-action-color); color: var(--expense-info-text-color); }
 .attendance-day--outside { background: var(--el-color-danger-light-9); border-color: var(--el-color-danger); color: var(--expense-error-text-color); }
-.attendance-day__schedule { position: absolute; top: 0; right: 2px; font-size: 9px; line-height: 12px; color: var(--el-color-primary); }
+.attendance-day:has(.attendance-day__schedule) { min-height: 40px; padding-top: 14px; }
+.attendance-day__schedule { position: absolute; top: 1px; right: 2px; font-size: var(--expense-font-size-meta); line-height: 1; color: var(--expense-info-text-color); }
 .attendance-day__schedule--rest { color: var(--expense-error-text-color); }
-.attendance-day--selected .attendance-day__schedule { color: white; }
-.attendance-day:disabled { cursor: default; opacity: .45; }
-.attendance-outside { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; color: var(--expense-error-text-color); font-size: 13px; }
+.attendance-day:disabled { cursor: not-allowed; }
+.attendance-day:disabled:not(.attendance-day--selected) { color: var(--el-disabled-text-color); }
+.attendance-picker--readonly .attendance-day:disabled:not(.attendance-day--selected) { color: var(--expense-supporting-text-color); }
+.attendance-outside { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; color: var(--expense-error-text-color); font-size: var(--expense-font-size-supporting); }
 .attendance-outside .el-button { margin: 0; }
-.attendance-legacy { font-size: 13px; color: var(--expense-warning-text-color); }
+.attendance-legacy { font-size: var(--expense-font-size-supporting); color: var(--expense-warning-text-color); }
 </style>

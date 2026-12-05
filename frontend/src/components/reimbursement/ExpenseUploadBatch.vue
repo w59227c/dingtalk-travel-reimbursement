@@ -57,7 +57,7 @@ const failures = computed(() => props.entries.filter(entry => !entry.uploaded
   border-radius: 8px;
   background: var(--el-bg-color);
 }
-.expense-upload-batch__summary { margin: 0; padding: 8px 12px; color: var(--el-text-color-regular); font-size: 13px; font-weight: 600; line-height: 1.5; }
+.expense-upload-batch__summary { margin: 0; padding: 8px 12px; color: var(--el-text-color-regular); font-size: var(--expense-font-size-supporting); font-weight: 600; line-height: 1.5; }
 .expense-upload-batch__file { padding: 8px 12px; border-top: 1px solid var(--el-border-color-lighter); }
 .expense-upload-batch__file :deep(.batch-file-name) { display: block; color: var(--el-text-color-primary); font-weight: 600; line-height: 1.5; }
 </style>

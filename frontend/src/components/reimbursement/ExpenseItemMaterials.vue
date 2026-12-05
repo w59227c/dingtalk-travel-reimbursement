@@ -207,9 +207,9 @@ function fileName(file: ReimbursementDraftFile): string {
 </template>
 
 <style scoped>
-.expense-source-error { flex-basis: 100%; min-width: 0; font-size: 12px; line-height: 1.5; }
+.expense-source-error { flex-basis: 100%; min-width: 0; font-size: var(--expense-font-size-meta); line-height: 1.5; }
 .expense-item-card__section-title {
-  color: #475467;
-  font-size: 13px;
+  color: var(--expense-emphasis-text-color);
+  font-size: var(--expense-font-size-supporting);
 }
 </style>

@@ -20,6 +20,7 @@ function activate(event: MouseEvent): void {
   <el-button
     ref="button"
     class="pending-action-button"
+    :class="{ 'is-loading': busy }"
     :disabled="disabled && !busy"
     :aria-disabled="busy || disabled"
     :aria-busy="busy"
@@ -32,7 +33,7 @@ function activate(event: MouseEvent): void {
 <style scoped>
 .pending-action-button { position: relative; }
 .pending-action-button.is-link { padding-inline-start: 16px; }
-.pending-action-button[aria-busy='true'] { cursor: wait; }
+.pending-action-button[aria-busy='true'] { cursor: wait; pointer-events: auto; }
 .pending-action-button[aria-busy='true']::after {
   position: absolute;
   inset-inline-start: 4px;

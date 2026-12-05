@@ -468,7 +468,7 @@ async function save(section: SettingsSection, event: MouseEvent): Promise<void> 
     grid-area: 2 / 2 / auto / -1;
   }
 }
-.settings-card-heading span, .settings-card-label-note { color: #667085; font-size: 13px; }
+.settings-card-heading span, .settings-card-label-note { color: var(--expense-supporting-text-color); font-size: var(--expense-font-size-supporting); }
 .settings-card-label-note { margin-inline-end: auto; font-weight: 400; white-space: nowrap; }
 .settings-rate-row {
   display: grid;
@@ -479,7 +479,7 @@ async function save(section: SettingsSection, event: MouseEvent): Promise<void> 
   padding: 6px 0;
 }
 .settings-rate-row + .settings-rate-row { border-top: 1px solid var(--el-border-color-lighter); }
-.settings-rate-row label { font-size: 14px; line-height: 1.45; text-wrap: pretty; }
+.settings-rate-row label { font-size: var(--expense-font-size-body); line-height: 1.45; text-wrap: pretty; }
 .settings-rate-row :deep(.el-input-group__prepend) { padding-inline: 9px; }
 .settings-rate-row :deep(.el-input__inner) { text-align: right; font-variant-numeric: tabular-nums; }
 .settings-rule-summary {
@@ -489,19 +489,19 @@ async function save(section: SettingsSection, event: MouseEvent): Promise<void> 
   padding: 14px 16px;
   border: 1px solid var(--el-border-color-lighter);
   border-radius: 8px;
-  background: #f7f9fc;
+  background: var(--expense-panel-background);
 }
-.settings-rule-summary h3 { margin: 0; color: #344054; font-size: 14px; }
+.settings-rule-summary h3 { margin: 0; color: var(--expense-emphasis-text-color); font-size: var(--expense-font-size-body); }
 .settings-rule-row {
   display: grid;
   grid-template-columns: minmax(4.5em, max-content) minmax(0, 1fr);
   gap: 8px;
   align-items: baseline;
-  font-size: 13px;
+  font-size: var(--expense-font-size-supporting);
   line-height: 1.5;
 }
-.settings-rule-row span { color: #667085; white-space: nowrap; }
-.settings-rule-row strong { color: #344054; font-weight: 500; text-wrap: pretty; }
+.settings-rule-row span { color: var(--expense-supporting-text-color); white-space: nowrap; }
+.settings-rule-row strong { color: var(--expense-emphasis-text-color); font-weight: 500; text-wrap: pretty; }
 .expense-settings-card--mobile .settings-rate-row { grid-template-columns: minmax(0, 1fr) 108px; }
 .expense-settings-card--mobile .settings-rate-row :deep(.el-input__wrapper) { padding-inline: 8px; }
 </style>

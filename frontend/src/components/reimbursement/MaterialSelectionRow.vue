@@ -58,5 +58,5 @@ defineEmits<{ preview: [file: ReimbursementDraftFile] }>()
 .material-selection-row__preview { min-width: 32px; min-height: 32px; }
 .material-selection-row--mobile .material-selection-row__checkbox.el-checkbox,
 .material-selection-row--mobile .material-selection-row__preview { min-height: 44px; }
-.material-selection-row__preview:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
+.material-selection-row__preview:focus-visible { outline: 2px solid var(--expense-info-text-color); outline-offset: -2px; }
 </style>

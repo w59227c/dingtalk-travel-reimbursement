@@ -34,12 +34,12 @@ const describedBy = computed(() => {
     <button
       v-if="previewAvailable"
       type="button"
-      class="material-preview"
+      class="material-preview text-action"
       :disabled="previewLoading"
       :aria-label="previewLabel"
       @click="$emit('preview')"
     >
-      {{ name }} · 预览
+      <span class="text-action-label">{{ name }}</span>{{ ' · 预览' }}
     </button>
     <span
       v-else
@@ -92,11 +92,11 @@ const describedBy = computed(() => {
 </template>
 
 <style scoped>
-.expense-material-file { display: grid; min-width: 0; gap: 6px; font-size: 12px; line-height: 1.6; }
-.expense-material-file + .expense-material-file { padding-top: 8px; border-top: 1px solid #eaeef4; }
-.material-preview { justify-self: start; max-width: 100%; padding: 0; border: 0; background: none; color: var(--el-color-primary); cursor: pointer; overflow-wrap: anywhere; text-align: left; font: inherit; font-weight: 600; }
-.expense-material-file__name { color: #667085; overflow-wrap: anywhere; }
-:is(.linked-proof-summary, .expense-material-file__action-reason) { margin: 0; color: #667085; overflow-wrap: anywhere; }
+.expense-material-file { display: grid; min-width: 0; gap: 6px; font-size: var(--expense-font-size-meta); line-height: 1.6; }
+.expense-material-file + .expense-material-file { padding-top: 8px; border-top: 1px solid var(--el-border-color-lighter); }
+.material-preview { justify-self: start; max-width: 100%; padding: 0; border: 0; background: none; overflow-wrap: anywhere; text-align: left; font: inherit; font-weight: 600; }
+.expense-material-file__name { color: var(--expense-supporting-text-color); overflow-wrap: anywhere; }
+:is(.linked-proof-summary, .expense-material-file__action-reason) { margin: 0; color: var(--expense-supporting-text-color); overflow-wrap: anywhere; }
 .material-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; }
 .material-actions :deep(.el-button) { margin-left: 0; }
 .expense-material-file__recognition-error { margin: 0; overflow-wrap: anywhere; }

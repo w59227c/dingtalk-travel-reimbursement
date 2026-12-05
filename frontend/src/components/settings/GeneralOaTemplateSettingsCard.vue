@@ -275,7 +275,7 @@ async function save(): Promise<void> {
   display: grid;
   width: 100%;
   padding-block-start: 4px;
-  font-size: 12px;
+  font-size: var(--expense-font-size-meta);
   line-height: 1.4;
   color: var(--expense-error-text-color);
 }

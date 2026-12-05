@@ -279,7 +279,7 @@ onBeforeUnmount(() => {
   min-height: 0;
   flex-direction: column;
   overflow: hidden;
-  background: #f2f4f7;
+  background: var(--el-fill-color-light);
 }
 .client-pdf-preview__frame { display: flex; flex: 1; flex-direction: column; min-block-size: 0; }
 .client-pdf-preview__error { margin: 8px; }
@@ -298,8 +298,8 @@ onBeforeUnmount(() => {
   display: block;
   max-width: 100%;
   height: auto;
-  background: #fff;
-  box-shadow: 0 2px 10px rgb(16 24 40 / 12%);
+  background: var(--el-color-white);
+  box-shadow: 0 2px 10px rgba(var(--expense-ink-rgb), 0.12);
 }
 .client-pdf-preview__surface--zoomed { justify-content: flex-start; }
 .client-pdf-preview__surface--zoomed .client-pdf-preview__canvas { flex: none; max-width: none; }

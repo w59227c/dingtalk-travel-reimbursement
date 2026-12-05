@@ -22,7 +22,7 @@ defineEmits<{ retry: [event: MouseEvent]; remove: [] }>()
       <el-tag
         v-if="showStatus"
         size="small"
-        type="danger"
+        :type="retrying ? 'primary' : 'danger'"
       >
         {{ retrying ? '重试中' : '上传失败' }}
       </el-tag>

@@ -451,7 +451,7 @@ summary { cursor: pointer; font-weight: 600; margin-bottom: 12px; }
 .diagnostic-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin: 18px 0; }
 .diagnostic-metrics--mobile { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .diagnostic-metrics div { padding: 12px; border: 1px solid var(--el-border-color-light); border-radius: 6px; }
-.diagnostic-metrics dt { font-size: 12px; color: var(--el-text-color-secondary); }
+.diagnostic-metrics dt { font-size: var(--expense-font-size-meta); color: var(--el-text-color-secondary); }
 .diagnostic-metrics dd { margin: 4px 0 0; font-size: 20px; font-weight: 600; }
 .diagnostic-checks { padding-left: 22px; margin: 20px 0; }
 .diagnostic-checks li { padding: 5px 0; }

@@ -188,12 +188,12 @@ defineExpose({ revealMatch })
   line-height: 1.4;
 }
 .proof-list-name { color: var(--el-text-color-primary); overflow-wrap: anywhere; }
-.proof-list-meta, .proof-list-amount { color: var(--expense-supporting-text-color); font-size: 12px; }
+.proof-list-meta, .proof-list-amount { color: var(--expense-supporting-text-color); font-size: var(--expense-font-size-meta); }
 .proof-list-meta { grid-column: 1; }
 .proof-list-amount { grid-area: 1 / 2 / 3 / 3; align-self: center; }
 @container proof-list (width < 284px) {
   .proof-list-entry :deep(.el-checkbox__label) { grid-template-columns: minmax(0, 1fr); }
   .proof-list-entry .proof-list-amount { grid-area: 3 / 1; justify-self: start; white-space: normal; overflow-wrap: anywhere; }
 }
-.proof-list-empty { margin: 0; padding: 10px; text-align: center; color: var(--expense-supporting-text-color); font-size: 13px; }
+.proof-list-empty { margin: 0; padding: 10px; text-align: center; color: var(--expense-supporting-text-color); font-size: var(--expense-font-size-supporting); }
 </style>

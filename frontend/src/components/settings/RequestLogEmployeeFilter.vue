@@ -66,7 +66,7 @@ watch([() => auth.isAdmin, () => auth.session?.csrfToken], () => {
 
 <style scoped>
 .log-employee-filter { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-.log-employee-filter > span { min-width: 0; overflow-wrap: anywhere; font-size: 13px; }
+.log-employee-filter > span { min-width: 0; overflow-wrap: anywhere; font-size: var(--expense-font-size-supporting); }
 .log-employee-filter__actions { display: flex; flex-shrink: 0; gap: 8px; }
 .log-employee-filter__actions :deep(.el-button + .el-button) { margin-inline-start: 0; }
 .log-employee-filter__empty { color: var(--expense-supporting-text-color); }

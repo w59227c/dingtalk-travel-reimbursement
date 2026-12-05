@@ -133,7 +133,7 @@ function updateDates(index: number, dates: unknown): void {
 .correction-row { container-type: inline-size; padding: 12px; border: 1px solid var(--el-border-color-lighter); border-radius: 6px; min-width: 0; }
 .correction-row-heading { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
 .correction-fields { display: grid; grid-template-columns: minmax(112px,1fr) max-content minmax(235px,1.4fr); gap: 12px; }
-.correction-fields label, .correction-type { display: flex; flex-direction: column; gap: 6px; min-width: 0; font-size: 12px; color: var(--el-text-color-regular); }
+.correction-fields label, .correction-type { display: flex; flex-direction: column; gap: 6px; min-width: 0; font-size: var(--expense-font-size-meta); color: var(--el-text-color-regular); }
 .correction-fields :deep(.el-input), .correction-fields :deep(.el-date-editor) { width: 100%; min-width: 0; }
 .is-mobile .correction-fields { grid-template-columns: minmax(0, 1fr) max-content; }
 .is-mobile .correction-date { grid-column: 1 / -1; }

@@ -1775,7 +1775,7 @@ async function confirmAndSubmit(): Promise<void> {
       throw new Error('报销金额已更新，请核对最新金额后重新提交')
     }
     await submission.submit(ready.id, ready.revision, confirmedTotalAmount)
-    if (acceptsSubmit()) ElMessage.success('正在生成材料并提交 OA')
+    if (acceptsSubmit()) ElMessage({ type: 'primary', message: '正在生成材料并提交 OA' })
   } catch (error) {
     if (disposed || scope !== sessionScope() || draftId !== drafts.currentDraft?.id) return
     if (apiErrorCode(error) === 'REIMBURSEMENT_DRAFT_EXPIRED' && drafts.currentDraft) {
@@ -4453,11 +4453,12 @@ onBeforeUnmount(() => {
   color: var(--el-text-color-regular);
 }
 .reimbursement-kind-buttons .el-button[aria-pressed="true"] {
-  background: var(--el-bg-color);
-  color: var(--el-color-primary);
-  box-shadow: 0 1px 3px #17203320;
+  background: var(--el-color-primary-light-9);
+  color: var(--expense-info-text-color);
+  box-shadow: inset 0 0 0 1px var(--el-color-primary-light-5), 0 1px 3px rgba(var(--expense-ink-rgb), 0.125);
 }
-.reimbursement-kind-buttons .el-button:disabled { color: var(--el-text-color-placeholder); }
+.reimbursement-kind-buttons .el-button:enabled:hover:not([aria-pressed="true"]) { color: var(--expense-action-hover-color); }
+.reimbursement-kind-buttons .el-button:disabled:not([aria-pressed="true"]) { color: var(--el-disabled-text-color); }
 .general-accounting-form { margin-top: 20px; }
 .hero-service-status {
   width: min(272px, 100%);
@@ -4479,7 +4480,7 @@ onBeforeUnmount(() => {
   border-radius: 10px;
   background: var(--el-bg-color);
 }
-.reimbursement-subject__identity { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 14px; }
+.reimbursement-subject__identity { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: var(--expense-font-size-body); }
 .reimbursement-subject__identity strong { overflow-wrap: anywhere; }
 .reimbursement-subject__icon {
   flex: none;
@@ -4528,14 +4529,14 @@ p.reimbursement-switch-note {
   border: 0;
   background: transparent;
   color: var(--el-color-primary);
-  font-size: 14px;
+  font-size: var(--expense-font-size-body);
   font-weight: 600;
   line-height: 20px;
   white-space: nowrap;
   cursor: pointer;
 }
-.hero-link:disabled { color: var(--el-text-color-placeholder); cursor: not-allowed; text-decoration: none; }
-.hero-link:not(:disabled):hover { color: var(--el-color-primary-dark-2); text-decoration: underline; text-underline-offset: 3px; }
+.hero-link:is(:disabled, .is-disabled):not(.is-loading) { color: var(--el-disabled-text-color); cursor: not-allowed; text-decoration: none; }
+.hero-link:hover:not(:disabled, .is-disabled, .is-loading) { color: var(--expense-action-hover-color); text-decoration: underline; text-underline-offset: 3px; }
 .hero-title { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; margin: 4px 0 12px; }
 .hero-title h1 { margin: 0; }
 .save-indicator {
@@ -4545,20 +4546,20 @@ p.reimbursement-switch-note {
   gap: 6px;
   padding: 2px 8px;
   border-radius: 999px;
-  background: #e9eef4;
-  color: #48576a;
-  font-size: 12px;
+  background: var(--el-fill-color);
+  color: var(--expense-emphasis-text-color);
+  font-size: var(--expense-font-size-meta);
   line-height: 18px;
   white-space: nowrap;
 }
-.save-indicator::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: #69778b; }
-.save-indicator[data-state='saved']::before { background: #21845a; }
+.save-indicator::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--expense-supporting-text-color); }
+.save-indicator[data-state='saved']::before { background: var(--expense-success-text-color); }
 .save-indicator:is([data-state='saving'], [data-state='switching'])::before { background: var(--el-color-primary); }
 .save-indicator:is([data-state='saveFailed'], [data-state='loadFailed'])::before { background: var(--el-color-danger); }
 .eyebrow { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .current-user-id {
   color: var(--el-text-color-secondary);
-  font-size: 12px;
+  font-size: var(--expense-font-size-meta);
   font-weight: 400;
   letter-spacing: 0;
   overflow-wrap: anywhere;
@@ -4577,7 +4578,7 @@ p.reimbursement-switch-note {
 .reimbursement-page > .hero { display: block; }
 .reimbursement-page :deep(.el-alert) { border-radius: 10px; }
 .save-recovery-detail { margin: 4px 0; }
-.save-error-detail { display: block; margin-top: 4px; font-size: var(--el-alert-description-font-size, 14px); }
+.save-error-detail { display: block; margin-top: 4px; font-size: var(--el-alert-description-font-size, var(--expense-font-size-body)); }
 .record-mainline { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px; }
 .record-budget { overflow-wrap: anywhere; }
 .record-mainline .record-amount { color: var(--expense-amount-color); white-space: nowrap; }
@@ -4590,7 +4591,7 @@ p.reimbursement-switch-note {
 }
 :global(.reimbursement-history-drawer .el-drawer__header) { margin-bottom: 8px; }
 :global(.reimbursement-history-drawer .el-drawer__body) { padding-bottom: max(16px, env(safe-area-inset-bottom)); overscroll-behavior: contain; }
-.history-caption { margin: 0 0 12px; color: var(--el-text-color-secondary); font-size: 13px; }
+.history-caption { margin: 0 0 12px; color: var(--el-text-color-secondary); font-size: var(--expense-font-size-supporting); }
 .history-body { block-size: min(280px, 45dvh); overflow: auto; }
 .history-detail-error { margin-top: 12px; }
 .history-state { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin: 0; color: var(--el-text-color-secondary); }
@@ -4615,7 +4616,7 @@ p.reimbursement-switch-note {
   height: 32px;
   min-height: 32px;
   padding: 2px;
-  font-size: 14px;
+  font-size: var(--expense-font-size-body);
   font-weight: 500;
   line-height: 20px;
   white-space: nowrap;
@@ -4636,13 +4637,13 @@ p.reimbursement-switch-note {
   flex: none;
   box-sizing: border-box;
   border-radius: 50%;
-  background: #e6f4ec;
-  color: #17784c;
+  background: var(--el-color-success-light-9);
+  color: var(--expense-success-text-color);
 }
 .receipt-heading h2 { margin: 0; color: var(--el-text-color-primary); font-size: 21px; line-height: 1.4; }
-.receipt-heading p { margin: 3px 0 0; color: var(--el-text-color-secondary); font-size: 13px; line-height: 1.5; }
+.receipt-heading p { margin: 3px 0 0; color: var(--el-text-color-secondary); font-size: var(--expense-font-size-supporting); line-height: 1.5; }
 .receipt-amount { display: grid; gap: 3px; min-width: 0; text-align: right; }
-.receipt-amount span, .receipt-metrics dt, .receipt-info dt { color: var(--el-text-color-secondary); font-size: 12px; }
+.receipt-amount span, .receipt-metrics dt, .receipt-info dt { color: var(--el-text-color-secondary); font-size: var(--expense-font-size-meta); }
 .receipt-amount strong { color: var(--el-text-color-primary); font-size: 30px; overflow-wrap: anywhere; }
 .receipt-amount strong, .receipt-metrics dd { font-variant-numeric: tabular-nums; }
 .receipt-metrics {
@@ -4660,7 +4661,7 @@ p.reimbursement-switch-note {
 .receipt-metrics dd { font-weight: 650; }
 .submitted-receipt-toolbar { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 10px 20px; margin-top: 16px; }
 .submitted-receipt-actions { display: flex; align-items: flex-start; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-left: auto; }
-.receipt-next-note, .receipt-attachment-summary { color: var(--el-text-color-secondary); font-size: 13px; line-height: 1.5; }
+.receipt-next-note, .receipt-attachment-summary { color: var(--el-text-color-secondary); font-size: var(--expense-font-size-supporting); line-height: 1.5; }
 .receipt-info {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -4669,16 +4670,16 @@ p.reimbursement-switch-note {
   margin: 18px 0 0;
   border-top: 1px solid var(--el-border-color-lighter);
 }
-.receipt-info dd { font-size: 14px; line-height: 1.5; }
+.receipt-info dd { font-size: var(--expense-font-size-body); line-height: 1.5; }
 .receipt-approvals { margin-top: 16px; }
-.receipt-approvals h3 { margin: 0 0 6px; color: var(--el-text-color-secondary); font-size: 12px; font-weight: 400; }
+.receipt-approvals h3 { margin: 0 0 6px; color: var(--el-text-color-secondary); font-size: var(--expense-font-size-meta); font-weight: 400; }
 .receipt-approvals ul { display: grid; gap: 12px; padding: 0; margin: 0; list-style: none; }
 .receipt-approvals li { display: grid; gap: 6px; overflow-wrap: anywhere; }
 .receipt-approvals li + li { padding-top: 12px; border-top: 1px solid var(--el-border-color-lighter); }
-.receipt-approvals li strong { color: var(--el-text-color-primary); font-size: 14px; font-weight: 550; }
-.receipt-approval-meta { margin: 0; color: var(--el-text-color-regular); font-size: 13px; line-height: 1.6; }
+.receipt-approvals li strong { color: var(--el-text-color-primary); font-size: var(--expense-font-size-body); font-weight: 550; }
+.receipt-approval-meta { margin: 0; color: var(--el-text-color-regular); font-size: var(--expense-font-size-supporting); line-height: 1.6; }
 .receipt-approval-dates { white-space: nowrap; }
-.receipt-approval-number { margin: 0; font-size: 12px; line-height: 1.6; }
+.receipt-approval-number { margin: 0; font-size: var(--expense-font-size-meta); line-height: 1.6; }
 .receipt-attachment-summary { margin: 14px 0 0; }
 .submitted-receipt-toolbar > .receipt-attachment-summary { margin: 6px 0 0; }
 .department-choice-copy { margin: 0 0 16px; color: var(--el-text-color-regular); line-height: 1.7; }
@@ -4692,8 +4693,8 @@ p.reimbursement-switch-note {
 .plain-fieldset, .editor-fieldset { min-width: 0; padding: 0; margin: 0; border: 0; }
 .editor-fieldset { display: flex; flex-direction: column; gap: var(--workspace-gap); }
 .derived-accounting-section { container: derived-accounting / inline-size; margin-top: 22px; padding-top: 22px; border-top: 1px solid var(--el-border-color-lighter); }
-.derived-accounting-heading h2 { margin: 0; color: var(--el-text-color-primary); font-size: 16px; }
-.derived-accounting-heading p { margin: 6px 0 14px; color: var(--el-text-color-secondary); font-size: 13px; }
+.derived-accounting-heading h2 { margin: 0; color: var(--el-text-color-primary); font-size: var(--expense-font-size-emphasis); }
+.derived-accounting-heading p { margin: 6px 0 14px; color: var(--el-text-color-secondary); font-size: var(--expense-font-size-supporting); }
 .derived-accounting-list {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -4707,7 +4708,7 @@ p.reimbursement-switch-note {
 .derived-accounting-list dt {
   margin: 0 0 5px;
   color: var(--el-text-color-secondary);
-  font-size: 12px;
+  font-size: var(--expense-font-size-meta);
   font-weight: 600;
   line-height: 1.4;
 }
@@ -4760,32 +4761,31 @@ p.reimbursement-switch-note {
     border-inline-end: 1px solid var(--el-border-color-lighter);
     background: var(--el-fill-color-light);
     color: var(--el-text-color-regular);
-    font-size: 13px;
+    font-size: var(--expense-font-size-supporting);
     line-height: 1.8;
   }
   .derived-accounting-list--desktop .travel-periods__count {
     display: block;
     margin: 2px 0 0;
     color: var(--expense-supporting-text-color);
-    font-size: 12px;
+    font-size: var(--expense-font-size-meta);
     line-height: 1.4;
   }
 }
 .submission-actions { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
 .submission-actions { align-items: flex-end; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--el-border-color-lighter); }
-.submission-attachments { color: var(--el-text-color-regular); font-size: 13px; line-height: 1.6; }
+.submission-attachments { color: var(--el-text-color-regular); font-size: var(--expense-font-size-supporting); line-height: 1.6; }
 .submission-attachments strong { color: var(--el-text-color-primary); }
 .submission-attachments ul { margin: 4px 0 0; padding-left: 18px; }
 .submission-attachments p { margin: 4px 0 0; color: var(--el-text-color-secondary); }
 .oa-submission-notice {
-  --el-alert-title-font-size: 16px;
-  --el-alert-title-with-description-font-size: 16px;
+  --expense-alert-title-font-size: var(--expense-font-size-emphasis);
 }
 .oa-submission-notice-detail {
   display: block;
   margin-top: 4px;
   color: var(--el-text-color-regular);
-  font-size: 13px;
+  font-size: var(--expense-font-size-supporting);
   line-height: 1.5;
 }
 .oa-submission-references {
@@ -4795,7 +4795,7 @@ p.reimbursement-switch-note {
 }
 .oa-submission-references :deep(.request-reference) { margin-top: 0; }
 .oa-submission-references :deep(.request-reference > .el-button) { height: 24px; }
-.template-recovery-detail { display: block; margin-top: 4px; color: var(--el-text-color-regular); font-size: 13px; line-height: 1.6; }
+.template-recovery-detail { display: block; margin-top: 4px; color: var(--el-text-color-regular); font-size: var(--expense-font-size-supporting); line-height: 1.6; }
 .submission-feedback-panel {
   padding: clamp(16px, 3vw, 24px);
   border: 1px solid var(--el-border-color-lighter);
@@ -4814,7 +4814,7 @@ p.reimbursement-switch-note {
   font-size: 20px;
 }
 .submission-feedback-heading h2 { margin: 0; font-size: 18px; line-height: 1.4; }
-.submission-feedback-heading p { margin: 6px 0 0; color: var(--el-text-color-regular); font-size: 14px; line-height: 1.65; overflow-wrap: anywhere; text-wrap: pretty; }
+.submission-feedback-heading p { margin: 6px 0 0; color: var(--el-text-color-regular); font-size: var(--expense-font-size-body); line-height: 1.65; overflow-wrap: anywhere; text-wrap: pretty; }
 .submission-feedback-actions {
   display: flex;
   align-items: center;
@@ -4826,7 +4826,7 @@ p.reimbursement-switch-note {
   border-top: 1px solid var(--el-border-color-lighter);
 }
 .submission-feedback-actions .el-button { min-height: 36px; margin: 0; }
-.material-checklist { margin-top: 16px; padding: 14px 16px; border-radius: 10px; background: #fff8ed; color: #8b5a16; font-size: 13px; }
+.material-checklist { margin-top: 16px; padding: 14px 16px; border-radius: 10px; background: var(--el-color-warning-light-9); color: var(--expense-warning-text-color); font-size: var(--expense-font-size-supporting); }
 .material-checklist-row + .material-checklist-row { margin-top: 8px; }
 .material-checklist-heading { display: block; margin-bottom: 4px; }
 .page-shell--mobile {
@@ -4861,8 +4861,8 @@ p.reimbursement-switch-note {
 .hero--mobile .reimbursement-kind-buttons { display: flex; }
 .hero--mobile .reimbursement-kind-buttons .el-button { flex: 1; min-width: 0; min-height: 44px; }
 .hero--mobile h1 { font-size: 22px; }
-.hero--mobile .eyebrow { font-size: 12px; letter-spacing: .04em; }
-.hero--mobile .summary { font-size: 13px; line-height: 1.5; }
+.hero--mobile .eyebrow { font-size: var(--expense-font-size-meta); letter-spacing: .04em; }
+.hero--mobile .summary { font-size: var(--expense-font-size-supporting); line-height: 1.5; }
 .mobile-step-nav {
   position: sticky;
   top: 0;
@@ -4874,7 +4874,7 @@ p.reimbursement-switch-note {
   margin: 0 -4px;
   padding: 8px 4px;
   border-bottom: 1px solid var(--el-border-color-lighter);
-  background: rgb(244 247 251 / 94%);
+  background: rgba(var(--expense-page-rgb), 0.94);
   backdrop-filter: blur(12px);
 }
 .mobile-step-nav button {
@@ -4895,18 +4895,18 @@ p.reimbursement-switch-note {
   border: 1px solid var(--el-border-color);
   border-radius: 50%;
   background: var(--el-bg-color);
-  font-size: 11px;
+  font-size: var(--expense-font-size-meta);
   font-weight: 700;
 }
-.mobile-step-nav button small { display: block; overflow: hidden; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
-.mobile-step-nav button.is-active { color: var(--el-color-primary); background: var(--el-color-primary-light-9); }
-.mobile-step-nav button.is-active span { border-color: var(--el-color-primary); color: #fff; background: var(--el-color-primary); }
+.mobile-step-nav button small { display: block; overflow: hidden; font-size: var(--expense-font-size-meta); text-overflow: ellipsis; white-space: nowrap; }
+.mobile-step-nav button.is-active { color: var(--expense-info-text-color); background: var(--el-color-primary-light-9); }
+.mobile-step-nav button.is-active span { border-color: var(--expense-action-color); color: var(--expense-info-text-color); }
 .mobile-step-nav button.is-done { color: var(--expense-success-text-color); }
-.mobile-step-nav button.is-done span { border-color: var(--expense-success-text-color); color: #fff; background: var(--expense-success-text-color); }
+.mobile-step-nav button.is-done span { border-color: var(--expense-success-text-color); color: var(--el-color-white); background: var(--expense-success-text-color); }
 .mobile-step-panel { min-width: 0; }
 .mobile-step-heading { padding: 2px 2px 12px; scroll-margin-block-start: 76px; }
 .mobile-step-heading h2 { margin: 0; font-size: 20px; }
-.mobile-step-heading p { margin: 6px 0 0; color: var(--el-text-color-secondary); font-size: 13px; line-height: 1.55; }
+.mobile-step-heading p { margin: 6px 0 0; color: var(--el-text-color-secondary); font-size: var(--expense-font-size-supporting); line-height: 1.55; }
 .page-shell--mobile :deep(.content-card) { border-radius: 16px; }
 .page-shell--mobile :deep(.content-card > .el-card__header),
 .page-shell--mobile :deep(.content-card:not(.summary-card--preview-only) > .el-card__body) { padding: var(--workspace-card-padding); }
@@ -4923,18 +4923,18 @@ p.reimbursement-switch-note {
 .mobile-step-footer {
   padding: 10px 12px max(12px, env(safe-area-inset-bottom));
   border-top: 1px solid var(--el-border-color-lighter);
-  background: rgb(255 255 255 / 96%);
-  box-shadow: 0 -8px 24px rgb(23 32 51 / 8%);
+  background: rgba(var(--expense-surface-rgb), 0.96);
+  box-shadow: 0 -8px 24px rgba(var(--expense-ink-rgb), 0.08);
   backdrop-filter: blur(12px);
 }
 .mobile-footer-total { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
-.mobile-footer-total span { color: var(--el-text-color-secondary); font-size: 12px; }
+.mobile-footer-total span { color: var(--el-text-color-secondary); font-size: var(--expense-font-size-meta); }
 .mobile-footer-total strong { font-size: 18px; }
 .mobile-footer-actions { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 10px; }
 .mobile-footer-actions .el-button { width: 100%; min-height: 46px; margin: 0; }
 .mobile-footer-actions .el-button:only-child { grid-column: 1 / -1; }
 @media (max-width: 420px) {
   .page-shell--mobile { --workspace-inline-padding: 8px; }
-  .mobile-step-nav button small { font-size: 12px; }
+  .mobile-step-nav button small { font-size: var(--expense-font-size-meta); }
 }
 </style>

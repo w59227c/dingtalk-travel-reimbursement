@@ -398,5 +398,5 @@ function departmentLabelFor(row: ApprovalRow): string {
 
 <style scoped>
 .travel-approval-dates { white-space: nowrap; }
-.travel-approval-details, .approval-accounting-line { color: var(--el-text-color-regular); font-size: 14px; }
+.travel-approval-details, .approval-accounting-line { color: var(--el-text-color-regular); font-size: var(--expense-font-size-body); }
 </style>

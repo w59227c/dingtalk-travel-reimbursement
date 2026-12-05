@@ -67,7 +67,7 @@ async function copyNumber(): Promise<void> {
   align-items: center;
   gap: 2px 4px;
   margin-top: 2px;
-  font-size: 12px;
+  font-size: var(--expense-font-size-meta);
   font-weight: 400;
   line-height: 1.5;
 }

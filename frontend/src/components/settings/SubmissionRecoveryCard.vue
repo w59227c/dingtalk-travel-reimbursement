@@ -38,6 +38,15 @@ const resultStatusLabel = computed(() => {
     default: return '处理状态已更新，请继续核对'
   }
 })
+const resultType = computed(() => {
+  switch (result.value?.status) {
+    case 'SUBMITTED': return 'success'
+    case 'FAILED_FINAL': return 'error'
+    case 'MANUAL_REVIEW':
+    case 'FAILED_RETRYABLE': return 'warning'
+    default: return 'info'
+  }
+})
 const resultDetail = computed(() => {
   const current = result.value
   if (current?.processInstanceId) return `审批实例：${current.processInstanceId}`
@@ -314,7 +323,7 @@ async function recoverNotCreated(
     <el-alert
       v-else-if="result"
       class="submission-recovery-result"
-      :type="result.status === 'SUBMITTED' ? 'success' : result.status === 'MANUAL_REVIEW' || result.status === 'FAILED_FINAL' ? 'warning' : 'info'"
+      :type="resultType"
       :closable="false"
       :title="resultStatusLabel"
       :description="result.error ? undefined : resultDetail"
@@ -342,6 +351,6 @@ async function recoverNotCreated(
 .recovery-paths { display: grid; width: 100%; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .recovery-paths :deep(.el-radio) { justify-content: flex-start; margin: 0; width: 100%; }
 .recovery-paths--mobile :deep(.el-radio) { min-height: 44px; padding-inline: 8px; }
-.recovery-note-help { width: 100%; margin: 6px 0 0; font-size: 12px; line-height: 1.6; }
+.recovery-note-help { width: 100%; margin: 6px 0 0; font-size: var(--expense-font-size-meta); line-height: 1.6; }
 .submission-recovery-result { margin-top: 18px; overflow-wrap: anywhere; }
 </style>

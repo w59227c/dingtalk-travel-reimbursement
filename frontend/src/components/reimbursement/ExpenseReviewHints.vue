@@ -20,5 +20,5 @@ defineProps<{ hints: readonly ExpenseReviewHint[], field: ExpenseReviewField }>(
 </template>
 
 <style scoped>
-.expense-review-hints { display: grid; gap: 3px; margin: 4px 0 0; padding: 0; list-style: none; color: #8b5a16; font-size: 12px; font-weight: 400; line-height: 1.5; overflow-wrap: anywhere; }
+.expense-review-hints { display: grid; gap: 3px; margin: 4px 0 0; padding: 0; list-style: none; color: var(--expense-warning-text-color); font-size: var(--expense-font-size-meta); font-weight: 400; line-height: 1.5; overflow-wrap: anywhere; }
 </style>

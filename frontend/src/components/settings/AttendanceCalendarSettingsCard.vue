@@ -42,8 +42,8 @@ type CalendarOperation = 'load' | 'fetch' | 'action'
 const operation = ref<CalendarOperation>()
 const lastOperation = ref<CalendarOperation>()
 const busy = computed(() => operation.value !== undefined)
-const syncIndicator = computed<{ label: string; type: 'info' | 'success' | 'warning' | 'danger' }>(() => {
-  if (operation.value === 'load') return { label: sync.value ? '正在刷新' : '正在读取', type: 'info' }
+const syncIndicator = computed<{ label: string; type: 'primary' | 'info' | 'success' | 'warning' | 'danger' }>(() => {
+  if (operation.value === 'load') return { label: sync.value ? '正在刷新' : '正在读取', type: 'primary' }
   if (syncReadFailed.value) return sync.value ? { label: '显示上次状态', type: 'warning' } : { label: '读取失败', type: 'danger' }
   if (!sync.value) return { label: '尚未读取', type: 'info' }
   return sync.value.enabled ? { label: '已开启', type: 'success' } : { label: '后台已暂停', type: 'info' }
@@ -957,18 +957,17 @@ async function remove(item: AttendanceCalendarYear): Promise<void> {
 .calendar-sync-refresh {
   flex: none;
   margin-inline-start: auto;
-  position: relative;
 }
-.calendar-sync-refresh :deep(.el-icon.is-loading) {
+.calendar-sync .settings-card-action :deep(.el-icon.is-loading) {
   position: absolute;
   inset-inline-start: 3px;
   font-size: 11px;
 }
-.calendar-sync-refresh :deep(.el-icon.is-loading + span) { margin-inline-start: 0; }
+.calendar-sync .settings-card-action :deep(.el-icon.is-loading + span) { margin-inline-start: 0; }
 
-.calendar-sync h3, .calendar-years-heading { margin: 0; font-size: 14px; }
+.calendar-sync h3, .calendar-years-heading { margin: 0; font-size: var(--expense-font-size-body); }
 .calendar-sync-help { margin: 6px 0 0; }
-.calendar-sync-help, .calendar-sync-jobs small { font-size: 12px; color: var(--el-text-color-secondary); line-height: 1.7; }
+.calendar-sync-help, .calendar-sync-jobs small { font-size: var(--expense-font-size-meta); color: var(--el-text-color-secondary); line-height: 1.7; }
 .calendar-sync-jobs { list-style: none; padding: 0; margin: 12px 0 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 8px; }
 .calendar-sync.is-mobile .calendar-sync-jobs { grid-template-columns: minmax(0,1fr); }
 .calendar-sync-jobs li {
@@ -977,13 +976,13 @@ async function remove(item: AttendanceCalendarYear): Promise<void> {
   background: var(--el-bg-color);
   border-radius: 4px;
 }
-.calendar-sync-jobs li > div { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; font-size: 13px; }.calendar-sync-jobs small { display: block; }
+.calendar-sync-jobs li > div { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; font-size: var(--expense-font-size-supporting); }.calendar-sync-jobs small { display: block; }
 .calendar-fetch { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--el-border-color-lighter); }
 .calendar-fetch-action { display: grid;
   gap: 8px;
   align-items: center;
   margin-top: 8px;
-  font-size: 13px;
+  font-size: var(--expense-font-size-supporting);
   grid-template-columns: max-content minmax(0, 132px) max-content;
   justify-content: start;
 }
@@ -993,18 +992,18 @@ async function remove(item: AttendanceCalendarYear): Promise<void> {
 .calendar-sync-status-note {
   display: block;
   color: var(--el-text-color-regular);
-  font-size: 13px;
+  font-size: var(--expense-font-size-supporting);
   line-height: 1.5;
 }
 .calendar-sync-status-note :deep(.request-reference) { margin-top: 0; }
 .calendar-sync-status-note :deep(.request-reference > .el-button) { height: 24px; }
 .calendar-intro { margin: 0 0 16px; color: var(--el-text-color-regular); line-height: 1.7; }
-.calendar-intro a, .calendar-source-guide a { color: var(--el-color-primary); text-decoration: underline; text-underline-offset: 2px; }
+.calendar-intro a, .calendar-source-guide a { text-decoration: underline; text-underline-offset: 2px; }
 .calendar-source-guide { margin-bottom: 18px; padding: 10px 14px; background: var(--el-fill-color-light); border-radius: 4px; color: var(--el-text-color-regular); line-height: 1.7; }
 .calendar-source-guide summary { font-weight: 600; }.calendar-source-guide ol { padding-left: 20px; margin: 8px 0; }.calendar-source-guide li { margin: 8px 0; }.calendar-source-guide p { margin: 8px 0 0; color: var(--el-text-color-secondary); }
-.notice-review-heading .notice-source-label { margin-bottom: 6px; color: var(--el-color-primary); }
+.notice-review-heading .notice-source-label { margin-bottom: 6px; color: var(--expense-info-text-color); }
 .calendar-muted, .calendar-footnote { color: var(--el-text-color-secondary); line-height: 1.6; }
-.calendar-footnote { margin: 14px 0 0; font-size: 12px; }
+.calendar-footnote { margin: 14px 0 0; font-size: var(--expense-font-size-meta); }
 .calendar-years { list-style: none; margin: 8px 0 0; padding: 0; }
 .calendar-years li { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; padding: 12px 0; border-top: 1px solid var(--el-border-color-lighter); }
 .calendar-year-info { min-width: 0; }.calendar-year-info strong { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }.calendar-year-info small { display: block; color: var(--el-text-color-secondary); margin-top: 6px; }
@@ -1022,11 +1021,11 @@ async function remove(item: AttendanceCalendarYear): Promise<void> {
   border-radius: 6px;
   background: var(--el-fill-color-light);
   color: var(--el-text-color-secondary);
-  font-size: 13px;
+  font-size: var(--expense-font-size-supporting);
 }
-.notice-steps .active { color: var(--el-color-primary); font-weight: 600; }
+.notice-steps .active { color: var(--expense-info-text-color); font-weight: 600; }
 .notice-input-label { display: block; margin-bottom: 8px; font-weight: 600; }
-.notice-review-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 16px; flex-wrap: wrap; }.notice-review-heading h3 { margin: 0 0 8px; font-size: 20px; }.notice-review-heading p { margin: 0; color: var(--el-text-color-secondary); font-size: 13px; }
+.notice-review-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 16px; flex-wrap: wrap; }.notice-review-heading h3 { margin: 0 0 8px; font-size: 20px; }.notice-review-heading p { margin: 0; color: var(--el-text-color-secondary); font-size: var(--expense-font-size-supporting); }
 .notice-review-actions { display: flex; gap: 8px; flex-wrap: wrap; }.notice-review-actions :deep(.el-button + .el-button) { margin-left: 0; }
 .notice-correction-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 16px; }.notice-correction-heading p { margin: 0; color: var(--el-text-color-secondary); }
 .notice-callout, .notice-warning, .notice-issues { padding: 12px 16px; border-radius: 4px; line-height: 1.7; margin: 12px 0 20px; }
@@ -1035,21 +1034,21 @@ async function remove(item: AttendanceCalendarYear): Promise<void> {
 .notice-issues { background: var(--el-color-danger-light-9); color: var(--expense-error-text-color); }
 .notice-issues ul { padding-left: 18px; }.notice-issues li { margin: 8px 0; }
 .notice-review-grid { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); gap: 28px; }.notice-review-grid.is-mobile { grid-template-columns: minmax(0,1fr); gap: 20px; }
-.notice-sections article { padding: 10px 0; border-bottom: 1px solid var(--el-border-color-lighter); }.notice-sections article:first-child { padding-top: 0; }.notice-sections p { margin: 4px 0; line-height: 1.6; font-size: 13px; }.rest-text { color: #b44942; }.work-text { color: #2469bc; }
-.notice-sections .notice-locate-hint { margin: 0 0 12px; font-size: 12px; color: var(--el-text-color-secondary); }
+.notice-sections article { padding: 10px 0; border-bottom: 1px solid var(--el-border-color-lighter); }.notice-sections article:first-child { padding-top: 0; }.notice-sections p { margin: 4px 0; line-height: 1.6; font-size: var(--expense-font-size-supporting); }.rest-text { color: var(--expense-error-text-color); }.work-text { color: var(--expense-info-text-color); }
+.notice-sections .notice-locate-hint { margin: 0 0 12px; font-size: var(--expense-font-size-meta); color: var(--el-text-color-secondary); }
 .notice-section-heading { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }.notice-section-heading strong { min-width: 0; overflow-wrap: anywhere; }
-.notice-source-toggle { flex-shrink: 0; display: inline-flex; align-items: center; gap: 4px; padding: 4px 0; border: 0; background: transparent; color: var(--el-text-color-secondary); font: inherit; font-size: 12px; cursor: pointer; }
+.notice-source-toggle { flex-shrink: 0; display: inline-flex; align-items: center; gap: 4px; padding: 4px 0; border: 0; background: transparent; color: var(--el-text-color-secondary); font: inherit; font-size: var(--expense-font-size-meta); cursor: pointer; }
 .notice-source-chevron { display: inline-block; width: 10px; text-align: center; }.notice-source-toggle[aria-expanded="true"] .notice-source-chevron { transform: rotate(90deg); }
 .notice-source-content { margin-top: 8px; padding: 8px 12px; background: var(--el-fill-color-light); border-radius: 4px; color: var(--el-text-color-secondary); white-space: pre-wrap; overflow-wrap: anywhere; }
 .notice-date-row { display: flex; gap: 6px; align-items: baseline; }.notice-date-row > span:first-child { flex-shrink: 0; }
 .notice-date-links { display: flex; gap: 4px 10px; flex-wrap: wrap; min-width: 0; }.notice-date-links button { padding: 2px 0; border: 0; background: transparent; color: var(--el-text-color-regular); font: inherit; text-align: left; cursor: pointer; text-decoration: underline; text-decoration-color: var(--el-border-color); text-underline-offset: 3px; }
-.notice-date-links button:hover, .notice-source-toggle:hover { color: var(--el-color-primary); }.notice-date-links button:focus-visible, .notice-source-toggle:focus-visible { outline: 2px solid var(--el-color-primary); outline-offset: 2px; border-radius: 2px; }
+.notice-date-links button:hover, .notice-source-toggle:hover { color: var(--expense-action-hover-color); }.notice-date-links button:focus-visible, .notice-source-toggle:focus-visible { outline: 2px solid var(--expense-info-text-color); outline-offset: 2px; border-radius: 2px; }
 .notice-calendar-panel { min-width: 0; align-self: start; position: sticky; top: 0; }.notice-review-grid.is-mobile .notice-calendar-panel { position: static; }.notice-preview-label { display: block; margin-bottom: 16px; }.notice-year-options { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 16px; }.notice-year-options :deep(.el-button + .el-button) { margin-left: 0; }
 .notice-calendar-panel .calendar-footnote { margin: 0 0 12px; }
-.notice-differences { padding-top: 10px; margin-top: 20px; border-top: 1px solid var(--el-border-color-lighter); }.notice-differences h4 { margin: 8px 0 12px; }.notice-differences details { margin: 10px 0; line-height: 1.7; }.notice-differences ul { padding-left: 18px; font-size: 12px; }
-details { font-size: 12px; color: var(--el-text-color-secondary); }summary { cursor: pointer; }details p { white-space: pre-wrap; overflow-wrap: anywhere; }
+.notice-differences { padding-top: 10px; margin-top: 20px; border-top: 1px solid var(--el-border-color-lighter); }.notice-differences h4 { margin: 8px 0 12px; }.notice-differences details { margin: 10px 0; line-height: 1.7; }.notice-differences ul { padding-left: 18px; font-size: var(--expense-font-size-meta); }
+details { font-size: var(--expense-font-size-meta); color: var(--el-text-color-secondary); }summary { cursor: pointer; }details p { white-space: pre-wrap; overflow-wrap: anywhere; }
 .notice-footer { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
-.notice-footer > span { font-size: 12px; color: var(--el-text-color-secondary); text-align: left; }
+.notice-footer > span { font-size: var(--expense-font-size-meta); color: var(--el-text-color-secondary); text-align: left; }
 .notice-footer > div { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; margin-left: auto; }
 .notice-footer :deep(.el-button + .el-button) { margin-left: 0; }
 </style>

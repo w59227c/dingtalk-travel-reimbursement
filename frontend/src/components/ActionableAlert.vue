@@ -36,6 +36,10 @@ withDefaults(defineProps<{
 </template>
 
 <style scoped>
+.actionable-alert {
+  --el-alert-title-font-size: var(--expense-alert-title-font-size, var(--expense-font-size-body));
+  --el-alert-title-with-description-font-size: var(--el-alert-title-font-size);
+}
 .actionable-alert:has(> .el-alert__content) {
   --el-alert-icon-large-size: var(--el-alert-icon-size);
   container: actionable-alert / inline-size;

@@ -497,7 +497,7 @@ onBeforeUnmount(() => {
   display: grid;
   gap: 4px;
 }
-.diagnostic-browser__filters label > span { color: var(--el-text-color-regular); font-size: 13px; }
+.diagnostic-browser__filters label > span { color: var(--el-text-color-regular); font-size: var(--expense-font-size-supporting); }
 .diagnostic-browser__filters .el-select { width: 100%; }
 .diagnostic-browser__actions {
   display: flex;
@@ -537,8 +537,8 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 .diagnostic-browser__main, .diagnostic-browser__meta { display: grid; gap: 2px; min-width: 0; }
-.diagnostic-browser__main > span, .diagnostic-browser__meta { font-size: 13px; color: var(--expense-supporting-text-color); }
-.diagnostic-browser__main > .reference-number { color: var(--expense-reference-on-white); font-size: 12px; }
+.diagnostic-browser__main > span, .diagnostic-browser__meta { font-size: var(--expense-font-size-supporting); color: var(--expense-supporting-text-color); }
+.diagnostic-browser__main > .reference-number { color: var(--expense-reference-on-white); font-size: var(--expense-font-size-meta); }
 .diagnostic-browser--mobile :deep(.el-select__wrapper), .diagnostic-browser--mobile .el-button { min-height: 44px; }
 @container diagnostic-browser (width < 540px) {
   .diagnostic-browser__row { grid-template-columns: minmax(0, 1fr) auto; }

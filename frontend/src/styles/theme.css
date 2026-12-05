@@ -1,0 +1,132 @@
+html:root {
+  --expense-font-size-meta: 12px;
+  --expense-font-size-supporting: 13px;
+  --expense-font-size-body: 14px;
+  --expense-font-size-emphasis: 16px;
+
+  --el-font-size-extra-small: var(--expense-font-size-meta);
+  --el-font-size-small: var(--expense-font-size-supporting);
+  --el-font-size-base: var(--expense-font-size-body);
+  --el-font-size-medium: var(--expense-font-size-emphasis);
+
+  --expense-action-color: #409eff;
+  --expense-action-hover-color: #338ef0;
+  --expense-action-disabled-color: var(--el-color-primary-light-5);
+  --expense-info-text-color: #1768cd;
+  --expense-amount-color: var(--expense-info-text-color);
+  --expense-error-text-color: #b42318;
+  --expense-warning-text-color: #8b5600;
+  --expense-success-text-color: #157451;
+
+  --expense-ink-rgb: 23, 32, 51;
+  --expense-page-rgb: 244, 247, 251;
+  --expense-surface-rgb: 255, 255, 255;
+  --expense-heading-text-color: rgb(var(--expense-ink-rgb));
+  --expense-page-background: rgb(var(--expense-page-rgb));
+  --expense-emphasis-text-color: #475467;
+  --expense-supporting-text-color: #626c7e;
+  --expense-panel-background: #f7f9fc;
+  --expense-reference-on-white: #92959b;
+  --expense-reference-on-tint: #8c8d94;
+  --expense-reference-on-error: #8b8c93;
+
+  /* Element Plus base styles can arrive with a lazy-loaded page. */
+  --el-color-white: rgb(var(--expense-surface-rgb));
+  --el-bg-color: var(--el-color-white);
+  --el-bg-color-page: var(--expense-page-background);
+  --el-bg-color-overlay: var(--el-bg-color);
+  --el-fill-color-blank: var(--el-bg-color);
+  --el-mask-color-extra-light: rgba(var(--expense-surface-rgb), 0.3);
+  --el-text-color-secondary: var(--expense-supporting-text-color);
+
+  --el-color-primary: var(--expense-action-color);
+  --el-color-primary-dark-2: var(--expense-action-hover-color);
+  --el-color-primary-light-3: #59a7f5;
+  --el-color-primary-light-5: #99c9fa;
+  --el-color-primary-light-7: #cce5fd;
+  --el-color-primary-light-8: #e0effe;
+  --el-color-primary-light-9: #f0f7ff;
+
+  --el-color-success: var(--expense-success-text-color);
+  --el-color-success-dark-2: #116344;
+  --el-color-success-light-3: #5ba086;
+  --el-color-success-light-5: #8abaa8;
+  --el-color-success-light-7: #b9d5cb;
+  --el-color-success-light-8: #d0e3dc;
+  --el-color-success-light-9: #ebf6f0;
+
+  --el-color-warning: var(--expense-warning-text-color);
+  --el-color-warning-dark-2: #744800;
+  --el-color-warning-light-3: #af894d;
+  --el-color-warning-light-5: #c5ab80;
+  --el-color-warning-light-7: #e3ccaa;
+  --el-color-warning-light-8: #f0e2cd;
+  --el-color-warning-light-9: #fff8ed;
+
+  --el-color-danger: var(--expense-error-text-color);
+  --el-color-danger-dark-2: #911c13;
+  --el-color-danger-light-3: #cb655d;
+  --el-color-danger-light-5: #da918c;
+  --el-color-danger-light-7: #e9bebb;
+  --el-color-danger-light-8: #f3dddb;
+  --el-color-danger-light-9: #fef0f0;
+
+  --el-color-error: var(--el-color-danger);
+  --el-color-error-dark-2: var(--el-color-danger-dark-2);
+  --el-color-error-light-3: var(--el-color-danger-light-3);
+  --el-color-error-light-5: var(--el-color-danger-light-5);
+  --el-color-error-light-7: var(--el-color-danger-light-7);
+  --el-color-error-light-8: var(--el-color-danger-light-8);
+  --el-color-error-light-9: var(--el-color-danger-light-9);
+
+  --el-color-info: var(--expense-supporting-text-color);
+  --el-color-info-dark-2: var(--expense-emphasis-text-color);
+  --el-color-info-light-3: #9198a5;
+  --el-color-info-light-5: #b1b6bf;
+  --el-color-info-light-7: #d0d3d8;
+  --el-color-info-light-8: var(--el-border-color-light);
+  --el-color-info-light-9: var(--el-fill-color-light);
+}
+
+/* Element Plus also sets fixed font sizes inside some components. */
+html .el-tag {
+  --el-tag-font-size: var(--expense-font-size-meta);
+}
+
+html .el-alert {
+  --el-alert-title-font-size: var(--expense-font-size-body);
+  --el-alert-title-with-description-font-size: var(--expense-font-size-emphasis);
+  --el-alert-description-font-size: var(--expense-font-size-body);
+}
+
+html .el-checkbox {
+  --el-checkbox-font-size: var(--expense-font-size-body);
+}
+
+html .el-dialog {
+  --el-dialog-content-font-size: var(--expense-font-size-body);
+}
+
+html .el-collapse {
+  --el-collapse-header-font-size: var(--expense-font-size-supporting);
+  --el-collapse-content-font-size: var(--expense-font-size-supporting);
+}
+
+html .el-pagination {
+  --el-pagination-font-size: var(--expense-font-size-body);
+  --el-pagination-font-size-small: var(--expense-font-size-meta);
+}
+
+html :is(.el-button--small, .el-input--small),
+html :is(.el-date-table, .el-month-table, .el-year-table),
+html :is(.el-input, .el-textarea) .el-input__count,
+html .el-select--small .el-select__wrapper {
+  font-size: var(--expense-font-size-meta);
+}
+
+html :is(.el-message__content, .el-input--large, .el-switch),
+html .el-switch__label *,
+html .el-select:not(.el-select--small) .el-select__wrapper,
+html .el-descriptions__body .el-descriptions__table .el-descriptions__cell {
+  font-size: var(--expense-font-size-body);
+}

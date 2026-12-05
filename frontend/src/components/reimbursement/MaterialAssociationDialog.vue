@@ -182,7 +182,7 @@ defineExpose({
   border-radius: 8px;
   overflow-wrap: anywhere;
 }
-.material-association-summary span { grid-column: 1; color: var(--el-text-color-regular); font-size: 13px; }
+.material-association-summary span { grid-column: 1; color: var(--el-text-color-regular); font-size: var(--expense-font-size-supporting); }
 .material-association-summary strong { grid-column: 1; }
 .material-association-summary b { grid-area: 1 / 2 / 3 / 3; font-variant-numeric: tabular-nums; }
 .material-association-heading,

@@ -397,7 +397,7 @@ function returnToList(event: MouseEvent): void {
 <style scoped>
 .request-source-heading {
   margin: 0;
-  font-size: 16px;
+  font-size: var(--expense-font-size-emphasis);
   overflow-wrap: anywhere;
 }
 .request-source-body {
@@ -410,10 +410,6 @@ function returnToList(event: MouseEvent): void {
 .request-source-actions--mobile .el-button { min-height: 44px; }
 .request-diagnostics { container: request-diagnostics / inline-size; }
 .request-diagnostics :deep(.el-tabs__item.is-active),
-.request-diagnostics :deep(.el-tabs__item:hover),
-.request-diagnostics :deep(.el-button--primary.is-link:not(:disabled)) {
-  color: var(--expense-amount-color);
-}
 .request-diagnostics--mobile .request-diagnostics__tabs :deep(.el-tabs__item) { min-height: 44px; }
 .request-diagnostics__search { display: flex; align-items: flex-start; gap: 8px; margin-bottom: 12px; }
 .request-diagnostics__search :deep(.el-form-item) { flex: 1; min-width: 0; max-width: 600px; margin: 0; }

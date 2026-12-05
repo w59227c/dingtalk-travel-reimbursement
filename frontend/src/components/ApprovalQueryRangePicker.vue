@@ -95,6 +95,6 @@ const inputId = useId()
 .approval-query-range :deep(.el-date-editor) { width: 100%; min-width: 0; }
 @media (max-width: 360px) {
   .approval-query-range :deep(.el-date-editor) { padding-inline: 6px; }
-  .approval-query-range :deep(.el-range-input) { font-size: 12px; }
+  .approval-query-range :deep(.el-range-input) { font-size: var(--expense-font-size-meta); }
 }
 </style>

@@ -347,7 +347,7 @@ onBeforeUnmount(() => {
         >
           <span class="template-option-text">
             <span>{{ item.name || '未命名审批单' }}</span>
-            <small>{{ item.processCode }}</small>
+            <small class="template-option-code">{{ item.processCode }}</small>
             <small v-if="item.unavailable">当前目录未找到，原排除设置仍保留</small>
           </span>
         </el-checkbox>
@@ -449,7 +449,7 @@ onBeforeUnmount(() => {
   gap: 10px;
 }
 .settings-card-feedback + .exclusions-summary { margin-top: 12px; }
-.exclusions-status { margin: 0; color: var(--el-text-color-regular); font-size: 13px; line-height: 1.5; }
+.exclusions-status { margin: 0; color: var(--el-text-color-regular); font-size: var(--expense-font-size-supporting); line-height: 1.5; }
 .excluded-tags {
   display: flex;
   align-items: center;
@@ -490,11 +490,12 @@ onBeforeUnmount(() => {
   white-space: normal;
 }
 .template-option + .template-option { border-top: 1px solid var(--el-border-color-lighter); }
-.template-option:not(.is-disabled):hover { background: var(--el-fill-color-light); }
+.template-option:not(.is-disabled, .is-checked):hover { background: var(--el-fill-color-light); }
 .template-option.is-checked { background: var(--el-color-primary-light-9); }
 .template-option :deep(.el-checkbox__label) { min-width: 0; }
 .template-option-text { min-width: 0; display: flex; flex-direction: column; gap: 2px; line-height: 1.35; overflow-wrap: anywhere; }
-.template-option-text small { color: var(--el-text-color-secondary); }
+.template-option-text small { color: var(--el-text-color-secondary); font-size: var(--expense-font-size-supporting); }
+.template-option-text .template-option-code { font-size: var(--expense-font-size-meta); }
 .template-empty { margin: 0; padding: 10px; }
 </style>
 

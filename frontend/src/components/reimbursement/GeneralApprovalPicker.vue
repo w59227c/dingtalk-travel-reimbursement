@@ -684,12 +684,12 @@ onBeforeUnmount(() => { cancelSearch(); cancelTemplateLoad() })
 </template>
 
 <style scoped>
-.approval-row-status { margin-left: auto; flex: none; color: #566175; font-size: 12px; font-weight: normal; }
-.approval-row-status.is-approved { color: #257118; }
-.approval-row-status.is-running { color: #1558a4; }
-.approval-row-status.is-terminated { color: #8a5100; }
-.approval-row-status.is-refused { color: #a43637; }
-.approval-query-feedback-details { display: block; font-size: 13px; }
+.approval-row-status { margin-left: auto; flex: none; color: var(--expense-supporting-text-color); font-size: var(--expense-font-size-meta); font-weight: normal; }
+.approval-row-status.is-approved { color: var(--expense-success-text-color); }
+.approval-row-status.is-running { color: var(--expense-info-text-color); }
+.approval-row-status.is-terminated { color: var(--expense-warning-text-color); }
+.approval-row-status.is-refused { color: var(--expense-error-text-color); }
+.approval-query-feedback-details { display: block; font-size: var(--expense-font-size-supporting); }
 .approval-summary-fields { display: grid; gap: 4px; min-width: 0; }
 .approval-summary-fields small { display: block; overflow-wrap: anywhere; }
 .approval-summary-fields small,

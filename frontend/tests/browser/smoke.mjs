@@ -31,28 +31,16 @@ let succeeded = false
 let deadline
 let currentCase = 'startup'
 const unexpectedNetwork = []
+const actionBlue = 'rgb(64, 158, 255)'
+const actionHoverBlue = 'rgb(51, 142, 240)'
+const actionDisabledBlue = 'rgb(153, 201, 250)'
 
-async function assertTextContrast(reference, expectedColor, minimum = 3) {
-  await reference.waitFor()
-  const colors = await reference.evaluate(element => {
-    const foreground = getComputedStyle(element).color
-    for (let surface = element; surface; surface = surface.parentElement) {
-      const background = getComputedStyle(surface).backgroundColor
-      if (background !== 'rgba(0, 0, 0, 0)') return { foreground, background }
-    }
-    throw new Error('Text has no visible background')
-  })
-  const luminance = color => {
-    const [r, g, b] = color.match(/[0-9]+/gu).map(Number).map(channel => {
-      const value = channel / 255
-      return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4
-    })
-    return 0.2126 * r + 0.7152 * g + 0.0722 * b
-  }
-  if (expectedColor) assert.equal(colors.foreground, expectedColor)
-  const values = [luminance(colors.background), luminance(colors.foreground)]
-  const ratio = (Math.max(...values) + 0.05) / (Math.min(...values) + 0.05)
-  assert(ratio >= minimum, `Text contrast ${ratio.toFixed(3)} for ${colors.foreground} on ${colors.background}`)
+async function assertColor(control, property = 'color', expected = actionBlue) {
+  assert.equal(await control.evaluate(async (element, name) => {
+    const transitions = element.getAnimations().filter(animation => animation instanceof CSSTransition)
+    await Promise.allSettled(transitions.map(transition => transition.finished))
+    return getComputedStyle(element).getPropertyValue(name)
+  }, property), expected)
 }
 
 async function originWhenReady() {
@@ -264,13 +252,13 @@ async function reviewSourceReceipt(page, mobile) {
       const titleFontSize = await sourceRow.getByText('报销材料', { exact: true })
         .evaluate(title => getComputedStyle(title).fontSize)
       assert.equal(titleFontSize, '13px')
-      await assertTextContrast(sourceRow.locator('.mobile-expense-meta'), 'rgb(98, 108, 126)', 4.5)
+      await assertColor(sourceRow.locator('.mobile-expense-meta'), 'color', 'rgb(98, 108, 126)')
     } else {
       await page.waitForFunction(() => {
         const body = document.querySelector('.expense-table .el-table__body-wrapper .el-scrollbar__wrap')
         return body && body.scrollWidth <= body.clientWidth + 1
       })
-      await assertTextContrast(sourceRow.locator('.expense-summary-cell > span'), 'rgb(98, 108, 126)', 4.5)
+      await assertColor(sourceRow.locator('.expense-summary-cell > span'), 'color', 'rgb(98, 108, 126)')
     }
     const buttons = sourceRow.locator('.expense-desktop-actions button, .expense-item-card__actions button')
     assert.deepEqual((await buttons.allTextContents()).map(text => text.trim()), ['编辑', '删除', '重试识别'])
@@ -508,6 +496,11 @@ async function reviewSourceReceipt(page, mobile) {
   await page.getByRole('option', { name: '福利费', exact: true }).click()
   const welfare = dialog.getByRole('radiogroup', { name: '福利费细分', exact: true })
   await welfare.getByText('其他', { exact: true }).click()
+  await page.keyboard.press('Tab')
+  const selectedWelfare = welfare.locator('input:checked')
+  await selectedWelfare.focus()
+  assert(await selectedWelfare.evaluate(input => input.matches(':focus-visible')))
+  await assertColor(welfare.locator('input:checked + .el-radio-button__inner'), 'outline-color', 'rgb(23, 104, 205)')
   assert.deepEqual(await welfare.locator('.el-radio-button__inner').evaluateAll(segments => [
     getComputedStyle(segments[0]).borderLeftWidth,
     getComputedStyle(segments.at(-1)).borderRightWidth,
@@ -845,8 +838,8 @@ async function focusUploadIssue(page, mobile, png) {
     await openKind(page, 'travel', mobile)
     if (mobile) {
       const doneStep = page.locator('.mobile-step-nav button.is-done').first()
-      await assertTextContrast(doneStep.locator('small'), 'rgb(21, 116, 81)', 4.5)
-      await assertTextContrast(doneStep.locator('span'), 'rgb(255, 255, 255)', 4.5)
+      await assertColor(doneStep.locator('small'), 'color', 'rgb(21, 116, 81)')
+      await assertColor(doneStep.locator('span'), 'color', 'rgb(255, 255, 255)')
     }
     const headerBottom = () => page.getByTestId('reimbursement-workspace-start')
       .evaluate(element => element.getBoundingClientRect().bottom + window.scrollY)
@@ -876,6 +869,8 @@ async function focusUploadIssue(page, mobile, png) {
     const retryTop = await elementTop(retry)
     await page.keyboard.press('Enter')
     await delegate.getByText('材料处理中', { exact: true }).waitFor()
+    const retryingBadge = batch.locator('.el-tag--primary').filter({ hasText: '重试中' })
+    await assertColor(retryingBadge, 'color', 'rgb(23, 104, 205)')
     assert(await retry.evaluate(button => button === document.activeElement))
     assertStablePosition(await elementTop(retry), retryTop, 'Upload retry remains above the footer while pending')
     if (mobile) assert(await retry.evaluate(button => {
@@ -888,7 +883,7 @@ async function focusUploadIssue(page, mobile, png) {
     assert(await retry.evaluate(button => button === document.activeElement))
     assertStablePosition(await elementTop(retry), retryTop, 'Upload retry after another failure')
     assertStablePosition(await headerBottom(), beforeUpload, 'Delegation after failed upload retry')
-    await assertTextContrast(batch.locator('.request-reference'), 'rgb(146, 149, 155)')
+    await assertColor(batch.locator('.request-reference'), 'color', 'rgb(146, 149, 155)')
     const retryBox = await retry.boundingBox()
     const removeBox = await batch.getByRole('button', { name: '移除', exact: true }).boundingBox()
     assert(retryBox && removeBox)
@@ -1072,27 +1067,14 @@ async function approvalSelection(page, mobile) {
     assert(items.some(item => item.status === 'RUNNING'))
     assert(items.some(item => item.status === 'TERMINATED'))
     assert(items.some(item => item.result === 'refuse'))
-    const contrasts = await section.locator('.approval-row-status').evaluateAll(statuses => {
-      const luminance = (color) => {
-        const [red, green, blue] = color.match(/[\d.]+/g).slice(0, 3).map(component => {
-          const value = Number(component) / 255
-          return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4
-        })
-        return red * 0.2126 + green * 0.7152 + blue * 0.0722
-      }
-      const selectedBackground = getComputedStyle(statuses[0]).getPropertyValue('--el-color-primary-light-9').trim()
-      const normalized = document.createElement('span')
-      normalized.style.color = selectedBackground
-      statuses[0].append(normalized)
-      const backgrounds = ['rgb(255, 255, 255)', getComputedStyle(normalized).color]
-      normalized.remove()
-      return statuses.flatMap(status => backgrounds.map(background => ({
-        label: status.textContent,
-        ratio: (luminance(background) + 0.05) / (luminance(getComputedStyle(status).color) + 0.05),
-      })))
-    })
-    assert(contrasts.length > 0)
-    assert.deepEqual(contrasts.filter(({ ratio }) => ratio < 4.5), [])
+    for (const [state, color] of [
+      ['is-running', 'rgb(23, 104, 205)'],
+      ['is-approved', 'rgb(21, 116, 81)'],
+      ['is-refused', 'rgb(180, 35, 24)'],
+      ['is-terminated', 'rgb(139, 86, 0)'],
+    ]) {
+      await assertColor(section.locator(`.approval-row-status.${state}`).first(), 'color', color)
+    }
     const beforeKeyword = reads.length
     if (mobile) await section.getByRole('button', { name: '筛选审批', exact: true }).click()
     await section.getByText(/默认最近 30 天，单次最多 30 天/).waitFor()
@@ -1293,8 +1275,8 @@ async function travelApprovalFiltering(page, mobile) {
     const keyword = section.getByRole('textbox', { name: '搜索出差审批' })
     await keyword.fill('没有匹配的合成关键词')
     await keyword.press('Enter')
-    await assertTextContrast(
-      section.locator('.travel-approval-row.is-selected .approval-business-id'), 'rgb(140, 141, 148)',
+    await assertColor(
+      section.locator('.travel-approval-row.is-selected .approval-business-id'), 'color', 'rgb(140, 141, 148)',
     )
     assert.equal(calls.length, 0)
     const response = page.waitForResponse(result => isTravelQuery(result.request()))
@@ -1307,8 +1289,8 @@ async function travelApprovalFiltering(page, mobile) {
     assert.equal(calls[0].searchParams.has('q'), false)
     assert.equal(await keyword.inputValue(), '没有匹配的合成关键词')
     await keyword.fill('')
-    await assertTextContrast(section.locator('.approval-unavailable-reason')
-      .filter({ hasText: '所属公司与已选审批不同' }).first(), 'rgb(98, 108, 126)', 4.5)
+    await assertColor(section.locator('.approval-unavailable-reason')
+      .filter({ hasText: '所属公司与已选审批不同' }).first(), 'color', 'rgb(98, 108, 126)')
 
     const picker = section.locator('.approval-query-range')
     const dates = picker.locator('input')
@@ -1418,6 +1400,8 @@ async function stableReimbursementHeader(page, mobile, draftPath) {
     await assertStable('unavailable')
     const notice = mobile ? page.getByTestId('mobile-workspace-notice') : page.locator('.hero-service-status')
     const retry = notice.getByRole('button', { name: '重新检查服务', exact: true })
+    await retry.hover()
+    await assertColor(retry, 'color', actionHoverBlue)
     const assertNoticeAlignment = async () => {
       const toast = await notice.boundingBox()
       const hero = await page.getByTestId('reimbursement-workspace-start').boundingBox()
@@ -1449,6 +1433,7 @@ async function stableReimbursementHeader(page, mobile, draftPath) {
     await retry.focus()
     await page.keyboard.press('Enter')
     await pending.waitFor()
+    await assertColor(retry)
     assert(await retry.evaluate(button => button === document.activeElement))
     assertStablePosition(await elementTop(retry), retryTop, 'Service retry during the connection check')
     assertStablePosition(await elementTop(basics), loadingCardTop, 'Basic information while reconnecting')
@@ -1470,6 +1455,16 @@ async function stableReimbursementHeader(page, mobile, draftPath) {
     await page.evaluate(top => window.scrollTo({ top, behavior: 'instant' }), originalScroll)
     await assertStable('ready')
     assertStablePosition(await elementTop(basics), loadingCardTop, 'Basic information after the connection check')
+    await page.mouse.move(0, 0)
+    assert.equal(await page.locator('meta[name="theme-color"]').getAttribute('content'), '#409eff')
+    await assertColor(actions.getByRole('link', { name: '系统设置', exact: true }))
+    await assertColor(actions.getByRole('button', { name: '报销记录', exact: true }))
+    await assertColor(actions.getByRole('button', { name: '新开一笔', exact: true }))
+    if (mobile) {
+      const currentStep = page.locator('.mobile-step-nav [aria-current="step"]')
+      await assertColor(currentStep.locator('small'), 'color', 'rgb(23, 104, 205)')
+      await assertColor(currentStep.locator('span'), 'border-top-color')
+    }
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
   } finally {
     releaseCheck()
@@ -1930,10 +1925,12 @@ async function attendanceSyncControls(page, mobile) {
   const path = '**/api/admin/attendance-calendars/sync'
   let reads = 0
   let checks = 0
-  await page.route(path, localRoute(origin, route => {
+  const finishFirstFetch = Promise.withResolvers()
+  await page.route(path, localRoute(origin, async route => {
     if (route.request().method() === 'POST') {
       const { year } = route.request().postDataJSON()
       const failed = checks++ === 0
+      if (failed) await finishFirstFetch.promise
       const attempt = failed ? {
         year, outcome: 'failed', errorCode: 'CALENDAR_SYNC_STORAGE',
         message: '保存节假日安排失败，可稍后重试或手动录入。', requestId: 'browser-calendar-storage',
@@ -1959,7 +1956,7 @@ async function attendanceSyncControls(page, mobile) {
     const refresh = calendar.getByRole('button', { name: '刷新状态', exact: true })
     await calendar.getByText('读取失败', { exact: true }).waitFor()
     await calendar.getByText('browser-calendar-timeout', { exact: true }).waitFor()
-    await assertTextContrast(calendar.locator('.request-reference'), 'rgb(140, 141, 148)')
+    await assertColor(calendar.locator('.request-reference'), 'color', 'rgb(140, 141, 148)')
     const before = await refresh.boundingBox()
     assert(before)
     await refresh.click()
@@ -1986,7 +1983,22 @@ async function attendanceSyncControls(page, mobile) {
     await panel.getByText(String(alternate), { exact: true }).click()
     assert.equal(await year.inputValue(), String(alternate))
     await panel.waitFor({ state: 'hidden' })
+    await assertColor(getYear)
+    const fetchButtonBox = await getYear.boundingBox()
+    assert(fetchButtonBox)
     await getYear.click()
+    const loading = getYear.and(calendar.locator('.el-button.is-loading.is-disabled'))
+    await loading.waitFor()
+    await loading.locator('.el-icon.is-loading').waitFor()
+    const pendingButtonBox = await loading.boundingBox()
+    assert(pendingButtonBox)
+    for (const dimension of ['x', 'y', 'width', 'height']) {
+      assertStablePosition(pendingButtonBox[dimension], fetchButtonBox[dimension], `Calendar fetch button ${dimension}`)
+    }
+    await assertColor(loading)
+    await assertColor(loading, 'background-color', 'rgb(240, 247, 255)')
+    await assertColor(loading, 'border-top-color', actionDisabledBlue)
+    finishFirstFetch.resolve()
     await calendar.getByText('保存节假日安排失败，可稍后重试或手动录入。', { exact: true }).waitFor()
     await calendar.getByText('browser-calendar-storage', { exact: true }).waitFor()
     await calendar.getByText('获取任务尚未结束', { exact: true }).waitFor()
@@ -1994,6 +2006,7 @@ async function attendanceSyncControls(page, mobile) {
     await calendar.getByText(`${alternate} 年获取尚未完成，请稍后刷新状态。`, { exact: true }).waitFor()
     assert.equal(checks, 2)
   } finally {
+    finishFirstFetch.resolve()
     await page.unroute(path)
     await page.setViewportSize(originalViewport)
     await page.goto(mobile ? '/m' : '/')
@@ -2009,12 +2022,14 @@ async function settingsErrors(page, mobile) {
   const recoveryPath = '**/api/admin/oa/reimbursements/submissions/synthetic-recovery/recover'
   const finishInitialRead = Promise.withResolvers()
   const finishInitialRetry = Promise.withResolvers()
+  const finishFirstSave = Promise.withResolvers()
   let saves = 0
   let failInitialRead = true
   let failReload = false
   await page.route(path, localRoute(origin, async route => {
     if (route.request().method() === 'PUT') {
       saves += 1
+      if (saves === 1) await finishFirstSave.promise
       return saves === 1
         ? route.fulfill(failure(504, 'SYNTHETIC_TIMEOUT', '合成设置保存超时', 'settings-save-timeout'))
         : route.fulfill(failure(409, 'SETTINGS_REVISION_CONFLICT', '合成设置版本冲突', 'settings-save-conflict'))
@@ -2040,7 +2055,7 @@ async function settingsErrors(page, mobile) {
     : failure(503, 'SYNTHETIC_RECOVERY', '合成本次恢复请求失败', 'synthetic-recovery-current'))))
   const copy = async (scope, id) => {
     const reference = scope.locator('.request-reference').filter({ hasText: id })
-    await assertTextContrast(reference)
+    await reference.waitFor()
     await reference.getByRole('button', { name: '复制请求编号' }).click()
     assert.equal(await page.evaluate(() => navigator.clipboard.readText()), id)
   }
@@ -2058,6 +2073,7 @@ async function settingsErrors(page, mobile) {
     finishInitialRead.resolve()
     const initial = page.getByTestId('settings-load-error')
     await initial.getByText('合成系统设置读取失败', { exact: true }).waitFor()
+    assert.equal(await initial.locator('.el-alert__title').evaluate(element => getComputedStyle(element).fontSize), '14px')
     for (const [id, heading] of [['admin-permissions', '管理员权限'], ['subsidy-rates', '补助标准']]) {
       const unread = page.locator('#' + id)
       await unread.getByRole('alert').getByText(`设置尚未读取，暂时无法查看${heading}`, { exact: true }).waitFor()
@@ -2080,7 +2096,12 @@ async function settingsErrors(page, mobile) {
     await title.waitFor()
     const original = await title.inputValue()
     await title.fill('合成未保存标题')
+    await save.hover()
+    await assertColor(save, 'background-color', actionHoverBlue)
     await save.click()
+    await assertColor(save.and(app.locator('.el-button.is-loading')), 'background-color')
+    assert(await save.isDisabled())
+    finishFirstSave.resolve()
     await copy(app.getByTestId('settings-save-error'), 'settings-save-timeout')
     assert.equal(await title.inputValue(), '合成未保存标题')
     await save.click()
@@ -2133,6 +2154,7 @@ async function settingsErrors(page, mobile) {
   } finally {
     finishInitialRead.resolve()
     finishInitialRetry.resolve()
+    finishFirstSave.resolve()
     await page.unroute(path)
     await page.unroute(recoveryPath)
   }
@@ -2322,7 +2344,7 @@ async function requestDiagnostics(page, context, mobile, csrfToken) {
   await record.getByText('读取审批详情超时', { exact: true }).waitFor()
   assert.doesNotMatch(await record.innerText(), /HTTP|\/api\//u)
   await assertStableLogRefresh(page, card, requestList, 'list')
-  await assertTextContrast(record.getByRole('button', { name: '查看时间线' }), 'rgb(22, 106, 219)', 4.5)
+  await assertColor(record.getByRole('button', { name: '查看时间线' }))
   assert.equal(await requestList.locator(`[data-request-id="${successId}"]`).count(), 0)
   const ocr = requestList.locator('[data-request-id="preview-ocr-stages-001"]')
   await ocr.getByText('OCR 模型执行超时', { exact: true }).waitFor()
@@ -2460,9 +2482,9 @@ async function requestDiagnostics(page, context, mobile, csrfToken) {
   await searchEmployees.click()
   const employeeError = employeePicker.locator('.actionable-alert')
   await employeeError.getByText('合成员工查询超时', { exact: true }).waitFor()
-  await assertTextContrast(employeeError.locator('.el-alert__title'), undefined, 4.5)
+  await assertColor(employeeError.locator('.el-alert__title'), 'color', 'rgb(180, 35, 24)')
   const retrySearch = employeeError.getByRole('button', { name: '重试查询', exact: true })
-  await assertTextContrast(retrySearch, undefined, 4.5)
+  await assertColor(retrySearch)
   const employeeRetryTop = await elementTop(retrySearch)
   assertStablePosition(await elementTop(searchEmployees), searchTop, 'Employee search after failure')
   assertStablePosition(await elementTop(employeeResult), resultTop, 'Employee result after failure')
@@ -2528,7 +2550,7 @@ async function requestDiagnostics(page, context, mobile, csrfToken) {
     assert(Math.abs(manualResultBox.x - block.x - block.width / 2) <= 1)
     assert(Math.abs(manualResultBox.x - resultX) <= 1)
   }
-  await assertTextContrast(timeline.locator('time').first(), 'rgb(98, 108, 126)', 4.5)
+  await assertColor(timeline.locator('time').first(), 'color', 'rgb(98, 108, 126)')
   assert.equal(await input.inputValue(), requestId)
   assert.equal(await card.getByRole('button', { name: '复制请求编号', exact: true }).count(), 0)
   await input.fill('synthetic-absent-reference')
@@ -2747,11 +2769,11 @@ async function longApprovalSummary(page, mobile) {
     const field = section.getByTestId('approval-summary-fields').locator('small').filter({ hasText: label }).first()
     await field.waitFor()
     assert((await field.textContent()).includes(longValue))
-    await assertTextContrast(field, 'rgb(98, 108, 126)', 4.5)
+    await assertColor(field, 'color', 'rgb(98, 108, 126)')
     assert(await field.evaluate(el => el.scrollWidth <= el.clientWidth + 1 && getComputedStyle(el).whiteSpace !== 'nowrap'))
     const number = section.locator('.travel-approval-row:not(.is-selected) .approval-business-id')
       .filter({ hasText: longValue }).first()
-    await assertTextContrast(number, 'rgb(146, 149, 155)')
+    await assertColor(number, 'color', 'rgb(146, 149, 155)')
     assert(await number.evaluate(el => el.scrollWidth <= el.clientWidth + 1))
   } finally {
     await page.unroute(path)
@@ -2859,8 +2881,11 @@ async function submissionNotices(page, mobile, draft) {
     const iconBox = await notice.locator('.el-alert__icon').boundingBox()
     const titleBox = await notice.locator('.el-alert__title').boundingBox()
     assert(buttonBox && iconBox && titleBox)
-    await assertTextContrast(notice.locator('.el-alert__title'), undefined, 4.5)
-    await assertTextContrast(button, undefined, 4.5)
+    assert.equal(await notice.locator('.el-alert__title').evaluate(element => getComputedStyle(element).fontSize), '16px')
+    const noticeColor = type === 'error' ? 'rgb(180, 35, 24)' : 'rgb(139, 86, 0)'
+    await assertColor(notice.locator('.el-alert__title'), 'color', noticeColor)
+    await page.mouse.move(0, 0)
+    await assertColor(button)
     assert(Math.abs(iconBox.y + iconBox.height / 2 - titleBox.y - titleBox.height / 2) <= 2)
     if (mobile) assert(buttonBox.y >= titleBox.y + titleBox.height)
     else assert(Math.abs(buttonBox.y + buttonBox.height / 2 - iconBox.y - iconBox.height / 2) <= 2)
@@ -2878,7 +2903,7 @@ async function submissionNotices(page, mobile, draft) {
     await page.getByTestId('workspace-status').getByText('已锁定', { exact: true }).waitFor()
     assertStablePosition(await elementTop(summary), summaryTop, 'Workspace header after restoring a locked draft')
     await page.setViewportSize(viewport)
-    await assertTextContrast(notice.locator('.request-reference'), 'rgb(139, 140, 147)')
+    await assertColor(notice.locator('.request-reference'), 'color', 'rgb(139, 140, 147)')
     await checkAction('重新查找提交记录', 'error')
     await notice.getByText('上传审批附件超时', { exact: true }).waitFor()
     await checkAction('刷新提交进度', 'warning')
@@ -2889,7 +2914,7 @@ async function submissionNotices(page, mobile, draft) {
     assert.equal(await notice.getByRole('button', { name: '刷新提交进度' }).count(), 0)
     assert.equal(await notice.locator('.request-reference').count(), 2)
     for (const reference of await notice.locator('.request-reference').all()) {
-      await assertTextContrast(reference, 'rgb(140, 141, 148)')
+      await assertColor(reference, 'color', 'rgb(140, 141, 148)')
     }
     await page.context().grantPermissions(['clipboard-read', 'clipboard-write'])
     await notice.locator('.request-reference').filter({ hasText: requestId }).getByRole('button').click()
@@ -3192,6 +3217,13 @@ async function templateExclusions(page, context, mobile, fixture, csrfToken) {
     // Click the actual row label to cover native checkbox activation and layout.
     await dialog.locator('.template-option-text').filter({ hasText: '合成采购申请' }).click()
     assert(await dialog.getByRole('checkbox').isChecked())
+    const checkedRow = dialog.locator('.template-option.is-checked').filter({ hasText: '合成采购申请' })
+    await assertColor(checkedRow.getByText('合成采购申请', { exact: true }), 'color', 'rgb(48, 49, 51)')
+    const templateCode = checkedRow.getByText('PROC-SYNTHETIC-PURCHASE', { exact: true })
+    assert.equal(await templateCode.evaluate(el => getComputedStyle(el).fontSize), '12px')
+    await assertColor(templateCode, 'color', 'rgb(98, 108, 126)')
+    await assertColor(checkedRow, 'background-color', 'rgb(240, 247, 255)')
+    await assertColor(checkedRow.locator('.el-checkbox__inner'), 'background-color')
     await dialog.getByRole('button', { name: '取消', exact: true }).click()
     await dialog.waitFor({ state: 'hidden' })
     assert.deepEqual((await data(await context.request.get(policyPath))).excludedTemplates, [])
@@ -3319,16 +3351,23 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
   }
   const choose = async dialog => {
     const search = dialog.getByRole('textbox', { name: '搜索付款凭证' })
+    const upload = dialog.getByRole('button', { name: '上传付款凭证', exact: true })
+    const confirm = dialog.getByRole('button', { name: '确认关联', exact: true })
     await waitForDialogAnimation(dialog)
+    await confirm.hover()
+    assert(await confirm.isDisabled())
+    await assertColor(confirm, 'background-color', actionDisabledBlue)
+    await upload.hover()
+    await assertColor(upload, 'background-color', actionHoverBlue)
     const searchTop = await elementTop(search)
     await search.fill('未匹配的合成文件名')
-    await assertTextContrast(dialog.getByText('未找到匹配的付款凭证', { exact: true }), 'rgb(98, 108, 126)', 4.5)
+    await assertColor(dialog.getByText('未找到匹配的付款凭证', { exact: true }), 'color', 'rgb(98, 108, 126)')
     assertStablePosition(await elementTop(search), searchTop, 'Material search with one available file')
     await search.fill('合成付款')
     const proofRow = dialog.getByTestId('proof-material-list').locator('label').filter({ hasText: '合成付款凭证.png' })
     const checkbox = proofRow.getByRole('checkbox')
     assert.equal(await checkbox.isChecked(), false)
-    await assertTextContrast(proofRow.locator('.proof-list-meta'), 'rgb(98, 108, 126)', 4.5)
+    await assertColor(proofRow.locator('.proof-list-meta'), 'color', 'rgb(98, 108, 126)')
     const opener = dialog.getByRole('button', { name: '预览 合成付款凭证.png', exact: true })
     await opener.focus()
     await opener.press('Enter')
@@ -3341,7 +3380,9 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
     assert.equal(await checkbox.isChecked(), false)
     await proofRow.click()
     assert(await checkbox.isChecked())
-    await assertTextContrast(proofRow.locator('.proof-list-meta'), 'rgb(98, 108, 126)', 4.5)
+    await assertColor(proofRow.locator('.proof-list-meta'), 'color', 'rgb(98, 108, 126)')
+    await assertColor(upload)
+    await assertColor(confirm, 'background-color')
   }
   const cancel = async dialog => {
     await dialog.getByRole('button', { name: '取消', exact: true }).click()

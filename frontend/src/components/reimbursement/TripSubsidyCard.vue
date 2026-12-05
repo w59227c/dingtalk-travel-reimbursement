@@ -596,7 +596,7 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
 .subsidy-item__heading small {
   display: block;
   margin-top: 5px;
-  color: var(--el-color-primary);
+  color: var(--expense-info-text-color);
 }
 
 .subsidy-item__heading > span {
@@ -642,7 +642,7 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
 .excluded-period { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--el-border-color-light); }
 .excluded-period--invalid { border-top-color: var(--el-color-danger-light-5); }
 .excluded-period__title { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-width: 0; }
-.excluded-period__issue { color: var(--expense-error-text-color); font-size: 12px; }
+.excluded-period__issue { color: var(--expense-error-text-color); font-size: var(--expense-font-size-meta); }
 .excluded-period-editor { margin-top: 12px; row-gap: 16px; }
 .excluded-period-editor :deep(.el-form-item) { margin-bottom: 0; }
 .excluded-periods--mobile .excluded-periods__heading { flex-wrap: wrap; }
@@ -658,11 +658,6 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
   padding: 12px 14px;
   border-radius: 8px;
   background: var(--el-color-primary-light-9);
-}
-
-.subsidy-preview strong {
-  margin-left: auto;
-  color: var(--el-color-primary);
 }
 
 .field-error {
@@ -715,10 +710,10 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
 </style>
 
 <style scoped>
-.subsidy-item--mobile .subsidy-preview { font-size: 13px; gap: 6px 10px; padding: 10px; }
+.subsidy-item--mobile .subsidy-preview { font-size: var(--expense-font-size-supporting); gap: 6px 10px; padding: 10px; }
 .subsidy-item--mobile .subsidy-preview span { white-space: nowrap; }
-.subsidy-item--mobile .subsidy-preview strong { width: auto; margin-left: auto; font-size: 16px; }
-.subsidy-help { margin-bottom: 12px; color: var(--el-text-color-secondary); font-size: 13px; }
+.subsidy-item--mobile .subsidy-preview strong { width: auto; margin-left: auto; font-size: var(--expense-font-size-emphasis); }
+.subsidy-help { margin-bottom: 12px; color: var(--el-text-color-secondary); font-size: var(--expense-font-size-supporting); }
 .subsidy-approval-dates time { white-space: nowrap; }
-.subsidy-approval-dates { color: var(--el-text-color-secondary); font-size: 13px; line-height: 1.5; }
+.subsidy-approval-dates { color: var(--el-text-color-secondary); font-size: var(--expense-font-size-supporting); line-height: 1.5; }
 </style>

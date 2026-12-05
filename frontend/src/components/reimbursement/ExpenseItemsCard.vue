@@ -2649,13 +2649,13 @@ async function retryItemRecognition(id: string): Promise<void> {
               <button
                 v-else
                 type="button"
-                class="receipt-file-preview-link"
+                class="receipt-file-preview-link text-action"
                 :disabled="file.status !== 'ACTIVE' || previewLoading"
                 :title="file.name"
                 :aria-label="file.status === 'ACTIVE' ? `预览材料 ${file.name}` : file.name"
                 @click="openMaterialPreview(file)"
               >
-                <span class="receipt-file-preview-name">{{ file.name }}</span>
+                <span class="receipt-file-preview-name text-action-label">{{ file.name }}</span>
                 <span
                   v-if="file.status === 'ACTIVE'"
                   class="receipt-file-preview-action"
@@ -3737,12 +3737,12 @@ async function retryItemRecognition(id: string): Promise<void> {
 }
 .expense-summary-cell > strong {
   color: var(--expense-amount-color);
-  font-size: 16px;
+  font-size: var(--expense-font-size-emphasis);
   white-space: nowrap;
 }
 .expense-summary-cell > span {
   color: var(--expense-supporting-text-color);
-  font-size: 13px;
+  font-size: var(--expense-font-size-supporting);
   white-space: nowrap;
 }
 .expense-summary-cell .receipt-meta { max-width: 150px; line-height: 1.45; }
@@ -3774,14 +3774,14 @@ async function retryItemRecognition(id: string): Promise<void> {
   gap: 12px;
 }
 .material-workbench__heading strong,
-.expense-items-group__heading strong { font-size: 16px; }
+.expense-items-group__heading strong { font-size: var(--expense-font-size-emphasis); }
 .material-workbench__heading span,
-.expense-items-group__heading span { color: var(--expense-supporting-text-color); font-size: 13px; }
+.expense-items-group__heading span { color: var(--expense-supporting-text-color); font-size: var(--expense-font-size-supporting); }
 .material-workbench__heading p,
 .expense-items-group__heading p {
   margin: 6px 0 0;
   color: var(--expense-supporting-text-color);
-  font-size: 13px;
+  font-size: var(--expense-font-size-supporting);
   line-height: 1.55;
 }
 .material-workbench__heading + .receipt-list {
@@ -3794,17 +3794,17 @@ async function retryItemRecognition(id: string): Promise<void> {
   border-radius: 0 0 14px 14px;
   background: var(--material-background);
 }
-.material-workbench__heading + .receipt-list .receipt-row { background: #fff; }
+.material-workbench__heading + .receipt-list .receipt-row { background: var(--el-color-white); }
 .receipt-tags { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
-.receipt-submit-impact { color: var(--expense-supporting-text-color); font-size: 13px; }
+.receipt-submit-impact { color: var(--expense-supporting-text-color); font-size: var(--expense-font-size-supporting); }
 .receipt-submit-impact--blocking { color: var(--expense-warning-text-color); }
 .receipt-submit-impact--error { color: var(--expense-error-text-color); }
 .expense-items-group__heading {
   margin-top: 20px;
   padding: 14px;
-  border: 1px solid #e4e7ed;
+  border: 1px solid var(--el-border-color-light);
   border-radius: 14px;
-  background: #f8fafc;
+  background: var(--expense-panel-background);
 }
 .material-workbench__heading + .receipt-list + .expense-items-group__heading { margin-top: 24px; }
 .expense-item-card__description {
@@ -3849,9 +3849,9 @@ async function retryItemRecognition(id: string): Promise<void> {
   gap: 12px;
   margin-top: 12px;
   padding: 14px;
-  border: 1px solid #e4e7ed;
+  border: 1px solid var(--el-border-color-light);
   border-radius: 14px;
-  background: #f8fafc;
+  background: var(--expense-panel-background);
 }
 .expense-mobile-list.expense-mobile-list--active { display: grid; }
 .reimbursement-card > :deep(.el-card__body) { container: expense-card / inline-size; }
@@ -3862,10 +3862,10 @@ async function retryItemRecognition(id: string): Promise<void> {
 }
 .expense-mobile-list .expense-mobile-card {
   padding: 14px;
-  border: 1px solid #e4e7ed;
+  border: 1px solid var(--el-border-color-light);
   border-radius: 12px;
-  background: #fff;
-  box-shadow: 0 2px 8px rgb(16 24 40 / 4%);
+  background: var(--el-color-white);
+  box-shadow: 0 2px 8px rgba(var(--expense-ink-rgb), 0.04);
 }
 .expense-mobile-list .mobile-expense-heading {
   display: grid;
@@ -3883,7 +3883,7 @@ async function retryItemRecognition(id: string): Promise<void> {
 }
 .expense-mobile-list .expense-mobile-card p {
   margin: 8px 0 0;
-  color: #667085;
+  color: var(--expense-supporting-text-color);
   line-height: 1.55;
   overflow-wrap: anywhere;
 }
@@ -3891,7 +3891,7 @@ async function retryItemRecognition(id: string): Promise<void> {
   grid-column: 1 / -1;
   margin-top: 2px;
   color: var(--expense-supporting-text-color);
-  font-size: 13px;
+  font-size: var(--expense-font-size-supporting);
 }
 .expense-mobile-list .expense-item-card__description {
   margin-top: 12px;
@@ -3902,7 +3902,7 @@ async function retryItemRecognition(id: string): Promise<void> {
   border-radius: 8px;
   background: var(--el-color-warning-light-9);
   color: var(--expense-warning-text-color);
-  font-size: 13px;
+  font-size: var(--expense-font-size-supporting);
 }
 .expense-mobile-list .expense-item-card__materials {
   --expense-reference-color: var(--expense-reference-on-tint);
@@ -3911,7 +3911,7 @@ async function retryItemRecognition(id: string): Promise<void> {
   margin-top: 13px;
   padding: 11px 12px;
   border-radius: 10px;
-  background: #f7f9fc;
+  background: var(--expense-panel-background);
 }
 .expense-mobile-list .expense-item-card__materials :deep(.el-button) {
   min-height: 34px;
@@ -3926,8 +3926,8 @@ async function retryItemRecognition(id: string): Promise<void> {
   gap: 12px;
   padding: 14px;
   border-radius: 12px;
-  background: #fff;
-  box-shadow: 0 2px 8px rgb(16 24 40 / 4%);
+  background: var(--el-color-white);
+  box-shadow: 0 2px 8px rgba(var(--expense-ink-rgb), 0.04);
 }
 .receipt-list--mobile .receipt-name-line {
   display: grid;
@@ -3955,7 +3955,7 @@ async function retryItemRecognition(id: string): Promise<void> {
   max-width: 132px;
 }
 .reimbursement-card--submitted .receipt-list--mobile .receipt-tags { max-width: 156px; }
-.receipt-list--mobile .receipt-meta { display: block; margin-top: 7px; font-size: 13px; }
+.receipt-list--mobile .receipt-meta { display: block; margin-top: 7px; font-size: var(--expense-font-size-supporting); }
 .receipt-list--mobile .receipt-main > p { margin: 8px 0 0; line-height: 1.55; }
 .receipt-list--mobile .receipt-guidance {
   padding: 10px 12px;
@@ -3971,7 +3971,7 @@ async function retryItemRecognition(id: string): Promise<void> {
   width: 100%;
   margin-top: 0;
   padding-top: 12px;
-  border-top: 1px solid #f0f2f5;
+  border-top: 1px solid var(--el-fill-color);
 }
 .receipt-list--mobile .receipt-actions :deep(.el-button) {
   flex: 1 1 80px;
@@ -4032,16 +4032,14 @@ async function retryItemRecognition(id: string): Promise<void> {
   border: 1px solid var(--el-color-warning-light-7);
   border-radius: 10px;
   background: var(--el-color-warning-light-9);
-  font-size: 13px;
+  font-size: var(--expense-font-size-supporting);
   line-height: 1.6;
 }
 .pending-uploads-details { flex: 1 1 220px; min-width: 0; }
-.pending-uploads-heading { display: flex; align-items: center; gap: 8px; color: #8b5a16; font-size: 14px; }
+.pending-uploads-heading { display: flex; align-items: center; gap: 8px; color: var(--expense-warning-text-color); font-size: var(--expense-font-size-body); }
 .pending-uploads-details ul { margin: 4px 0 0; padding-left: 20px; overflow-wrap: anywhere; }
-.pending-uploads-details p { margin: 4px 0 0; color: #667085; }
+.pending-uploads-details p { margin: 4px 0 0; color: var(--expense-supporting-text-color); }
 .pending-uploads-refresh {
-  --el-button-text-color: #215e9d;
-  --el-button-border-color: #91b8e2;
   margin-left: auto;
   min-height: 36px;
   font-weight: 600;
@@ -4052,18 +4050,17 @@ async function retryItemRecognition(id: string): Promise<void> {
 .reimbursement-card--mobile .section-note {
   display: block;
   margin: 4px 0 0;
-  font-size: 12px;
+  font-size: var(--expense-font-size-meta);
   line-height: 1.45;
 }
 .upload-guidance:not(.upload-guidance--mobile) :deep(.el-alert__content) { flex: 1; min-width: 0; }
 .upload-guidance + .category-load-error { margin-top: 12px; }
 .upload-guidance-heading { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 16px; }
-.receipt-drop-tip { color: #365571; font-size: 13px; font-weight: 600; }
+.receipt-drop-tip { color: var(--expense-info-text-color); font-size: var(--expense-font-size-supporting); font-weight: 600; }
 .receipt-drop-tip span { border-bottom: 1px solid currentColor; }
 .receipt-drop-active { border-color: var(--el-color-primary-light-3); box-shadow: 0 0 0 2px var(--el-color-primary-light-7); }
-.receipt-drop-active .upload-guidance { --el-alert-bg-color: var(--el-color-primary-light-9); color: var(--el-color-primary-dark-2); }
 .upload-guidance--mobile :deep(.el-alert__content) { min-width: 0; }
-.upload-guidance--mobile :deep(.el-alert__title) { font-size: 14px; }
+.upload-guidance--mobile :deep(.el-alert__title) { font-size: var(--expense-font-size-body); }
 .upload-guidance--mobile :deep(.el-alert__description) { margin-top: 2px; line-height: 1.5; }
 :global(.receipt-preview-dialog .material-review-dialog__body > .receipt-preview-page) {
   flex: 1 0 0;
@@ -4080,7 +4077,7 @@ async function retryItemRecognition(id: string): Promise<void> {
 .batch-file > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .batch-file > p { grid-column: 1 / -1; margin: 0; }
 .batch-file-status { white-space: nowrap; }
-.linked-itinerary { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-top: 6px; color: #667085; font-size: 12px; }
+.linked-itinerary { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-top: 6px; color: var(--expense-supporting-text-color); font-size: var(--expense-font-size-meta); }
 @media (max-width: 640px) {
   .receipt-header-actions > .el-button + .el-button { margin-left: 0; }
 }
@@ -4190,7 +4187,7 @@ async function retryItemRecognition(id: string): Promise<void> {
   display: block;
   margin-bottom: 2px;
   color: var(--el-text-color-regular);
-  font-size: 13px;
+  font-size: var(--expense-font-size-supporting);
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
@@ -4207,11 +4204,8 @@ async function retryItemRecognition(id: string): Promise<void> {
   border-inline-start: 0;
 }
 .expense-welfare-options :deep(.el-radio-button__original-radio:focus-visible + .el-radio-button__inner) {
-  outline: 2px solid var(--el-color-primary);
+  outline: 2px solid var(--expense-info-text-color);
   outline-offset: -2px;
-}
-.expense-welfare-options :deep(.el-radio-button.is-active .el-radio-button__original-radio:focus-visible + .el-radio-button__inner) {
-  outline-color: var(--el-color-white);
 }
 </style>
 
@@ -4224,7 +4218,8 @@ async function retryItemRecognition(id: string): Promise<void> {
 .editor-upload-rejection__content { display: flex; align-items: flex-start; gap: 8px; line-height: 1.45; }
 .editor-upload-rejection__details { min-width: 0; padding-block: 6px; overflow-wrap: anywhere; }
 .editor-upload-rejection__summary { cursor: pointer; }
-.editor-upload-rejection__toggle { margin-inline-start: 8px; color: var(--el-color-primary-dark-2); }
+.editor-upload-rejection__toggle { margin-inline-start: 8px; color: var(--expense-action-color); }
+.editor-upload-rejection__summary:hover .editor-upload-rejection__toggle { color: var(--expense-action-hover-color); }
 .editor-upload-rejection__details details[open] .editor-upload-rejection__files { margin-block-start: 8px; }
 .editor-upload-rejection__files {
   margin: 0;

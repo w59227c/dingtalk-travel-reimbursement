@@ -70,7 +70,7 @@ watch(pageCount, (count) => { page.value = Math.min(page.value, count) })
           <el-tag
             v-if="expanded || selectedIds.size"
             class="travel-approval-count"
-            :type="selectedIds.size ? 'success' : 'warning'"
+            :type="selectedIds.size ? 'primary' : 'info'"
             effect="light"
           >
             已选 {{ selectedIds.size }} 张
@@ -142,12 +142,14 @@ watch(pageCount, (count) => { page.value = Math.min(page.value, count) })
             v-model="keyword"
             clearable
             maxlength="100"
+            :disabled="readonly"
             :placeholder="general ? '标题、审批编号或说明' : '标题或审批编号'"
             :aria-label="general ? '搜索本人审批' : '搜索出差审批'"
           />
           <el-button
             class="travel-query-button"
             :loading="loading"
+            :disabled="readonly"
             @click="emit('search')"
           >
             {{ searchLabel || '查询审批' }}

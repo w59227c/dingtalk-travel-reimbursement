@@ -1,7 +1,7 @@
-.approval-filter-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 12px 0; color: var(--el-text-color-secondary); font-size: 13px; }
+.approval-filter-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 12px 0; color: var(--el-text-color-secondary); font-size: var(--expense-font-size-supporting); }
 .approval-filter-category { flex: 1; min-width: 0; max-width: 260px; }
 .approval-filter-heading > .el-button { flex: none; }
-.travel-query-help { margin: 8px 0 0; color: #667085; font-size: 12px; line-height: 1.6; }
+.travel-query-help { margin: 8px 0 0; color: var(--expense-supporting-text-color); font-size: var(--expense-font-size-meta); line-height: 1.6; }
 .plain-fieldset {
   container: approval-filters / inline-size;
   min-width: 0;
@@ -32,7 +32,7 @@
 .travel-approval-heading h2 {
   margin: 0;
   color: var(--el-text-color-primary);
-  font-size: 16px;
+  font-size: var(--expense-font-size-emphasis);
 }
 
 .travel-approval-heading--mobile .travel-approval-heading-row { gap: 8px; }
@@ -102,11 +102,11 @@
   line-height: 1.45;
 }
 
-.approval-business-id { font-size: 12px; }
+.approval-business-id { font-size: var(--expense-font-size-meta); }
 
 .travel-approval-main small { overflow-wrap: anywhere; }
 .travel-approval-main small:not(.reference-number) { color: var(--el-text-color-secondary); }
-.travel-approval-main small.approval-unavailable-reason { color: var(--expense-supporting-text-color); }
+.travel-approval-main .approval-unavailable-reason { font-size: var(--expense-font-size-supporting); }
 
 
 .travel-approval-title {

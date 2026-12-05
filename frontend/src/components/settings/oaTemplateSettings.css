@@ -30,7 +30,7 @@
   align-items: center;
   gap: 8px;
   color: var(--el-text-color-secondary);
-  font-size: 13px;
+  font-size: var(--expense-font-size-supporting);
 }
 
 .oa-template-alert {
@@ -63,7 +63,7 @@
   border-radius: 8px;
   background: var(--el-fill-color-light);
   color: var(--el-text-color-regular);
-  font-size: 13px;
+  font-size: var(--expense-font-size-supporting);
 }
 
 .oa-template-schema-summary code {
@@ -99,6 +99,7 @@
   float: right;
   margin-left: 18px;
   color: var(--el-text-color-secondary);
+  font-size: var(--expense-font-size-meta);
 }
 
 .oa-template-save-reason {
@@ -166,7 +167,7 @@ details.oa-travel-profile > summary:focus-visible {
   flex: 1 1 170px;
   min-width: 0;
   color: var(--el-text-color-regular);
-  font-size: 13px;
+  font-size: var(--expense-font-size-supporting);
   overflow-wrap: anywhere;
 }
 .oa-reimbursement-disclosure__content {

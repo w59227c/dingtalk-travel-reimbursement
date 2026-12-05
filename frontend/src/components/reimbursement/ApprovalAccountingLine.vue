@@ -28,7 +28,7 @@ withDefaults(defineProps<{
   display: block;
   min-width: 0;
   color: var(--el-text-color-secondary);
-  font-size: 12px;
+  font-size: var(--expense-font-size-meta);
   line-height: 1.6;
   overflow-wrap: anywhere;
 }

@@ -207,14 +207,14 @@ watch(() => props.disabled, value => { if (value) open.value = false })
 .directory-grant-field--inline .directory-grant-list { margin: 0; }
 .directory-grant-field--inline .directory-grant-list > span:not(.el-tag) {
   color: var(--el-text-color-secondary);
-  font-size: 13px;
+  font-size: var(--expense-font-size-supporting);
 }
 .directory-grant-field--inline .directory-grant-list .el-tag { max-width: 100%; height: auto; min-height: 24px; white-space: normal; }
 .directory-grant-field--inline .directory-grant-list :deep(.el-tag__content) { min-width: 0; overflow-wrap: anywhere; }
 .directory-grant-field--inline.directory-grant-field--mobile > .el-button { min-height: 44px; }
 .directory-employee-tag { max-width: 100%; height: auto; min-height: 24px; white-space: normal; }
 .directory-employee-tag :deep(.el-tag__content) { min-width: 0; overflow-wrap: anywhere; }
-.directory-employee-id { margin-inline-start: 6px; color: var(--el-text-color-secondary); }
+.directory-employee-id { margin-inline-start: 6px; color: var(--el-text-color-secondary); font-size: var(--expense-font-size-meta); }
 .directory-picked { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
 .directory-picked .el-tag { max-width: 100%; height: auto; min-height: 24px; white-space: normal; }
 .directory-picked :deep(.el-tag__content) { min-width: 0; overflow-wrap: anywhere; }

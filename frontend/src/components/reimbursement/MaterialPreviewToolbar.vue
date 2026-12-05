@@ -92,7 +92,7 @@ onUpdated(() => {
   background: var(--el-fill-color-light);
   border-radius: 6px;
   color: var(--el-text-color-regular);
-  font-size: 13px;
+  font-size: var(--expense-font-size-supporting);
 }
 .material-preview-toolbar > * {
   display: flex;
