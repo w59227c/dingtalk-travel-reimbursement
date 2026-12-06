@@ -157,32 +157,19 @@ html .el-select__wrapper.is-disabled .el-select__selected-item:not(.is-transpare
 .el-alert--error.is-light,
 .el-message--error { --expense-reference-color: var(--expense-reference-on-error); }
 
-.el-alert--error, .el-message--error, .el-tag.el-tag--danger {
-  --expense-status-color: var(--expense-error-text-color);
-}
-.el-alert--warning, .el-message--warning, .el-tag.el-tag--warning {
-  --expense-status-color: var(--expense-warning-text-color);
-}
-.el-alert--success, .el-message--success, .el-tag.el-tag--success {
-  --expense-status-color: var(--expense-success-text-color);
-}
-.el-alert--info, .el-message--info, .el-tag.el-tag--info {
-  --expense-status-color: var(--expense-supporting-text-color);
-}
-.el-alert--primary, .el-message--primary, .el-tag.el-tag--primary {
-  --expense-status-color: var(--expense-info-text-color);
-}
 .el-alert.el-alert--info.is-light {
   --el-alert-bg-color: var(--el-color-primary-light-9);
-  --expense-status-color: var(--expense-info-text-color);
 }
-html .el-alert.is-light,
-.el-alert.is-light > .el-alert__content .el-alert__description,
-html .el-message .el-message__content {
-  color: var(--expense-status-color, var(--el-text-color-regular));
+html .el-alert.is-light:is(.el-alert--primary, .el-alert--info),
+.el-alert.is-light:is(.el-alert--primary, .el-alert--info) > .el-alert__content .el-alert__description,
+html .el-message--primary .el-message__content {
+  color: var(--expense-info-text-color);
 }
-html .el-tag:not(.el-tag--dark) {
-  --el-tag-text-color: var(--expense-status-color, var(--el-text-color-regular));
+html .el-alert--warning.is-light .el-alert__description {
+  color: var(--expense-warning-text-color);
+}
+html .el-tag.el-tag--primary:not(.el-tag--dark) {
+  --el-tag-text-color: var(--expense-info-text-color);
 }
 .el-button.el-button--primary {
   --el-button-outline-color: var(--expense-info-text-color);
@@ -286,7 +273,7 @@ html .el-button.is-loading.is-disabled:is(.is-plain, .is-dashed) {
   color: var(--expense-emphasis-text-color);
 }
 .subsidy-preview strong { margin-left: auto; color: var(--expense-amount-color); }
-.section-note { margin-left: 10px; color: var(--expense-supporting-text-color); font-size: var(--expense-font-size-supporting); }
+.section-note { margin-left: 10px; color: var(--expense-metadata-text-color); font-size: var(--expense-font-size-supporting); }
 .visually-hidden {
   position: absolute;
   width: 1px;
@@ -311,7 +298,7 @@ html .el-button.is-loading.is-disabled:is(.is-plain, .is-dashed) {
 .receipt-main { min-width: 0; flex: 1; }
 .receipt-name-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .receipt-name-line strong { overflow-wrap: anywhere; }
-.receipt-meta { color: var(--expense-supporting-text-color); font-size: var(--expense-font-size-meta); }
+.receipt-meta { color: var(--expense-metadata-text-color); font-size: var(--expense-font-size-meta); }
 .receipt-file-preview-link {
   max-width: 100%;
   padding: 0;
@@ -448,7 +435,7 @@ html .el-button.is-loading.is-disabled:is(.is-plain, .is-dashed) {
 .settings-keyword-group + .settings-keyword-group { border-top: 1px solid var(--el-border-color-lighter); }
 .settings-keyword-group > strong { color: var(--expense-emphasis-text-color); font-size: var(--expense-font-size-body); }
 .settings-keyword-tags { display: flex; flex-wrap: wrap; gap: 8px; min-width: 0; }
-.settings-keyword-empty { color: var(--expense-supporting-text-color); font-size: var(--expense-font-size-supporting); line-height: 1.5; }
+.settings-keyword-empty { color: var(--expense-metadata-text-color); font-size: var(--expense-font-size-supporting); line-height: 1.5; }
 .admin-table-scroll {
   width: 100%;
   overflow-x: auto;

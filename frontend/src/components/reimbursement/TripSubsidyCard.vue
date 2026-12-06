@@ -634,7 +634,7 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
 }
 
 .subsidy-window-error {
-  color: var(--expense-error-text-color);
+  color: var(--el-color-danger);
 }
 
 .excluded-periods { margin-top: 16px; }
@@ -642,7 +642,7 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
 .excluded-period { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--el-border-color-light); }
 .excluded-period--invalid { border-top-color: var(--el-color-danger-light-5); }
 .excluded-period__title { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-width: 0; }
-.excluded-period__issue { color: var(--expense-error-text-color); font-size: var(--expense-font-size-meta); }
+.excluded-period__issue { color: var(--el-color-danger); font-size: var(--expense-font-size-meta); }
 .excluded-period-editor { margin-top: 12px; row-gap: 16px; }
 .excluded-period-editor :deep(.el-form-item) { margin-bottom: 0; }
 .excluded-periods--mobile .excluded-periods__heading { flex-wrap: wrap; }
@@ -662,7 +662,7 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
 
 .field-error {
   margin: 12px 0 0;
-  color: var(--expense-error-text-color);
+  color: var(--el-color-danger);
 }
 
 .subsidy-calculation-error { margin-top: 16px; }

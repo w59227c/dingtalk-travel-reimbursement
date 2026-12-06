@@ -4547,12 +4547,12 @@ p.reimbursement-switch-note {
   padding: 2px 8px;
   border-radius: 999px;
   background: var(--el-fill-color);
-  color: var(--expense-emphasis-text-color);
+  color: var(--expense-save-indicator-text-color);
   font-size: var(--expense-font-size-meta);
   line-height: 18px;
   white-space: nowrap;
 }
-.save-indicator::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--expense-supporting-text-color); }
+.save-indicator::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--expense-save-indicator-dot-color); }
 .save-indicator[data-state='saved']::before { background: var(--expense-success-text-color); }
 .save-indicator:is([data-state='saving'], [data-state='switching'])::before { background: var(--el-color-primary); }
 .save-indicator:is([data-state='saveFailed'], [data-state='loadFailed'])::before { background: var(--el-color-danger); }
@@ -4579,6 +4579,7 @@ p.reimbursement-switch-note {
 .reimbursement-page :deep(.el-alert) { border-radius: 10px; }
 .save-recovery-detail { margin: 4px 0; }
 .save-error-detail { display: block; margin-top: 4px; font-size: var(--el-alert-description-font-size, var(--expense-font-size-body)); }
+.el-alert--warning .save-error-detail { color: var(--expense-warning-text-color); }
 .record-mainline { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px; }
 .record-budget { overflow-wrap: anywhere; }
 .record-mainline .record-amount { color: var(--expense-amount-color); white-space: nowrap; }
@@ -4826,7 +4827,7 @@ p.reimbursement-switch-note {
   border-top: 1px solid var(--el-border-color-lighter);
 }
 .submission-feedback-actions .el-button { min-height: 36px; margin: 0; }
-.material-checklist { margin-top: 16px; padding: 14px 16px; border-radius: 10px; background: var(--el-color-warning-light-9); color: var(--expense-warning-text-color); font-size: var(--expense-font-size-supporting); }
+.material-checklist { margin-top: 16px; padding: 14px 16px; border-radius: 10px; background: var(--expense-material-warning-background); color: var(--expense-warning-text-color); font-size: var(--expense-font-size-supporting); }
 .material-checklist-row + .material-checklist-row { margin-top: 8px; }
 .material-checklist-heading { display: block; margin-bottom: 4px; }
 .page-shell--mobile {
@@ -4901,8 +4902,8 @@ p.reimbursement-switch-note {
 .mobile-step-nav button small { display: block; overflow: hidden; font-size: var(--expense-font-size-meta); text-overflow: ellipsis; white-space: nowrap; }
 .mobile-step-nav button.is-active { color: var(--expense-info-text-color); background: var(--el-color-primary-light-9); }
 .mobile-step-nav button.is-active span { border-color: var(--expense-action-color); color: var(--expense-info-text-color); }
-.mobile-step-nav button.is-done { color: var(--expense-success-text-color); }
-.mobile-step-nav button.is-done span { border-color: var(--expense-success-text-color); color: var(--el-color-white); background: var(--expense-success-text-color); }
+.mobile-step-nav button.is-done { color: var(--el-color-success); }
+.mobile-step-nav button.is-done span { border-color: var(--el-color-success); color: var(--el-color-white); background: var(--el-color-success); }
 .mobile-step-panel { min-width: 0; }
 .mobile-step-heading { padding: 2px 2px 12px; scroll-margin-block-start: 76px; }
 .mobile-step-heading h2 { margin: 0; font-size: 20px; }

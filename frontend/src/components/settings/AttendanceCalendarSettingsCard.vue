@@ -1008,8 +1008,8 @@ async function remove(item: AttendanceCalendarYear): Promise<void> {
 .calendar-years li { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; padding: 12px 0; border-top: 1px solid var(--el-border-color-lighter); }
 .calendar-year-info { min-width: 0; }.calendar-year-info strong { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }.calendar-year-info small { display: block; color: var(--el-text-color-secondary); margin-top: 6px; }
 .calendar-year-actions { display: flex; flex-shrink: 0; gap: 14px; }.calendar-year-actions :deep(.el-button + .el-button) { margin-left: 0; }
-.calendar-error { color: var(--expense-error-text-color); line-height: 1.6; }
-.calendar-success { color: var(--expense-success-text-color); }
+.calendar-sync-jobs .calendar-error { color: var(--el-color-danger); line-height: 1.6; }
+.calendar-success { color: var(--el-color-success); }
 .notice-steps {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1031,10 +1031,10 @@ async function remove(item: AttendanceCalendarYear): Promise<void> {
 .notice-callout, .notice-warning, .notice-issues { padding: 12px 16px; border-radius: 4px; line-height: 1.7; margin: 12px 0 20px; }
 .notice-callout { background: var(--el-fill-color-light); }
 .notice-warning { background: var(--el-color-warning-light-9); color: var(--expense-warning-text-color); }
-.notice-issues { background: var(--el-color-danger-light-9); color: var(--expense-error-text-color); }
+.notice-issues { background: var(--el-color-danger-light-9); color: var(--el-color-danger); }
 .notice-issues ul { padding-left: 18px; }.notice-issues li { margin: 8px 0; }
 .notice-review-grid { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); gap: 28px; }.notice-review-grid.is-mobile { grid-template-columns: minmax(0,1fr); gap: 20px; }
-.notice-sections article { padding: 10px 0; border-bottom: 1px solid var(--el-border-color-lighter); }.notice-sections article:first-child { padding-top: 0; }.notice-sections p { margin: 4px 0; line-height: 1.6; font-size: var(--expense-font-size-supporting); }.rest-text { color: var(--expense-error-text-color); }.work-text { color: var(--expense-info-text-color); }
+.notice-sections article { padding: 10px 0; border-bottom: 1px solid var(--el-border-color-lighter); }.notice-sections article:first-child { padding-top: 0; }.notice-sections p { margin: 4px 0; line-height: 1.6; font-size: var(--expense-font-size-supporting); }.rest-text { color: var(--expense-calendar-rest-color); }.work-text { color: var(--expense-info-text-color); }
 .notice-sections .notice-locate-hint { margin: 0 0 12px; font-size: var(--expense-font-size-meta); color: var(--el-text-color-secondary); }
 .notice-section-heading { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }.notice-section-heading strong { min-width: 0; overflow-wrap: anywhere; }
 .notice-source-toggle { flex-shrink: 0; display: inline-flex; align-items: center; gap: 4px; padding: 4px 0; border: 0; background: transparent; color: var(--el-text-color-secondary); font: inherit; font-size: var(--expense-font-size-meta); cursor: pointer; }

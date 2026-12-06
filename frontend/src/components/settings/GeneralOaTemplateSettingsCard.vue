@@ -277,7 +277,7 @@ async function save(): Promise<void> {
   padding-block-start: 4px;
   font-size: var(--expense-font-size-meta);
   line-height: 1.4;
-  color: var(--expense-error-text-color);
+  color: var(--el-color-danger);
 }
 .oa-template-process-code__feedback > span { grid-area: 1 / 1; }
 .oa-template-process-code__reserve { visibility: hidden; }

@@ -483,7 +483,7 @@ async function remove(mapping: ReceiptKeywordMapping): Promise<void> {
   cursor: pointer;
 }
 .keyword-edit { min-width: 0; min-height: 22px; padding: 2px 6px; text-align: start; overflow-wrap: anywhere; }
-.keyword-remove { display: grid; place-items: center; min-width: 22px; padding: 0 4px; color: var(--expense-error-text-color); }
+.keyword-remove { display: grid; place-items: center; min-width: 22px; padding: 0 4px; color: var(--el-color-danger); }
 .keyword-remove-icon { width: 14px; height: 14px; }
 .keyword-edit:enabled:hover { background: var(--el-color-primary-light-8); }
 .keyword-remove:enabled:hover { background: var(--el-color-danger-light-9); }

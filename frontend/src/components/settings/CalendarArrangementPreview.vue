@@ -162,11 +162,10 @@ function dayTitle(cell: { date: string; otherMonth: boolean }): string {
 .arrangement-legend .month-mark-example { width: 4px; height: 4px; border-radius: 50%; background: var(--el-color-primary); }
 .arrangement-grid { display: grid; grid-template-columns: repeat(7,minmax(0,1fr)); gap: 4px; }
 .weekday { text-align: center; padding: 4px 0; font-size: var(--expense-font-size-meta); color: var(--el-text-color-secondary); }
-.arrangement-day { min-height: 40px; display: flex; align-items: center; justify-content: center; position: relative; border-radius: 4px; font-size: var(--expense-font-size-body); }
-.arrangement-day:has(small) { padding-top: 12px; }
-.arrangement-day small { position: absolute; font-size: var(--expense-font-size-meta); line-height: 1; top: 1px; right: 2px; }
-.muted { color: var(--el-text-color-secondary); }
-.rest { background: var(--el-color-danger-light-9); color: var(--expense-error-text-color); }.work { background: var(--el-color-primary-light-9); color: var(--expense-info-text-color); }
+.arrangement-day { min-height: 40px; display: flex; align-items: center; justify-content: center; position: relative; border-radius: 4px; font-size: var(--expense-font-size-body); line-height: 1; }
+.arrangement-day small { position: absolute; font-size: var(--expense-font-size-meta); line-height: 1; top: 0; right: 2px; }
+.muted { color: var(--el-text-color-placeholder); }
+.rest { background: var(--el-color-danger-light-9); color: var(--expense-calendar-rest-color); }.work { background: var(--el-color-primary-light-9); color: var(--expense-info-text-color); }
 .arrangement-ranges { min-width: 0; color: var(--el-text-color-regular); }
 .arrangement-ranges-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin: 8px 0 12px; }.arrangement-ranges-heading > span { font-size: var(--expense-font-size-meta); color: var(--el-text-color-secondary); }
 .arrangement-range-list { padding: 0; margin: 0; list-style: none; }
@@ -176,5 +175,5 @@ function dayTitle(cell: { date: string; otherMonth: boolean }): string {
 .arrangement-range-list button:hover:not(.active) { border-color: var(--el-color-primary-light-5); }
 button:not(:disabled) { cursor: pointer; }button:focus-visible { outline: 2px solid var(--el-color-primary); outline-offset: 2px; }
 .arrangement-empty { color: var(--el-text-color-secondary); font-size: var(--expense-font-size-meta); line-height: 1.6; margin: 10px 0 0; }
-.work-text { color: var(--expense-info-text-color); }.rest-text { color: var(--expense-error-text-color); }
+.work-text { color: var(--expense-info-text-color); }.rest-text { color: var(--expense-calendar-rest-color); }
 </style>

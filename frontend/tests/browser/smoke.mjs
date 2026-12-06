@@ -34,6 +34,9 @@ const unexpectedNetwork = []
 const actionBlue = 'rgb(64, 158, 255)'
 const actionHoverBlue = 'rgb(51, 142, 240)'
 const actionDisabledBlue = 'rgb(153, 201, 250)'
+const supportingTextColor = 'rgb(102, 112, 133)'
+const secondaryTextColor = 'rgb(144, 147, 153)'
+const dangerTextColor = 'rgb(245, 108, 108)'
 
 async function assertColor(control, property = 'color', expected = actionBlue) {
   assert.equal(await control.evaluate(async (element, name) => {
@@ -252,13 +255,13 @@ async function reviewSourceReceipt(page, mobile) {
       const titleFontSize = await sourceRow.getByText('报销材料', { exact: true })
         .evaluate(title => getComputedStyle(title).fontSize)
       assert.equal(titleFontSize, '13px')
-      await assertColor(sourceRow.locator('.mobile-expense-meta'), 'color', 'rgb(98, 108, 126)')
+      await assertColor(sourceRow.locator('.mobile-expense-meta'), 'color', supportingTextColor)
     } else {
       await page.waitForFunction(() => {
         const body = document.querySelector('.expense-table .el-table__body-wrapper .el-scrollbar__wrap')
         return body && body.scrollWidth <= body.clientWidth + 1
       })
-      await assertColor(sourceRow.locator('.expense-summary-cell > span'), 'color', 'rgb(98, 108, 126)')
+      await assertColor(sourceRow.locator('.expense-summary-cell > span'), 'color', supportingTextColor)
     }
     const buttons = sourceRow.locator('.expense-desktop-actions button, .expense-item-card__actions button')
     assert.deepEqual((await buttons.allTextContents()).map(text => text.trim()), ['编辑', '删除', '重试识别'])
@@ -838,7 +841,7 @@ async function focusUploadIssue(page, mobile, png) {
     await openKind(page, 'travel', mobile)
     if (mobile) {
       const doneStep = page.locator('.mobile-step-nav button.is-done').first()
-      await assertColor(doneStep.locator('small'), 'color', 'rgb(21, 116, 81)')
+      await assertColor(doneStep.locator('small'), 'color', 'rgb(103, 194, 58)')
       await assertColor(doneStep.locator('span'), 'color', 'rgb(255, 255, 255)')
     }
     const headerBottom = () => page.getByTestId('reimbursement-workspace-start')
@@ -892,6 +895,7 @@ async function focusUploadIssue(page, mobile, png) {
     const checklist = page.getByTestId('material-checklist')
     for (const [action, target] of [['去处理失败文件', batch], ['去查看上传进度', waiting]]) {
       if (mobile) await page.locator('.mobile-step-nav').getByRole('button', { name: /核对提交/ }).click()
+      await assertColor(checklist, 'background-color', 'rgb(255, 248, 237)')
       await checklist.getByRole('button', { name: action, exact: true }).click()
       assert(await target.evaluate(element => element === document.activeElement), action)
     }
@@ -906,6 +910,8 @@ async function focusUploadIssue(page, mobile, png) {
     await page.evaluate(() => window.dispatchEvent(new Event('focus')))
     const settings = page.getByRole('button', { name: '前往系统设置确认表单', exact: true })
     await settings.waitFor()
+    const warningDetail = page.locator('.el-alert--warning .save-error-detail').filter({ hasText: '合成 OA 模板字段变化' })
+    await assertColor(warningDetail, 'color', 'rgb(184, 130, 48)')
     assert(await retry.isDisabled())
     const confirmation = page.locator('.el-message-box:visible')
     await settings.click()
@@ -1069,9 +1075,9 @@ async function approvalSelection(page, mobile) {
     assert(items.some(item => item.result === 'refuse'))
     for (const [state, color] of [
       ['is-running', 'rgb(23, 104, 205)'],
-      ['is-approved', 'rgb(21, 116, 81)'],
-      ['is-refused', 'rgb(180, 35, 24)'],
-      ['is-terminated', 'rgb(139, 86, 0)'],
+      ['is-approved', 'rgb(33, 132, 90)'],
+      ['is-refused', 'rgb(196, 86, 86)'],
+      ['is-terminated', 'rgb(184, 130, 48)'],
     ]) {
       await assertColor(section.locator(`.approval-row-status.${state}`).first(), 'color', color)
     }
@@ -1290,7 +1296,7 @@ async function travelApprovalFiltering(page, mobile) {
     assert.equal(await keyword.inputValue(), '没有匹配的合成关键词')
     await keyword.fill('')
     await assertColor(section.locator('.approval-unavailable-reason')
-      .filter({ hasText: '所属公司与已选审批不同' }).first(), 'color', 'rgb(98, 108, 126)')
+      .filter({ hasText: '所属公司与已选审批不同' }).first(), 'color', secondaryTextColor)
 
     const picker = section.locator('.approval-query-range')
     const dates = picker.locator('input')
@@ -1796,6 +1802,7 @@ async function settingsNavigation(page, mobile) {
     await inspect.click()
     const fieldError = generalTemplate.locator('.oa-template-process-code__feedback > span:not([aria-hidden])')
     await fieldError.getByText('编号仅限英文字母、数字、- 和 _', { exact: true }).waitFor()
+    await assertColor(fieldError, 'color', dangerTextColor)
     assert.deepEqual(await position(), initial)
     await processCode.fill(expectedCode)
     assert.equal(await fieldError.textContent(), '')
@@ -1937,7 +1944,11 @@ async function attendanceSyncControls(page, mobile) {
       } : { year, outcome: 'deferred' }
       return route.fulfill({ status: failed ? 200 : 202, json: { data: {
         enabled: false, startMonth: 11, intervalDays: 5, source: 'holiday_cn', attempt,
-        items: [{ year, status: 'running', lastAttemptAt: null, nextAttemptAt: null, completedAt: null, errorCode: '', message: '' }],
+        items: [
+          { year, status: 'running', lastAttemptAt: null, nextAttemptAt: null, completedAt: null, errorCode: '', message: '' },
+          { year: year + 1, status: 'retry', lastAttemptAt: null, nextAttemptAt: null, completedAt: null,
+            errorCode: 'CALENDAR_SYNC_STORAGE', message: '合成年度后台同步失败。', requestId: 'browser-calendar-background' },
+        ],
       } } })
     }
     assert.equal(route.request().method(), 'GET')
@@ -2002,6 +2013,8 @@ async function attendanceSyncControls(page, mobile) {
     await calendar.getByText('保存节假日安排失败，可稍后重试或手动录入。', { exact: true }).waitFor()
     await calendar.getByText('browser-calendar-storage', { exact: true }).waitFor()
     await calendar.getByText('获取任务尚未结束', { exact: true }).waitFor()
+    const jobError = calendar.locator('.calendar-sync-jobs .calendar-error').filter({ hasText: '合成年度后台同步失败。' })
+    await assertColor(jobError, 'color', dangerTextColor)
     await getYear.click()
     await calendar.getByText(`${alternate} 年获取尚未完成，请稍后刷新状态。`, { exact: true }).waitFor()
     assert.equal(checks, 2)
@@ -2009,6 +2022,49 @@ async function attendanceSyncControls(page, mobile) {
     finishFirstFetch.resolve()
     await page.unroute(path)
     await page.setViewportSize(originalViewport)
+    await page.goto(mobile ? '/m' : '/')
+  }
+  console.log(`PASS ${currentCase}`)
+}
+
+async function calendarDateAlignment(page, mobile) {
+  currentCase = `calendar-date-alignment-${page.viewportSize().width}`
+  const origin = new URL(page.url()).origin
+  const path = origin + '/api/admin/attendance-calendars'
+  const items = [{
+    year: 2042, revision: 'browser-calendar-alignment', complete: true, legacy: false,
+    updatedAt: '2042-01-01T00:00:00Z', sourceYears: [2042], noticeTitle: '合成年度安排',
+    days: [
+      { date: '2042-01-12', working: false, name: '合成放假' },
+      { date: '2042-01-13', working: true, name: '合成补班' },
+    ],
+  }]
+  const readCalendar = localRoute(origin, route => route.fulfill({ json: { data: { items } } }))
+  await page.route(path, readCalendar)
+  try {
+    await page.goto((mobile ? '/m/settings' : '/admin/settings') + '#attendance-calendar')
+    await page.getByRole('button', { name: '查看 2042 年日历', exact: true }).click()
+    const calendar = page.getByRole('region', { name: '月历', exact: true })
+    const dates = calendar.locator('.arrangement-day')
+    await dates.locator('small').first().waitFor()
+    assert.equal(await dates.locator('small').count(), 2)
+    const measured = await dates.evaluateAll(cells => cells.map(cell => {
+      const number = cell.firstElementChild.getBoundingClientRect()
+      const bounds = cell.getBoundingClientRect()
+      const badge = cell.querySelector('small')?.getBoundingClientRect()
+      return {
+        date: cell.title,
+        offset: number.y + number.height / 2 - bounds.y - bounds.height / 2,
+        badgeBottom: badge?.bottom,
+        numberTop: number.top,
+      }
+    }))
+    for (const { date, offset, badgeBottom, numberTop } of measured) {
+      assert(Math.abs(offset) <= 0.5, `${date} date number shifted by ${offset}px`)
+      if (badgeBottom !== undefined) assert(badgeBottom <= numberTop, `${date} badge reaches the date number`)
+    }
+  } finally {
+    await page.unroute(path, readCalendar)
     await page.goto(mobile ? '/m' : '/')
   }
   console.log(`PASS ${currentCase}`)
@@ -2482,7 +2538,7 @@ async function requestDiagnostics(page, context, mobile, csrfToken) {
   await searchEmployees.click()
   const employeeError = employeePicker.locator('.actionable-alert')
   await employeeError.getByText('合成员工查询超时', { exact: true }).waitFor()
-  await assertColor(employeeError.locator('.el-alert__title'), 'color', 'rgb(180, 35, 24)')
+  await assertColor(employeeError.locator('.el-alert__title'), 'color', dangerTextColor)
   const retrySearch = employeeError.getByRole('button', { name: '重试查询', exact: true })
   await assertColor(retrySearch)
   const employeeRetryTop = await elementTop(retrySearch)
@@ -2550,7 +2606,7 @@ async function requestDiagnostics(page, context, mobile, csrfToken) {
     assert(Math.abs(manualResultBox.x - block.x - block.width / 2) <= 1)
     assert(Math.abs(manualResultBox.x - resultX) <= 1)
   }
-  await assertColor(timeline.locator('time').first(), 'color', 'rgb(98, 108, 126)')
+  await assertColor(timeline.locator('time').first(), 'color', supportingTextColor)
   assert.equal(await input.inputValue(), requestId)
   assert.equal(await card.getByRole('button', { name: '复制请求编号', exact: true }).count(), 0)
   await input.fill('synthetic-absent-reference')
@@ -2769,7 +2825,7 @@ async function longApprovalSummary(page, mobile) {
     const field = section.getByTestId('approval-summary-fields').locator('small').filter({ hasText: label }).first()
     await field.waitFor()
     assert((await field.textContent()).includes(longValue))
-    await assertColor(field, 'color', 'rgb(98, 108, 126)')
+    await assertColor(field, 'color', supportingTextColor)
     assert(await field.evaluate(el => el.scrollWidth <= el.clientWidth + 1 && getComputedStyle(el).whiteSpace !== 'nowrap'))
     const number = section.locator('.travel-approval-row:not(.is-selected) .approval-business-id')
       .filter({ hasText: longValue }).first()
@@ -2882,8 +2938,9 @@ async function submissionNotices(page, mobile, draft) {
     const titleBox = await notice.locator('.el-alert__title').boundingBox()
     assert(buttonBox && iconBox && titleBox)
     assert.equal(await notice.locator('.el-alert__title').evaluate(element => getComputedStyle(element).fontSize), '16px')
-    const noticeColor = type === 'error' ? 'rgb(180, 35, 24)' : 'rgb(139, 86, 0)'
+    const noticeColor = type === 'error' ? dangerTextColor : 'rgb(230, 162, 60)'
     await assertColor(notice.locator('.el-alert__title'), 'color', noticeColor)
+    await assertColor(notice.locator('.el-alert__icon'), 'color', noticeColor)
     await page.mouse.move(0, 0)
     await assertColor(button)
     assert(Math.abs(iconBox.y + iconBox.height / 2 - titleBox.y - titleBox.height / 2) <= 2)
@@ -3221,7 +3278,7 @@ async function templateExclusions(page, context, mobile, fixture, csrfToken) {
     await assertColor(checkedRow.getByText('合成采购申请', { exact: true }), 'color', 'rgb(48, 49, 51)')
     const templateCode = checkedRow.getByText('PROC-SYNTHETIC-PURCHASE', { exact: true })
     assert.equal(await templateCode.evaluate(el => getComputedStyle(el).fontSize), '12px')
-    await assertColor(templateCode, 'color', 'rgb(98, 108, 126)')
+    await assertColor(templateCode, 'color', secondaryTextColor)
     await assertColor(checkedRow, 'background-color', 'rgb(240, 247, 255)')
     await assertColor(checkedRow.locator('.el-checkbox__inner'), 'background-color')
     await dialog.getByRole('button', { name: '取消', exact: true }).click()
@@ -3361,13 +3418,13 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
     await assertColor(upload, 'background-color', actionHoverBlue)
     const searchTop = await elementTop(search)
     await search.fill('未匹配的合成文件名')
-    await assertColor(dialog.getByText('未找到匹配的付款凭证', { exact: true }), 'color', 'rgb(98, 108, 126)')
+    await assertColor(dialog.getByText('未找到匹配的付款凭证', { exact: true }), 'color', supportingTextColor)
     assertStablePosition(await elementTop(search), searchTop, 'Material search with one available file')
     await search.fill('合成付款')
     const proofRow = dialog.getByTestId('proof-material-list').locator('label').filter({ hasText: '合成付款凭证.png' })
     const checkbox = proofRow.getByRole('checkbox')
     assert.equal(await checkbox.isChecked(), false)
-    await assertColor(proofRow.locator('.proof-list-meta'), 'color', 'rgb(98, 108, 126)')
+    await assertColor(proofRow.locator('.proof-list-meta'), 'color', supportingTextColor)
     const opener = dialog.getByRole('button', { name: '预览 合成付款凭证.png', exact: true })
     await opener.focus()
     await opener.press('Enter')
@@ -3380,7 +3437,7 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
     assert.equal(await checkbox.isChecked(), false)
     await proofRow.click()
     assert(await checkbox.isChecked())
-    await assertColor(proofRow.locator('.proof-list-meta'), 'color', 'rgb(98, 108, 126)')
+    await assertColor(proofRow.locator('.proof-list-meta'), 'color', supportingTextColor)
     await assertColor(upload)
     await assertColor(confirm, 'background-color')
   }
@@ -3781,6 +3838,10 @@ async function associatePendingWaybill(page, context, mobile, draft, csrfToken) 
     await openKind(page, 'travel', mobile)
     const pending = page.locator(`[data-material-file-id="${uploaded.file.id}"]`)
     await pending.getByText(/运单明细须关联到已附对应发票的快递费用/).waitFor()
+    await page.mouse.move(0, 0)
+    await assertColor(pending.getByRole('button', { name: '删除', exact: true }), 'border-top-color', 'rgb(250, 182, 182)')
+    await assertColor(pending.locator('.el-tag--warning'), 'background-color', 'rgb(253, 246, 236)')
+    await assertColor(pending.locator('.el-tag--warning'), 'color', 'rgb(230, 162, 60)')
     await pending.getByRole('button', { name: '关联费用', exact: true }).click()
     const target = page.getByRole('menuitem').filter({ hasText: courier.description })
     await target.waitFor()
@@ -3847,6 +3908,7 @@ async function run() {
       await switchFromLongTimeline(page, mobile)
       await openTimelineNeighborWhileLoading(page, mobile)
       await attendanceSyncControls(page, mobile)
+      await calendarDateAlignment(page, mobile)
       await departmentPickerLayout(page, mobile)
       await stableTemplatePicker(page, mobile)
       await templateExclusions(page, context, mobile, fixture, session.csrfToken)
@@ -3877,6 +3939,7 @@ async function run() {
         await requestDiagnostics(narrow, context, true, session.csrfToken)
         await switchFromLongTimeline(narrow, true)
         await openTimelineNeighborWhileLoading(narrow, true)
+        await calendarDateAlignment(narrow, true)
         await departmentPickerLayout(narrow, true)
         await stableTemplatePicker(narrow, true)
         await narrow.setViewportSize({ width: 320, height: 568 })

@@ -3804,7 +3804,7 @@ async function retryItemRecognition(id: string): Promise<void> {
   padding: 14px;
   border: 1px solid var(--el-border-color-light);
   border-radius: 14px;
-  background: var(--expense-panel-background);
+  background: var(--expense-list-background);
 }
 .material-workbench__heading + .receipt-list + .expense-items-group__heading { margin-top: 24px; }
 .expense-item-card__description {
@@ -3851,7 +3851,7 @@ async function retryItemRecognition(id: string): Promise<void> {
   padding: 14px;
   border: 1px solid var(--el-border-color-light);
   border-radius: 14px;
-  background: var(--expense-panel-background);
+  background: var(--expense-list-background);
 }
 .expense-mobile-list.expense-mobile-list--active { display: grid; }
 .reimbursement-card > :deep(.el-card__body) { container: expense-card / inline-size; }

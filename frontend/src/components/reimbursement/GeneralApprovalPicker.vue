@@ -688,7 +688,7 @@ onBeforeUnmount(() => { cancelSearch(); cancelTemplateLoad() })
 .approval-row-status.is-approved { color: var(--expense-success-text-color); }
 .approval-row-status.is-running { color: var(--expense-info-text-color); }
 .approval-row-status.is-terminated { color: var(--expense-warning-text-color); }
-.approval-row-status.is-refused { color: var(--expense-error-text-color); }
+.approval-row-status.is-refused { color: var(--el-color-danger-dark-2); }
 .approval-query-feedback-details { display: block; font-size: var(--expense-font-size-supporting); }
 .approval-summary-fields { display: grid; gap: 4px; min-width: 0; }
 .approval-summary-fields small { display: block; overflow-wrap: anywhere; }

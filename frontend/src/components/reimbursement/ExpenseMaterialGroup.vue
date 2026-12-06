@@ -29,7 +29,7 @@ defineProps<{ label: string, count?: number }>()
 .expense-material-group__heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 10px; min-width: 0; }
 .expense-material-group__title { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; }
 .expense-material-group__title strong { font-weight: 600; }
-.expense-material-group__title small { color: var(--expense-supporting-text-color); font-size: var(--expense-font-size-meta); }
+.expense-material-group__title small { color: var(--expense-metadata-text-color); font-size: var(--expense-font-size-meta); }
 .expense-material-group__actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .expense-material-group__actions :deep(.el-button) { margin-left: 0; }
 </style>

@@ -15,8 +15,10 @@ html:root {
   --expense-info-text-color: #1768cd;
   --expense-amount-color: var(--expense-info-text-color);
   --expense-error-text-color: #b42318;
-  --expense-warning-text-color: #8b5600;
-  --expense-success-text-color: #157451;
+  --expense-warning-text-color: var(--el-color-warning-dark-2);
+  --expense-material-warning-background: #fff8ed;
+  --expense-success-text-color: #21845a;
+  --expense-calendar-rest-color: #b44942;
 
   --expense-ink-rgb: 23, 32, 51;
   --expense-page-rgb: 244, 247, 251;
@@ -24,8 +26,12 @@ html:root {
   --expense-heading-text-color: rgb(var(--expense-ink-rgb));
   --expense-page-background: rgb(var(--expense-page-rgb));
   --expense-emphasis-text-color: #475467;
-  --expense-supporting-text-color: #626c7e;
+  --expense-supporting-text-color: #667085;
+  --expense-metadata-text-color: #98a2b3;
   --expense-panel-background: #f7f9fc;
+  --expense-list-background: #f8fafc;
+  --expense-save-indicator-text-color: #48576a;
+  --expense-save-indicator-dot-color: #69778b;
   --expense-reference-on-white: #92959b;
   --expense-reference-on-tint: #8c8d94;
   --expense-reference-on-error: #8b8c93;
@@ -37,7 +43,7 @@ html:root {
   --el-bg-color-overlay: var(--el-bg-color);
   --el-fill-color-blank: var(--el-bg-color);
   --el-mask-color-extra-light: rgba(var(--expense-surface-rgb), 0.3);
-  --el-text-color-secondary: var(--expense-supporting-text-color);
+  --el-text-color-secondary: var(--el-color-info);
 
   --el-color-primary: var(--expense-action-color);
   --el-color-primary-dark-2: var(--expense-action-hover-color);
@@ -47,28 +53,28 @@ html:root {
   --el-color-primary-light-8: #e0effe;
   --el-color-primary-light-9: #f0f7ff;
 
-  --el-color-success: var(--expense-success-text-color);
-  --el-color-success-dark-2: #116344;
-  --el-color-success-light-3: #5ba086;
-  --el-color-success-light-5: #8abaa8;
-  --el-color-success-light-7: #b9d5cb;
-  --el-color-success-light-8: #d0e3dc;
-  --el-color-success-light-9: #ebf6f0;
+  --el-color-success: #67c23a;
+  --el-color-success-dark-2: #529b2e;
+  --el-color-success-light-3: #95d475;
+  --el-color-success-light-5: #b3e19d;
+  --el-color-success-light-7: #d1edc4;
+  --el-color-success-light-8: #e1f3d8;
+  --el-color-success-light-9: #f0f9eb;
 
-  --el-color-warning: var(--expense-warning-text-color);
-  --el-color-warning-dark-2: #744800;
-  --el-color-warning-light-3: #af894d;
-  --el-color-warning-light-5: #c5ab80;
-  --el-color-warning-light-7: #e3ccaa;
-  --el-color-warning-light-8: #f0e2cd;
-  --el-color-warning-light-9: #fff8ed;
+  --el-color-warning: #e6a23c;
+  --el-color-warning-dark-2: #b88230;
+  --el-color-warning-light-3: #eebe77;
+  --el-color-warning-light-5: #f3d19e;
+  --el-color-warning-light-7: #f8e3c5;
+  --el-color-warning-light-8: #faecd8;
+  --el-color-warning-light-9: #fdf6ec;
 
-  --el-color-danger: var(--expense-error-text-color);
-  --el-color-danger-dark-2: #911c13;
-  --el-color-danger-light-3: #cb655d;
-  --el-color-danger-light-5: #da918c;
-  --el-color-danger-light-7: #e9bebb;
-  --el-color-danger-light-8: #f3dddb;
+  --el-color-danger: #f56c6c;
+  --el-color-danger-dark-2: #c45656;
+  --el-color-danger-light-3: #f89898;
+  --el-color-danger-light-5: #fab6b6;
+  --el-color-danger-light-7: #fcd3d3;
+  --el-color-danger-light-8: #fde2e2;
   --el-color-danger-light-9: #fef0f0;
 
   --el-color-error: var(--el-color-danger);
@@ -79,13 +85,13 @@ html:root {
   --el-color-error-light-8: var(--el-color-danger-light-8);
   --el-color-error-light-9: var(--el-color-danger-light-9);
 
-  --el-color-info: var(--expense-supporting-text-color);
-  --el-color-info-dark-2: var(--expense-emphasis-text-color);
-  --el-color-info-light-3: #9198a5;
-  --el-color-info-light-5: #b1b6bf;
-  --el-color-info-light-7: #d0d3d8;
-  --el-color-info-light-8: var(--el-border-color-light);
-  --el-color-info-light-9: var(--el-fill-color-light);
+  --el-color-info: #909399;
+  --el-color-info-dark-2: #73767a;
+  --el-color-info-light-3: #b1b3b8;
+  --el-color-info-light-5: #c8c9cc;
+  --el-color-info-light-7: #dedfe0;
+  --el-color-info-light-8: #e9e9eb;
+  --el-color-info-light-9: #f4f4f5;
 }
 
 /* Element Plus also sets fixed font sizes inside some components. */

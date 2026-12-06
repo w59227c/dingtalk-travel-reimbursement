@@ -170,17 +170,17 @@ function toggle(day: string): void {
 .attendance-navigation .el-button { margin: 0; padding-inline: 10px; }
 .attendance-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 4px; }
 .attendance-weekday { text-align: center; font-size: var(--expense-font-size-meta); color: var(--el-text-color-secondary); padding-bottom: 5px; }
-.attendance-day { position: relative; min-width: 0; min-height: 36px; padding: 8px 0 4px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--el-text-color-primary); cursor: pointer; font-size: var(--expense-font-size-supporting); }
+.attendance-day { position: relative; display: grid; place-items: center; min-width: 0; min-height: 36px; padding: 0; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--el-text-color-primary); cursor: pointer; font-size: var(--expense-font-size-supporting); line-height: 1; }
 .attendance-day--weekend, .attendance-day--muted { color: var(--el-text-color-secondary); }
 .attendance-day--selected { background: var(--el-color-primary-light-9); border-color: var(--expense-action-color); color: var(--expense-info-text-color); }
-.attendance-day--outside { background: var(--el-color-danger-light-9); border-color: var(--el-color-danger); color: var(--expense-error-text-color); }
-.attendance-day:has(.attendance-day__schedule) { min-height: 40px; padding-top: 14px; }
-.attendance-day__schedule { position: absolute; top: 1px; right: 2px; font-size: var(--expense-font-size-meta); line-height: 1; color: var(--expense-info-text-color); }
-.attendance-day__schedule--rest { color: var(--expense-error-text-color); }
+.attendance-day--outside { background: var(--el-color-danger-light-9); border-color: var(--el-color-danger); color: var(--el-color-danger); }
+.attendance-day:has(.attendance-day__schedule) { min-height: 40px; }
+.attendance-day__schedule { position: absolute; top: 0; right: 2px; font-size: var(--expense-font-size-meta); line-height: 1; color: var(--expense-info-text-color); }
+.attendance-day__schedule--rest { color: var(--el-color-danger); }
 .attendance-day:disabled { cursor: not-allowed; }
 .attendance-day:disabled:not(.attendance-day--selected) { color: var(--el-disabled-text-color); }
 .attendance-picker--readonly .attendance-day:disabled:not(.attendance-day--selected) { color: var(--expense-supporting-text-color); }
-.attendance-outside { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; color: var(--expense-error-text-color); font-size: var(--expense-font-size-supporting); }
+.attendance-outside { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; color: var(--el-color-danger); font-size: var(--expense-font-size-supporting); }
 .attendance-outside .el-button { margin: 0; }
-.attendance-legacy { font-size: var(--expense-font-size-supporting); color: var(--expense-warning-text-color); }
+.attendance-legacy { font-size: var(--expense-font-size-supporting); color: var(--el-color-warning); }
 </style>
