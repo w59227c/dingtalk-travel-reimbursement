@@ -219,12 +219,13 @@ const pageAttention = computed(() => {
     target: `[data-attention-target="${kind}"]`,
   })
   if (draft.workspaceRetired && !historyOrigin.value) return notice('workspace', '已新开另一笔报销，请打开当前报销', 'warning')
-  if (saveRequiresReload.value || saveError.value) return notice('save', saveRequiresReload.value
-    ? '报销内容已更新，请核对后继续' : '保存失败，内容仍保留在本页')
-  if (draftUnavailable.value) return notice('workspace', '当前报销记录已不可用，请新开一笔')
+  if (saveRequiresReload.value) return notice('save', '报销内容已更新，请核对后继续', 'warning')
+  if (saveError.value) return notice('save', '保存失败，内容仍保留在本页')
+  if (draftUnavailable.value) return notice('workspace', '当前报销记录已不可用，请新开一笔', 'warning')
   if (workspaceActionError.value) return notice('workspace', workspaceActionError.value)
-  if (draft.status !== 'LOCKED' && reimbursementOptionsUnavailable.value) return notice('options', templateNeedsAdmin.value
-    ? 'OA 表单需要确认，请查看处理方式' : '暂时无法读取报销表单', 'warning')
+  if (draft.status !== 'LOCKED' && reimbursementOptionsUnavailable.value) return templateNeedsAdmin.value
+    ? notice('options', 'OA 表单需要确认，请查看处理方式', 'warning')
+    : notice('options', '暂时无法读取报销表单')
   if (submission.activeDraftId !== draft.id) return null
   if (submission.requestError) return notice('submission', submission.requestError)
   if (submission.status === 'FAILED_FINAL') return notice('submission', '审批未发起，请查看原因')
@@ -426,7 +427,6 @@ const canRecoverTravelDepartmentFromApproval = computed(() => !isGeneral.value
 const changingDepartmentUnconfirmed = computed(() => generalDepartmentUnconfirmed.value)
 const departmentGateError = computed(() => departmentBindingError.value || initializationError.value
   || (changingDepartment.value ? saveError.value : ''))
-const formReadOnlyReason = computed(() => editingAvailability.value.reason)
 const currentFormInput = computed<ReimbursementDraftInput>(() => {
   if (isGeneral.value) return {
     ocrDispositionVersion: 1,
@@ -979,8 +979,9 @@ async function recoverFailedReimbursement(): Promise<void> {
     if (!acceptsRecovery()) return
     await returnToApprovalStep()
     if (!acceptsRecovery()) return
-    ElMessage.success(restored.status === 'LOCKED' ? '已打开这笔报销的最新提交状态'
-      : restored.recoveryPending ? '材料正在恢复，请稍后继续恢复' : '已保留报销内容，请核对关联审批和材料后再提交')
+    if (restored.status === 'LOCKED') ElMessage.success('已打开这笔报销的最新提交状态')
+    else if (restored.recoveryPending) ElMessage.warning('材料正在恢复，请稍后继续恢复')
+    else ElMessage.success('已保留报销内容，请核对关联审批和材料后再提交')
   } catch (error) {
     if (!acceptsRecovery()) return
     if (error === 'cancel' || error === 'close') return
@@ -3045,7 +3046,7 @@ onBeforeUnmount(() => {
           <ActionableAlert
             v-if="initializationError || departmentBindingError || draftDepartmentInvalid"
             :message="initializationError || departmentBindingError || (isGeneral || travelDepartmentNeedsChoice ? '原办理部门已变更，可通过更换部门更新本笔报销，当前内容和材料会保留' : '原办理部门已变更，可按出差审批更新部门，当前内容和材料会保留')"
-            :type="initializationError || departmentBindingError ? 'error' : 'info'"
+            :type="initializationError || departmentBindingError ? 'error' : 'warning'"
             class="workspace-alert"
           >
             <template #actions>
@@ -3116,7 +3117,7 @@ onBeforeUnmount(() => {
             v-if="drafts.currentDraft && reimbursementOptionsUnavailable && !historyOrigin"
             data-attention-target="options"
             :message="templateNeedsAdmin ? (auth.isAdmin ? '请前往系统设置确认 OA 表单' : '请联系管理员确认 OA 表单') : '暂时无法读取报销表单'"
-            type="warning"
+            :type="templateNeedsAdmin ? 'warning' : 'error'"
             class="workspace-alert"
           >
             <RequestErrorMessage
@@ -3184,7 +3185,7 @@ onBeforeUnmount(() => {
             <ActionableAlert
               v-if="drafts.currentDraft.workspaceRetired && !historyOrigin"
               message="已新开另一笔报销"
-              type="info"
+              type="warning"
               omit-retry-hint
               class="workspace-alert"
               data-attention-target="workspace"
@@ -3203,7 +3204,7 @@ onBeforeUnmount(() => {
             <ActionableAlert
               v-if="activeMaterialRecovery"
               message="报销内容已保留，材料尚在恢复"
-              type="info"
+              :type="recoveringReimbursement ? 'primary' : 'warning'"
               omit-retry-hint
               class="workspace-alert"
             >
@@ -3260,6 +3261,7 @@ onBeforeUnmount(() => {
               v-if="delegationRevoked || ((saveError || saveRequiresReload) && !drafts.currentDraft.workspaceRetired)"
               :message="delegationRevoked ? '代报权限已失效，请返回本人报销'
                 : saveRequiresReload ? '报销内容已更新，请核对最新报销内容' : '保存失败，内容仍保留在本页'"
+              :type="!delegationRevoked && saveRequiresReload ? 'warning' : 'error'"
               class="workspace-alert"
               data-testid="autosave-error"
               data-attention-target="save"
@@ -3443,7 +3445,6 @@ onBeforeUnmount(() => {
               v-else-if="submittedResult && receiptLoadError"
               :message="receiptLoadError"
               omit-retry-hint
-              type="warning"
               data-testid="submitted-receipt-loading"
             >
               <template #actions>
@@ -3677,7 +3678,7 @@ onBeforeUnmount(() => {
             <ActionableAlert
               v-else-if="drafts.currentDraft.status === 'LOCKED'"
               :message="submission.polling ? '正在查找提交记录' : '这笔报销已锁定，暂未读取到提交记录'"
-              :type="submission.polling ? 'info' : 'warning'"
+              :type="submission.polling ? 'primary' : 'warning'"
               omit-retry-hint
               class="workspace-alert"
             >
@@ -3933,9 +3934,9 @@ onBeforeUnmount(() => {
                   </dl>
                 </section>
                 <el-alert
-                  v-if="formReadOnlyReason"
-                  :title="formReadOnlyReason"
-                  type="info"
+                  v-if="editingAvailability.reason"
+                  :title="editingAvailability.reason"
+                  :type="editingAvailability.noticeType"
                   :closable="false"
                 />
               </el-card>

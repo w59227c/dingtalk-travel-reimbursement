@@ -8,7 +8,7 @@ const emit = defineEmits<{ refresh: [] }>()
 <template>
   <ActionableAlert
     :message="message"
-    :type="checking ? 'info' : 'warning'"
+    :type="checking ? 'primary' : 'warning'"
     class="submission-status submission-service-status"
     data-testid="oa-service-notice"
   >

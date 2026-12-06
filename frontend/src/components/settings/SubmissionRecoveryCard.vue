@@ -42,6 +42,8 @@ const resultType = computed(() => {
   switch (result.value?.status) {
     case 'SUBMITTED': return 'success'
     case 'FAILED_FINAL': return 'error'
+    case 'VERIFYING':
+    case 'ORPHAN_CLEANUP': return 'primary'
     case 'MANUAL_REVIEW':
     case 'FAILED_RETRYABLE': return 'warning'
     default: return 'info'

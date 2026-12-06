@@ -127,6 +127,7 @@ describe.each([false, true])('approval template exclusions, mobile=%s', mobile =
     vi.mocked(getGeneralApprovalQueryTemplates).mockRejectedValue(new Error('合成目录读取失败'))
     vi.mocked(updateGeneralApprovalQueryPolicy).mockResolvedValue({ ...empty, revision: 'c'.repeat(64) })
     const wrapper = await open(mobile)
+    expect(document.querySelector('.approval-exclusions-dialog .el-alert--error')?.textContent).toContain('合成目录读取失败')
     expect(checkbox('PROC-A').element.checked).toBe(true)
     expect(checkbox('PROC-A').element.disabled).toBe(false)
     await dialogButton('restore-all-templates').trigger('click')
@@ -148,7 +149,8 @@ describe.each([false, true])('approval template exclusions, mobile=%s', mobile =
     expect(dialogButton('save-template-exclusions').attributes('disabled')).toBeUndefined()
     expect(wrapper.getComponent({ name: 'ElDialog' }).props('modelValue')).toBe(true)
     const dialog = document.querySelector('.approval-exclusions-dialog')!
-    expect(dialog.textContent).toContain(limitReached ? '达到读取上限' : '尚未读取完整')
+    expect(dialog.querySelector('.el-alert--warning')?.textContent)
+      .toContain(limitReached ? '达到读取上限' : '尚未读取完整')
     if (limitReached) expect(dialog.textContent).not.toContain('synthetic-directory-reference')
     else expect(dialog.textContent).toContain('请求编号 synthetic-directory-reference')
   })

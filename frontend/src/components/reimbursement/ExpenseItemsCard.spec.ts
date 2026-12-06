@@ -5370,7 +5370,7 @@ describe('ExpenseItemsCard durable files', () => {
     expect(itemList.text()).toContain('重新识别中')
     const recognitionStatus = itemList.get('.recognition-status-tag')
     expect(recognitionStatus.text()).toBe('重新识别中')
-    expect(recognitionStatus.classes()).toContain('recognition-status-tag')
+    expect(recognitionStatus.find('.el-tag--primary').exists()).toBe(true)
     expect(wrapper.get('.receipt-operation-status').text()).toBe('正在重新识别“待重试发票.pdf”')
     expect(retry.classes()).toContain('is-loading')
     expect(retry.attributes('disabled')).toBeDefined()

@@ -64,7 +64,7 @@ describe('SubmissionRecoveryCard', () => {
       await wrapper.findAll('button').find(button => button.text().includes('确认未创建'))!.trigger('click')
       await flushPromises()
       expect(recoverReimbursementSubmission).toHaveBeenCalledTimes(2)
-      expect(wrapper.find('.submission-recovery-result .el-alert--info').exists()).toBe(true)
+      expect(wrapper.find('.submission-recovery-result .el-alert--primary').exists()).toBe(true)
     } finally {
       wrapper.unmount()
     }

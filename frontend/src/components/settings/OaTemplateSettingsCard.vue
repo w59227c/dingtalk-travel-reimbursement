@@ -117,7 +117,7 @@ const statusView = computed(() => {
     COMPATIBLE: {
       label: '兼容',
       tagType: 'success',
-      alertType: 'success',
+      alertType: submissionReady.value ? 'success' : 'warning',
       detail: submissionReady.value
         ? '当前目录可以用于创建 OA 报销审批。'
         : '模板结构兼容，仍需确认并保存。',
@@ -923,7 +923,7 @@ function inspectionFromCatalog(catalog: OaTemplateCatalog): OaTemplateCatalogIns
             <el-alert
               v-if="reimbursement.schema && !inspected"
               title="保存任何修改前，都要重新读取钉钉当前模板；这样可以避免用过期字段覆盖目录。"
-              type="info"
+              type="warning"
               :closable="false"
               show-icon
               class="oa-template-alert"
@@ -981,7 +981,7 @@ function inspectionFromCatalog(catalog: OaTemplateCatalog): OaTemplateCatalogIns
               {{ profile.displayName || `出差模板 ${index + 1}` }}
               <el-tag
                 size="small"
-                type="info"
+                :type="inspected ? 'info' : 'warning'"
               >
                 {{ inspected ? '已读取' : '请先读取检查' }}
               </el-tag>

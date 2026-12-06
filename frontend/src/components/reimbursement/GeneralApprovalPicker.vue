@@ -548,7 +548,7 @@ onBeforeUnmount(() => { cancelSearch(); cancelTemplateLoad() })
       <ActionableAlert
         v-if="defaultRangeChanged && !selectionRangeChanged"
         message="默认日期范围已更新，当前仍展示上次查询结果。"
-        type="info"
+        type="warning"
         class="travel-query-alert"
       >
         <template #actions>
@@ -565,7 +565,7 @@ onBeforeUnmount(() => { cancelSearch(); cancelTemplateLoad() })
       <el-alert
         v-else-if="rangeChanged"
         title="日期范围已修改，请点击「查询审批」。当前仍展示上次查询结果。"
-        type="info"
+        type="warning"
         :closable="false"
         class="travel-query-alert"
       />

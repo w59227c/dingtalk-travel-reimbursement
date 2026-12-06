@@ -54,7 +54,7 @@ defineEmits<{ change: [value: unknown] }>()
       v-if="recognition"
       class="recognition-status-tag"
       size="small"
-      type="warning"
+      type="primary"
     >
       {{ recognition }}
     </el-tag>

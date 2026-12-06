@@ -50,13 +50,18 @@ describe('reimbursement operation policy', () => {
         retired: '已新开另一笔报销，请重新进入当前报销', recovery: '材料尚在恢复，请等待恢复完成',
         unavailable: '当前报销记录已不可用，请新开一笔重新填写', tracked: '本次报销内容已锁定，请查看提交进度',
       }
+      const noticeTypes = {
+        locked: 'info', expired: 'warning', retired: 'warning', recovery: 'warning', unavailable: 'warning', tracked: 'info',
+      }
       if (condition === 'locked') observation.draft!.status = 'LOCKED'
       if (condition === 'expired') { observation.draft!.status = 'EXPIRED'; observation.draft!.expired = true }
       if (condition === 'retired') observation.draft!.retired = true
       if (condition === 'recovery') observation.draft!.recoveryPending = true
       if (condition === 'unavailable') observation.draft!.unavailable = true
       if (condition === 'tracked') observation.draft!.trackedSubmission = true
-      expect(reimbursementEditingAvailability(observation)).toEqual({ allowed: false, reason: expected[condition] })
+      expect(reimbursementEditingAvailability(observation)).toEqual({
+        allowed: false, reason: expected[condition], noticeType: noticeTypes[condition],
+      })
       expect(availability(observation).submitReason).toBe(expected[condition])
     },
   )
@@ -66,11 +71,15 @@ describe('reimbursement operation policy', () => {
     observation.mode.administrator = administrator
     observation.options.unavailable = true
     observation.options.needsAdministrator = true
-    expect(reimbursementEditingAvailability(observation)).toEqual({ allowed: false, reason: administrator
-      ? 'OA 表单需要确认，请前往系统设置处理' : 'OA 表单需要管理员确认，请联系管理员处理' })
+    expect(reimbursementEditingAvailability(observation)).toEqual({
+      allowed: false, noticeType: 'warning',
+      reason: administrator ? 'OA 表单需要确认，请前往系统设置处理' : 'OA 表单需要管理员确认，请联系管理员处理',
+    })
     observation.verification.delegationRevoked = true
     observation.draft = null
-    expect(reimbursementEditingAvailability(observation)).toEqual({ allowed: false, reason: '代报权限已失效，请返回本人报销' })
+    expect(reimbursementEditingAvailability(observation)).toEqual({
+      allowed: false, reason: '代报权限已失效，请返回本人报销', noticeType: 'error',
+    })
   })
 
   it('explains preparation and a failed initialization before template configuration', () => {
@@ -122,6 +131,7 @@ describe('reimbursement operation policy', () => {
       observation.activity[activity] = true
       expect(reimbursementEditingAvailability(observation).allowed).toBe(false)
       expect(reimbursementEditingAvailability(observation).reason).not.toBe('')
+      expect(reimbursementEditingAvailability(observation).noticeType).toBe('primary')
       expect(reimbursementWorkspaceAvailability(observation, reimbursementEditingAvailability(observation), workspace()).operationReason)
         .toBe('请等待当前操作完成')
     },

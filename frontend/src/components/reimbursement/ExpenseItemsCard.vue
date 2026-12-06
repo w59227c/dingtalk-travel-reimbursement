@@ -874,14 +874,17 @@ function durableStatusLabel(file: ReimbursementDraftFile): string {
 
 function durableStatusType(
   file: ReimbursementDraftFile,
-): 'success' | 'warning' | 'danger' | 'info' {
-  if (isDurableRecognitionRunning(file)) return 'warning'
-  if (file.status === 'FAILED' || file.ocrStatus === 'FAILED' || file.ocrStale) return 'danger'
+): 'primary' | 'success' | 'warning' | 'danger' | 'info' {
+  if (isRetryingDurableRecognition(file) || file.status === 'WRITING' || file.status === 'DELETING') return 'primary'
+  if (file.status === 'FAILED' || file.ocrStale) return 'danger'
+  if (file.status === 'PURGED') return 'info'
+  if (file.status === 'RESERVED') return 'warning'
   if (needsMaterialConfirmation(file)) return 'warning'
-  if (file.status !== 'ACTIVE' || file.ocrStatus === 'RUNNING') return 'warning'
+  if (file.ocrStatus === 'RUNNING') return 'primary'
+  if (file.ocrStatus === 'FAILED') return 'danger'
   if (!props.submitted && unlinkedProofLabel(file, expense.items)) return 'warning'
-  if (file.role === 'ATTACHMENT_ONLY' || file.ocrStatus === 'COMPLETE') return 'success'
-  return 'info'
+  if (file.ocrStatus === 'COMPLETE' || (file.role === 'ATTACHMENT_ONLY' && file.attachmentKind !== 'itinerary')) return 'success'
+  return 'warning'
 }
 
 function isRetryingDurableRecognition(file: ReimbursementDraftFile | undefined): boolean {
@@ -2462,7 +2465,7 @@ async function retryItemRecognition(id: string): Promise<void> {
     <el-alert
       v-if="!props.submitted"
       description="每份材料单独成文件，可一次选择多份。住宿需附明细，单张票据超过 500 元需附付款凭证。"
-      type="info"
+      :type="fileDragActive ? 'primary' : 'info'"
       :closable="false"
       show-icon
       class="upload-guidance"
@@ -2665,6 +2668,7 @@ async function retryItemRecognition(id: string): Promise<void> {
                 <el-tag
                   v-if="!needsMaterialConfirmation(file)"
                   size="small"
+                  type="info"
                 >
                   {{ file.role === 'ATTACHMENT_ONLY' ? attachmentKindLabels[file.attachmentKind ?? 'other'] : durableRoleLabels[file.role] }}
                 </el-tag>

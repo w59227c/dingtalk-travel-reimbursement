@@ -36,31 +36,42 @@ export interface ReimbursementOperationState {
     refreshingMaterials: boolean
   }
 }
-export interface EditingAvailability { allowed: boolean; reason: string }
+export interface EditingAvailability {
+  allowed: boolean
+  reason: string
+  noticeType?: 'primary' | 'info' | 'warning' | 'error'
+}
+
+function editingBlocked(reason: string, noticeType: NonNullable<EditingAvailability['noticeType']>): EditingAvailability {
+  return { allowed: false, reason, noticeType }
+}
 
 /** One ordered decision supplies the form lock and its visible explanation. */
 export function reimbursementEditingAvailability(state: ReimbursementOperationState): EditingAvailability {
   const { draft, activity, options, verification } = state
-  let reason = ''
-  if (verification.delegationRevoked) reason = '代报权限已失效，请返回本人报销'
-  else if (!draft) reason = '正在准备报销表单'
-  else if (verification.initializationFailed) reason = '请先重新加载当前报销'
-  else if (activity.switchingEmployee) reason = '正在切换报销人，请稍候'
-  else if (activity.bindingDepartment) reason = '正在确认报销部门，请稍候'
-  else if (verification.workspaceUncertain) reason = '请先核对当前报销，确认新开结果后继续'
-  else if (draft.retired) reason = '已新开另一笔报销，请重新进入当前报销'
-  else if (draft.unavailable) reason = '当前报销记录已不可用，请新开一笔重新填写'
-  else if (draft.expired) reason = '本次填写内容已过期，请重新填写'
-  else if (draft.recoveryPending || activity.recovering) reason = '材料尚在恢复，请等待恢复完成'
-  else if (activity.submitting) reason = '正在提交，请稍候'
-  else if (draft.status === 'LOCKED' || draft.trackedSubmission) reason = '本次报销内容已锁定，请查看提交进度'
-  else if (verification.reloadRequired) reason = '报销内容已更新，请核对最新报销内容'
-  else if (options.unavailable) reason = options.needsAdministrator
-    ? state.mode.administrator ? 'OA 表单需要确认，请前往系统设置处理' : 'OA 表单需要管理员确认，请联系管理员处理'
-    : '当前 OA 模板或选项不可用，请重新加载后继续填写'
-  else if (options.changed) reason = 'OA 表单已更新，请按新表单重新填写'
+  if (verification.delegationRevoked) return editingBlocked('代报权限已失效，请返回本人报销', 'error')
+  if (!draft) return editingBlocked('正在准备报销表单', 'primary')
+  if (verification.initializationFailed) return editingBlocked('请先重新加载当前报销', 'error')
+  if (activity.switchingEmployee) return editingBlocked('正在切换报销人，请稍候', 'primary')
+  if (activity.bindingDepartment) return editingBlocked('正在确认报销部门，请稍候', 'primary')
+  if (verification.workspaceUncertain) return editingBlocked('请先核对当前报销，确认新开结果后继续', 'warning')
+  if (draft.retired) return editingBlocked('已新开另一笔报销，请重新进入当前报销', 'warning')
+  if (draft.unavailable) return editingBlocked('当前报销记录已不可用，请新开一笔重新填写', 'warning')
+  if (draft.expired) return editingBlocked('本次填写内容已过期，请重新填写', 'warning')
+  if (draft.recoveryPending || activity.recovering) {
+    return editingBlocked('材料尚在恢复，请等待恢复完成', activity.recovering ? 'primary' : 'warning')
+  }
+  if (activity.submitting) return editingBlocked('正在提交，请稍候', 'primary')
+  if (draft.status === 'LOCKED' || draft.trackedSubmission) return editingBlocked('本次报销内容已锁定，请查看提交进度', 'info')
+  if (verification.reloadRequired) return editingBlocked('报销内容已更新，请核对最新报销内容', 'warning')
+  if (options.unavailable) {
+    if (!options.needsAdministrator) return editingBlocked('当前 OA 模板或选项不可用，请重新加载后继续填写', 'error')
+    const reason = state.mode.administrator ? 'OA 表单需要确认，请前往系统设置处理' : 'OA 表单需要管理员确认，请联系管理员处理'
+    return editingBlocked(reason, 'warning')
+  }
+  if (options.changed) return editingBlocked('OA 表单已更新，请按新表单重新填写', 'warning')
   // General approval verification uses its inline progress UI instead of a read-only banner.
-  return { allowed: !reason && !(state.mode.general && activity.verifyingApprovals), reason }
+  return { allowed: !(state.mode.general && activity.verifyingApprovals), reason: '' }
 }
 
 export interface WorkspaceOperationInput {

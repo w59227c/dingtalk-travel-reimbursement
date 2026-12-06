@@ -349,7 +349,7 @@ function departmentLabelFor(row: ApprovalRow): string {
       <el-alert
         v-if="loadedRangeNotice"
         :title="loadedRangeNotice"
-        type="info"
+        :type="hasLoadedRange || drafts.loadingTravelApprovals ? 'primary' : 'warning'"
         :closable="false"
         class="travel-query-alert"
       />

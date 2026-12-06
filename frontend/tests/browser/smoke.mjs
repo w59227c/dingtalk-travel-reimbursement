@@ -189,6 +189,9 @@ async function reviewSourceReceipt(page, mobile) {
   const viewport = page.viewportSize()
   for (const width of mobile ? [viewport.width, 320] : [viewport.width]) {
     await page.setViewportSize({ ...viewport, width, height: width === 320 ? 568 : viewport.height })
+    const guidance = page.locator('.upload-guidance:visible')
+    await assertColor(guidance, 'background-color', 'rgb(244, 244, 245)')
+    await assertColor(guidance.locator('.el-alert__description'), 'color', supportingTextColor)
     const historyPath = '**/api/reimbursements/submission-history'
     const repeatFailure = Promise.withResolvers()
     const finish = Promise.withResolvers()
@@ -1297,6 +1300,7 @@ async function travelApprovalFiltering(page, mobile) {
     await keyword.fill('')
     await assertColor(section.locator('.approval-unavailable-reason')
       .filter({ hasText: '所属公司与已选审批不同' }).first(), 'color', secondaryTextColor)
+    await assertColor(feedback.locator('.el-alert--primary'), 'background-color', 'rgb(240, 247, 255)')
 
     const picker = section.locator('.approval-query-range')
     const dates = picker.locator('input')
@@ -1333,6 +1337,7 @@ async function travelApprovalFiltering(page, mobile) {
     await dayCell(calendars.last(), lastAllowed).click()
     await popper.waitFor({ state: 'hidden' })
     assert.equal(calls.length, 1)
+    await assertColor(feedback.locator('.el-alert--warning'), 'background-color', 'rgb(253, 246, 236)')
     const customResponse = page.waitForResponse(result => isTravelQuery(result.request()))
     await section.getByRole('button', { name: '查询审批', exact: true }).click()
     assert((await customResponse).ok())

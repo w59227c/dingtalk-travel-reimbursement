@@ -283,7 +283,7 @@ async function copySummary(): Promise<void> {
     <el-alert
       v-if="loading"
       title="正在复现员工查询并核对审批，尚未得出结论"
-      type="info"
+      type="primary"
       :closable="false"
       show-icon
     />

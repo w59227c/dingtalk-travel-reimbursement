@@ -157,13 +157,14 @@ html .el-select__wrapper.is-disabled .el-select__selected-item:not(.is-transpare
 .el-alert--error.is-light,
 .el-message--error { --expense-reference-color: var(--expense-reference-on-error); }
 
-.el-alert.el-alert--info.is-light {
-  --el-alert-bg-color: var(--el-color-primary-light-9);
-}
-html .el-alert.is-light:is(.el-alert--primary, .el-alert--info),
-.el-alert.is-light:is(.el-alert--primary, .el-alert--info) > .el-alert__content .el-alert__description,
+html .el-alert--primary.is-light,
+html .el-alert--primary.is-light .el-alert__description,
 html .el-message--primary .el-message__content {
   color: var(--expense-info-text-color);
+}
+html .el-alert--info.is-light,
+html .el-alert--info.is-light .el-alert__description {
+  color: var(--expense-supporting-text-color);
 }
 html .el-alert--warning.is-light .el-alert__description {
   color: var(--expense-warning-text-color);

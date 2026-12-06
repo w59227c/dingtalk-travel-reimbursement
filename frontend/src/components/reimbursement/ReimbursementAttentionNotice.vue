@@ -146,7 +146,7 @@ watch([noticeElement, () => props.mobile, () => props.footerHeight], ([element],
 .attention-notice-content > span { display: -webkit-box; min-width: 0; flex: 1; overflow: hidden; color: var(--el-text-color-primary); font-size: var(--expense-font-size-supporting); line-height: 1.5; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow-wrap: anywhere; }
 .attention-notice .el-button { flex: none; margin: 0; min-height: 32px; }
 .attention-notice--warning { border-color: var(--el-color-warning-light-7); }
-.attention-notice--warning .el-icon { color: var(--expense-warning-text-color); }
+.attention-notice--warning .attention-notice-content > .el-icon { color: var(--expense-warning-text-color); }
 .attention-notice--mobile {
   inset-inline: 0;
   margin-inline: auto;

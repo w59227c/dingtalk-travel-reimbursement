@@ -23,7 +23,7 @@ const dialogOpen = ref(false)
 const directory = ref<GeneralApprovalTemplate[]>([])
 const directoryComplete = ref(false)
 const directoryLoading = ref(false)
-const directoryError = ref('')
+const directoryError = ref<{ message: string; type: 'warning' | 'error' }>()
 const directoryNotice = ref('')
 const selected = ref<string[]>([])
 const keyword = ref('')
@@ -101,7 +101,7 @@ async function loadDirectory(refresh = false): Promise<void> {
     const result = await getGeneralApprovalQueryTemplates(controller.signal, refresh)
     if (!active || !dialogOpen.value || controller.signal.aborted) return
     directoryComplete.value = result.complete
-    directoryError.value = ''; directoryNotice.value = ''
+    directoryError.value = undefined; directoryNotice.value = ''
     if (result.complete) {
       completeDirectory = result.items
       directory.value = result.items
@@ -116,13 +116,19 @@ async function loadDirectory(refresh = false): Promise<void> {
     } else {
       directory.value = [...new Map([...directory.value, ...result.items]
         .map(item => [item.processCode, item])).values()]
-      directoryError.value = result.limitReached
-        ? '企业模板目录达到读取上限，暂不能新增排除项。仍可取消已有排除项。'
-        : withRequestId('企业模板目录尚未读取完整，暂不能新增排除项；当前选择仍可取消。', result.requestId)
+      directoryError.value = {
+        message: result.limitReached
+          ? '企业模板目录达到读取上限，暂不能新增排除项。仍可取消已有排除项。'
+          : withRequestId('企业模板目录尚未读取完整，暂不能新增排除项；当前选择仍可取消。', result.requestId),
+        type: 'warning',
+      }
     }
   } catch (error) {
     if (active && dialogOpen.value && !controller.signal.aborted) {
-      directoryError.value = apiErrorMessage(error, '模板获取失败，请重试；已有排除项仍可取消。')
+      directoryError.value = {
+        message: apiErrorMessage(error, '模板获取失败，请重试；已有排除项仍可取消。'),
+        type: 'error',
+      }
     }
   } finally {
     if (directoryRequest === controller) directoryLoading.value = false
@@ -134,7 +140,7 @@ function open(): void {
   selected.value = [...originalCodes.value]
   keyword.value = ''; saveError.value = ''; conflict.value = false
   saveDialogHeight.value = undefined
-  directoryError.value = ''; directoryNotice.value = ''
+  directoryError.value = undefined; directoryNotice.value = ''
   directory.value = completeDirectory
   directoryComplete.value = false
   dialogOpen.value = true
@@ -388,13 +394,13 @@ onBeforeUnmount(() => {
         </ActionableAlert>
         <ActionableAlert
           v-if="directoryError"
-          :message="directoryError"
-          type="warning"
+          :message="directoryError.message"
+          :type="directoryError.type"
         />
         <el-alert
           v-else-if="directoryNotice"
           :title="directoryNotice"
-          type="info"
+          type="warning"
           :closable="false"
         />
         <el-alert

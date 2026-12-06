@@ -4,7 +4,7 @@ import RequestErrorMessage from './RequestErrorMessage.vue'
 withDefaults(defineProps<{
   message: string
   messageId?: string
-  type?: 'error' | 'warning' | 'info'
+  type?: 'error' | 'warning' | 'info' | 'primary'
   omitRetryHint?: boolean
 }>(), { messageId: undefined, type: 'error' })
 </script>
