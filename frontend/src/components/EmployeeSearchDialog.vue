@@ -9,7 +9,7 @@ import { keepActionVisible } from '@/utils/visibleAction'
 const open = defineModel<boolean>({ required: true })
 const props = defineProps<{
   title: string
-  search: (query: string, signal: AbortSignal) => Promise<Employee[]>
+  search: (query: string, signal: AbortSignal) => Promise<Employee[] | { items: Employee[]; warning?: string }>
   employeeId: (employee: Employee) => string
   busy?: boolean
   selectionError?: string
@@ -25,6 +25,7 @@ const searchInput = ref<InputInstance>()
 const loading = ref(false)
 const searched = ref(false)
 const error = ref('')
+const warning = ref('')
 const matches = shallowRef<Employee[]>([])
 let pendingSearch: AbortController | undefined
 
@@ -35,6 +36,7 @@ function resetResults(): void {
   loading.value = false
   searched.value = false
   error.value = ''
+  warning.value = ''
 }
 
 watch(open, () => {
@@ -55,15 +57,20 @@ async function lookup(event?: Event): Promise<void> {
   try {
     const result = await props.search(text, request.signal)
     if (pendingSearch === request && open.value) {
-      matches.value = result
+      const notice = Array.isArray(result) ? '' : (result.warning ?? '')
+      matches.value = Array.isArray(result) ? result : result.items
       searched.value = true
-      if (error.value && trigger instanceof HTMLElement && trigger.closest('.employee-directory-feedback')
+      if (!notice && (error.value || warning.value)
+        && trigger instanceof HTMLElement && trigger.closest('.employee-directory-feedback')
         && document.activeElement === trigger) searchInput.value?.input?.focus({ preventScroll: true })
       error.value = ''
+      warning.value = notice
+      if (notice) keepRetryVisible()
     }
   } catch (cause) {
     if (pendingSearch === request && open.value) {
       error.value = props.formatSearchError?.(cause) ?? apiErrorMessage(cause, '员工查询失败，请重试')
+      warning.value = ''
       keepRetryVisible()
     }
   } finally {
@@ -154,12 +161,13 @@ function choose(employee: Employee): void {
     </div>
     <div class="employee-directory-feedback">
       <ActionableAlert
-        v-if="error || selectionError"
-        :message="selectionError || error"
+        v-if="selectionError || error || warning"
+        :message="selectionError || error || warning"
+        :type="selectionError || error ? 'error' : 'warning'"
         :omit-retry-hint="Boolean(error && !selectionError)"
       >
         <template
-          v-if="error && !selectionError"
+          v-if="(error || warning) && !selectionError"
           #actions
         >
           <PendingActionButton

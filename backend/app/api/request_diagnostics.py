@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 from contextlib import contextmanager
 from typing import Annotated, Literal
@@ -9,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_vali
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.core.errors import ApiError
 from app.core.request_diagnostics import (
@@ -21,9 +23,12 @@ from app.core.security import token_hash
 from app.database.session import get_db
 from app.models.session import UserSession, utc_now
 from app.schemas.common import success
+from app.services.dingtalk import DingTalkService
 from app.services.sessions import (
     CurrentSession,
     deserialize_directory_departments,
+    get_current_session,
+    require_admin,
     require_admin_read_csrf,
 )
 
@@ -33,6 +38,7 @@ LogId = Annotated[int, Field(gt=0, le=2**63 - 1, strict=True)]
 Hours = Literal[1, 24, 168, 336]
 EmployeeId = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
 _EMPLOYEE_SEARCH_LIMIT = 20
+_EMPLOYEE_DIRECTORY_TIMEOUT_SECONDS = 7
 
 
 class RequestNumber(BaseModel):
@@ -164,7 +170,7 @@ def export_diagnostics(
 
 
 @router.post("/admin/diagnostics/request-logs/employees")
-def search_request_log_employees(
+async def search_request_log_employees(
     body: RequestLogEmployeeSearch,
     request: Request,
     response: Response,
@@ -172,6 +178,53 @@ def search_request_log_employees(
     database: Annotated[Session, Depends(get_db)],
 ) -> dict[str, object]:
     corp_id = current.record.corp_id
+    session_id = current.record.session_id_hash
+    query = body.query
+    employees = await run_in_threadpool(_local_employee_candidates, database, corp_id, query)
+    response.headers["Cache-Control"] = "no-store"
+    if query in employees:
+        return success({"items": [employees[query]]})
+    diagnostics: RequestDiagnostics = request.app.state.request_diagnostics
+    try:
+        if await run_in_threadpool(diagnostics.has_employee_logs, corp_id, query):
+            return success({"items": [{"id": query, "name": query, "departmentNames": []}]})
+    except (OSError, sqlite3.Error):
+        if not employees:
+            raise ApiError(
+                "REQUEST_LOG_EMPLOYEES_UNAVAILABLE", "暂时无法查找历史员工，请重试", 503,
+            ) from None
+
+    directory: DingTalkService = request.app.state.dingtalk_service
+    warning = ""
+    try:
+        # Leave time to return local candidates before the browser's request timeout.
+        async with asyncio.timeout(_EMPLOYEE_DIRECTORY_TIMEOUT_SECONDS):
+            entries = await directory.search_employee_entries(query)
+    except (ApiError, TimeoutError):
+        entries = []
+        warning = "暂时无法查询钉钉通讯录。" + (
+            "当前显示本地候选。" if employees else "可输入完整 userId 查找历史记录。"
+        )
+
+    fresh = await run_in_threadpool(get_current_session, request, database)
+    if fresh.record.session_id_hash != session_id:
+        raise ApiError("UNAUTHORIZED", "登录状态已失效，请重新进入", 401)
+    await require_admin(request, database, fresh)
+    directory_employees = {
+        item["userId"]: {
+            "id": item["userId"], "name": item["name"], "departmentNames": item["departmentNames"],
+        }
+        for item in entries
+    }
+    for employee_id, employee in employees.items():
+        directory_employees.setdefault(employee_id, employee)
+    items = list(directory_employees.values())[:_EMPLOYEE_SEARCH_LIMIT]
+    return success({"items": items, **({"warning": warning} if warning else {})})
+
+
+def _local_employee_candidates(
+    database: Session, corp_id: str, query: str,
+) -> dict[str, dict[str, object]]:
     sessions = (
         select(
             UserSession.dingtalk_user_id.label("user_id"), UserSession.name,
@@ -195,12 +248,12 @@ def search_request_log_employees(
             .where(
                 sessions.c.rank == 1,
                 or_(
-                    sessions.c.user_id.icontains(body.query, autoescape=True),
-                    sessions.c.name.icontains(body.query, autoescape=True),
+                    sessions.c.user_id.icontains(query, autoescape=True),
+                    sessions.c.name.icontains(query, autoescape=True),
                 ),
             )
             .order_by(
-                (sessions.c.user_id == body.query).desc(),
+                (sessions.c.user_id == query).desc(),
                 sessions.c.name, sessions.c.user_id,
             )
             .limit(_EMPLOYEE_SEARCH_LIMIT)
@@ -209,7 +262,8 @@ def search_request_log_employees(
         raise ApiError(
             "REQUEST_LOG_EMPLOYEES_UNAVAILABLE", "暂时无法查找本地员工，请重试", 503,
         ) from None
-    employees = {
+    database.rollback()
+    return {
         user_id: {
             "id": user_id,
             "name": name,
@@ -220,19 +274,3 @@ def search_request_log_employees(
         }
         for user_id, name, departments in matches
     }
-    if body.query not in employees:
-        database.rollback()
-        diagnostics: RequestDiagnostics = request.app.state.request_diagnostics
-        try:
-            if diagnostics.has_employee_logs(corp_id, body.query):
-                employees = {
-                    body.query: {"id": body.query, "name": body.query, "departmentNames": []},
-                    **employees,
-                }
-        except (OSError, sqlite3.Error):
-            if not employees:
-                raise ApiError(
-                    "REQUEST_LOG_EMPLOYEES_UNAVAILABLE", "暂时无法查找历史员工，请重试", 503,
-                ) from None
-    response.headers["Cache-Control"] = "no-store"
-    return success({"items": list(employees.values())[:_EMPLOYEE_SEARCH_LIMIT]})

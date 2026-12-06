@@ -198,7 +198,7 @@ Content-Type: application/json
 | `POST /api/admin/diagnostics/request-logs/search` | 传完整 `requestId`，可带 `afterId`。返回最近记录、此前异常、留存活动统计及本页时间线，续查使用 `nextAfterId` |
 | `POST /api/admin/diagnostics/request-logs/list` | 接收 `hours`、`category`、`outcome`、`employeeId` 和 `cursor`。默认最近 24 小时的异常。续查带回 `nextCursor`，沿用同一编号上界 |
 | `POST /api/admin/diagnostics/request-logs/system-events` | 接收 `hours` 和 `beforeId`，默认最近 7 天。续查使用 `nextBeforeId` |
-| `POST /api/admin/diagnostics/request-logs/employees` | 传 `query`，按姓名或完整 userId 读取本地员工候选，精确 ID 优先，最多 20 项 |
+| `POST /api/admin/diagnostics/request-logs/employees` | 传 `query`。完整 userId 优先查本地，按姓名复用钉钉通讯录搜索并合并本地候选。返回 `items`，最多 20 项。通讯录不可用时保留本地候选并附带 `warning` |
 | `POST /api/admin/diagnostics/request-logs/export` | `scope=requests` 用列表筛选，`scope=request` 指定 `requestId`，`scope=system` 可指定 `hours`。返回 JSON |
 
 `hours` 可取 1、24、168 或 336。日志和事件每页最多 50 条。请求记录的分页游标失效时返回 `409 / REQUEST_LOG_CURSOR_EXPIRED`，索引不可用时返回 `503 / REQUEST_LOG_UNAVAILABLE`。

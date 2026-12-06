@@ -2567,13 +2567,27 @@ async function requestDiagnostics(page, context, mobile, csrfToken) {
   } finally {
     finishEmployeeRetry.resolve()
   }
-  const filtered = page.waitForResponse(response =>
-    response.url().endsWith('/api/admin/diagnostics/request-logs/list')
-      && response.request().postDataJSON()?.employeeId === 'mock-user')
   await employeeResult.waitFor()
   assertStablePosition(await elementTop(employeeResult), resultTop, 'Employee result after recovery')
   assertStablePosition(await elementTop(searchEmployees), searchTop, 'Employee search after recovery')
   assertStablePosition(await elementTop(cancelEmployeePicker), cancelTop, 'Employee cancel after recovery')
+  await page.route(employeePath, localRoute(new URL(page.url()).origin, route => route.fulfill({
+    json: { success: true, data: {
+      items: [{ id: 'mock-user', name: '合成验收员工', departmentNames: ['合成验收部门'] }],
+      warning: '暂时无法查询钉钉通讯录。当前显示本地候选。',
+    } },
+  })), { times: 1 })
+  await searchInput.fill('合成验收员工')
+  await searchEmployees.click()
+  const directoryWarning = employeePicker.locator('.el-alert--warning')
+  await directoryWarning.getByText(/当前显示本地候选/).waitFor()
+  await assertColor(directoryWarning, 'background-color', 'rgb(253, 246, 236)')
+  assert.equal(await employeePicker.getByText('上次查询', { exact: true }).count(), 0)
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
+  const filtered = page.waitForResponse(response =>
+    response.url().endsWith('/api/admin/diagnostics/request-logs/list')
+      && response.request().postDataJSON()?.employeeId === 'mock-user')
+  await employeeResult.waitFor()
   await employeeResult.click()
   assert.equal((await filtered).status(), 200)
   await requestList.locator(`[data-request-id="${successId}"]`).waitFor()

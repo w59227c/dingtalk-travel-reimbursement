@@ -31,9 +31,10 @@ const exportMetadata = { version: 1, generatedAt: '2026-11-30T01:23:45+00:00', e
 describe.each([false, true])('request diagnostics, mobile=%s', mobile => {
   it('filters by a selected employee and reloads all requests when cleared', async () => {
     const remote = vi.spyOn(directory, 'searchAdminEmployees').mockResolvedValue([])
-    const find = vi.mocked(searchRequestLogEmployees).mockReset().mockResolvedValue([
+    const items = [
       { id: 'fixture-employee', name: '合成员工', departmentNames: ['合成项目组', '合成支持组'] },
-    ])
+    ]
+    const find = vi.mocked(searchRequestLogEmployees).mockReset().mockResolvedValue({ items })
     const pinia = createPinia()
     useAuthStore(pinia).session = {
       user: { userId: 'fixture', name: '合成管理员' }, departments: [], selectedDepartment: null,
@@ -78,9 +79,12 @@ describe.each([false, true])('request diagnostics, mobile=%s', mobile => {
       await flushPromises()
       expect(dialog().textContent).toContain('上次查询')
       expect(matches.textContent).toContain('fixture-employee')
+      find.mockResolvedValueOnce({ items, warning: '暂时无法查询钉钉通讯录。当前显示本地候选。' })
       click('重试查询')
       await flushPromises()
       expect(dialog().textContent).not.toContain('合成员工目录暂不可用')
+      expect(dialog().querySelector('.el-alert--warning')?.textContent).toContain('当前显示本地候选')
+      expect(dialog().textContent).not.toContain('上次查询')
       expect(listRequestLogs).toHaveBeenLastCalledWith(filters, expect.any(AbortSignal), undefined)
       matches.querySelector('button')!.click()
       await flushPromises()
@@ -109,7 +113,7 @@ describe.each([false, true])('request diagnostics, mobile=%s', mobile => {
       await flushPromises()
       expect(listRequestLogs).toHaveBeenCalledTimes(initialLoads)
 
-      find.mockResolvedValueOnce([{ id: 'fixture-signed-out', name: 'fixture-signed-out' }])
+      find.mockResolvedValueOnce({ items: [{ id: 'fixture-signed-out', name: 'fixture-signed-out' }] })
       await openPicker()
       fill('员工姓名或 userId', ' fixture-signed-out ')
       await flushPromises()

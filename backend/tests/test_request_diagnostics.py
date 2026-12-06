@@ -688,9 +688,12 @@ def test_employee_filter_matches_the_authenticated_actor_and_excludes_legacy_and
     assert "_employeeKey" in payloads
 
 
-def test_employee_lookup_uses_local_sessions_and_escapes_like_metacharacters(client_factory):
+def test_local_employee_lookup_escapes_like_metacharacters(client_factory, monkeypatch):
     client = client_factory(
         auth_mock_enabled=True, admin_user_ids="mock-user", auth_mock_user_name="本地合成员工",
+    )
+    monkeypatch.setattr(
+        client.app.state.dingtalk_service, "search_employee_entries", AsyncMock(return_value=[]),
     )
     csrf = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
     matched = client.post(EMPLOYEES, headers=csrf, json={"query": "合成员工"})
@@ -702,10 +705,85 @@ def test_employee_lookup_uses_local_sessions_and_escapes_like_metacharacters(cli
     assert absent.json()["data"]["items"] == []
 
 
-def test_employee_lookup_uses_departments_from_latest_active_session(client_factory):
+def test_employee_lookup_merges_directory_and_local_candidates(client_factory, monkeypatch):
+    client = client_factory(
+        auth_mock_enabled=True, admin_user_ids="mock-user", auth_mock_user_name="本地合成员工",
+    )
+    csrf = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
+    directory = AsyncMock(return_value=[
+        {
+            "userId": "fixture-directory-only",
+            "name": "合成员工甲",
+            "departmentNames": ["合成工程组"],
+        },
+        {"userId": "mock-user", "name": "合成员工乙", "departmentNames": ["合成运营组"]},
+    ])
+    monkeypatch.setattr(client.app.state.dingtalk_service, "search_employee_entries", directory)
+
+    response = client.post(EMPLOYEES, headers=csrf, json={"query": "合成员工"})
+
+    assert response.status_code == 200
+    assert response.headers["Cache-Control"] == "no-store"
+    directory.assert_awaited_once_with("合成员工")
+    assert response.json()["data"] == {"items": [
+        {"id": "fixture-directory-only", "name": "合成员工甲", "departmentNames": ["合成工程组"]},
+        {"id": "mock-user", "name": "合成员工乙", "departmentNames": ["合成运营组"]},
+    ]}
+
+
+@pytest.mark.parametrize("failure", [
+    ApiError("REIMBURSEMENT_EMPLOYEE_SEARCH_UNAVAILABLE", "fixture missing permission", 403),
+    TimeoutError(),
+])
+def test_employee_lookup_keeps_local_results_when_directory_is_unavailable(
+    client_factory, monkeypatch, failure,
+):
+    client = client_factory(
+        auth_mock_enabled=True, admin_user_ids="mock-user", auth_mock_user_name="本地合成员工",
+    )
+    csrf = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
+    directory = AsyncMock(side_effect=failure)
+    monkeypatch.setattr(client.app.state.dingtalk_service, "search_employee_entries", directory)
+
+    local = client.post(EMPLOYEES, headers=csrf, json={"query": "合成员工"})
+    assert local.status_code == 200
+    assert local.json()["data"] == {
+        "items": [{"id": "mock-user", "name": "本地合成员工", "departmentNames": ["测试部门"]}],
+        "warning": "暂时无法查询钉钉通讯录。当前显示本地候选。",
+    }
+    absent = client.post(EMPLOYEES, headers=csrf, json={"query": "合成未命中"})
+    assert absent.status_code == 200
+    assert absent.json()["data"]["items"] == []
+    assert "完整 userId" in absent.json()["data"]["warning"]
+
+
+def test_employee_lookup_rechecks_admin_after_directory_search(client_factory, monkeypatch):
+    user_id = "fixture-granted-admin"
+    client = client_factory(auth_mock_enabled=True, auth_mock_user_id=user_id, admin_user_ids="")
+    state = client.app.state
+    with state.database_session_factory() as database:
+        database.merge(Setting(key=ADMIN_USER_IDS_KEY, value='["fixture-granted-admin"]'))
+        database.commit()
+    csrf = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
+
+    async def during_search(_query):
+        with state.database_session_factory() as database:
+            database.merge(Setting(key=ADMIN_USER_IDS_KEY, value="[]"))
+            database.commit()
+        return [{"userId": "fixture-directory-only", "name": "合成员工", "departmentNames": []}]
+
+    monkeypatch.setattr(state.dingtalk_service, "search_employee_entries", during_search)
+    response = client.post(EMPLOYEES, headers=csrf, json={"query": "合成员工"})
+    assert response.status_code == 403
+    assert "fixture-directory-only" not in response.text
+
+
+def test_employee_lookup_uses_departments_from_latest_active_session(client_factory, monkeypatch):
     client = client_factory(auth_mock_enabled=True, admin_user_ids="mock-user")
     csrf = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
     state = client.app.state
+    directory = AsyncMock(return_value=[])
+    monkeypatch.setattr(state.dingtalk_service, "search_employee_entries", directory)
     user_id = "fixture-multi-session-employee"
     with state.database_session_factory() as database:
         for departments in (
@@ -733,10 +811,12 @@ def test_employee_lookup_uses_departments_from_latest_active_session(client_fact
     }]
 
 
-def test_employee_lookup_uses_exact_id_for_retained_logs_without_an_active_session(client_factory):
+def test_exact_employee_id_finds_logs_without_an_active_session(client_factory, monkeypatch):
     client = client_factory(auth_mock_enabled=True, admin_user_ids="mock-user")
     csrf = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
     state = client.app.state
+    directory = AsyncMock(return_value=[])
+    monkeypatch.setattr(state.dingtalk_service, "search_employee_entries", directory)
     logs = state.request_diagnostics
     corp = state.settings.dingtalk_corp_id
     fields = {"kind": "http", "status": 500}
@@ -753,6 +833,7 @@ def test_employee_lookup_uses_exact_id_for_retained_logs_without_an_active_sessi
         "id": user_id, "name": user_id, "departmentNames": [],
     }]
     assert "_employeeKey" not in response.text
+    directory.assert_not_awaited()
 
     for query in ["fixture-signed", "fixture-foreign", "fixture-expired", "啊"]:
         response = client.post(EMPLOYEES, headers=csrf, json={"query": query})
@@ -768,6 +849,9 @@ def test_local_employee_matches_survive_log_index_failure(client_factory, monkey
     )
     csrf = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
     logs = client.app.state.request_diagnostics
+    monkeypatch.setattr(
+        client.app.state.dingtalk_service, "search_employee_entries", AsyncMock(return_value=[]),
+    )
     monkeypatch.setattr(logs, "has_employee_logs", Mock(side_effect=sqlite3.OperationalError))
     found = client.post(EMPLOYEES, headers=csrf, json={"query": "合成员工"})
     assert found.status_code == 200

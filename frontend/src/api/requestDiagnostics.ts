@@ -150,9 +150,9 @@ export async function listSystemEvents(
 
 export async function searchRequestLogEmployees(
   query: string, signal: AbortSignal,
-): Promise<DirectoryEntry[]> {
-  const response = await http.post<ApiEnvelope<{ items: DirectoryEntry[] }>>(
+): Promise<{ items: DirectoryEntry[]; warning?: string }> {
+  const response = await http.post<ApiEnvelope<{ items: DirectoryEntry[]; warning?: string }>>(
     '/admin/diagnostics/request-logs/employees', { query }, { signal },
   )
-  return response.data.data.items
+  return response.data.data
 }
