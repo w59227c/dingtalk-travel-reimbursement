@@ -106,7 +106,7 @@ OCR 请求体可传严格布尔值 `allowUploadOverlap: true`，仅供本批新�
 
 材料 PATCH 支持 `materialEdits`。上传或编辑的响应丢失时，读取当前草稿和文件确认结果。对比实际文件修改和费用引用，发现真实冲突时要求重新核对。服务端按当前或同时更新的材料用途校验字段，并沿用草稿 revision 检查。人工编辑保存在 OCR JSON 的独立内部键中，文件响应以 `materialEdits` 返回，OCR 重新识别和中断恢复保留同用途下的修正。改用途清理旧用途字段。明确清空的字段用 `null` 表示，空明细集合可清除已识别的逐条数据。人工元数据用于展示和核对，费用计算和最终材料仍使用已保存的费用字段及原件，自动匹配继续依据原始识别证据。运单识别输出独立的 `waybillDetails`，包含可选抬头字段及逐条运单，有原生文字的续页可沿用已确认的运单表格信息。明确用途的运单未提取到字段时保留识别失败状态，原件仍可关联。
 
-付款凭证还可返回独立 `file.paymentDetails`，字段为 `amount/date/description/categoryId`，均为可空字符串；缺少识别证据时整个对象也可为空。`amount` 仅作明确人民币金额的参考，类别在界面始终由员工选择。该信息不进入费用候选 `ocrResult`，文件仍是付款附件；只有员工确认录入后才通过既有费用输入保存手工费用和 `paymentProofFileIds`。
+付款凭证还可返回独立 `file.paymentDetails`，字段为 `amount/date/description/categoryId`，均为可空字符串；缺少识别证据时整个对象也可为空。`amount` 仅作明确人民币金额的参考。该信息独立于费用候选 `ocrResult`，费用通过 `paymentProofFileIds` 关联付款凭证。
 
 ### 费用类别与票据分类关键词
 

@@ -949,7 +949,11 @@ describe('ExpenseItemsCard durable files', () => {
     wrapper.unmount()
   })
 
-  it.each([false, true])('keeps ordinary attachments outside the warning group, mobile=%s', async (mobile) => {
+  it.each([false, true])('shows specific material issues without repeating the section status, mobile=%s', async (mobile) => {
+    const expense = useExpenseStore()
+    expense.categories = [{ id: 'office', name: '办公费', order: 1, manualSelectable: true }]
+    expense.upsertManualItem({ category: 'office', date: '2026-09-01', displayDate: '2026-09-01',
+      amount: '32.00', description: '打印验收资料', receiptCount: 1 })
     const drafts = useReimbursementDraftStore()
     drafts.currentDraft = draft(8)
     drafts.files = [
@@ -957,19 +961,31 @@ describe('ExpenseItemsCard durable files', () => {
       serverFile('file-pending', '合成待确认.pdf', 'ATTACHMENT_ONLY', {
         materialClassification: { status: 'needs_confirmation', kind: 'unknown', reason: '请核对材料用途', pageCount: 1 },
       }),
+      serverFile('file-failure', '合成识别失败.pdf', 'EXPENSE_SOURCE', { ocrStatus: 'FAILED' }),
+      serverFile('file-proof', '合成付款凭证.pdf', 'ATTACHMENT_ONLY', { attachmentKind: 'payment_proof' }),
+      serverFile('file-waybill', '合成运单明细.pdf', 'ATTACHMENT_ONLY', { attachmentKind: 'waybill' }),
     ]
     const wrapper = mount(ExpenseItemsCard, { props: { mobile }, global: { plugins: [pinia, ElementPlus] } })
     await flushPromises()
-    const pending = wrapper.get('[data-material-group="pending"]')
-    const other = wrapper.get('[data-material-group="other"]')
-    expect(pending.classes()).toContain('material-workbench__heading--blocking')
-    expect(pending.text()).toContain('待处理材料')
-    expect(other.classes()).not.toContain('material-workbench__heading--blocking')
-    expect(other.text()).toContain('其他报销材料')
-    expect(other.text()).toContain('可按需关联费用')
-    expect(other.element.nextElementSibling!.querySelector('[data-material-file-id="file-optional"]')).not.toBeNull()
-    expect(other.element.nextElementSibling!.querySelector('[data-material-file-id="file-pending"]')).toBeNull()
-    expect(wrapper.findAll('.receipt-row')).toHaveLength(2)
+    const headings = wrapper.findAll('.expense-section-heading')
+    expect(headings.map(heading => [heading.get('strong').text(), heading.get('span').text(),
+      heading.classes().includes('expense-section-heading--warning')])).toEqual([
+      ['待处理材料', '2 份', true],
+      ['待关联材料', '2 份', true],
+      ['其他报销材料', '1 份', false],
+      ['已计入费用明细', '1 笔', false],
+    ])
+    const lists = wrapper.findAll('.receipt-list')
+    expect(lists.map(list => list.findAll('.receipt-row').map(row => row.attributes('data-material-file-id'))))
+      .toEqual([['file-pending', 'file-failure'], ['file-proof', 'file-waybill'], ['file-optional']])
+    expect(lists[2]!.get('.receipt-list__description').text()).toBe('随本次报销提交')
+    expect(lists[2]!.text()).not.toContain('已上传')
+    expect(lists[0]!.get('.receipt-guidance').text()).toBe('请核对材料用途')
+    expect(lists[0]!.get('.receipt-submit-impact--error').text()).toBe('识别失败，未计入费用。')
+    expect(lists[1]!.get('.receipt-submit-impact').text()).toBe('运单明细须关联到已附对应发票的快递费用')
+    expect(lists[1]!.get('[data-material-file-id="file-proof"] .receipt-tags').text()).toBe('付款凭证待关联')
+    expect(wrapper.findAll('.receipt-submit-impact')).toHaveLength(2)
+    expect(lists.map(list => list.text()).join(' ')).not.toMatch(/提交前必须处理|\d+(?:\.\d+)?\s+(?:B|KiB|MiB)\b/)
     wrapper.unmount()
   })
 
@@ -995,15 +1011,14 @@ describe('ExpenseItemsCard durable files', () => {
 
     const workbench = wrapper.get('[data-testid="material-workbench"]')
     expect(workbench.text()).toContain('待处理材料')
-    expect(workbench.text()).toContain('1 份处理后才能提交 OA')
-    expect(wrapper.text()).toContain('提交前必须处理')
+    expect(workbench.get('span').text()).toBe('1 份')
+    expect(wrapper.text()).not.toContain('提交前必须处理')
     expect(wrapper.get('.receipt-list').classes()).toContain('receipt-list--mobile')
     const cards = wrapper.findAll('.receipt-row--mobile')
     expect(cards).toHaveLength(2)
     const pending = cards[0]!
     const preview = pending.get('.receipt-file-preview-link')
-    expect(preview.get('.receipt-file-preview-name').text()).toBe('名称非常长的待确认报销材料文件.pdf')
-    expect(preview.get('.receipt-file-preview-action').text()).toBe('· 预览')
+    expect(preview.text()).toBe('名称非常长的待确认报销材料文件.pdf')
     expect(preview.attributes('title')).toBe('名称非常长的待确认报销材料文件.pdf')
     expect(pending.findAllComponents({ name: 'ElTag' })).toHaveLength(1)
     expect(pending.get('.receipt-tags').text()).toBe('待确认用途')
@@ -1016,7 +1031,7 @@ describe('ExpenseItemsCard durable files', () => {
     const hotel = cards[1]!
     expect(hotel.get('.receipt-tags').text()).toContain('住宿明细')
     expect(hotel.get('.receipt-tags').text()).toContain('待关联')
-    expect(hotel.text()).toContain('住宿明细尚未关联费用')
+    expect(hotel.find('.receipt-submit-impact').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -1045,11 +1060,19 @@ describe('ExpenseItemsCard durable files', () => {
       expect(wrapper.get('.receipt-row--association p.receipt-meta').text()).toBe('2026-09-01 · 合成付款 · ¥60.00')
     }
     expect(wrapper.find('[data-material-group="other"]').exists()).toBe(false)
-    const menu = wrapper.findComponent({ name: 'ElDropdown' })
-    expect(menu.props('maxHeight')).toBe(300)
-    menu.vm.$emit('command', 'missing-expense')
-    expect(expense.items[0]![field]).toBeUndefined()
-    menu.vm.$emit('command', expense.items[0]!.id)
+    if (mobile) {
+      await wrapper.get('[data-material-file-id="proof-unlinked"] button[aria-haspopup="dialog"]').trigger('click')
+      const picker = wrapper.getComponent({ name: 'ExpenseAssociationDialog' })
+      picker.vm.$emit('select', 'missing-expense')
+      expect(expense.items[0]![field]).toBeUndefined()
+      await picker.get('.expense-association-option').trigger('click')
+    } else {
+      const menu = wrapper.getComponent({ name: 'ElDropdown' })
+      expect(menu.props('maxHeight')).toBe(300)
+      menu.vm.$emit('command', 'missing-expense')
+      expect(expense.items[0]![field]).toBeUndefined()
+      menu.vm.$emit('command', expense.items[0]!.id)
+    }
     await flushPromises()
     expect(expense.items[0]![field]).toEqual(['proof-unlinked'])
     const saved = { ...draft(8), input: { ...draft().input, items: expense.buildDraftExpenseItems() } }
@@ -1089,10 +1112,20 @@ describe('ExpenseItemsCard durable files', () => {
     expect(wrapper.get('[data-material-group="association"]').text()).toContain('待关联材料')
     const waybill = wrapper.get('[data-material-file-id="waybill"]')
     expect(waybill.text()).toContain('运单明细须关联到已附对应发票的快递费用')
-    const menu = waybill.findComponent({ name: 'ElDropdown' })
-    for (const item of expense.items.slice(0, 2)) menu.vm.$emit('command', item.id)
-    expect(expense.items.every(item => !item.waybillFileIds?.length)).toBe(true)
-    menu.vm.$emit('command', expense.items[2]!.id)
+    if (mobile) {
+      await waybill.get('button[aria-haspopup="dialog"]').trigger('click')
+      const picker = wrapper.getComponent({ name: 'ExpenseAssociationDialog' })
+      for (const item of expense.items.slice(0, 2)) picker.vm.$emit('select', item.id)
+      expect(expense.items.every(item => !item.waybillFileIds?.length)).toBe(true)
+      expect(picker.findAll('.expense-association-option')).toHaveLength(1)
+      expect(picker.get('.expense-association-option').text()).toContain('已附发票')
+      await picker.get('.expense-association-option').trigger('click')
+    } else {
+      const menu = waybill.getComponent({ name: 'ElDropdown' })
+      for (const item of expense.items.slice(0, 2)) menu.vm.$emit('command', item.id)
+      expect(expense.items.every(item => !item.waybillFileIds?.length)).toBe(true)
+      menu.vm.$emit('command', expense.items[2]!.id)
+    }
     await flushPromises()
     expect(expense.items[2]!.waybillFileIds).toEqual(['waybill'])
     expect(wrapper.find('[data-material-group="association"]').exists()).toBe(false)
@@ -1183,10 +1216,10 @@ describe('ExpenseItemsCard durable files', () => {
     const pending = wrapper.get('[data-testid="material-workbench"]')
     const items = wrapper.get('[data-testid="expense-items-group"]')
     expect(items.text()).toContain('已计入费用明细')
-    expect(items.classes()).not.toContain('expense-items-group__heading--desktop')
+    expect(items.classes()).toContain('expense-section-heading')
     expect(pending.element.compareDocumentPosition(items.element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-    expect(wrapper.get('.receipt-submit-impact').classes()).toContain('receipt-submit-impact--blocking')
-    expect(wrapper.get('.receipt-submit-impact').classes()).not.toContain('receipt-submit-impact--error')
+    expect(wrapper.get('.receipt-guidance').text()).toBe('请确认用途')
+    expect(wrapper.find('.receipt-submit-impact--error').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -1586,152 +1619,64 @@ describe('ExpenseItemsCard durable files', () => {
     } finally { wrapper.unmount() }
   })
 
-  function paymentExpenseFixture(details: ReimbursementDraftFile['paymentDetails'] = {
-    amount: '50.00', date: '2026-07-09', description: '制卡费', categoryId: 'hotel',
-  }, mobile = false) {
+  it.each([false, true])('adds a manual expense and saves a selected payment proof, mobile=%s', async (mobile) => {
     const expense = useExpenseStore()
     expense.categories = [{ id: 'other', name: '其他费用', order: 1, manualSelectable: true }]
     vi.spyOn(expense, 'refreshCalculations').mockResolvedValue()
     const drafts = useReimbursementDraftStore()
     drafts.currentDraft = draft()
     const proof = serverFile('payment-card-fee', '银行付款凭证.jpg', 'ATTACHMENT_ONLY', {
-      attachmentKind: 'payment_proof', paymentDetails: details,
+      attachmentKind: 'payment_proof',
+      paymentDetails: { amount: '50.00', date: '2026-07-09', description: '制卡费', categoryId: null },
       materialClassification: { status: 'classified', kind: 'payment_proof', reason: null, pageCount: 1 },
       ocrStatus: 'COMPLETE',
     })
     drafts.files = [proof]
-    const readonly = ref(false)
-    const wrapper = mount({ render: () => h(ExpenseItemsCard, { readonly: readonly.value, mobile }) },
-      { global: { plugins: [pinia, ElementPlus] } })
-    const open = async () => {
-      await wrapper.get('[data-testid="record-payment-expense"]').trigger('click')
+    const wrapper = mount(ExpenseItemsCard, { props: { mobile }, global: { plugins: [pinia, ElementPlus] } })
+    try {
+      const pending = wrapper.get('.receipt-row--association')
+      expect(pending.findAll('.receipt-actions button').map(button => button.text()))
+        .toEqual(['关联费用', '编辑', '删除'])
+      expect(expense.items).toHaveLength(0)
+      await wrapper.get('.manual-item-button').trigger('click')
       await flushPromises()
-      return wrapper.findAllComponents({ name: 'ElDialog' })
-        .find((entry) => entry.props('title') === '根据付款凭证录入费用')!
-    }
-    return { wrapper, expense, drafts, proof, open, readonly }
-  }
 
-  it.each([false, true])('validates payment expense fields in place and restores its proof, mobile=%s', async (mobile) => {
-    const { wrapper, expense, drafts, proof, open } = paymentExpenseFixture(undefined, mobile)
-    const dialog = await open()
-    const form = (label: string) => dialog.findAllComponents({ name: 'ElFormItem' }).find((entry) => entry.props('label') === label)!
-    expect(form('费用类别').findComponent({ name: 'ElSelect' }).props('modelValue')).toBe('')
-    expect(form('发生日期').findComponent({ name: 'ElDatePicker' }).props('modelValue')).toBe('2026-07-09')
-    expect(form('说明').findComponent({ name: 'ElInput' }).props('modelValue')).toBe('制卡费')
-    expect(form('金额（元）').findComponent({ name: 'ElInput' }).props('modelValue')).toBe('50.00')
-    expect(form('付款凭证').findComponent({ name: 'ElSelect' }).props('modelValue')).toEqual([proof.id])
-    expect(expense.items).toHaveLength(0)
-    const confirm = dialog.findAll('button').find((button) => button.text() === '确认并录入费用')!
-    const error = vi.spyOn(shortNotice, 'error')
-    await confirm.trigger('click')
-    expect(expense.items).toHaveLength(0)
-    expect(form('费用类别').text()).toContain('请选择费用类别')
-    form('费用类别').findComponent({ name: 'ElSelect' }).vm.$emit('update:modelValue', 'other')
-    form('金额（元）').findComponent({ name: 'ElInput' }).vm.$emit('update:modelValue', '52.001')
-    await confirm.trigger('click')
-    await vi.waitFor(() => expect(form('金额（元）').get('.el-form-item__error').text()).toContain('最多两位小数'))
-    expect(expense.items).toHaveLength(0)
-    expect(error).not.toHaveBeenCalled()
-    form('金额（元）').findComponent({ name: 'ElInput' }).vm.$emit('update:modelValue', '52.00')
-    await confirm.trigger('click')
-    await confirm.trigger('click')
-    await flushPromises()
-    expect(expense.items).toHaveLength(1)
-    expect(expense.items[0]).toMatchObject({
-      source: 'manual', category: 'other', date: '2026-07-09', amount: '52.00',
-      description: '制卡费', receiptCount: 1, paymentProofFileIds: [proof.id],
-    })
-    expect(expense.items[0]!.sourceFileId).toBeUndefined()
-    expect(wrapper.get('[data-testid="payment-proof-attached"]').text()).toContain(proof.name)
-    expect(wrapper.find('[data-testid="record-payment-expense"]').exists()).toBe(false)
-    const saved = { ...draft(2), input: { ...draft().input, items: expense.buildDraftExpenseItems() } }
-    expect(saved.input.items[0]!.sourceFileId).toBeUndefined()
-    expect(saved.input.items[0]!.paymentProofFileIds).toEqual([proof.id])
-    expense.hydrateFromDraft(saved, drafts.files)
-    await flushPromises()
-    expect(expense.items).toHaveLength(1)
-    expect(expense.items[0]).toMatchObject({ source: 'manual', amount: '52.00', paymentProofFileIds: [proof.id] })
-    expect(wrapper.get('[data-testid="payment-proof-attached"]').text()).toContain(proof.name)
-    expect(wrapper.find('[data-testid="record-payment-expense"]').exists()).toBe(false)
-    expect(drafts.files[0]).toMatchObject({ role: 'ATTACHMENT_ONLY', attachmentKind: 'payment_proof', ocrResult: null })
-    expect(recognizeReimbursementDraftFile).not.toHaveBeenCalled()
-    expect(uploadReimbursementDraftFile).not.toHaveBeenCalled()
-    wrapper.unmount()
-  })
+      const dialog = wrapper.findAllComponents({ name: 'ElDialog' })
+        .find(entry => entry.props('title') === '新增费用明细')!
+      const form = (label: string) => dialog.findAllComponents({ name: 'ElFormItem' }).find(entry => entry.props('label') === label)!
+      const date = form('发生日期').findComponent({ name: 'ElDatePicker' })
+      const description = form('说明').findComponent({ name: 'ElInput' })
+      const amount = form('金额（元）').findComponent({ name: 'ElInput' })
+      const payment = form('付款凭证').findComponent({ name: 'ElSelect' })
+      expect([date.props('modelValue'), description.props('modelValue'), amount.props('modelValue')]).toEqual(['', '', ''])
+      expect(payment.props('modelValue')).toEqual([])
+      date.vm.$emit('update:modelValue', '2026-07-09')
+      description.vm.$emit('update:modelValue', '制卡费')
+      amount.vm.$emit('update:modelValue', '52.001')
+      payment.vm.$emit('update:modelValue', [proof.id])
+      const save = dialog.findAll('button').find(button => button.text() === '保存')!
+      const error = vi.spyOn(shortNotice, 'error')
+      await save.trigger('click')
+      await vi.waitFor(() => expect(form('金额（元）').get('.el-form-item__error').text()).toContain('最多两位小数'))
+      expect(expense.items).toHaveLength(0)
+      expect(error).not.toHaveBeenCalled()
 
-  it('cancels payment-based entry without creating expenses or changing proof links', async () => {
-    const { wrapper, expense, drafts, open } = paymentExpenseFixture()
-    const before = JSON.stringify(drafts.files)
-    const dialog = await open()
-    await dialog.findAll('button').find((button) => button.text() === '取消')!.trigger('click')
-    expect(expense.items).toHaveLength(0)
-    expect(expense.refreshCalculations).not.toHaveBeenCalled()
-    expect(JSON.stringify(drafts.files)).toBe(before)
-    expect(wrapper.find('[data-testid="record-payment-expense"]').exists()).toBe(true)
-    wrapper.unmount()
-  })
-
-  it('allows manual payment-based entry with no extracted details and never guesses the category or amount', async () => {
-    const { wrapper, expense, open, proof } = paymentExpenseFixture(null)
-    const dialog = await open()
-    const form = (label: string) => dialog.findAllComponents({ name: 'ElFormItem' }).find((entry) => entry.props('label') === label)!
-    for (const label of ['说明', '金额（元）']) expect(form(label).findComponent({ name: 'ElInput' }).props('modelValue')).toBe('')
-    expect(form('发生日期').findComponent({ name: 'ElDatePicker' }).props('modelValue')).toBe('')
-    form('费用类别').findComponent({ name: 'ElSelect' }).vm.$emit('update:modelValue', 'other')
-    form('发生日期').findComponent({ name: 'ElDatePicker' }).vm.$emit('update:modelValue', '2026-07-09')
-    form('说明').findComponent({ name: 'ElInput' }).vm.$emit('update:modelValue', '制卡费')
-    form('金额（元）').findComponent({ name: 'ElInput' }).vm.$emit('update:modelValue', '50.00')
-    await dialog.findAll('button').find((button) => button.text() === '确认并录入费用')!.trigger('click')
-    expect(expense.items[0]).toMatchObject({ source: 'manual', amount: '50.00', paymentProofFileIds: [proof.id] })
-    wrapper.unmount()
-  })
-
-  it.each(['deleted', 'reclassified', 'linked', 'running', 'unknown'] as const)('refuses payment-based entry if the proof becomes %s while editing', async (change) => {
-    const { wrapper, expense, drafts, proof, open } = paymentExpenseFixture()
-    const dialog = await open()
-    dialog.findAllComponents({ name: 'ElFormItem' }).find((entry) => entry.props('label') === '费用类别')!
-      .findComponent({ name: 'ElSelect' }).vm.$emit('update:modelValue', 'other')
-    if (change === 'deleted') drafts.files = []
-    else if (change === 'reclassified') drafts.files[0]!.attachmentKind = 'other'
-    else if (change === 'running') drafts.files[0]!.ocrStatus = 'RUNNING'
-    else if (change === 'unknown') drafts.files[0]!.materialClassification!.status = 'needs_confirmation'
-    else expense.upsertManualItem({ category: 'other', description: '已录入的制卡费', date: '2026-07-09', displayDate: '2026-07-09', amount: '50.00', receiptCount: 1, paymentProofFileIds: [proof.id] })
-    await dialog.findAll('button').find((button) => button.text() === '确认并录入费用')!.trigger('click')
-    expect(expense.items).toHaveLength(change === 'linked' ? 1 : 0)
-    expect(expense.refreshCalculations).not.toHaveBeenCalled()
-    wrapper.unmount()
-  })
-
-  it.each(['readonly', 'locked', 'draft'] as const)('closes payment-based entry if its editing context changes to %s', async (change) => {
-    const { wrapper, expense, drafts, open, readonly } = paymentExpenseFixture()
-    const dialog = await open()
-    const confirm = dialog.findAllComponents({ name: 'ElButton' }).find((button) => button.text() === '确认并录入费用')!
-    if (change === 'readonly') readonly.value = true
-    else if (change === 'locked') drafts.currentDraft!.status = 'LOCKED'
-    else drafts.currentDraft = draft(1, 'another-draft')
-    await flushPromises()
-    confirm.vm.$emit('click')
-    expect(dialog.props('modelValue')).toBe(false)
-    expect(expense.items).toHaveLength(0)
-    expect(expense.refreshCalculations).not.toHaveBeenCalled()
-    wrapper.unmount()
-  })
-
-  it('disables payment-based creation in readonly mode and rejects removal of the originating proof before confirmation', async () => {
-    const { wrapper, expense, open, readonly } = paymentExpenseFixture()
-    readonly.value = true
-    await flushPromises()
-    expect(wrapper.get<HTMLButtonElement>('[data-testid="record-payment-expense"]').element.disabled).toBe(true)
-    readonly.value = false
-    await flushPromises()
-    const dialog = await open()
-    const form = (label: string) => dialog.findAllComponents({ name: 'ElFormItem' }).find((entry) => entry.props('label') === label)!
-    form('费用类别').findComponent({ name: 'ElSelect' }).vm.$emit('update:modelValue', 'other')
-    form('付款凭证').findComponent({ name: 'ElSelect' }).vm.$emit('update:modelValue', [])
-    await dialog.findAll('button').find((button) => button.text() === '确认并录入费用')!.trigger('click')
-    expect(expense.items).toHaveLength(0)
-    wrapper.unmount()
+      amount.vm.$emit('update:modelValue', '52.00')
+      await save.trigger('click')
+      await flushPromises()
+      expect(expense.items).toHaveLength(1)
+      expect(expense.items[0]).toMatchObject({
+        source: 'manual', category: 'other', date: '2026-07-09', amount: '52.00',
+        description: '制卡费', receiptCount: 1, paymentProofFileIds: [proof.id],
+      })
+      expect(expense.items[0]!.sourceFileId).toBeUndefined()
+      expect(wrapper.find('.receipt-row--association').exists()).toBe(false)
+      const saved = { ...draft(2), input: { ...draft().input, items: expense.buildDraftExpenseItems() } }
+      expense.hydrateFromDraft(saved, drafts.files)
+      await flushPromises()
+      expect(expense.items[0]).toMatchObject({ source: 'manual', amount: '52.00', paymentProofFileIds: [proof.id] })
+      expect(wrapper.get('[data-testid="payment-proof-attached"]').text()).toContain(proof.name)
+    } finally { wrapper.unmount() }
   })
 
   it('uploads multiple hotel bills, reuses one for another stay and keeps manual expenses when unlinked', async () => {
@@ -2284,12 +2229,53 @@ describe('ExpenseItemsCard durable files', () => {
     try {
       await flushPromises()
       const rowSelector = mobile ? '.expense-mobile-card' : '.el-table__row'
-      const materials = wrapper.get(`${rowSelector} [data-expense-material-id="${lowAmountItemId}"]`)
-      expect(materials.find('[data-testid="payment-proof-needed"]').exists()).toBe(false)
-      await materials.findAll('button').find(button => button.text() === '关联付款凭证')!.trigger('click')
-      await confirmProofSelection(wrapper, [proof.id])
+      const row = wrapper.findAll(rowSelector).find(entry => entry.text().includes('合成低金额费用'))!
+      expect(row.find('.expense-item-card__materials').exists()).toBe(false)
+      await row.get('[data-testid="edit-expense-item"]').trigger('click')
+      const editor = wrapper.findAllComponents({ name: 'ElDialog' })
+        .find(dialog => dialog.props('title') === '编辑费用明细')!
+      editor.findAllComponents({ name: 'ElFormItem' }).find(field => field.props('label') === '付款凭证')!
+        .findComponent({ name: 'ElSelect' }).vm.$emit('update:modelValue', [proof.id])
+      await editor.findAll('button').find(button => button.text() === '保存')!.trigger('click')
+      await flushPromises()
       expect(expense.items.find(item => item.id === lowAmountItemId)?.paymentProofFileIds).toEqual([proof.id])
       expect(expense.items.find(item => item.id === existingProofItemId)?.paymentProofFileIds).toEqual([proof.id])
+    } finally { wrapper.unmount() }
+  })
+
+  it.each([false, true])('links a pending proof to the chosen expense and exposes the expense list jump, mobile=%s', async mobile => {
+    const expense = useExpenseStore()
+    expense.categories = [{ id: 'office', name: '办公费', order: 1, manualSelectable: true }]
+    const drafts = useReimbursementDraftStore()
+    drafts.currentDraft = draft()
+    const proof = serverFile('loose-proof', '合成付款凭证.png', 'ATTACHMENT_ONLY', { attachmentKind: 'payment_proof' })
+    drafts.files = [proof]
+    const first = expense.upsertManualItem({ category: 'office', description: '打印验收资料', date: '2026-09-01',
+      displayDate: '2026-09-01', amount: '32.00', receiptCount: 1 })
+    const second = expense.upsertManualItem({ category: 'office', description: '购买办公用品', date: '2026-09-02',
+      displayDate: '2026-09-02', amount: '56.00', receiptCount: 1 })
+    const wrapper = mount(ExpenseItemsCard, { props: { mobile }, global: { plugins: [pinia, ElementPlus] } })
+    try {
+      await flushPromises()
+      const scrollIntoView = vi.fn()
+      wrapper.get<HTMLElement>('[data-testid="expense-items-group"]').element.scrollIntoView = scrollIntoView
+      await wrapper.get('.expense-items-jump').trigger('click')
+      expect(scrollIntoView).toHaveBeenCalledOnce()
+      const file = wrapper.get('[data-material-file-id="loose-proof"]')
+      if (mobile) {
+        await file.get('button[aria-haspopup="dialog"]').trigger('click')
+        const dialog = wrapper.findAllComponents({ name: 'ElDialog' }).find(entry => entry.props('title') === '关联费用')!
+        await dialog.get('input[aria-label="搜索费用"]').setValue('不存在')
+        expect(dialog.text()).toContain('未找到匹配的费用')
+        await dialog.get('input[aria-label="搜索费用"]').setValue('验收 32')
+        expect(dialog.findAll('.expense-association-option')).toHaveLength(1)
+        await dialog.get('.expense-association-option').trigger('click')
+      } else {
+        await file.getComponent({ name: 'ElDropdown' }).vm.$emit('command', first)
+      }
+      expect(expense.items.find(item => item.id === first)?.paymentProofFileIds).toEqual([proof.id])
+      expect(expense.items.find(item => item.id === second)?.paymentProofFileIds ?? []).toEqual([])
+      expect(wrapper.find('[data-material-file-id="loose-proof"]').exists()).toBe(false)
     } finally { wrapper.unmount() }
   })
 
@@ -5848,7 +5834,7 @@ describe('ExpenseItemsCard durable files', () => {
     await flushPromises()
 
     const preview = wrapper.findAll('.expense-mobile-card button').find((button) =>
-      button.text().includes('发票.pdf · 预览'),
+      button.text() === '发票.pdf',
     )!
     await preview.trigger('click')
     expect(wrapper.text()).toContain('票据预览：发票.pdf')
@@ -6216,7 +6202,7 @@ describe('ExpenseItemsCard durable files', () => {
     await flushPromises()
 
     const preview = wrapper.findAll('.expense-mobile-card button').find((button) =>
-      button.text().includes('发票.pdf · 预览'),
+      button.text() === '发票.pdf',
     )!
     await preview.trigger('click')
     const directSignal = vi.mocked(getReimbursementFileContent).mock.calls[0]![2]!.signal!
@@ -6709,7 +6695,7 @@ describe('ExpenseItemsCard durable files', () => {
     wrapper.unmount()
   })
 
-  it('shows an unresolved OCR blocker and requires confirmation before ignoring it', async () => {
+  it.each([false, true])('shows an unresolved OCR blocker and requires confirmation before ignoring it, mobile=%s', async (mobile) => {
     const expense = useExpenseStore()
     expense.categories = [
       { id: 'rail_fare', name: '火车票', order: 1, manualSelectable: true },
@@ -6719,14 +6705,15 @@ describe('ExpenseItemsCard durable files', () => {
     drafts.files = [recognizedFile('file-1', '待确认票据.pdf', '10.00')]
     vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue({} as never)
     const wrapper = mount(ExpenseItemsCard, {
+      props: { mobile },
       global: { plugins: [pinia, ElementPlus] },
     })
 
     expect(wrapper.text()).toContain('1 张票据的自动识别结果待确认')
-    expect(wrapper.text()).toContain('添加到费用明细')
-    const ignore = wrapper.findAll('button').find((button) =>
-      button.text().trim() === '仅作为材料保留',
-    )
+    const row = wrapper.get('[data-material-file-id="file-1"]')
+    expect(row.text()).toContain('添加到费用明细')
+    expect(row.get('.receipt-file-actions').findAll('button').map(button => button.text())).toEqual(['编辑', '删除'])
+    const ignore = row.findAll('button').find(button => button.text() === '仅作为材料保留')
     expect(ignore).toBeDefined()
 
     await ignore!.trigger('click')

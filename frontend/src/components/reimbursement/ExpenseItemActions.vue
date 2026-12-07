@@ -79,6 +79,15 @@ defineEmits<{ edit: []; delete: []; retry: [event: MouseEvent] }>()
   min-width: 0;
   padding-inline: 4px;
 }
+.reimbursement-card--mobile .expense-item-card__actions {
+  grid-template-columns: repeat(2, var(--expense-mobile-card-action-width));
+  justify-content: end;
+}
+.reimbursement-card--mobile .expense-item-card__actions > :deep(.el-button) {
+  min-height: var(--expense-mobile-card-action-height);
+  padding-inline: 12px;
+  font-size: var(--expense-font-size-body);
+}
 :is(.expense-desktop-actions, .expense-item-card__actions) > .recognition-retry-button {
   grid-column: 1 / -1;
   position: relative;

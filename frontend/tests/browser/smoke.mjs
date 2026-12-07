@@ -828,14 +828,32 @@ async function resizeItineraryEditor(page, context, mobile, draft, csrfToken, pn
         const boxes = await Promise.all(buttons.map(button => button.boundingBox()))
         assert(boxes.every(Boolean))
         for (const box of boxes) assertStablePosition(box.height, boxes[0].height, `Material action height at ${width}px`)
+        assertStablePosition(boxes[0].width, mobile ? 112 : 96, `Itinerary association width at ${width}px`)
         if (mobile) {
-          assertStablePosition(boxes[0].height, 34, `Compact linked material action height at ${width}px`)
+          assertStablePosition(boxes[0].height, 40, `Linked material action height at ${width}px`)
           const pending = page.locator('[data-material-file-id="synthetic-itinerary-layout-0"].receipt-row--association:visible')
-          const pendingHeights = await pending.locator('.receipt-actions .el-button').evaluateAll(buttons =>
+          const pendingActions = pending.locator('.receipt-actions')
+          const pendingHeights = await pendingActions.getByRole('button').evaluateAll(buttons =>
             buttons.map(button => button.getBoundingClientRect().height),
           )
           assert(pendingHeights.length >= 3)
-          for (const height of pendingHeights) assertStablePosition(height, 34, `Compact pending material action height at ${width}px`)
+          for (const height of pendingHeights) assertStablePosition(height, 44, `Pending material action height at ${width}px`)
+          const expenseActions = group.locator('xpath=ancestor::article[1]').locator('.expense-item-card__actions')
+          for (const actions of [pendingActions, expenseActions]) {
+            const [strip, edit, remove] = await Promise.all([
+              actions.boundingBox(),
+              actions.getByRole('button', { name: '编辑', exact: true }).boundingBox(),
+              actions.getByRole('button', { name: '删除', exact: true }).boundingBox(),
+            ])
+            assert(strip && edit && remove)
+            for (const action of [edit, remove]) {
+              assertStablePosition(action.width, 64, `Card action width at ${width}px`)
+              assertStablePosition(action.height, 44, `Card action height at ${width}px`)
+            }
+            assertStablePosition(edit.y, remove.y, `Edit and delete share a row at ${width}px`)
+            assertStablePosition(remove.x - edit.x - edit.width, 8, `Card action gap at ${width}px`)
+            assertStablePosition(remove.x + remove.width, strip.x + strip.width, `Card actions align right at ${width}px`)
+          }
         }
       }
       if (mobile) {
@@ -3231,9 +3249,12 @@ async function paymentProofCap(page, context, mobile, draft) {
     await openKind(page, 'travel', mobile)
     const loose = page.locator(`[data-material-file-id="${draft.proofId}"]`)
     await loose.getByRole('button', { name: '关联费用', exact: true }).click()
-    await page.getByRole('menuitem').filter({ hasText: '合成原票费用' }).waitFor()
-    assert.equal(await page.getByRole('menuitem').filter({ hasText: '合成打印耗材' }).count(), 0)
+    const picker = page.getByRole('dialog', { name: '关联费用', exact: true })
+    const choices = mobile ? picker.locator('.expense-association-option') : page.getByRole('menuitem')
+    await choices.filter({ hasText: '合成原票费用' }).waitFor()
+    assert.equal(await choices.filter({ hasText: '合成打印耗材' }).count(), 0)
     await page.keyboard.press('Escape')
+    if (mobile) await picker.waitFor({ state: 'hidden' })
     assert.equal((await data(await context.request.get(draft.path))).revision, saved.revision)
   } finally {
     await page.unroute(draftPath)
@@ -3767,7 +3788,11 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
   const filesBefore = await data(await context.request.get(`${draft.path}/files`))
   assert.deepEqual(before.input.items[0].paymentProofFileIds ?? [], [])
   const open = async () => {
-    await page.getByRole('button', { name: '关联付款凭证', exact: true }).first().click()
+    const associate = page.getByRole('button', { name: '关联付款凭证', exact: true }).first()
+    await associate.click()
+    const { width, height } = await associate.boundingBox()
+    assertStablePosition(width, mobile ? 112 : 96, 'Payment proof association width')
+    assertStablePosition(height, mobile ? 40 : 24, 'Payment proof association height')
     const dialog = page.getByRole('dialog', { name: '关联付款凭证', exact: true })
     await dialog.waitFor()
     return dialog
@@ -3905,11 +3930,12 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
   assert(await list.locator('label').last().getByRole('checkbox').isChecked())
   await cancel(dialog)
   const pendingProof = page.locator('.receipt-row--association').filter({ hasText: '合成付款凭证 25.png' })
-  const recording = pendingProof.getByTestId('record-payment-expense')
-  await recording.waitFor()
+  await pendingProof.waitFor()
+  const materialName = pendingProof.getByRole('button', { name: '预览材料 合成付款凭证 25.png', exact: true })
+  assert.equal((await materialName.innerText()).trim(), '合成付款凭证 25.png')
   const actions = pendingProof.locator('.receipt-actions')
   const labels = await actions.getByRole('button').allTextContents()
-  assert.deepEqual(labels.map(label => label.trim()), ['根据此付款凭证录入费用', '关联费用', '编辑', '删除'])
+  assert.deepEqual(labels.map(label => label.trim()), ['关联费用', '编辑', '删除'])
   assert(await actions.evaluate(el => el.scrollWidth <= el.clientWidth + 1))
   await page.unroute(filesPath, listFixture)
   const optional = page.locator(mobile ? '.expense-mobile-card:visible' : '.expense-table .el-table__row:visible')
@@ -3925,10 +3951,17 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
   const optionalState = await data(await context.request.get(draft.path))
   assert.deepEqual(optionalState.input.items[0].paymentProofFileIds, [draft.proofId])
   assert.deepEqual(optionalState.input.items[1].paymentProofFileIds ?? [], [])
-  await optional.getByRole('button', { name: '关联付款凭证', exact: true }).click()
-  await dialog.waitFor()
-  await choose(dialog)
-  await confirm(dialog)
+  assert.equal(await optional.getByTestId('payment-proof-group').count(), 0)
+  await optional.getByTestId('edit-expense-item').click()
+  const optionalEditor = page.getByRole('dialog', { name: '编辑费用明细', exact: true })
+  await optionalEditor.getByText('选择已上传的付款凭证', { exact: true }).click()
+  await page.getByRole('option', { name: '合成付款凭证.png', exact: true }).click()
+  const optionalSave = page.waitForResponse(response => response.request().method() === 'PUT'
+    && new URL(response.url()).pathname === draft.path)
+  void optionalSave.catch(() => {})
+  await optionalEditor.getByRole('button', { name: '保存', exact: true }).click()
+  assert((await optionalSave).ok())
+  await optionalEditor.waitFor({ state: 'hidden' })
   assert.deepEqual((await data(await context.request.get(draft.path))).input.items[1].paymentProofFileIds, [draft.proofId])
   await page.setViewportSize(originalViewport)
   const edit = page.locator(mobile ? '.expense-mobile-card:visible' : '.expense-table .el-table__row:visible')
@@ -4211,6 +4244,13 @@ async function associatePendingWaybill(page, context, mobile, draft, csrfToken) 
   try {
     await page.reload()
     await openKind(page, 'travel', mobile)
+    const jump = page.getByRole('button', { name: /^已计入 \d+ 笔$/u })
+    await jump.click()
+    assert(await page.getByTestId('expense-items-group').evaluate(heading => {
+      const nav = document.querySelector('.mobile-step-nav')?.getBoundingClientRect()
+      const rect = heading.getBoundingClientRect()
+      return document.activeElement === heading && rect.top >= (nav?.height ? nav.bottom : 0)
+    }))
     const pending = page.locator(`[data-material-file-id="${uploaded.file.id}"]`)
     await pending.getByText(/运单明细须关联到已附对应发票的快递费用/).waitFor()
     await page.mouse.move(0, 0)
@@ -4218,15 +4258,44 @@ async function associatePendingWaybill(page, context, mobile, draft, csrfToken) 
     await assertColor(pending.locator('.el-tag--warning'), 'background-color', 'rgb(253, 246, 236)')
     await assertColor(pending.locator('.el-tag--warning'), 'color', 'rgb(230, 162, 60)')
     await pending.getByRole('button', { name: '关联费用', exact: true }).click()
-    const target = page.getByRole('menuitem').filter({ hasText: courier.description })
+    const picker = page.getByRole('dialog', { name: '关联费用', exact: true })
+    const choices = mobile ? picker.locator('.expense-association-option') : page.getByRole('menuitem')
+    const target = choices.filter({ hasText: courier.description })
     await target.waitFor()
-    assert.equal(await page.getByRole('menuitem').filter({ hasText: invoiceMissing.description }).count(), 0)
+    assert.equal(await choices.filter({ hasText: invoiceMissing.description }).count(), 0)
+    if (mobile) {
+      const search = picker.getByRole('textbox', { name: '搜索费用', exact: true })
+      await search.fill('无匹配的快递费用')
+      await picker.getByText('未找到匹配的费用', { exact: true }).waitFor()
+      await search.fill(courier.description)
+      assert.equal(await choices.count(), 1)
+      await waitForDialogAnimation(picker)
+      const box = await picker.locator('.expense-association-dialog').boundingBox()
+      assert(box && box.width >= page.viewportSize().width - 25)
+      assert(box.y >= 0 && box.y + box.height <= page.viewportSize().height + 1)
+    }
     const saving = page.waitForResponse(response => response.request().method() === 'PUT'
       && new URL(response.url()).pathname === draft.path)
     void saving.catch(() => {})
     await target.click()
     assert((await saving).ok())
     await pending.waitFor({ state: 'hidden' })
+    if (mobile) {
+      await picker.waitFor({ state: 'hidden' })
+      await page.getByTestId('autosave-status').getByText('已保存', { exact: true }).waitFor()
+      await page.waitForFunction(() => {
+        const focused = document.activeElement
+        if (!(focused instanceof HTMLElement) || !focused.closest('.reimbursement-card')
+          || (focused.tabIndex < 0 && !focused.matches('[data-testid="expense-items-group"]'))) return false
+        const box = focused.getBoundingClientRect()
+        const nav = document.querySelector('.mobile-step-nav')?.getBoundingClientRect()
+        const footer = document.querySelector('.mobile-step-footer-dock')?.getBoundingClientRect()
+        return box.top >= (nav?.bottom ?? 0) && box.bottom <= (footer?.top ?? innerHeight)
+      })
+      const scroll = await page.evaluate(() => scrollY)
+      await page.keyboard.press('Tab')
+      assert(await page.evaluate(position => Math.abs(scrollY - position) <= 1, scroll))
+    }
     const after = await data(await context.request.get(draft.path))
     assert.deepEqual(after.input.items.find(item => item.description === courier.description).waybillFileIds, [uploaded.file.id])
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)

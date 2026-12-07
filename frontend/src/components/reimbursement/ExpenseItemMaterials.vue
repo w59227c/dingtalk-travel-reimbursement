@@ -3,7 +3,7 @@ import { computed } from 'vue'
 import RequestErrorMessage from '@/components/RequestErrorMessage.vue'
 import type { ExpenseItem } from '@/types/expenses'
 import type { ReimbursementDraftFile } from '@/types/reimbursements'
-import { isCourierExpense, requiresPaymentProof } from '@/utils/expenseProofs'
+import { isCourierExpense, missingExpenseMaterials } from '@/utils/expenseProofs'
 import type { ExpenseReviewHint } from '@/utils/expenseReview'
 import type { ItinerarySuggestion } from '@/utils/itineraryMatching'
 import { durableOcrSummary, readableMobileFileName, type MaterialRecognitionStatus, type MaterialRecovery } from '@/utils/receiptFiles'
@@ -23,7 +23,6 @@ const props = withDefaults(defineProps<{
   cardLayout?: boolean
   submitted: boolean
   allowPurged: boolean
-  canAddOptionalPaymentProof: boolean
   disabled: boolean
   editDisabledReason: (file: ReimbursementDraftFile) => string
   sharedActionReason?: { id: string; text: string }
@@ -50,8 +49,9 @@ const canManageItineraries = computed(() => !props.submitted && props.item.categ
 const hasMaterials = computed(() => {
   const item = props.item
   return Boolean(
-    props.source || itineraries.value.length || item.category === 'lodging' || item.transportType === 'ride_hailing'
-    || requiresPaymentProof(item) || props.canAddOptionalPaymentProof || item.hotelBillFileIds?.length || item.paymentProofFileIds?.length
+    props.source || props.suggestion || itineraries.value.length
+    || missingExpenseMaterials(item, props.files, { allowPurged: props.allowPurged }).length
+    || item.hotelBillFileIds?.length || item.paymentProofFileIds?.length
     || item.waybillFileIds?.length || (!props.submitted && isCourierExpense(item)) || item.receiptAttachmentFileIds?.length,
   )
 })
@@ -65,7 +65,7 @@ function fileName(file: ReimbursementDraftFile): string {
 <template>
   <component
     :is="cardLayout ? 'section' : 'div'"
-    v-if="!cardLayout || hasMaterials"
+    v-if="hasMaterials"
     class="expense-item-card__materials"
     :class="{ 'expense-item-card__materials--desktop': !cardLayout }"
   >
@@ -197,7 +197,6 @@ function fileName(file: ReimbursementDraftFile): string {
       :files="files"
       :allow-purged="allowPurged"
       :allow-preview="!submitted"
-      :can-add-optional-payment-proof="canAddOptionalPaymentProof"
       :has-itinerary-suggestion="Boolean(suggestion)"
       :disabled="disabled"
       :preview-loading="previewLoading"

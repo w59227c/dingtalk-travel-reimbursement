@@ -38,7 +38,7 @@ const describedBy = computed(() => {
       :aria-label="previewLabel"
       @click="$emit('preview')"
     >
-      <span class="text-action-label">{{ name }}</span>{{ ' · 预览' }}
+      <span class="text-action-label">{{ name }}</span>
     </button>
     <span
       v-else

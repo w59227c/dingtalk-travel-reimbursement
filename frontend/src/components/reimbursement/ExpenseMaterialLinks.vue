@@ -20,7 +20,6 @@ const props = withDefaults(defineProps<{
   hasItinerarySuggestion?: boolean
   allowPurged?: boolean
   allowPreview?: boolean
-  canAddOptionalPaymentProof?: boolean
 }>(), { allowPreview: true, sharedActionReason: undefined, recovery: undefined })
 const emit = defineEmits<{
   preview: [file: ReimbursementDraftFile]
@@ -248,7 +247,7 @@ function hotelSummary(file: ReimbursementDraftFile): string {
       </p>
     </ExpenseMaterialGroup>
     <ExpenseMaterialGroup
-      v-if="missing.includes('付款凭证') || paymentFiles.length || canAddOptionalPaymentProof"
+      v-if="missing.includes('付款凭证') || paymentFiles.length"
       label="付款凭证"
       :count="paymentFiles.length || undefined"
       data-testid="payment-proof-group"

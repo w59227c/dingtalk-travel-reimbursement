@@ -29,9 +29,10 @@ const fillLabels = computed(() => [
       type="button"
       class="suggestion-preview text-action"
       :disabled="previewLoading"
+      :aria-label="`预览 ${fileName}`"
       @click="emit('preview')"
     >
-      <span class="text-action-label">{{ fileName }}</span>{{ ' · 预览' }}
+      <span class="text-action-label">{{ fileName }}</span>
     </button>
     <span
       v-if="suggestion.basis === 'amount_only'"
