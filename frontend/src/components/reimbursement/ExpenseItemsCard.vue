@@ -2836,7 +2836,10 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
     >
       <header
         class="expense-section-heading"
-        :class="{ 'expense-section-heading--warning': group.blocking }"
+        :class="{
+          'expense-section-heading--warning': group.blocking,
+          'expense-section-heading--neutral': group.key === 'other',
+        }"
         aria-live="polite"
         :aria-label="props.submitted ? '随报销提交的材料' : '待处理票据和未关联材料'"
         tabindex="-1"
@@ -3079,7 +3082,7 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
     <header
       v-if="expense.items.length > 0 && !props.submitted"
       ref="expenseItemsHeading"
-      class="expense-section-heading"
+      class="expense-section-heading expense-section-heading--neutral"
       data-testid="expense-items-group"
       tabindex="-1"
     >
@@ -3913,6 +3916,10 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
 </template>
 
 <style scoped>
+.reimbursement-card {
+  --expense-desktop-action-width: 56.5px;
+  --expense-desktop-action-gap: 8px;
+}
 .reimbursement-card--mobile {
   --expense-mobile-card-action-width: 64px;
   --expense-mobile-card-action-height: 44px;
@@ -3979,6 +3986,7 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
   border-radius: 8px;
   background: var(--expense-list-background);
 }
+.expense-section-heading--neutral { background: var(--expense-section-heading-background); }
 .expense-section-heading--warning { background: var(--el-color-warning-light-9); }
 .expense-section-heading > strong { font-size: var(--expense-font-size-emphasis); }
 .expense-section-heading > span {
@@ -4006,7 +4014,20 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
   }
   .receipt-list:not(.receipt-list--mobile) .receipt-main { display: grid; gap: 4px; }
   .receipt-list:not(.receipt-list--mobile) .receipt-main > p { margin: 0; }
-  .receipt-list:not(.receipt-list--mobile) .receipt-actions { max-width: 48%; }
+  .receipt-list:not(.receipt-list--mobile) .receipt-actions {
+    max-width: 48%;
+    column-gap: var(--expense-desktop-action-gap);
+  }
+  .receipt-list:not(.receipt-list--mobile) .receipt-file-actions {
+    display: grid;
+    grid-template-columns: repeat(2, var(--expense-desktop-action-width));
+    column-gap: var(--expense-desktop-action-gap);
+  }
+  .receipt-list:not(.receipt-list--mobile) .receipt-file-actions > :deep(.el-button) {
+    width: 100%;
+    min-width: 0;
+    padding-inline: 4px;
+  }
 }
 .receipt-tags { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
 .receipt-submit-impact { color: var(--expense-warning-text-color); font-size: var(--expense-font-size-supporting); }

@@ -29,6 +29,7 @@ html:root {
   --expense-metadata-text-color: #98a2b3;
   --expense-panel-background: #f7f9fc;
   --expense-list-background: #f8fafc;
+  --expense-section-heading-background: #eef1f4;
   --expense-save-indicator-text-color: #48576a;
   --expense-save-indicator-dot-color: #69778b;
   --expense-reference-on-white: #92959b;

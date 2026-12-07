@@ -70,8 +70,9 @@ defineEmits<{ edit: []; delete: []; retry: [event: MouseEvent] }>()
 }
 .expense-desktop-actions {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 4px 8px;
+  grid-template-columns: repeat(2, var(--expense-desktop-action-width));
+  justify-content: end;
+  gap: 4px var(--expense-desktop-action-gap);
 }
 :is(.expense-desktop-actions, .expense-item-card__actions) > :deep(.el-button) {
   width: 100%;
