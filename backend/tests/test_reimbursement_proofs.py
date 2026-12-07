@@ -130,20 +130,20 @@ def test_payment_proof_uses_strict_confirmed_cny_threshold(
     ("category", "rail_type", "evidence", "required"),
     [
         ("rail_fare", "high_speed", {"categoryId": "rail_fare", "railType": "high_speed"}, False),
-        ("rail_fare", "regular", {"categoryId": "rail_fare", "railType": "regular"}, True),
-        ("rail_fare", "emu", {"categoryId": "rail_fare", "railType": "emu"}, True),
-        ("rail_fare", "unknown", {"categoryId": "rail_fare", "railType": "unknown"}, True),
+        ("rail_fare", "regular", {"categoryId": "rail_fare", "railType": "regular"}, False),
+        ("rail_fare", "emu", {"categoryId": "rail_fare", "railType": "emu"}, False),
+        ("rail_fare", "unknown", {"categoryId": "rail_fare", "railType": "unknown"}, False),
         ("rail_fare", "high_speed", {"categoryId": "rail_fare", "railType": "unknown"}, False),
         ("rail_fare", "high_speed", {"categoryId": "other"}, False),
         ("rail_fare", "high_speed", {"categoryId": "other", "status": "failed"}, False),
         ("rail_fare", "high_speed", {"categoryId": "lodging"}, True),
         ("rail_fare", "high_speed", {"categoryId": "local_transport"}, True),
         ("other", "high_speed", {"categoryId": "rail_fare", "railType": "high_speed"}, True),
-        ("rail_fare", "high_speed", {"categoryId": "rail_fare", "railType": "regular"}, True),
-        ("rail_fare", "regular", {"categoryId": "rail_fare", "railType": "high_speed"}, True),
+        ("rail_fare", "high_speed", {"categoryId": "rail_fare", "railType": "regular"}, False),
+        ("rail_fare", "regular", {"categoryId": "rail_fare", "railType": "high_speed"}, False),
     ],
 )
-def test_rail_exemption_uses_category_and_authoritative_subtype(
+def test_rail_exemption_uses_category_and_original_receipt_evidence(
     client_factory, monkeypatch, category, rail_type, evidence, required
 ):
     client, _, draft_id, source, _ = _proof_setup(client_factory, monkeypatch)
@@ -523,3 +523,55 @@ def test_review_submit_and_snapshot_order_enforce_new_payment_rule(
             "hotel_bill" if stay_details else "itinerary",
             "payment_proof",
         ]
+
+
+def test_travel_regular_train_can_be_reviewed_and_locked_without_payment_proof(
+    client_factory, monkeypatch
+):
+    from test_oa_reimbursement_integration import (
+        LocalWorkflowBoundary,
+        _persist_ready_draft,
+        _schemas,
+    )
+
+    from app.services.oa_reimbursement import DurableOAReimbursementWorker
+
+    async def wait_for_stop(_self, stop):
+        await stop.wait()
+
+    monkeypatch.setattr(DurableOAReimbursementWorker, "run", wait_for_stop)
+    client = client_factory(auth_mock_enabled=True, dingtalk_oa_worker_enabled=True)
+    headers = {"X-CSRF-Token": str(mock_login(client)["csrfToken"])}
+    reimbursement, travel, travel_type = _schemas()
+    draft_id, sources = _persist_ready_draft(
+        client, LocalWorkflowBoundary(reimbursement, travel), travel_type
+    )
+    with client.app.state.database_session_factory() as database:
+        draft = database.get(ReimbursementDraft, draft_id)
+        source = database.get(ReimbursementDraftFile, sources[0])
+        source.ocr_result_json = json.dumps({"categoryId": "rail_fare", "railType": "regular"})
+        value = json.loads(draft.input_json)
+        value["items"][0].update(
+            category="rail_fare", amount="600.00", railType="regular",
+            transportType="rail", requiresItinerary=False, itineraryFileIds=[],
+        )
+        saved_revision = draft.revision
+        database.commit()
+
+    path = f"/api/reimbursements/drafts/{draft_id}"
+    saved = client.put(
+        path, headers=headers, json={"input": value, "expectedRevision": saved_revision}
+    )
+    assert saved.status_code == 200, saved.text
+    reviewed = client.post(path + "/review", headers=headers, json={
+        "expectedRevision": saved.json()["data"]["revision"],
+    })
+    assert reviewed.status_code == 200, reviewed.text
+    checked = reviewed.json()["data"]
+    assert checked["input"]["items"][0]["paymentProofFileIds"] == []
+    accepted = client.post(
+        f"/api/oa/reimbursements/{draft_id}/submit",
+        headers={**headers, "Idempotency-Key": "11111111-1111-4111-8111-111111111113"},
+        json={"expectedRevision": checked["revision"]},
+    )
+    assert accepted.status_code == 202, accepted.text

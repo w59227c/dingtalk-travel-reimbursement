@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { shortNotice } from '@/utils/shortNotice'
+import { ElMessageBox } from 'element-plus'
 import { matchedRouteKey, onBeforeRouteLeave, routerKey } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import { saveSettingsScroll, settingsScrollTargets } from '@/utils/settingsScroll'
@@ -49,7 +50,7 @@ let confirmingLeave = false
 const routeRecord = inject(matchedRouteKey, undefined)
 if (routeRecord?.value) onBeforeRouteLeave(async () => {
   if (isSaving.value) {
-    ElMessage.warning('设置正在保存，请稍候再返回')
+    shortNotice.warning('设置正在保存，请稍候再返回')
     return false
   }
   if (!hasUnsavedChanges.value) return true

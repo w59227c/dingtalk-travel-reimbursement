@@ -6,6 +6,7 @@ import PendingActionButton from '@/components/PendingActionButton.vue'
 import type { ExpenseItem } from '@/types/expenses'
 import type { ReimbursementDraftFile } from '@/types/reimbursements'
 import type { ItineraryFileOption } from '@/utils/itineraryPresentation'
+import ItineraryPickerActions from './ItineraryPickerActions.vue'
 import ProofMaterialList from './ProofMaterialList.vue'
 
 defineProps<{
@@ -21,9 +22,17 @@ defineProps<{
   uploading: boolean
   uploadTestId: string
   itineraryOptions?: readonly ItineraryFileOption[]
+  itineraryMatchDisabled?: boolean
   error?: string
 }>()
-const emit = defineEmits<{ upload: []; confirm: []; preview: [file: ReimbursementDraftFile]; closeAutoFocus: [] }>()
+const emit = defineEmits<{
+  upload: []
+  matchItinerary: [event: MouseEvent]
+  confirm: []
+  preview: [file: ReimbursementDraftFile]
+  closeAutoFocus: []
+  closed: []
+}>()
 const visible = defineModel<boolean>({ required: true })
 const selected = defineModel<string[]>('selected', { required: true })
 const uploadHintId = useId()
@@ -39,6 +48,7 @@ defineExpose({
   <el-dialog
     v-model="visible"
     class="material-association-dialog"
+    :class="{ 'material-association-dialog--mobile': mobile }"
     body-class="material-association-body"
     :title="`关联${label}`"
     width="min(560px, calc(100% - 24px))"
@@ -46,6 +56,7 @@ defineExpose({
     :append-to="appendTo"
     data-testid="proof-association-dialog"
     @close-auto-focus="emit('closeAutoFocus')"
+    @closed="emit('closed')"
   >
     <div class="material-association-content">
       <div
@@ -57,14 +68,20 @@ defineExpose({
         <strong>{{ item.description || '本笔费用' }}</strong>
         <b>{{ item.amount ? `¥${item.amount}` : '金额待补充' }}</b>
       </div>
-      <div
-        class="material-association-heading"
-        :class="{ 'material-association-heading--mobile': mobile }"
-      >
+      <div class="material-association-heading">
         <span>对应{{ label }}</span>
         <div>
-          <slot name="before-upload" />
+          <ItineraryPickerActions
+            v-if="itineraryOptions"
+            :match-disabled="itineraryMatchDisabled"
+            :upload-disabled="disabled || Boolean(uploadReason)"
+            :uploading="uploading"
+            :upload-hint-id="uploadReason && !uploading ? uploadHintId : undefined"
+            @match="emit('matchItinerary', $event)"
+            @upload="emit('upload')"
+          />
           <PendingActionButton
+            v-else
             plain
             type="primary"
             :disabled="disabled || Boolean(uploadReason)"
@@ -192,7 +209,12 @@ defineExpose({
 .material-association-heading > div,
 .material-association-footer > div { margin-inline-start: auto; }
 .material-association-heading :deep(.el-button) { margin-inline-start: 0; }
-.material-association-heading--mobile :deep(.el-button) { min-height: 44px; }
 .material-association-footer { justify-content: space-between; }
 .material-association-footer .field-help { margin: 0; }
+@media (max-width: 640px), (pointer: coarse) {
+  :global(.material-association-dialog--mobile :is(.material-association-heading, .material-association-footer) .el-button) {
+    min-height: 40px;
+    padding-inline: 11px;
+  }
+}
 </style>

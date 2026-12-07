@@ -6,7 +6,7 @@ import type { ReimbursementDraftFile } from '@/types/reimbursements'
 import { isCourierExpense, requiresPaymentProof } from '@/utils/expenseProofs'
 import type { ExpenseReviewHint } from '@/utils/expenseReview'
 import type { ItinerarySuggestion } from '@/utils/itineraryMatching'
-import { durableOcrSummary, readableMobileFileName, type MaterialRecognitionStatus } from '@/utils/receiptFiles'
+import { durableOcrSummary, readableMobileFileName, type MaterialRecognitionStatus, type MaterialRecovery } from '@/utils/receiptFiles'
 import ExpenseItinerarySuggestion from './ExpenseItinerarySuggestion.vue'
 import ExpenseMaterialFile from './ExpenseMaterialFile.vue'
 import ExpenseMaterialGroup from './ExpenseMaterialGroup.vue'
@@ -17,10 +17,10 @@ const props = withDefaults(defineProps<{
   item: ExpenseItem
   files: ReimbursementDraftFile[]
   source?: { file: ReimbursementDraftFile; error: string; retryable: boolean }
+  recovery?: MaterialRecovery
   itineraryHints: readonly ExpenseReviewHint[]
   suggestion?: ItinerarySuggestion
   cardLayout?: boolean
-  mobile: boolean
   submitted: boolean
   allowPurged: boolean
   canAddOptionalPaymentProof: boolean
@@ -29,7 +29,7 @@ const props = withDefaults(defineProps<{
   sharedActionReason?: { id: string; text: string }
   proofRecognition: (file: ReimbursementDraftFile) => MaterialRecognitionStatus | undefined
   previewLoading: boolean
-}>(), { source: undefined, suggestion: undefined, sharedActionReason: undefined })
+}>(), { source: undefined, recovery: undefined, suggestion: undefined, sharedActionReason: undefined })
 
 defineEmits<{
   'preview-source': []
@@ -38,7 +38,8 @@ defineEmits<{
   'preview-itinerary-suggestion': []
   itinerary: []
   preview: [file: ReimbursementDraftFile]
-  retry: [file: ReimbursementDraftFile]
+  retry: [file: ReimbursementDraftFile, event: MouseEvent]
+  reconcile: [event: MouseEvent]
   purpose: [file: ReimbursementDraftFile]
   manage: [kind: 'payment_proof' | 'hotel_bill' | 'waybill']
 }>()
@@ -83,10 +84,11 @@ function fileName(file: ReimbursementDraftFile): string {
         :preview-loading="previewLoading"
         :preview-label="`预览票据 ${source.file.name}`"
         :inline-actions="cardLayout && sourceActionsAvailable"
-        :mobile="mobile"
         :shared-action-reason="sharedActionReason"
         :action-reason="sourceActionsAvailable ? editDisabledReason(source.file) : ''"
+        :recovery="recovery?.fileId === source.file.id ? recovery : undefined"
         @preview="$emit('preview-source')"
+        @reconcile="$emit('reconcile', $event)"
       >
         <template
           v-if="sourceActionsAvailable"
@@ -107,7 +109,7 @@ function fileName(file: ReimbursementDraftFile): string {
         </template>
       </ExpenseMaterialFile>
       <div
-        v-if="source.error"
+        v-if="source.error && recovery?.fileId !== source.file.id"
         class="field-error expense-source-error"
       >
         <RequestErrorMessage
@@ -148,12 +150,13 @@ function fileName(file: ReimbursementDraftFile): string {
         :preview-loading="previewLoading"
         :summary="durableOcrSummary(file)"
         :inline-actions="!submitted"
-        :mobile="mobile"
         :shared-action-reason="sharedActionReason"
         :action-reason="submitted ? '' : editDisabledReason(file)"
         :recognition="submitted ? undefined : proofRecognition(file)"
+        :recovery="recovery?.fileId === file.id ? recovery : undefined"
         @preview="$emit('preview', file)"
-        @retry="$emit('retry', file)"
+        @retry="$emit('retry', file, $event)"
+        @reconcile="$emit('reconcile', $event)"
       >
         <template
           v-if="!submitted"
@@ -166,6 +169,7 @@ function fileName(file: ReimbursementDraftFile): string {
             :disabled="Boolean(editDisabledReason(file))"
             :aria-describedby="describedBy"
             :title="editDisabledReason(file) || undefined"
+            :data-itinerary-edit-id="file.id"
             data-testid="edit-reimbursement-material"
             @click="$emit('purpose', file)"
           >
@@ -188,8 +192,8 @@ function fileName(file: ReimbursementDraftFile): string {
       :edit-disabled-reason="editDisabledReason"
       :shared-action-reason="sharedActionReason"
       :proof-recognition="proofRecognition"
+      :recovery="recovery"
       :item="item"
-      :mobile="mobile"
       :files="files"
       :allow-purged="allowPurged"
       :allow-preview="!submitted"
@@ -198,7 +202,8 @@ function fileName(file: ReimbursementDraftFile): string {
       :disabled="disabled"
       :preview-loading="previewLoading"
       @preview="$emit('preview', $event)"
-      @retry="$emit('retry', $event)"
+      @retry="(file, event) => $emit('retry', file, event)"
+      @reconcile="$emit('reconcile', $event)"
       @purpose="$emit('purpose', $event)"
       @manage="$emit('manage', $event)"
       @itinerary="$emit('itinerary')"

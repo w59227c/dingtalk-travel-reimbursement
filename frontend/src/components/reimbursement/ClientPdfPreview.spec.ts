@@ -67,16 +67,18 @@ describe('ClientPdfPreview', () => {
       data: expect.any(Uint8Array),
       isEvalSupported: false,
       useWorkerFetch: false,
+      CMapReaderFactory: expect.any(Function),
     })
     expect(pdfMocks.workerOptions.workerSrc).toBe('/assets/pdf.worker.mjs')
-    expect(wrapper.text()).toContain('第 1 / 2 页')
+    expect(wrapper.vm.pageNumber).toBe(1)
+    expect(wrapper.emitted('page-count')).toEqual([[2]])
     expect(render).toHaveBeenCalledOnce()
     expect(wrapper.emitted('failed')).toBeUndefined()
 
-    await wrapper.get('[aria-label="下一页"]').trigger('click')
+    wrapper.vm.$.exposed?.changePage(2)
     await flushPromises()
     await vi.waitFor(() => expect(getPage).toHaveBeenCalledWith(2))
-    expect(wrapper.text()).toContain('第 2 / 2 页')
+    expect(wrapper.vm.pageNumber).toBe(2)
     wrapper.unmount()
   })
 
@@ -111,20 +113,20 @@ describe('ClientPdfPreview', () => {
     })
     try {
       await flushPromises()
-      await vi.waitFor(() => expect(wrapper.text()).toContain('第 1 / 2 页'))
+      await vi.waitFor(() => expect(wrapper.vm.toolbarBusy).toBe(false))
       const canvas = wrapper.get('canvas').element
       const dimensions = [canvas.width, canvas.height]
       getPage.mockRejectedValueOnce(new Error('page unavailable'))
-      await wrapper.get('[aria-label="下一页"]').trigger('click')
+      wrapper.vm.$.exposed?.changePage(2)
       await flushPromises()
       expect(wrapper.text()).toContain('当前页面已保留')
-      expect(wrapper.text()).toContain('第 1 / 2 页')
+      expect(wrapper.vm.pageNumber).toBe(1)
       expect([canvas.width, canvas.height]).toEqual(dimensions)
       expect(wrapper.emitted('failed')).toBeUndefined()
       await wrapper.get('.actionable-alert button').trigger('click')
       await flushPromises()
       expect(getPage).toHaveBeenLastCalledWith(2)
-      expect(wrapper.text()).toContain('第 2 / 2 页')
+      expect(wrapper.vm.pageNumber).toBe(2)
     } finally { wrapper.unmount() }
   })
 
@@ -146,19 +148,19 @@ describe('ClientPdfPreview', () => {
       global: { plugins: [ElementPlus] },
     })
     try {
-      await vi.waitFor(() => expect(wrapper.text()).toContain('第 1 / 2 页'))
+      await vi.waitFor(() => expect(wrapper.vm.toolbarBusy).toBe(false))
       render.mockReturnValueOnce({
         promise: new Promise<void>(resolve => { finish = resolve }),
         cancel: vi.fn(),
       })
-      await wrapper.get('[aria-label="下一页"]').trigger('click')
+      wrapper.vm.$.exposed?.changePage(2)
       await vi.waitFor(() => expect(render).toHaveBeenCalledTimes(2))
       width = 262
       resize(width)
       finish()
       await flushPromises()
       expect(wrapper.get('canvas').element.style.width).toBe('238px')
-      expect(wrapper.text()).toContain('第 2 / 2 页')
+      expect(wrapper.vm.pageNumber).toBe(2)
       expect(getPage).toHaveBeenLastCalledWith(2)
     } finally {
       wrapper.unmount()
@@ -166,7 +168,7 @@ describe('ClientPdfPreview', () => {
     }
   })
 
-  it('waits for the receipt tab to have a usable width before showing the preview and zoom controls', async () => {
+  it('waits for the receipt tab to have a usable width before enabling the preview controls', async () => {
     let width = 0
     let resize!: (nextWidth: number) => void
     vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockImplementation(() => width)
@@ -186,12 +188,13 @@ describe('ClientPdfPreview', () => {
       await flushPromises()
       expect(pdfMocks.getDocument).toHaveBeenCalledOnce()
       expect(render).not.toHaveBeenCalled()
-      expect(wrapper.find('.material-preview-toolbar').exists()).toBe(false)
+      expect(wrapper.vm.toolbarBusy).toBe(true)
       width = 280
       resize(width)
       await flushPromises()
       expect(wrapper.get('canvas').element.style.width).toBe('256px')
-      expect(wrapper.get('.material-preview-toolbar').text()).toContain('100%')
+      expect(wrapper.vm.toolbarBusy).toBe(false)
+      expect(wrapper.vm.zoom).toBe(100)
     } finally {
       wrapper.unmount()
       vi.unstubAllGlobals()

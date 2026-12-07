@@ -1,4 +1,4 @@
-<script setup lang="ts" generic="Entry extends { key: string; name: string; status: string; uploaded?: unknown; error?: string }">
+<script setup lang="ts" generic="Entry extends { key: string; name: string; status: string; uploaded?: unknown; error?: string; skippedForLimit?: boolean }">
 import { computed } from 'vue'
 import UploadFailureRow from './UploadFailureRow.vue'
 
@@ -12,13 +12,14 @@ defineEmits<{ retry: [entry: Entry, event: MouseEvent]; remove: [entry: Entry] }
 
 const uploaded = computed(() => props.entries.filter(entry => entry.uploaded).length)
 const uploading = computed(() => props.entries.filter(entry => entry.status === 'queued' || entry.status === 'uploading').length)
+const duplicates = computed(() => props.entries.filter(entry => entry.status === 'skipped' && !entry.skippedForLimit).length)
 const failures = computed(() => props.entries.filter(entry => !entry.uploaded
   && (entry.status === 'failed' || (entry.status === 'uploading' && entry.error))))
 </script>
 
 <template>
   <section
-    v-if="uploaded || uploading || failures.length"
+    v-if="uploaded || uploading || failures.length || duplicates"
     class="expense-upload-batch"
     :aria-label="label"
   >
@@ -30,6 +31,8 @@ const failures = computed(() => props.entries.filter(entry => !entry.uploaded
         ，{{ failures.length }} 份待处理
       </template><template v-if="uploading">
         ，{{ uploading }} 份上传中
+      </template><template v-if="duplicates">
+        ，已跳过 {{ duplicates }} 份重复文件
       </template>
     </p>
     <UploadFailureRow

@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import ActionableAlert from '@/components/ActionableAlert.vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
-import { computed, onMounted, reactive, ref } from 'vue'
+import AccessibleFormItem from '@/components/AccessibleFormItem.vue'
+import { ElMessageBox } from 'element-plus'
+import { shortNotice } from '@/utils/shortNotice'
+import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 
 import { apiErrorCode, apiErrorMessage, splitRequestError, withRequestId } from '@/api/errors'
 import {
@@ -57,6 +59,8 @@ defineExpose({ hasUnsavedChanges, isSaving: saving })
 const busy = computed(() => loading.value || inspecting.value || saving.value || confirming.value)
 const loadError = ref('')
 const inspectError = ref('')
+type TemplateHeaderField = 'processCode' | 'profileKey' | 'displayName'
+const headerError = ref<{ field: TemplateHeaderField; message: string; profileId?: number }>()
 const saveError = ref('')
 const catalogWarning = ref('')
 const inspected = ref(false)
@@ -331,7 +335,7 @@ function profileFromCatalog(profile: OaTravelTemplateCatalog): EditableTravelPro
 
 function addTravelProfile(): void {
   if (travelProfiles.value.length >= MAX_TRAVEL_PROFILES) {
-    ElMessage.warning(`最多配置 ${MAX_TRAVEL_PROFILES} 个出差审批模板`)
+    shortNotice.warning(`最多配置 ${MAX_TRAVEL_PROFILES} 个出差审批模板`)
     return
   }
   const profile = blankTravelProfile()
@@ -342,7 +346,7 @@ function addTravelProfile(): void {
 
 function removeTravelProfile(index: number): void {
   if (travelProfiles.value.length === 1) {
-    ElMessage.warning('至少保留一个出差审批模板')
+    shortNotice.warning('至少保留一个出差审批模板')
     return
   }
   const [removed] = travelProfiles.value.splice(index, 1)
@@ -355,6 +359,7 @@ function invalidateInspection(): void {
   inspecting.value = false
   inspected.value = false
   inspectError.value = ''
+  headerError.value = undefined
   submissionReady.value = false
 }
 
@@ -396,12 +401,18 @@ function travelContractChanged(): void {
   invalidateContractProof()
 }
 
-function validateHeaders(): string | null {
+function validateHeaders(): boolean {
+  headerError.value = undefined
   reimbursement.processCode = reimbursement.processCode.trim()
   if (!PROCESS_CODE_PATTERN.test(reimbursement.processCode)) {
-    return '报销 processCode 只能包含字母、数字、下划线和连字符，最多 128 个字符'
+    headerError.value = { field: 'processCode', message: '只能包含字母、数字、下划线和连字符，最多 128 个字符' }
+    reimbursementExpanded.value = true
+    return false
   }
-  if (travelProfiles.value.length === 0) return '至少配置一个出差审批模板'
+  if (travelProfiles.value.length === 0) {
+    inspectError.value = '至少配置一个出差审批模板'
+    return false
+  }
   const profileKeys = new Set<string>()
   const processCodes = new Set<string>()
   for (const profile of travelProfiles.value) {
@@ -409,31 +420,44 @@ function validateHeaders(): string | null {
     profile.displayName = profile.displayName.trim()
     profile.processCode = profile.processCode.trim()
     if (!PROFILE_KEY_PATTERN.test(profile.profileKey)) {
-      return 'profileKey 只能包含字母、数字、下划线和连字符，长度不超过 64 位'
+      headerError.value = { field: 'profileKey', message: '只能包含字母、数字、下划线和连字符，最多 64 个字符' }
+    } else if (!profile.displayName || profile.displayName.length > 128) {
+      headerError.value = { field: 'displayName', message: '请填写显示名称，最多 128 个字符' }
+    } else if (!PROCESS_CODE_PATTERN.test(profile.processCode)) {
+      headerError.value = { field: 'processCode', message: '只能包含字母、数字、下划线和连字符，最多 128 个字符' }
+    } else if (profile.processCode === reimbursement.processCode) {
+      headerError.value = { field: 'processCode', message: '报销模板不能同时作为出差模板' }
+    } else if (profileKeys.has(profile.profileKey)) {
+      headerError.value = { field: 'profileKey', message: '出差模板的 profileKey 不能重复' }
+    } else if (processCodes.has(profile.processCode)) {
+      headerError.value = { field: 'processCode', message: '出差模板的 processCode 不能重复' }
     }
-    if (!profile.displayName || profile.displayName.length > 128) {
-      return '每个出差模板都要填写不超过 128 个字符的显示名称'
+    if (headerError.value) {
+      headerError.value.profileId = profile.localId
+      openTravelProfiles.add(profile.localId)
+      return false
     }
-    if (!PROCESS_CODE_PATTERN.test(profile.processCode)) {
-      return `“${profile.displayName}”的 processCode 格式不正确`
-    }
-    if (profile.processCode === reimbursement.processCode) {
-      return '报销模板不能同时作为出差模板'
-    }
-    if (profileKeys.has(profile.profileKey)) return '出差模板的 profileKey 不能重复'
-    if (processCodes.has(profile.processCode)) return '出差模板的 processCode 不能重复'
     profileKeys.add(profile.profileKey)
     processCodes.add(profile.processCode)
   }
-  return null
+  return true
 }
 
-async function inspectCatalog(): Promise<void> {
+function headerFieldError(field: TemplateHeaderField, profileId?: number): string {
+  const error = headerError.value
+  return error && error.field === field && error.profileId === profileId ? error.message : ''
+}
+
+async function inspectCatalog(event?: MouseEvent): Promise<void> {
   if (busy.value || catalogConflict.value) return
-  const validationError = validateHeaders()
-  if (validationError !== null) {
-    if (!PROCESS_CODE_PATTERN.test(reimbursement.processCode)) reimbursementExpanded.value = true
-    ElMessage.warning(validationError)
+  if (!validateHeaders()) {
+    const form = event?.currentTarget instanceof HTMLElement ? event.currentTarget.closest('form') : null
+    if (form && headerError.value) {
+      await nextTick()
+      const field = form.querySelector<HTMLElement>('.el-form-item.is-error')
+      field?.scrollIntoView?.({ block: 'center', behavior: 'instant' })
+      field?.querySelector('input')?.focus({ preventScroll: true })
+    }
     return
   }
   const requestId = ++inspectionRequestId
@@ -452,7 +476,6 @@ async function inspectCatalog(): Promise<void> {
     if (requestId !== inspectionRequestId) return
     applyInspection(result)
     if (reimbursementTemplateStatus.value.type !== 'success') reimbursementExpanded.value = true
-    ElMessage.success('已读取并检查当前钉钉模板')
   } catch (error) {
     if (requestId !== inspectionRequestId) return
     inspectError.value = apiErrorMessage(error, '钉钉模板读取失败，请检查 processCode 和应用权限')
@@ -632,7 +655,7 @@ function displayFingerprint(value: string | null): string {
 async function saveCatalog(): Promise<void> {
   if (busy.value) return
   if (saveDisabledReason.value) {
-    ElMessage.warning(saveDisabledReason.value)
+    shortNotice.warning(saveDisabledReason.value)
     return
   }
   const reimbursementSchema = reimbursement.schema
@@ -682,7 +705,7 @@ async function saveCatalog(): Promise<void> {
     confirming.value = false
   }
   if (inputSignature() !== sentInput || saveDisabledReason.value) {
-    ElMessage.warning('本页配置已变化，请重新检查后再保存')
+    shortNotice.warning('本页配置已变化，请重新检查后再保存')
     return
   }
 
@@ -701,7 +724,7 @@ async function saveCatalog(): Promise<void> {
       applyInspection(inspectionFromCatalog(saved))
       savedInput.value = inputSignature()
       unsavedAfterSave.value = false
-      ElMessage.success('OA 模板目录已保存')
+      shortNotice.success('OA 模板目录已保存')
     }
   } catch (error) {
     const code = apiErrorCode(error)
@@ -832,6 +855,7 @@ function inspectionFromCatalog(catalog: OaTemplateCatalog): OaTemplateCatalogIns
       />
 
       <el-form
+        class="field-errors-in-flow"
         label-position="top"
         :disabled="busy"
       >
@@ -859,16 +883,21 @@ function inspectionFromCatalog(catalog: OaTemplateCatalog): OaTemplateCatalogIns
             </span>
           </summary>
           <div class="oa-reimbursement-disclosure__content">
-            <el-form-item label="报销 processCode">
+            <AccessibleFormItem
+              v-slot="{ inputAttrs }"
+              label="报销 processCode"
+              :error="headerFieldError('processCode')"
+            >
               <el-input
                 v-model="reimbursement.processCode"
+                v-bind="inputAttrs"
                 maxlength="128"
                 placeholder="例如 PROC-REIMBURSEMENT"
                 class="full-width"
                 aria-label="报销 processCode"
                 @input="reimbursementProcessCodeChanged"
               />
-            </el-form-item>
+            </AccessibleFormItem>
 
             <div
               v-if="reimbursement.schema"
@@ -998,33 +1027,48 @@ function inspectionFromCatalog(catalog: OaTemplateCatalog): OaTemplateCatalogIns
               </el-button>
             </div>
             <div class="oa-template-header-grid">
-              <el-form-item label="profileKey">
+              <AccessibleFormItem
+                v-slot="{ inputAttrs }"
+                label="profileKey"
+                :error="headerFieldError('profileKey', profile.localId)"
+              >
                 <el-input
                   v-model="profile.profileKey"
+                  v-bind="inputAttrs"
                   maxlength="64"
                   placeholder="例如 business"
                   :aria-label="`出差模板 ${index + 1} profileKey`"
                   @input="profileIdentityChanged"
                 />
-              </el-form-item>
-              <el-form-item label="显示名称">
+              </AccessibleFormItem>
+              <AccessibleFormItem
+                v-slot="{ inputAttrs }"
+                label="显示名称"
+                :error="headerFieldError('displayName', profile.localId)"
+              >
                 <el-input
                   v-model="profile.displayName"
+                  v-bind="inputAttrs"
                   maxlength="128"
                   placeholder="例如 商务出差"
                   :aria-label="`出差模板 ${index + 1} 显示名称`"
                   @input="profileDisplayNameChanged"
                 />
-              </el-form-item>
-              <el-form-item label="processCode">
+              </AccessibleFormItem>
+              <AccessibleFormItem
+                v-slot="{ inputAttrs }"
+                label="processCode"
+                :error="headerFieldError('processCode', profile.localId)"
+              >
                 <el-input
                   v-model="profile.processCode"
+                  v-bind="inputAttrs"
                   maxlength="128"
                   placeholder="例如 PROC-TRAVEL"
                   :aria-label="`出差模板 ${index + 1} processCode`"
                   @input="travelProcessCodeChanged(profile)"
                 />
-              </el-form-item>
+              </AccessibleFormItem>
             </div>
 
             <div

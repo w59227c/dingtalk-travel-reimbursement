@@ -2,7 +2,8 @@
 import ActionableAlert from '@/components/ActionableAlert.vue'
 import PendingActionButton from '@/components/PendingActionButton.vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ElMessage, type ButtonInstance, type InputInstance } from 'element-plus'
+import { shortNotice } from '@/utils/shortNotice'
+import { type ButtonInstance, type InputInstance } from 'element-plus'
 import { apiErrorCode, apiErrorMessage, withRequestId } from '@/api/errors'
 import {
   getGeneralApprovalQueryPolicy, getGeneralApprovalQueryTemplates, updateGeneralApprovalQueryPolicy,
@@ -209,7 +210,7 @@ async function save(event: MouseEvent): Promise<void> {
     selected.value = updated.excludedTemplates.map(item => item.processCode)
     dialogOpen.value = false
     directoryRequest?.abort()
-    ElMessage.success('审批查询范围已保存')
+    shortNotice.success('审批查询范围已保存')
   }
 }
 

@@ -10,13 +10,16 @@ const materialPreview = props.controller
 const preview = materialPreview.state
 const previewLoading = computed(() => preview.loading)
 const surface = ref<HTMLElement>()
+const directPdf = ref<InstanceType<typeof ClientPdfPreview>>()
 const surfaceSize = ref({ width: 0, height: 0 })
 const imageSize = ref({ width: 0, height: 0 })
 const zoom = ref(100)
 const hasContent = computed(() => Boolean(preview.url || preview.blob))
-const pdfImage = computed(() => preview.kind === 'pdf' && preview.mode === 'compatible')
+const isPdf = computed(() => preview.kind === 'pdf')
+const pdfImage = computed(() => isPdf.value && preview.mode === 'compatible')
 const hasPageImage = computed(() => Boolean(preview.url && (preview.kind === 'image' || pdfImage.value)))
-const hasToolbar = computed(() => hasPageImage.value || (pdfImage.value && preview.pageCount > 0))
+const hasSurface = computed(() => isPdf.value || hasContent.value)
+const busy = computed(() => previewLoading.value || Boolean(directPdf.value?.toolbarBusy))
 const fittedWidth = computed(() => {
   const { width, height } = imageSize.value
   const available = surfaceSize.value
@@ -55,35 +58,49 @@ function measureImage(event: Event) {
 }
 
 function focusPreview(): void {
-  surface.value?.focus({ preventScroll: true })
+  if (directPdf.value?.focusPreview) directPdf.value.focusPreview()
+  else surface.value?.focus({ preventScroll: true })
+}
+
+function changeZoom(value: number): void {
+  if (busy.value || !hasContent.value) return
+  if (directPdf.value) directPdf.value.changeZoom(value)
+  else zoom.value = value
+}
+
+function changePage(page: number): void {
+  if (busy.value || !hasContent.value) return
+  if (directPdf.value) directPdf.value.changePage(page)
+  else void materialPreview.goToPage(page)
 }
 </script>
 
 <template>
   <MaterialPreviewError
-    v-if="preview.error && !hasContent"
+    v-if="preview.error && !hasSurface"
     :message="preview.error"
     :loading="previewLoading"
     :retry="materialPreview.retry"
     :focus-preview="focusPreview"
   />
   <MaterialPreviewToolbar
-    v-if="hasToolbar && (!preview.error || hasPageImage)"
-    :zoom="zoom"
-    :page="pdfImage ? preview.page : undefined"
-    :page-count="pdfImage ? preview.pageCount : undefined"
-    :busy="previewLoading"
+    v-if="hasSurface"
+    :zoom="directPdf?.zoom ?? zoom"
+    :page="isPdf && preview.pageCount > 1 ? directPdf?.pageNumber ?? preview.page : undefined"
+    :page-count="preview.pageCount"
+    :busy="busy"
+    :disabled="!hasContent"
     @focus-preview="focusPreview"
-    @zoom="zoom = $event"
-    @page="materialPreview.goToPage"
+    @zoom="changeZoom"
+    @page="changePage"
   />
   <div
-    v-if="hasContent"
+    v-if="hasSurface"
     class="receipt-preview-page"
   >
     <div
       ref="surface"
-      v-loading="previewLoading"
+      v-loading="previewLoading && hasPageImage"
       class="receipt-preview-surface"
       :class="{ 'receipt-preview-surface--zoomed': zoomed }"
       :tabindex="hasPageImage ? 0 : -1"
@@ -100,15 +117,30 @@ function focusPreview(): void {
         @load="measureImage"
       >
       <ClientPdfPreview
-        v-else-if="preview.kind === 'pdf'
-          && preview.mode === 'direct'
-          && preview.blob"
+        v-else-if="isPdf && preview.mode === 'direct' && preview.blob"
+        ref="directPdf"
         :source="preview.blob"
         @failed="materialPreview.setMode('compatible')"
+        @page-count="materialPreview.setPdfPageCount"
       />
+      <MaterialPreviewError
+        v-else-if="preview.error"
+        class="receipt-preview-initial-error"
+        :message="preview.error"
+        :loading="previewLoading"
+        :retry="materialPreview.retry"
+        :focus-preview="focusPreview"
+      />
+      <p
+        v-else-if="previewLoading"
+        class="field-help"
+        role="status"
+      >
+        正在读取票据…
+      </p>
     </div>
     <MaterialPreviewError
-      v-if="preview.error"
+      v-if="preview.error && hasPageImage"
       class="receipt-preview-page-error"
       :message="preview.error"
       :loading="previewLoading"
@@ -124,13 +156,14 @@ function focusPreview(): void {
     正在读取票据…
   </p>
   <p
-    v-if="hasContent || preview.kind === 'pdf'"
+    v-if="hasSurface"
     class="field-help receipt-preview-help"
   >
-    <span v-if="hasContent">预览本次报销的原始材料，请核对金额、日期和票面内容。</span>
+    <span>预览本次报销的原始材料，请核对金额、日期和票面内容。</span>
     <el-button
-      v-if="preview.kind === 'pdf'"
+      v-if="isPdf"
       :data-testid="pdfImage ? undefined : 'use-compatible-pdf-preview'"
+      class="receipt-preview-mode"
       type="primary"
       plain
       size="small"
@@ -144,6 +177,8 @@ function focusPreview(): void {
 <style scoped>
 .receipt-preview-page { display: flex; flex-direction: column; min-inline-size: 0; }
 .receipt-preview-page-error { margin-block-start: 8px; }
+.receipt-preview-mode { flex: none; min-inline-size: 96px; margin-inline-start: auto; }
+.receipt-preview-initial-error { margin: 12px; width: max-content; max-width: calc(100% - 24px); }
 .receipt-preview-surface {
   isolation: isolate;
   justify-content: safe center;

@@ -8,6 +8,13 @@ export interface MaterialRecognitionStatus {
   retrying: boolean
 }
 
+export interface MaterialRecovery {
+  fileId: string
+  message: string
+  busy: boolean
+  loading: boolean
+}
+
 export const DEFAULT_RECEIPT_LIMITS: Readonly<ReceiptUploadLimits> = {
   maxFiles: 200,
   maxFileBytes: 20 * 1024 * 1024,

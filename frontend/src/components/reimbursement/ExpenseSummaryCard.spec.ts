@@ -1,4 +1,5 @@
-import ElementPlus, { ElMessage } from 'element-plus'
+import { shortNotice } from '@/utils/shortNotice'
+import ElementPlus from 'element-plus'
 import { createPinia, setActivePinia } from 'pinia'
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -52,6 +53,23 @@ describe('ExpenseSummaryCard', () => {
   beforeEach(() => {
     vi.restoreAllMocks()
     setActivePinia(createPinia())
+  })
+
+  it.each([false, true])('uses a progress message while preview is waiting for materials (mobile=%s)', async mobile => {
+    useReimbursementDraftStore().currentDraft = draft()
+    const waiting = '请等待本批文件上传和识别完成后再预览 Excel'
+    const previewState = reactive({ mobile, previewDisabledReason: waiting, previewPending: true })
+    const wrapper = mount({ setup: () => () => h(ExpenseSummaryCard, previewState) }, {
+      global: { plugins: [ElementPlus] },
+    })
+    const button = wrapper.get('.excel-download-action button')
+    expect(button.attributes('disabled')).toBeDefined()
+    expect(wrapper.get(`[id="${button.attributes('aria-describedby')}"]`).classes()).toContain('excel-preview-pending')
+    expect(wrapper.find('.excel-download-action .field-error').exists()).toBe(false)
+    Object.assign(previewState, { previewDisabledReason: '保存失败，请重试', previewPending: false })
+    await nextTick()
+    expect(wrapper.get('.excel-download-action .field-error').text()).toBe('保存失败，请重试')
+    wrapper.unmount()
   })
 
   it.each([false, true])('lays out the three general reimbursement metrics, mobile=%s', (mobile) => {
@@ -171,7 +189,7 @@ describe('ExpenseSummaryCard', () => {
     let ready!: () => void
     vi.spyOn(drafts, mobile ? 'openExcelPreviewInDingTalk' : 'downloadExcelPreview')
       .mockImplementation(() => new Promise<void>((resolve) => { ready = resolve }))
-    const success = vi.spyOn(ElMessage, 'success')
+    const success = vi.spyOn(shortNotice, 'success')
     const wrapper = mount(ExpenseSummaryCard, { props: { mobile }, global: { plugins: [ElementPlus] } })
     await wrapper.get('button').trigger('click')
     drafts.currentDraft = { ...draft(), id: 'replacement-draft' }

@@ -156,6 +156,11 @@ html .el-select__wrapper.is-disabled .el-select__selected-item:not(.is-transpare
 .el-alert.is-light { --expense-reference-color: var(--expense-reference-on-tint); }
 .el-alert--error.is-light,
 .el-message--error { --expense-reference-color: var(--expense-reference-on-error); }
+.short-notice { pointer-events: none; }
+.short-notice .el-message__closeBtn { pointer-events: auto; }
+.short-notice.el-message-fade-leave-active { display: none; }
+.short-notice--offset.el-message-fade-enter-from.is-center { transform: translateX(-50%); }
+.short-notice .el-message__content { min-width: 0; line-height: 1.45; overflow-wrap: anywhere; }
 
 html .el-alert--primary.is-light,
 html .el-alert--primary.is-light .el-alert__description,
@@ -259,6 +264,12 @@ html .el-button.is-loading.is-disabled:is(.is-plain, .is-dashed) {
 .policy-confirmation { display: grid; gap: 14px; }
 .field-error { margin: 0; color: var(--expense-error-text-color); font-size: var(--expense-font-size-supporting); }
 .el-form-item__error { color: var(--expense-error-text-color); }
+.field-errors-in-flow .el-form-item__error {
+  position: static;
+  flex-basis: 100%;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
 .policy-fields { margin-bottom: -14px; }
 .el-alert:has(> .el-alert__icon) { --el-alert-icon-size: 24px; }
 .calculation-alert { margin-top: 16px; }

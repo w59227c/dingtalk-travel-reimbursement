@@ -22,7 +22,7 @@ export function useMaterialPreview(options: MaterialPreviewOptions) {
     url: '',
     blob: null as Blob | null,
     page: 1,
-    pageCount: 1,
+    pageCount: 0,
     error: '',
     loading: false,
   })
@@ -57,7 +57,7 @@ export function useMaterialPreview(options: MaterialPreviewOptions) {
     failedPage = 1
     Object.assign(state, {
       visible: false, name: '', kind: 'image', mode: 'direct',
-      page: 1, pageCount: 1, error: '',
+      page: 1, pageCount: 0, error: '',
     })
   }
 
@@ -125,7 +125,7 @@ export function useMaterialPreview(options: MaterialPreviewOptions) {
     const requestedFileId = fileId.value
     if (disposed || options.submitted() || !draftId || draftId !== options.draftId()
       || !state.visible || !currentFile() || state.kind !== 'pdf' || state.mode !== 'compatible'
-      || state.loading || !Number.isInteger(page) || page < 1 || page > state.pageCount
+      || state.loading || !Number.isInteger(page) || page < 1 || page > (state.pageCount || 1)
       || (page === state.page && Boolean(state.url))) return
     const controller = beginRequest()
     try {
@@ -154,19 +154,21 @@ export function useMaterialPreview(options: MaterialPreviewOptions) {
   }
 
   async function setMode(mode: PreviewMode): Promise<void> {
-    if (disposed || !state.visible || state.kind !== 'pdf' || state.mode === mode) return
-    if (mode === 'direct') {
-      await open(currentFile())
-      return
-    }
+    const draftId = previewDraftId
+    const file = currentFile()
+    if (disposed || !draftId || !file || !state.visible || state.kind !== 'pdf' || state.mode === mode) return
     cancelRequest()
     releaseContent()
-    state.mode = 'compatible'
+    state.mode = mode
     state.error = ''
     state.page = 1
-    state.pageCount = 1
     failedPage = 1
-    await goToPage(1)
+    if (mode === 'direct') await loadOriginal(draftId, file.id)
+    else await goToPage(1)
+  }
+
+  function setPdfPageCount(count: number): void {
+    if (state.visible && state.kind === 'pdf' && state.mode === 'direct') state.pageCount = count
   }
 
   async function retry(): Promise<void> {
@@ -187,5 +189,5 @@ export function useMaterialPreview(options: MaterialPreviewOptions) {
     close()
   })
 
-  return { state: shallowReadonly(state), open, close, setMode, goToPage, retry }
+  return { state: shallowReadonly(state), open, close, setMode, setPdfPageCount, goToPage, retry }
 }

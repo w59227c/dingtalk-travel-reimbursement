@@ -1,6 +1,7 @@
 <script setup lang="ts">
+import AccessibleFormItem from '@/components/AccessibleFormItem.vue'
 import ActionableAlert from '@/components/ActionableAlert.vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessageBox } from 'element-plus'
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 
 import { apiErrorCode, apiErrorMessage } from '@/api/errors'
@@ -25,6 +26,15 @@ const verificationNote = computed({
   },
 })
 const recovering = ref(false)
+const checkedFields = ref(false)
+const submissionIdError = computed(() => checkedFields.value && !submissionId.value.trim() ? '请填写提交编号' : '')
+const noteError = computed(() => checkedFields.value && !verificationNote.value.trim() ? '请填写核对说明' : '')
+const instanceIdError = computed(() => {
+  if (!checkedFields.value || recoveryPath.value !== 'attach') return ''
+  const instance = processInstanceId.value.trim()
+  if (!instance) return '请填写钉钉审批实例 ID'
+  return Array.from(instance).length > 128 ? '钉钉审批实例 ID 最多 128 字符，请核对后重新填写' : ''
+})
 const result = ref<ReimbursementSubmission | null>(null)
 const actionError = ref('')
 const resultStatusLabel = computed(() => {
@@ -74,6 +84,7 @@ function clearEvidence(): void {
   notes.cleanup = ''
 }
 watch(() => submissionId.value.trim(), clearEvidence, { flush: 'sync' })
+watch(recoveryPath, () => { checkedFields.value = false }, { flush: 'sync' })
 watch([() => auth.session?.user.userId, () => auth.isAdmin], () => {
   invalidate()
   submissionId.value = ''
@@ -87,14 +98,8 @@ async function attachInstance(): Promise<void> {
   const submission = submissionId.value.trim()
   const instance = processInstanceId.value.trim()
   const note = verificationNote.value.trim()
-  if (!submission || !instance || !note) {
-    ElMessage.error('请填写提交编号、钉钉审批实例 ID 和核对说明')
-    return
-  }
-  if (Array.from(instance).length > 128) {
-    ElMessage.error('钉钉审批实例 ID 最多 128 字符，请核对后重新填写')
-    return
-  }
+  checkedFields.value = true
+  if (submissionIdError.value || instanceIdError.value || noteError.value) return
   const operation = ++recoveryOperation
   result.value = null
   actionError.value = ''
@@ -107,7 +112,6 @@ async function attachInstance(): Promise<void> {
     })
     if (version !== generation) return
     result.value = recovered
-    if (recovered.status === 'VERIFYING') ElMessage.success('已恢复审批回读，系统将继续核对')
   } catch (error) {
     if (version !== generation) return
     actionError.value = apiErrorMessage(error, '恢复审批核对失败')
@@ -121,10 +125,8 @@ async function confirmNotCreated(): Promise<void> {
   const version = generation
   const submission = submissionId.value.trim()
   const note = verificationNote.value.trim()
-  if (!submission || !note) {
-    ElMessage.error('请填写提交编号和核对说明')
-    return
-  }
+  checkedFields.value = true
+  if (submissionIdError.value || noteError.value) return
   const operation = ++recoveryOperation
   recovering.value = true
   try {
@@ -167,7 +169,6 @@ async function recoverNotCreated(
     })
     if (version !== generation) return
     result.value = recovered
-    if (recovered.status === 'ORPHAN_CLEANUP') ElMessage.success('已进入自动清理流程')
   } catch (error) {
     if (version !== generation) return
     if (
@@ -229,12 +230,18 @@ async function recoverNotCreated(
         class="recovery-scope"
       />
       <el-form
+        class="field-errors-in-flow"
         label-position="top"
         :disabled="recovering"
         @submit.prevent
       >
-        <el-form-item label="提交编号">
+        <AccessibleFormItem
+          v-slot="{ inputAttrs }"
+          label="提交编号"
+          :error="submissionIdError"
+        >
           <el-input
+            v-bind="inputAttrs"
             v-model="submissionId"
             maxlength="36"
             placeholder="填写报销单异常提示中的提交编号"
@@ -242,7 +249,7 @@ async function recoverNotCreated(
           <p class="field-help recovery-note-help">
             更换提交编号后，请重新核对并填写。
           </p>
-        </el-form-item>
+        </AccessibleFormItem>
         <el-form-item label="核对结果">
           <el-radio-group
             v-model="recoveryPath"
@@ -265,20 +272,26 @@ async function recoverNotCreated(
             </el-radio>
           </el-radio-group>
         </el-form-item>
-        <el-form-item
+        <AccessibleFormItem
           v-if="recoveryPath === 'attach'"
+          v-slot="{ inputAttrs }"
           label="钉钉审批实例 ID"
+          :error="instanceIdError"
         >
           <el-input
+            v-bind="inputAttrs"
             v-model="processInstanceId"
             placeholder="填写已找到的钉钉审批实例 ID"
           />
-        </el-form-item>
-        <el-form-item
+        </AccessibleFormItem>
+        <AccessibleFormItem
           v-if="recoveryPath"
+          v-slot="{ inputAttrs }"
           label="核对说明"
+          :error="noteError"
         >
           <el-input
+            v-bind="inputAttrs"
             v-model="verificationNote"
             type="textarea"
             :rows="2"
@@ -292,7 +305,7 @@ async function recoverNotCreated(
           <p class="field-help recovery-note-help">
             记录核对位置、查询时间范围和结果，随本次恢复操作保存，便于追溯。
           </p>
-        </el-form-item>
+        </AccessibleFormItem>
         <div
           v-if="recoveryPath"
           class="settings-card-actions"

@@ -32,7 +32,7 @@ from app.domain.expenses import (
     expense_output_sort_key,
 )
 from app.domain.money import money_string
-from app.domain.reimbursement_proofs import payment_proof_required
+from app.domain.reimbursement_proofs import payment_proof_category, payment_proof_required
 from app.domain.subsidy import (
     AdjustmentType,
     SubsidyCalculation,
@@ -2095,14 +2095,9 @@ def _validate_business_snapshot(snapshot: ReimbursementSnapshot) -> None:
         if (
             payment_proof_required(
                 amount=item.amount,
-                category=ExpenseCategory.RAIL_FARE
-                if (
-                    item.subject_value
-                    and item.category == ExpenseCategory.LOCAL_TRANSPORT
-                    and item.transport_type == "rail"
-                )
-                else item.category,
-                rail_type=item.rail_type,
+                category=payment_proof_category(
+                    item.category, item.subject_value, item.transport_type
+                ),
                 receipt_count=(
                     item.receipt_count
                     if snapshot.snapshot_version >= 8 and not item.source_file_id

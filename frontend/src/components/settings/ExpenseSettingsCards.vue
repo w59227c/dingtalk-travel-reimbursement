@@ -1,8 +1,10 @@
 <script setup lang="ts">
+import AccessibleFormItem from '@/components/AccessibleFormItem.vue'
 import ActionableAlert from '@/components/ActionableAlert.vue'
 import PendingActionButton from '@/components/PendingActionButton.vue'
 import RequestErrorMessage from '@/components/RequestErrorMessage.vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessageBox } from 'element-plus'
+import { shortNotice } from '@/utils/shortNotice'
 import { computed, nextTick, onMounted, reactive, ref, shallowRef } from 'vue'
 
 import { apiErrorCode, apiErrorMessage, splitRequestError, withRequestId } from '@/api/errors'
@@ -44,6 +46,7 @@ function showConflictNotice(): void {
   notice?.scrollIntoView({ block: 'start' })
 }
 const saveErrors = reactive<Partial<Record<SectionId, string>>>({})
+const checkedSections = reactive<Partial<Record<SectionId, boolean>>>({})
 const unsavedAfterSave = reactive<Partial<Record<SectionId, boolean>>>({})
 const form = reactive({
   appTitle: '智能差旅费报销申请',
@@ -76,6 +79,15 @@ const rateFields: Array<{ id: SubsidyRateType; label: string }> = [
   { id: 'long_term_overseas', label: '境外商务出差（长期）' },
   { id: 'short_term_overseas', label: '境外商务出差（短期）' },
 ]
+const titleError = computed(() => !form.appTitle.trim() || form.appTitle.trim().length > 40
+  ? '页面标题需要填写，最多 40 个字符' : '')
+const adminUsers = computed(() => form.adminUserIds.map(value => value.trim()))
+const adminUsersError = computed(() => adminUsers.value.some(value => !value || value.includes(',') || /\s/.test(value))
+  || new Set(adminUsers.value).size !== adminUsers.value.length
+  ? '员工 ID 不能重复，也不能包含空格或逗号' : '')
+function rateError(id: SubsidyRateType): string {
+  return normalizeSubsidyRate(form.subsidyRates[id]) === null ? '须在 0 至 10000 元之间，最多两位小数' : ''
+}
 
 onMounted(load)
 
@@ -88,6 +100,7 @@ async function load(): Promise<void> {
     for (const { id } of sections) {
       Object.assign(form, sectionValues(id, settings))
       delete saveErrors[id]
+      delete checkedSections[id]
       delete unsavedAfterSave[id]
     }
     conflictError.value = ''
@@ -156,44 +169,35 @@ function acceptSaved(section: SettingsSection, updated: AdminExpenseSettings, se
   auth.appTitle = updated.appTitle
   document.title = updated.appTitle
   void auth.refreshMe().catch(() => { /* Admin access is rechecked on the next request. */ })
-  if (!newerInput) ElMessage.success(`${section.title}已保存`)
+  if (!newerInput) shortNotice.success(`${section.title}已保存`)
 }
 
-function validateSection(id: SectionId): string {
+function validateSection(id: SectionId): boolean {
   if (id === 'app-display') {
     form.appTitle = form.appTitle.trim()
-    return !form.appTitle || form.appTitle.length > 40 ? '页面标题需要填写，最多 40 个字符' : ''
+    return !titleError.value
   }
   if (id === 'admin-permissions') {
-    const normalized = form.adminUserIds.map((value) => value.trim())
-    if (normalized.some((value) => !value || value.includes(',') || /\s/.test(value))
-      || new Set(normalized).size !== normalized.length) {
-      return '额外管理员的员工 ID 不能重复，也不能包含空格或逗号'
-    }
-    form.adminUserIds = normalized
-    return ''
+    if (adminUsersError.value) return false
+    form.adminUserIds = adminUsers.value
+    return true
   }
   const rates = { ...form.subsidyRates }
   for (const field of rateFields) {
     const normalized = normalizeSubsidyRate(rates[field.id])
-    if (normalized === null) {
-      return `${field.label}的每日补助须在 0 至 10000 元之间，最多两位小数`
-    }
+    if (normalized === null) return false
     rates[field.id] = normalized
   }
   form.subsidyRates = rates
-  return ''
+  return true
 }
 
 async function save(section: SettingsSection, event: MouseEvent): Promise<void> {
   const current = savedSettings.value
   if (!current || unavailable.value || savingSection.value || conflictError.value) return
   const id = section.id
-  const validationError = validateSection(id)
-  if (validationError) {
-    ElMessage.error(validationError)
-    return
-  }
+  checkedSections[id] = true
+  if (!validateSection(id)) return
   // Keep unsubmitted cards out of this request while using the current server revision.
   const sent = { ...current, ...sectionValues(id, form) }
   const button = event.currentTarget as HTMLElement | null
@@ -297,20 +301,24 @@ async function save(section: SettingsSection, event: MouseEvent): Promise<void> 
 
       <el-form
         v-if="savedSettings"
+        class="field-errors-in-flow"
         label-position="top"
         :disabled="unavailable || savingSection === section.id"
         @submit.prevent
       >
-        <el-form-item
+        <AccessibleFormItem
           v-if="section.id === 'app-display'"
+          v-slot="{ inputAttrs }"
           label="页面标题"
+          :error="checkedSections[section.id] ? titleError : ''"
         >
           <el-input
+            v-bind="inputAttrs"
             v-model="form.appTitle"
             maxlength="40"
             show-word-limit
           />
-        </el-form-item>
+        </AccessibleFormItem>
 
         <div
           v-else-if="section.id === 'admin-permissions'"
@@ -339,6 +347,13 @@ async function save(section: SettingsSection, event: MouseEvent): Promise<void> 
               :disabled="unavailable || savingSection === section.id"
               inline
             />
+            <p
+              v-if="checkedSections[section.id] && adminUsersError"
+              class="field-error"
+              role="alert"
+            >
+              {{ adminUsersError }}
+            </p>
           </div>
           <div class="settings-card-row">
             <p class="settings-card-label">
@@ -374,11 +389,21 @@ async function save(section: SettingsSection, event: MouseEvent): Promise<void> 
                 maxlength="8"
                 placeholder="0.00"
                 :aria-label="`${field.label}每日补助标准`"
+                :aria-invalid="checkedSections[section.id] && Boolean(rateError(field.id)) ? 'true' : undefined"
+                :aria-describedby="checkedSections[section.id] && rateError(field.id) ? `rate-${field.id}-error` : undefined"
               >
                 <template #prepend>
                   ¥
                 </template>
               </el-input>
+              <p
+                v-if="checkedSections[section.id] && rateError(field.id)"
+                :id="`rate-${field.id}-error`"
+                class="field-error settings-rate-error"
+                role="alert"
+              >
+                {{ rateError(field.id) }}
+              </p>
             </div>
           </div>
           <section
@@ -479,6 +504,7 @@ async function save(section: SettingsSection, event: MouseEvent): Promise<void> 
   padding: 6px 0;
 }
 .settings-rate-row + .settings-rate-row { border-top: 1px solid var(--el-border-color-lighter); }
+.settings-rate-error { grid-column: 1 / -1; text-align: end; }
 .settings-rate-row label { font-size: var(--expense-font-size-body); line-height: 1.45; text-wrap: pretty; }
 .settings-rate-row :deep(.el-input-group__prepend) { padding-inline: 9px; }
 .settings-rate-row :deep(.el-input__inner) { text-align: right; font-variant-numeric: tabular-nums; }

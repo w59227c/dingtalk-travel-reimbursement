@@ -237,15 +237,24 @@ describe('reimbursement operation policy', () => {
   it('shows failed upload before incomplete fields and prevents both outputs', () => {
     const result = availability(state(), output({ failedUploadReason: '合成上传失败', companyError: '合成主体错误',
       pendingUploadCount: 2, materialIssueCount: 3, missingMaterialExpenseCount: 4 }))
-    expect(result).toEqual({ previewReason: '合成上传失败', submitReason: '合成上传失败' })
+    expect(result).toEqual({ previewReason: '合成上传失败', submitReason: '合成上传失败', materialPreviewNotice: 'failed-upload' })
+  })
+
+  it('marks an active upload as pending without hiding an upload failure', () => {
+    const observation = state()
+    observation.activity.processingFiles = true
+    expect(availability(observation, output({ materialIssueCount: 1 }))).toMatchObject({
+      previewReason: '请等待本批文件上传和识别完成后再预览 Excel', previewPending: true,
+    })
+    expect(availability(observation, output({ failedUploadReason: '上传失败' })).previewPending).toBeUndefined()
   })
 
   it('retains unresolved material counts and their different next actions', () => {
     const observation = state()
     let result = availability(observation, output({ pendingUploadCount: 2, materialIssueCount: 3, missingMaterialExpenseCount: 4 }))
-    expect(result).toEqual({ previewReason: '请等待材料上传完成后再预览 Excel', submitReason: '有材料尚未完成上传，请查看上传进度' })
+    expect(result).toEqual({ previewReason: '请等待材料上传完成后再预览 Excel', submitReason: '有材料尚未完成上传，请查看上传进度', materialPreviewNotice: 'pending-upload' })
     result = availability(observation, output({ materialIssueCount: 3, missingMaterialExpenseCount: 4 }))
-    expect(result).toEqual({ previewReason: '请先处理全部待确认或未完成的材料（含待关联材料），再预览 Excel', submitReason: '还有 3 份材料需处理后才能提交 OA' })
+    expect(result).toEqual({ previewReason: '请先处理全部待确认或未完成的材料（含待关联材料），再预览 Excel', submitReason: '还有 3 份材料需处理后才能提交 OA', materialPreviewNotice: 'material-issue' })
     expect(availability(observation, output({ missingMaterialExpenseCount: 4 })).submitReason).toBe('还有 4 笔费用需补材料')
   })
 
@@ -253,7 +262,7 @@ describe('reimbursement operation policy', () => {
     const observation = state()
     expect(availability(observation, output({ serviceReason: 'OA提交服务未开启，可继续填写' })))
       .toEqual({ previewReason: '', submitReason: 'OA提交服务未开启，可继续填写' })
-    expect(availability(observation, output({ accountingChanged: true, serviceReason: 'OA 服务不可用' })))
+    expect(availability(observation, output({ accountingChanged: true, materialIssueCount: 1, serviceReason: 'OA 服务不可用' })))
       .toEqual({ previewReason: '请重新关联出差审批', submitReason: '请重新关联出差审批' })
   })
 })

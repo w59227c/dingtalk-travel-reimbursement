@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
+import gbkEncodingUrl from 'pdfjs-dist/cmaps/GBK-EUC-H.bcmap?url'
+import gbkUnicodeUrl from 'pdfjs-dist/cmaps/Adobe-GB1-UCS2.bcmap?url'
 import pdfWorkerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url'
 import { ensurePromiseWithResolvers } from '@/utils/pdfRuntime'
 import MaterialPreviewError from './MaterialPreviewError.vue'
-import MaterialPreviewToolbar from './MaterialPreviewToolbar.vue'
 
 const props = defineProps<{
   source: Blob
@@ -12,6 +13,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   failed: [message: string]
+  'page-count': [count: number]
 }>()
 
 const surface = ref<HTMLElement | null>(null)
@@ -23,6 +25,22 @@ const loading = ref(false)
 const rendering = ref(false)
 const hasRenderedPage = ref(false)
 const failedRender = ref<{ page: number; zoom: number } | null>(null)
+const toolbarBusy = computed(() => loading.value || rendering.value || !hasRenderedPage.value)
+
+// Railway invoices can reference these character maps without embedding them.
+const railwayCharacterMaps = new Map([
+  ['GBK-EUC-H', gbkEncodingUrl], ['Adobe-GB1-UCS2', gbkUnicodeUrl],
+])
+
+class PreviewCMapReaderFactory {
+  async fetch({ name }: { name: string }) {
+    const url = railwayCharacterMaps.get(name)
+    if (!url) throw new Error('Unsupported PDF character map')
+    const response = await fetch(url)
+    if (!response.ok) throw new Error('PDF character map unavailable')
+    return { cMapData: new Uint8Array(await response.arrayBuffer()), isCompressed: true }
+  }
+}
 
 type LoadingTask = { promise: Promise<PdfDocument>; destroy: () => Promise<void> }
 type RenderTask = { promise: Promise<void>; cancel: () => void }
@@ -163,6 +181,7 @@ async function loadDocument(): Promise<void> {
       data,
       isEvalSupported: false,
       useWorkerFetch: false,
+      CMapReaderFactory: PreviewCMapReaderFactory,
     }) as unknown as LoadingTask
     loadingTask = task
     const document = await task.promise
@@ -170,6 +189,7 @@ async function loadDocument(): Promise<void> {
     loadingTask = null
     pdfDocument = document
     pageCount.value = document.numPages
+    emit('page-count', document.numPages)
     await nextTick()
     await renderPage()
   } catch {
@@ -201,6 +221,8 @@ function focusPreview(): void {
   surface.value?.focus({ preventScroll: true })
 }
 
+defineExpose({ pageNumber, zoom, toolbarBusy, changePage, changeZoom, focusPreview })
+
 onMounted(() => {
   if (typeof ResizeObserver === 'undefined' || !surface.value) return
   let previousWidth = surface.value.clientWidth
@@ -226,16 +248,6 @@ onBeforeUnmount(() => {
     class="client-pdf-preview"
     data-testid="client-pdf-preview"
   >
-    <MaterialPreviewToolbar
-      v-if="hasRenderedPage && !loading"
-      :zoom="zoom"
-      :page="pageCount > 1 ? pageNumber : undefined"
-      :page-count="pageCount"
-      :busy="rendering"
-      @focus-preview="focusPreview"
-      @zoom="changeZoom"
-      @page="changePage"
-    />
     <div class="client-pdf-preview__frame">
       <div
         ref="surface"

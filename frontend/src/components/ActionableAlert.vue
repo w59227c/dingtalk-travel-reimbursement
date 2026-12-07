@@ -6,6 +6,7 @@ withDefaults(defineProps<{
   messageId?: string
   type?: 'error' | 'warning' | 'info' | 'primary'
   omitRetryHint?: boolean
+  compact?: boolean
 }>(), { messageId: undefined, type: 'error' })
 </script>
 
@@ -16,6 +17,7 @@ withDefaults(defineProps<{
     show-icon
     :closable="false"
     class="actionable-alert"
+    :class="{ 'actionable-alert--compact': compact }"
   >
     <template #title>
       <slot name="context" />
@@ -73,5 +75,19 @@ withDefaults(defineProps<{
   .actionable-alert :deep(.el-alert__title) { grid-column: 2 / -1; }
   .actionable-alert :deep(.el-alert__description) { grid-area: 2 / 2 / auto / -1; }
   .actionable-alert :deep(.el-alert__description .el-button) { min-height: 36px; }
+}
+.actionable-alert.actionable-alert--compact:has(> .el-alert__content) {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+.actionable-alert--compact :deep(.el-alert__icon) { flex: none; margin: 0; }
+.actionable-alert--compact :deep(.el-alert__title) {
+  max-inline-size: calc(100% - var(--el-alert-icon-size) - 8px);
+}
+.actionable-alert--compact :deep(.el-alert__description) {
+  flex: none;
+  max-inline-size: 100%;
+  margin-inline-start: auto;
 }
 </style>

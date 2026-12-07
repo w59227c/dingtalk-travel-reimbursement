@@ -4,9 +4,11 @@ export function workspaceViewport(element: HTMLElement): { top: number; bottom: 
   const page = element.closest('.page-shell--mobile')
   const nav = page?.querySelector('.mobile-step-nav')?.getBoundingClientRect()
   const footer = page?.querySelector('.mobile-step-footer-dock')?.getBoundingClientRect()
+  const notice = page?.querySelector('.attention-notice--mobile')?.getBoundingClientRect()
   return {
     top: nav?.height && nav.top <= 1 ? Math.max(0, nav.bottom) : 0,
-    bottom: footer?.height ? Math.min(window.innerHeight, footer.top) : window.innerHeight,
+    bottom: Math.min(window.innerHeight, footer?.height ? footer.top : window.innerHeight,
+      notice?.height ? notice.top - 8 : window.innerHeight),
   }
 }
 

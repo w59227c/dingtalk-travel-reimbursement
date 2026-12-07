@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ElMessage } from 'element-plus'
+import { shortNotice } from '@/utils/shortNotice'
 import { computed, onBeforeUnmount, ref, useId, watch } from 'vue'
 import ActionableAlert from '@/components/ActionableAlert.vue'
 import RequestErrorMessage from '@/components/RequestErrorMessage.vue'
@@ -13,12 +13,15 @@ const props = withDefaults(defineProps<{
   previewOnly?: boolean
   history?: boolean
   previewDisabledReason?: string
+  previewDisabledDescriptionId?: string
+  previewPending?: boolean
   beforePreview?: () => Promise<void>
 }>(), {
   mobile: false,
   readonly: false,
   previewOnly: false,
   previewDisabledReason: '',
+  previewDisabledDescriptionId: undefined,
   beforePreview: undefined,
 })
 
@@ -42,23 +45,26 @@ const summaryCalculationError = computed(() => {
   return error === expense.policyInputError ? '' : error
 })
 
-const disabledReason = computed(() => {
-  if (!drafts.currentDraft) return '正在准备报销表单'
-  if (!props.readonly && expense.expenseLimitError) return expense.expenseLimitError
-  if (props.previewDisabledReason) return props.previewDisabledReason
-  if (!props.readonly && expense.subsidyCalculationReason) return expense.subsidyCalculationReason
-  if (drafts.pendingMutations > 0 && !props.beforePreview) return '请等待内容保存完成'
-  return ''
+const previewBlock = computed(() => {
+  if (!drafts.currentDraft) return { reason: '正在准备报销表单', pending: true }
+  if (!props.readonly && expense.expenseLimitError) return { reason: expense.expenseLimitError }
+  if (props.previewDisabledReason) return { reason: props.previewDisabledReason, pending: props.previewPending }
+  if (!props.readonly && expense.subsidyCalculationReason) return { reason: expense.subsidyCalculationReason }
+  if (drafts.pendingMutations > 0 && !props.beforePreview) return { reason: '请等待内容保存完成', pending: true }
+  return { reason: '' }
 })
+const disabledReason = computed(() => previewBlock.value.reason)
+const sharedPreviewDescription = computed(() => disabledReason.value === props.previewDisabledReason
+  ? props.previewDisabledDescriptionId : undefined)
 const previewError = computed(() => {
   const reason = disabledReason.value
-  if (!reason || (!props.previewOnly && reason === summaryCalculationError.value)) return ''
+  if (!reason || sharedPreviewDescription.value || (!props.previewOnly && reason === summaryCalculationError.value)) return ''
   return reason
 })
 async function downloadExcel(): Promise<void> {
   if (preparingPreview.value) return
   if (disabledReason.value) {
-    ElMessage.warning(disabledReason.value)
+    shortNotice.warning(disabledReason.value)
     return
   }
   const generation = previewGeneration
@@ -78,7 +84,7 @@ async function downloadExcel(): Promise<void> {
     }
     if (acceptsPreview()) {
       previewFailure.value = ''
-      ElMessage.success(props.mobile ? '已在钉钉中打开 Excel 预览' : '已生成报销单 Excel 预览')
+      shortNotice.success(props.mobile ? '已在钉钉中打开 Excel 预览' : '已生成报销单 Excel 预览')
     }
   } catch (error) {
     if (!acceptsPreview() || (error instanceof DOMException && error.name === 'AbortError')) return
@@ -140,7 +146,7 @@ async function downloadExcel(): Promise<void> {
         :loading="preparingPreview || drafts.downloadingPreview"
         :disabled="Boolean(disabledReason)"
         :aria-describedby="disabledReason
-          ? (previewError ? previewErrorId : calculationErrorId)
+          ? sharedPreviewDescription || (previewError ? previewErrorId : calculationErrorId)
           : (previewFailure ? previewFailureId : undefined)"
         :data-testid="props.mobile ? 'mobile-excel-preview-button' : undefined"
         @click="downloadExcel"
@@ -150,7 +156,7 @@ async function downloadExcel(): Promise<void> {
       <p
         v-if="previewError"
         :id="previewErrorId"
-        class="field-error"
+        :class="previewBlock.pending ? 'field-help excel-preview-help excel-preview-pending' : 'field-error'"
       >
         <RequestErrorMessage
           :message="previewError"
@@ -194,6 +200,7 @@ async function downloadExcel(): Promise<void> {
   max-width: 520px;
   text-align: right;
 }
+.excel-preview-pending { color: var(--expense-info-text-color); }
 
 @media (max-width: 600px) {
   .excel-preview-help {

@@ -4,7 +4,7 @@ import type { ReimbursementDraftFile } from '@/types/reimbursements'
 import { MAX_EXPENSE_MATERIALS_PER_KIND } from '@/utils/expenseProofs'
 import type { ItineraryFileOption } from '@/utils/itineraryPresentation'
 import { effectiveMaterialDetails } from '@/utils/materialDetails'
-import { formatFileSize, proofAmountText } from '@/utils/receiptFiles'
+import { proofAmountText } from '@/utils/receiptFiles'
 import MaterialSelectionRow from './MaterialSelectionRow.vue'
 
 const props = defineProps<{
@@ -23,6 +23,42 @@ const search = defineModel<string>('search', { default: '' })
 const revealedMatch = defineModel<string>('revealedMatch', { default: '' })
 const list = ref<{ $el: HTMLElement }>()
 const unfilteredHeight = ref(0)
+const routeSegmenter = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter() : undefined
+let routeFontMeasure: CanvasRenderingContext2D | null | undefined
+
+function alignRouteArrow(element: HTMLElement) {
+  const origin = element.querySelector<HTMLElement>('.proof-list-route-origin')
+  const end = element.querySelector<HTMLElement>('.proof-list-route-end')
+  const text = origin?.firstChild
+  if (!origin || !end || !(text instanceof Text) || origin.scrollWidth <= origin.clientWidth
+    || Math.abs(origin.getBoundingClientRect().top - end.getBoundingClientRect().top) > 1) {
+    element.style.removeProperty('--route-arrow-offset')
+    return
+  }
+  routeFontMeasure ??= document.createElement('canvas').getContext('2d')
+  if (!routeFontMeasure) return
+  routeFontMeasure.font = getComputedStyle(origin).font
+  const ellipsisWidth = routeFontMeasure.measureText('…').width
+  const width = origin.getBoundingClientRect().width
+  const segments = routeSegmenter ? Array.from(routeSegmenter.segment(text.data), part => part.segment) : Array.from(text.data)
+  const offsets = [0]
+  for (const segment of segments) offsets.push(offsets[offsets.length - 1]! + segment.length)
+  const range = document.createRange()
+  range.setStart(text, 0)
+  let first = 0
+  let last = segments.length
+  // Native ellipsis clips at a character boundary. Use the space it leaves at the end of the flex item.
+  while (first < last) {
+    const middle = Math.ceil((first + last) / 2)
+    range.setEnd(text, offsets[middle]!)
+    if (range.getBoundingClientRect().width + ellipsisWidth <= width) first = middle
+    else last = middle - 1
+  }
+  range.setEnd(text, offsets[first]!)
+  const remainder = width - range.getBoundingClientRect().width - ellipsisWidth
+  element.style.setProperty('--route-arrow-offset', `${-Math.max(0, remainder)}px`)
+}
+
 watch(search, (query, previous) => {
   revealedMatch.value = ''
   if (!props.keepSearchHeight) return
@@ -44,14 +80,12 @@ const rows = computed(() => {
       waybill?.invoiceNumber && `发票号 ${waybill.invoiceNumber}`,
       waybill?.shipments?.length && `${waybill.shipments.length} 条运单`,
     ].filter(Boolean).join(' · ')
-    const route = itinerary?.route || ''
-    const searchText = [file.name, date, amount, summary, route, itinerary?.searchText, waybill?.invoiceNumber,
+    const searchText = [file.name, date, amount, summary, itinerary?.searchText, waybill?.invoiceNumber,
       ...(waybill?.shipments ?? []).flatMap(shipment => [
         shipment.number, shipment.date, shipment.senderCity, shipment.recipientCity, proofAmountText(shipment.amount),
       ]),
     ].join(' ').toLowerCase()
-    return { id: file.id, name: file.name, file, date, amount, summary, route, matchedTripSummary: itinerary?.matchedTripSummary,
-      association: itinerary?.association, searchText, size: formatFileSize(file.sizeBytes) }
+    return { id: file.id, name: file.name, file, date, amount, summary, itinerary, searchText }
   })
 })
 const visibleRows = computed(() => {
@@ -60,8 +94,29 @@ const visibleRows = computed(() => {
   const match = selected.value.includes(revealedMatch.value)
     ? rows.value.find(row => row.id === revealedMatch.value)
     : undefined
-  return match ? [match, ...filtered.filter(row => row.id !== match.id)] : filtered
+  const ordered = match ? [match, ...filtered.filter(row => row.id !== match.id)] : filtered
+  return ordered.map(row => {
+    const defaultRoute = row.itinerary?.route
+    const matchedRoute = keyword ? row.itinerary?.tripRoutes.find(trip => trip.searchText.includes(keyword)) : undefined
+    const route = matchedRoute ?? defaultRoute
+    const matchedTripSummary = route?.searchText === defaultRoute?.searchText ? row.itinerary?.matchedTripSummary : undefined
+    return { ...row, route, matchedTripSummary }
+  })
 })
+
+function alignVisibleRouteArrows() {
+  list.value?.$el.querySelectorAll<HTMLElement>('.proof-list-route-text').forEach(alignRouteArrow)
+}
+
+watch(visibleRows, alignVisibleRouteArrows, { flush: 'post' })
+watch(list, (group, _, onCleanup) => {
+  if (!group || !props.itineraryOptions) return
+  alignVisibleRouteArrows()
+  if (typeof ResizeObserver === 'undefined') return
+  const observer = new ResizeObserver(alignVisibleRouteArrows)
+  observer.observe(group.$el)
+  onCleanup(() => observer.disconnect())
+}, { flush: 'post' })
 
 async function revealMatch(id: string): Promise<void> {
   revealedMatch.value = id
@@ -112,28 +167,42 @@ defineExpose({ revealMatch })
       :mobile="mobile"
       :preview-loading="previewLoading"
       class="proof-list-entry"
+      :class="{ 'proof-list-entry--itinerary': row.itinerary }"
       @preview="emit('preview', $event)"
     >
       <span class="proof-list-name">{{ row.name }}</span>
-      <span class="proof-list-meta">
+      <span
+        v-if="row.summary || row.date || row.itinerary"
+        class="proof-list-meta"
+      >
         <span
           v-if="row.summary"
           class="proof-list-summary"
         >{{ row.summary }}</span>
         <span
           v-if="row.route"
-          class="proof-list-summary"
-        >{{ row.route }}</span>
+          class="proof-list-route"
+        >
+          <span class="proof-list-route-text">
+            <template v-if="row.route.origin">
+              <span class="proof-list-route-origin">{{ row.route.origin }}</span>
+              <span class="proof-list-route-end">
+                <span> → </span>
+                <span class="proof-list-route-destination">{{ row.route.destination }}</span>
+              </span>
+            </template>
+            <template v-else>{{ row.route.text }}</template>
+          </span>
+        </span>
         <span
           v-if="row.matchedTripSummary"
           class="proof-list-summary"
         >{{ row.matchedTripSummary }}</span>
         <span
-          v-if="row.association"
-          class="proof-list-summary"
-        >{{ row.association }}</span>
+          v-if="row.itinerary"
+          class="proof-list-file-meta"
+        >{{ row.itinerary.association }}</span>
         <span v-if="row.date">{{ row.date }}</span>
-        <span :class="{ 'proof-list-size--after-date': row.date }">{{ row.size }}</span>
       </span>
       <span
         v-if="row.amount"
@@ -180,7 +249,49 @@ defineExpose({ revealMatch })
 }
 .proof-list-meta > span { min-width: 0; overflow-wrap: anywhere; }
 .proof-list-meta > .proof-list-summary { flex-basis: 100%; white-space: normal; overflow-wrap: anywhere; }
-.proof-list-size--after-date::before { content: '·'; margin-inline-end: 4px; }
+.proof-list-entry--itinerary { align-items: start; }
+.proof-list-entry--itinerary > :deep(.material-selection-row__checkbox),
+.proof-list-entry--itinerary > :deep(.material-selection-row__preview) {
+  align-items: flex-start;
+  padding-block-start: 6px;
+}
+.proof-list-entry--itinerary > :deep(.material-selection-row__preview) {
+  border-block-start-width: 0;
+  line-height: 1.4;
+}
+.proof-list-entry--itinerary :deep(.el-checkbox__input) { margin-block-start: 3px; }
+.proof-list-entry--itinerary .proof-list-summary { font-size: var(--expense-font-size-supporting); }
+.proof-list-route {
+  flex-basis: 100%;
+  font-weight: 400;
+}
+.proof-list-route-text {
+  display: flex;
+  align-items: baseline;
+  gap: 0 4px;
+  min-width: 0;
+}
+.proof-list-route-end {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  position: relative;
+  inset-inline-start: var(--route-arrow-offset, 0px);
+}
+.proof-list-route-end > :first-child { flex: none; }
+.proof-list-route-origin, .proof-list-route-destination {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@container proof-list (width < 330px) {
+  .proof-list-route-text { flex-wrap: wrap; }
+}
+.proof-list-meta > .proof-list-file-meta { flex-basis: 100%; color: var(--el-text-color-secondary); font-weight: 400; }
 .proof-list-entry :deep(.el-checkbox__label) {
   grid-template-columns: minmax(0, 1fr) auto;
   flex: 1;

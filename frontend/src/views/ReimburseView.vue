@@ -2,15 +2,14 @@
 import { inputSignature } from '@/utils/reimbursementInput'
 import axios from 'axios'
 import { ArrowLeft, Close, InfoFilled, User } from '@element-plus/icons-vue'
-import { ElDialog, ElDrawer, ElMessage, ElMessageBox } from 'element-plus'
+import { ElDialog, ElDrawer, ElMessageBox } from 'element-plus'
 import 'element-plus/theme-chalk/el-drawer.css'
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 import { onBeforeRouteLeave, useRouter } from 'vue-router'
 
 import ActionableAlert from '@/components/ActionableAlert.vue'
 import CopyableReference from '@/components/CopyableReference.vue'
 import PendingActionButton from '@/components/PendingActionButton.vue'
-import MaterialStatusRow from '@/components/reimbursement/MaterialStatusRow.vue'
 import RequestErrorMessage from '@/components/RequestErrorMessage.vue'
 import ExpenseItemsCard from '@/components/reimbursement/ExpenseItemsCard.vue'
 import { useReimbursementSaveCoordinator } from '@/components/reimbursement/useReimbursementSaveCoordinator'
@@ -62,8 +61,8 @@ import {
   requiresPaymentProof,
 } from '@/utils/expenseProofs'
 import { groupOverlappingSubsidyTrips } from '@/utils/subsidyTripGroups'
-import { showRequestError } from '@/utils/requestErrorToast'
-import { firstVisibleWorkspaceAction } from '@/utils/visibleAction'
+import { shortNotice } from '@/utils/shortNotice'
+import { firstVisibleWorkspaceAction, workspaceViewport } from '@/utils/visibleAction'
 import {
   mappedTravelTypeOption,
   subsidyTripTypeForProfile,
@@ -137,6 +136,14 @@ const recheckApprovalDepartment = ref(false)
 const selectedDepartmentChoiceId = ref('')
 const saving = ref(false)
 const refreshingMaterialStatus = ref(false)
+const materialStatusError = ref('')
+const reloadingMaterialDraft = ref(false)
+const materialDraftReloadError = ref('')
+watch(() => drafts.currentDraft?.id, () => {
+  materialStatusError.value = ''
+  materialDraftReloadError.value = ''
+})
+watch(() => drafts.mutationError, () => { materialDraftReloadError.value = '' }, { flush: 'sync' })
 const deferredMaterialRevision = ref<string | null>(null)
 const saveError = ref('')
 const saveRequiresReload = ref(false)
@@ -146,15 +153,20 @@ const unavailableDraftId = ref('')
 const sessionGeneration = ref(0)
 let departmentBindingGeneration = 0
 const workspaceErrorMessage = ref('')
+const workspaceNewRetry = ref<'new' | 'replace' | 'confirm'>()
 const recoveryErrorOwner = ref<{ sourceId: string; scope: string; generation: number } | null>(null)
 const workspaceActionError = computed({
   get: () => workspaceErrorMessage.value,
   set: (message: string) => {
     recoveryErrorOwner.value = null
+    workspaceNewRetry.value = undefined
     workspaceErrorMessage.value = message
   },
 })
 const workspaceConfirmationRequired = ref(false)
+const showWorkspaceDuringRetry = computed(() => Boolean(
+  drafts.currentDraft && workspaceActionError.value && (workspaceNewRetry.value || workspaceConfirmationRequired.value),
+))
 type ReplacementReadResult = { kind: 'unchanged' } | { kind: 'conflict' } | { kind: 'stale' } | { kind: 'empty' }
   | { kind: 'loaded'; draft: ReimbursementDraft }
 const workspaceReader = useReimbursementWorkspaceReader({
@@ -246,6 +258,7 @@ async function revealAttention(kind?: AttentionKind, explicit = false): Promise<
   const active = document.activeElement
   if (!explicit && active?.matches('input, textarea, select, [contenteditable="true"]')) return
   const target = document.querySelector<HTMLElement>(`.reimbursement-page ${selector}`)
+  if (!explicit && target?.contains(active)) return
   target?.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
   if (target) { target.setAttribute('tabindex', '-1'); target.focus({ preventScroll: true }) }
 }
@@ -261,6 +274,8 @@ const relatedApprovalRetry = ref<ReimbursementRelatedApprovalSelection[] | null>
 const submitFlowPending = ref(false)
 const replacingTemplate = ref(false)
 const refreshingServiceStatus = ref(false)
+const serviceRefreshError = ref('')
+const refreshingServiceMessage = ref('')
 const savedInputSignature = ref('')
 const savedRelatedSignature = ref('')
 let calculationTimer: ReturnType<typeof setTimeout> | undefined
@@ -419,8 +434,9 @@ const operationState = computed<ReimbursementOperationState>(() => ({
   },
 }))
 const editingAvailability = computed(() => reimbursementEditingAvailability(operationState.value))
-const formOperationBlocked = computed(() => !editingAvailability.value.allowed)
-const formReadOnly = formOperationBlocked
+const formOperationBlocked = computed(() => !editingAvailability.value.allowed
+  || (initializingWorkspace.value && showWorkspaceDuringRetry.value))
+const formReadOnly = computed(() => formOperationBlocked.value || reloadingMaterialDraft.value)
 const canRecoverTravelDepartmentFromApproval = computed(() => !isGeneral.value
   && draftDepartmentInvalid.value && !formOperationBlocked.value
   && !drafts.currentDraft?.relatedApprovals.length)
@@ -535,6 +551,7 @@ const submissionServiceReason = computed(() => submission.oaSubmissionEnabled ==
 const showSubmissionServiceInWorkspace = computed(() => trackedSubmission.value || drafts.currentDraft?.status === 'LOCKED')
 const submissionServiceMessage = computed(() => canReplaceOutdatedForm.value && submission.oaSubmissionEnabled === false
   ? 'OA 提交服务未开启' : submissionServiceReason.value)
+const displayedSubmissionServiceMessage = computed(() => refreshingServiceMessage.value || submissionServiceMessage.value)
 const materialSubmissionIssues = computed(() => drafts.files
   .map((file) => ({
     file,
@@ -598,7 +615,9 @@ async function switchKind(kind: ReimbursementKind): Promise<void> {
     mobileStep.value = 0
     drafts.reimbursementKind = kind
   } catch (error) {
-    showRequestError(apiErrorMessage(error, '当前报销保存失败，请重试后切换'))
+    if (disposed || sessionScope() !== originalScope) return
+    if (saveError.value || saveRequiresReload.value) void revealAttention('save')
+    else shortNotice.error(apiErrorMessage(error, '当前报销保存失败，请重试后切换'))
   } finally {
     switchingKind.value = false
   }
@@ -872,6 +891,8 @@ const mobileNextLabel = computed(() => mobileStep.value === mobileSteps.value.le
 const missingMaterialItems = computed(() => expense.sortedItems.map((item) => ({ item, missing: missingExpenseMaterials(item, drafts.files) }))
   .filter((entry) => entry.missing.length))
 const previewDisabledReason = computed(() => outputAvailability.value.previewReason)
+const materialPreviewNoticeId = useId()
+const materialPreviewNotice = computed(() => formReadOnly.value ? undefined : outputAvailability.value.materialPreviewNotice)
 const compactSubmissionNotice = computed(() => {
   if (!drafts.currentDraft || submission.activeDraftId !== drafts.currentDraft.id) return null
 
@@ -979,9 +1000,8 @@ async function recoverFailedReimbursement(): Promise<void> {
     if (!acceptsRecovery()) return
     await returnToApprovalStep()
     if (!acceptsRecovery()) return
-    if (restored.status === 'LOCKED') ElMessage.success('已打开这笔报销的最新提交状态')
-    else if (restored.recoveryPending) ElMessage.warning('材料正在恢复，请稍后继续恢复')
-    else ElMessage.success('已保留报销内容，请核对关联审批和材料后再提交')
+    if (restored.status === 'LOCKED') shortNotice.success('已打开这笔报销的最新提交状态')
+    else if (!restored.recoveryPending) shortNotice.success('已保留报销内容，请核对关联审批和材料后再提交')
   } catch (error) {
     if (!acceptsRecovery()) return
     if (error === 'cancel' || error === 'close') return
@@ -1344,7 +1364,12 @@ async function openEditableReimbursement(
     catch { throw new Error('无法确认新开结果，请先核对当前报销') }
     if (!workspaceReader.accepts(context) || result.kind === 'stale') return false
     if (result.kind === 'empty') return openEditableReimbursement(false, context)
-    if (result.kind === 'conflict') throw new Error(saveError.value, { cause: error })
+    if (result.kind === 'conflict') {
+      drafts.mutationError = ''
+      workspaceActionError.value = ''
+      void revealAttention('save')
+      return false
+    }
     if (result.kind === 'unchanged') throw error
     created = result.draft
   }
@@ -1620,12 +1645,12 @@ onBeforeRouteLeave(async (to) => {
     && to.path === (props.mobile ? '/m/settings' : '/admin/settings')
   const hasFailedUploads = Boolean(localUploadFailureReason.value)
   if (hasFailedUploads && !enteringTemplateSettings) {
-    ElMessage.warning(localUploadFailureReason.value)
+    shortNotice.warning(localUploadFailureReason.value)
     return false
   }
   if (switchingReimbursement.value || recoveringReimbursement.value || submitFlowPending.value || bindingApprovalDepartment.value || replacingTemplate.value
     || initializingWorkspace.value || verifyingRelatedApprovals.value || pendingDepartmentApproval.value) {
-    ElMessage.warning('请等待当前操作完成，或先完成部门选择')
+    shortNotice.warning('请等待当前操作完成，或先完成部门选择')
     return false
   }
   // Before a workspace can open, default values have no saved draft baseline.
@@ -1635,7 +1660,7 @@ onBeforeRouteLeave(async (to) => {
       && !saveCoordinator.pending.value)) return true
   if (enteringTemplateSettings) {
     if (drafts.busy || saving.value) {
-      ElMessage.warning('请等待当前保存或材料处理完成后再进入设置')
+      shortNotice.warning('请等待当前保存或材料处理完成后再进入设置')
       return false
     }
     // Hydrating older saved input can normalize defaults without an employee edit.
@@ -1655,7 +1680,7 @@ onBeforeRouteLeave(async (to) => {
     } catch { return false }
   }
   if (formReadOnly.value && !saveRequiresReload.value) {
-    ElMessage.warning('本页还有未保存的修改，请先处理后再离开。')
+    shortNotice.warning('本页还有未保存的修改，请先处理后再离开。')
     return false
   }
   const scope = sessionScope()
@@ -1668,11 +1693,12 @@ onBeforeRouteLeave(async (to) => {
     return true
   } catch (error) {
     if (error === fileOperationPause) {
-      ElMessage.warning(fileOperationPause.message)
+      shortNotice.warning(fileOperationPause.message)
       return false
     }
-    saveError.value = error instanceof Error ? error.message : '保存失败，请重试后再离开'
-    showRequestError(saveError.value)
+    if (sessionScope() !== scope || drafts.currentDraft?.id !== draftId) return false
+    saveError.value ||= apiErrorMessage(error, '保存失败，请重试后再离开')
+    void revealAttention('save')
     return false
   }
 })
@@ -1707,7 +1733,8 @@ function validateSubmission(): SubmissionValidationIssue | null {
     if (item.transportType !== 'taxi' && (item.requiresItinerary || item.transportType === 'ride_hailing') && !item.itineraryFileIds?.some((id) =>
       drafts.files.some((file) => file.id === id && isActiveProof(file, 'itinerary')),
     )) return issue(`“${item.description || '网约车费用'}”缺少对应行程单，请点击编辑补齐`, materialStep.value, item.id)
-    if (requiresPaymentProof(item) && !item.paymentProofFileIds?.some((id) =>
+    const sourceFile = drafts.files.find(file => file.id === item.sourceFileId)
+    if (requiresPaymentProof(item, sourceFile) && !item.paymentProofFileIds?.some((id) =>
       drafts.files.some((file) => file.id === id && isActiveProof(file, 'payment_proof')),
     )) return issue(`“${item.description || '本行费用'}”超过 500 元，请补充付款凭证`, materialStep.value, item.id)
   }
@@ -1733,7 +1760,7 @@ async function focusReviewApprovals(): Promise<void> {
 async function confirmAndSubmit(): Promise<void> {
   if (submissionButtonReason.value) return
   const error = validateSubmission()
-  if (error) { ElMessage.warning(error.message); await revealValidationIssue(error); return }
+  if (error) { shortNotice.warning(error.message); await revealValidationIssue(error); return }
   const scope = sessionScope(), draftId = drafts.currentDraft?.id
   const acceptsSubmit = () => !disposed && scope === sessionScope() && draftId === drafts.currentDraft?.id
   const confirmedInput = inputSignature(currentFormInput.value)
@@ -1776,7 +1803,6 @@ async function confirmAndSubmit(): Promise<void> {
       throw new Error('报销金额已更新，请核对最新金额后重新提交')
     }
     await submission.submit(ready.id, ready.revision, confirmedTotalAmount)
-    if (acceptsSubmit()) ElMessage({ type: 'primary', message: '正在生成材料并提交 OA' })
   } catch (error) {
     if (disposed || scope !== sessionScope() || draftId !== drafts.currentDraft?.id) return
     if (apiErrorCode(error) === 'REIMBURSEMENT_DRAFT_EXPIRED' && drafts.currentDraft) {
@@ -1855,11 +1881,12 @@ async function startNewInDepartment(newSelection?: ReimbursementRelatedApprovalS
   }
   const selection = newSelection ?? pendingNewApproval.value
   const context = workspaceReader.begin()
-  workspaceActionError.value = ''
+  if (workspaceNewRetry.value !== 'new') workspaceActionError.value = ''
   initializingWorkspace.value = true
   try {
     if (!await openEditableReimbursement(true, context)) return
     if (!workspaceReader.accepts(context)) return
+    workspaceActionError.value = ''
     await returnToApprovalStep()
     if (!workspaceReader.accepts(context)) return
     const opened = drafts.currentDraft
@@ -1868,13 +1895,16 @@ async function startNewInDepartment(newSelection?: ReimbursementRelatedApprovalS
     if (selection && !opened.relatedApprovals.length) {
       await verifyRelatedApprovals([selection])
     } else if (selection && !opened.relatedApprovals.some((approval) => approval.processInstanceId === selection.processInstanceId)) {
-      ElMessage.warning('已打开当前报销并保留原有关联，请在出差审批中核对后再调整。')
+      shortNotice.warning('已打开当前报销并保留原有关联，请在出差审批中核对后再调整。')
     }
   }
   catch (error) {
     if (!workspaceReader.accepts(context)) return
-    workspaceActionError.value = error instanceof Error ? error.message : '新报销准备失败'
-    showRequestError(workspaceActionError.value)
+    const message = apiErrorMessage(error, '新报销准备失败')
+    if (workspaceConfirmationRequired.value || drafts.mutationError === message) drafts.mutationError = ''
+    pendingNewApproval.value = selection
+    workspaceActionError.value = message
+    workspaceNewRetry.value = workspaceConfirmationRequired.value ? 'confirm' : 'new'
     void refreshOptionsAfterError(error)
   }
   finally {
@@ -1900,9 +1930,6 @@ async function refreshFormOptions(): Promise<void> {
   if (!scope || drafts.loadingReimbursementOptions) return
   await drafts.loadReimbursementOptions()
   await nextTick()
-  if (scope === sessionScope() && !disposed && templateNeedsAdmin.value) {
-    ElMessage.warning(auth.isAdmin ? 'OA 表单仍需确认，请前往系统设置处理' : 'OA 表单仍需管理员确认，请联系管理员处理')
-  }
   if (scope === sessionScope() && !disposed && !formReadOnly.value) {
     await approvalSelector.value?.search?.(true)
   }
@@ -1930,7 +1957,9 @@ async function refreshOptionsAfterError(error: unknown): Promise<void> {
   ].includes(apiErrorCode(error) ?? '')) await refreshFormOptions()
 }
 
-async function openSavedReimbursement(draftId: string, history?: AbortSignal): Promise<void> {
+async function openSavedReimbursement(
+  draftId: string, history?: AbortSignal, materialRead?: 'recovery' | 'status',
+): Promise<void> {
   const scope = history ? historyScope() : sessionScope()
   let context = workspaceReader.capture()
   const acceptsRead = () => workspaceReader.accepts(context) && !history?.aborted && scope === (history ? historyScope() : sessionScope())
@@ -1972,7 +2001,14 @@ async function openSavedReimbursement(draftId: string, history?: AbortSignal): P
   context = workspaceReader.begin()
   saveCoordinator.cancelScheduled()
   initializingWorkspace.value = true
+  reloadingMaterialDraft.value = !history && (Boolean(materialRead) || Boolean(localUploadFailureReason.value))
   workspaceActionError.value = ''
+  const showReadError = (message: string) => {
+    if (history) historyDetailError.value = message
+    else if (drafts.currentDraft?.id === draftId && materialRead === 'recovery') materialDraftReloadError.value = message
+    else if (drafts.currentDraft?.id === draftId && materialRead === 'status') materialStatusError.value = message
+    else workspaceActionError.value = message
+  }
   try {
     const receipt = history ? await getOaReimbursementSubmissionForDraft(draftId, { history: true, signal: history }) : null
     if (!acceptsRead()) return
@@ -1984,9 +2020,7 @@ async function openSavedReimbursement(draftId: string, history?: AbortSignal): P
     })
     if (!acceptsRead() || loaded.kind === 'stale') return
     if (loaded.kind === 'rejected') {
-      const message = loaded.message || '这笔报销已不可用，请重新加载报销列表'
-      if (history) historyDetailError.value = message
-      else workspaceActionError.value = message
+      showReadError(loaded.message || '这笔报销已不可用，请重新加载报销列表')
       return
     }
     const opened = loaded.draft
@@ -1995,6 +2029,8 @@ async function openSavedReimbursement(draftId: string, history?: AbortSignal): P
       pendingNewApproval.value = null
     }
     drafts.mutationError = ''
+    materialDraftReloadError.value = ''
+    materialStatusError.value = ''
     hydrate(opened)
     if (history) historicalSubmission.value = receipt
     else {
@@ -2007,10 +2043,47 @@ async function openSavedReimbursement(draftId: string, history?: AbortSignal): P
       await returnToApprovalStep()
     }
   } catch (error) {
-    if (acceptsRead() && history) historyDetailError.value = apiErrorMessage(error, '报销明细加载失败，请重试')
+    if (acceptsRead()) showReadError(apiErrorMessage(error, '报销明细加载失败，请重试'))
   } finally {
-    if (workspaceReader.accepts(context)) { initializingWorkspace.value = false; scheduleAutosave() }
+    if (workspaceReader.accepts(context)) {
+      reloadingMaterialDraft.value = false
+      initializingWorkspace.value = false
+      scheduleAutosave()
+    }
   }
+}
+
+async function reloadMaterialDraft(event?: MouseEvent): Promise<void> {
+  const draftId = drafts.currentDraft?.id
+  if (!draftId) return
+  await keepMaterialRefreshFocus(event, () => openSavedReimbursement(draftId, undefined, 'recovery'))
+}
+
+async function keepMaterialRefreshFocus(event: MouseEvent | undefined, refresh: () => Promise<void>): Promise<void> {
+  const trigger = event?.currentTarget
+  const hadFocus = trigger instanceof HTMLElement && document.activeElement === trigger
+  const row = hadFocus ? trigger.closest('[data-material-file-id], .expense-material-file, [data-pending-uploads]') : null
+  const draftId = drafts.currentDraft?.id
+  const scroll = window.scrollY
+  const scope = sessionScope()
+  const step = mobileStep.value
+  await refresh()
+  await nextTick()
+  if (!hadFocus || scope !== sessionScope() || draftId !== drafts.currentDraft?.id || step !== mobileStep.value) return
+  if (trigger.isConnected) {
+    if (document.activeElement === trigger && window.scrollY === scroll) {
+      const bottom = workspaceViewport(trigger).bottom
+      const offset = Math.ceil(trigger.getBoundingClientRect().bottom - bottom)
+      if (offset > 0) window.scrollBy(0, offset)
+    }
+    return
+  }
+  if (document.activeElement !== document.body) return
+  const materials = reimbursementPage.value?.querySelector<HTMLElement>('[data-testid="mobile-material-step"]')
+  const action = row instanceof HTMLElement ? firstVisibleWorkspaceAction(row) : undefined
+  const target = action ?? (materials && firstVisibleWorkspaceAction(materials))
+  if (target) target.focus({ preventScroll: true })
+  else restoreWorkspaceFocus()
 }
 async function reconcileMaterialRevision(): Promise<void> {
   const draft = drafts.currentDraft
@@ -2023,25 +2096,28 @@ async function reconcileMaterialRevision(): Promise<void> {
   if (formDirty.value || saveRequiresReload.value) {
     saveRequiresReload.value = true
     drafts.mutationError = '材料状态已更新，请先核对最新报销内容。'
-  } else await openSavedReimbursement(draft.id)
+  } else await openSavedReimbursement(draft.id, undefined, 'status')
 }
 
-async function refreshMaterialStatus(): Promise<void> {
+async function refreshMaterialStatus(event?: MouseEvent): Promise<void> {
   const draft = drafts.currentDraft
   const scope = sessionScope()
   if (!draft || !scope || drafts.busy || refreshingMaterialStatus.value) return
   refreshingMaterialStatus.value = true
-  try {
-    const result = await drafts.refreshCurrentFiles()
-    if (disposed || sessionScope() !== scope || drafts.currentDraft?.id !== draft.id) return
-    if (result === 'revision-changed') await reconcileMaterialRevision()
-  } catch (error) {
-    if (!disposed && sessionScope() === scope && drafts.currentDraft?.id === draft.id) {
-      showRequestError(apiErrorMessage(error, '材料状态刷新失败，请重试'))
+  await keepMaterialRefreshFocus(event, async () => {
+    try {
+      const result = await drafts.refreshCurrentFiles()
+      if (disposed || sessionScope() !== scope || drafts.currentDraft?.id !== draft.id) return
+      if (result === 'revision-changed') await reconcileMaterialRevision()
+      else materialStatusError.value = ''
+    } catch (error) {
+      if (!disposed && sessionScope() === scope && drafts.currentDraft?.id === draft.id) {
+        materialStatusError.value = apiErrorMessage(error, '材料状态刷新失败，请重试')
+      }
+    } finally {
+      if (scope === sessionScope()) refreshingMaterialStatus.value = false
     }
-  } finally {
-    if (scope === sessionScope()) refreshingMaterialStatus.value = false
-  }
+  })
 }
 function openHistory(): void {
   historyVisible.value = true
@@ -2199,12 +2275,17 @@ async function replaceOutdatedForm(): Promise<void> {
     context = workspaceReader.begin()
     initializingWorkspace.value = true
     if (!await openEditableReimbursement(true, context)) return
-    if (acceptsReplacement()) await returnToApprovalStep()
+    if (acceptsReplacement()) {
+      workspaceActionError.value = ''
+      await returnToApprovalStep()
+    }
   } catch (error) {
     if (!acceptsReplacement()) return
     if (error !== 'cancel' && error !== 'close') {
-      if (workspaceConfirmationRequired.value) workspaceActionError.value = error instanceof Error ? error.message : '请核对当前报销'
-      showRequestError(error instanceof Error ? error.message : '新报销准备失败')
+      const message = apiErrorMessage(error, '无法按新表单重新填写，请重试')
+      if (workspaceConfirmationRequired.value || drafts.mutationError === message) drafts.mutationError = ''
+      workspaceActionError.value = message
+      workspaceNewRetry.value = workspaceConfirmationRequired.value ? 'confirm' : 'replace'
     }
   } finally {
     if (acceptsReplacement()) { replacingTemplate.value = false; initializingWorkspace.value = false }
@@ -2317,7 +2398,7 @@ async function resolveDepartmentForApproval(
     }
     if (opened.relatedApprovals.length) {
       acceptAuthoritativeRelatedApprovals()
-      ElMessage.warning('已打开当前报销并保留原有关联，请在出差审批中核对后再调整。')
+      shortNotice.warning('已打开当前报销并保留原有关联，请在出差审批中核对后再调整。')
       return
     }
     await verifyRelatedApprovals(requestedSelections)
@@ -2402,7 +2483,7 @@ function selectMobileStep(step: number): void {
 }
 async function advanceMobileStep(): Promise<void> {
   if (!isGeneral.value && mobileStep.value === 0 && !selectedRelatedApprovals.value.length) {
-    ElMessage.warning('请至少关联一张已通过的出差审批')
+    shortNotice.warning('请至少关联一张已通过的出差审批')
     return
   }
   if (mobileStep.value < mobileSteps.value.length - 1) {
@@ -2444,20 +2525,48 @@ async function retrySubmissionRecovery(): Promise<void> {
     })
   } catch { /* Render the recovery error in the submission card. */ }
 }
-async function refreshSubmissionService(refreshProgress = false): Promise<void> {
+async function refreshSubmissionService(refreshProgress = false, event?: MouseEvent): Promise<void> {
   if (refreshingServiceStatus.value) return
   const scope = sessionScope()
+  const trigger = event?.currentTarget
+  const hadFocus = trigger instanceof HTMLElement && document.activeElement === trigger
+  const draftId = drafts.currentDraft?.id
+  const step = mobileStep.value
+  if (trigger) refreshingServiceMessage.value = submissionServiceMessage.value
   refreshingServiceStatus.value = true
   try {
-    const results = await Promise.allSettled([
+    const [config, progress] = await Promise.allSettled([
       auth.refreshPublicConfig(),
       ...(refreshProgress ? [submission.pollNow()] : [health.check()]),
     ])
-    const failed = results.find((result) => result.status === 'rejected')
-    if (failed?.status === 'rejected') throw failed.reason
-  } catch (error) {
-    if (scope === sessionScope()) showRequestError(error instanceof Error ? error.message : '服务状态刷新失败，请重试')
-  } finally { if (scope === sessionScope()) refreshingServiceStatus.value = false }
+    if (scope !== sessionScope()) return
+    if (config.status === 'fulfilled') serviceRefreshError.value = ''
+    else if (!(refreshProgress && progress?.status === 'rejected' && submission.requestError)) {
+      serviceRefreshError.value = apiErrorMessage(config.reason, '服务状态刷新失败，请重试')
+    }
+  } finally {
+    if (scope === sessionScope()) {
+      refreshingServiceMessage.value = ''
+      refreshingServiceStatus.value = false
+    }
+  }
+  if (!hadFocus || submissionServiceMessage.value || serviceRefreshError.value) return
+  await nextTick()
+  if (trigger.isConnected || document.activeElement !== document.body || scope !== sessionScope()
+    || draftId !== drafts.currentDraft?.id || step !== mobileStep.value) return
+  const review = reimbursementPage.value?.querySelector<HTMLElement>('[data-testid="mobile-review-step"]')
+  const submit = reimbursementPage.value?.querySelector<HTMLElement>('[data-oa-submit-action]:not(:disabled)')
+  if (submit) {
+    const box = submit.getBoundingClientRect()
+    const { top, bottom } = props.mobile ? { top: 0, bottom: window.innerHeight } : workspaceViewport(submit)
+    if (box.height && box.top >= top && box.bottom <= bottom) {
+      submit.focus({ preventScroll: true })
+      return
+    }
+  }
+  const target = review?.getClientRects().length ? firstVisibleWorkspaceAction(review, true) ?? review : undefined
+  if (target) target.focus({ preventScroll: true })
+  else restoreWorkspaceFocus()
 }
 onMounted(async () => { void health.check(); await auth.bootstrap(); await initializeWorkspace() })
 // Increment synchronously even for A -> B -> A within one tick. The asynchronous
@@ -2487,7 +2596,12 @@ watch([sessionScope, reimbursementSubject], ([currentScope, subject], [, previou
   departmentBindingError.value = ''
   submitFlowPending.value = false
   refreshingMaterialStatus.value = false
+  materialStatusError.value = ''
+  reloadingMaterialDraft.value = false
+  materialDraftReloadError.value = ''
   refreshingServiceStatus.value = false
+  refreshingServiceMessage.value = ''
+  serviceRefreshError.value = ''
   recoveryGeneration++
   workspaceReader.invalidate()
   confirmingDraftReload.value = false
@@ -3032,7 +3146,7 @@ onBeforeUnmount(() => {
         class="workspace-content"
       >
         <el-card
-          v-if="initializingWorkspace"
+          v-if="initializingWorkspace && !reloadingMaterialDraft && !showWorkspaceDuringRetry"
           shadow="never"
           class="content-card"
           aria-busy="true"
@@ -3084,16 +3198,38 @@ onBeforeUnmount(() => {
             class="workspace-alert"
           >
             <template
-              v-if="workspaceConfirmationRequired"
+              v-if="workspaceConfirmationRequired || workspaceNewRetry"
               #actions
             >
-              <el-button
+              <PendingActionButton
+                v-if="workspaceNewRetry === 'confirm' || (!workspaceNewRetry && workspaceConfirmationRequired)"
                 link
                 type="primary"
+                :busy="initializingWorkspace"
                 @click="confirmCurrentWorkspace"
               >
                 核对当前报销
-              </el-button>
+              </PendingActionButton>
+              <PendingActionButton
+                v-else-if="workspaceNewRetry === 'new'"
+                link
+                type="primary"
+                :busy="initializingWorkspace"
+                :disabled="newReimbursementDisabled"
+                @click="newReimbursement"
+              >
+                重试新开
+              </PendingActionButton>
+              <PendingActionButton
+                v-else-if="workspaceNewRetry === 'replace'"
+                link
+                type="primary"
+                :busy="replacingTemplate"
+                :disabled="!canReplaceOutdatedForm || replacingTemplate || drafts.busy"
+                @click="replaceOutdatedForm"
+              >
+                按新表单重新填写
+              </PendingActionButton>
             </template>
           </ActionableAlert>
           <ActionableAlert
@@ -3133,13 +3269,13 @@ onBeforeUnmount(() => {
               >
                 前往系统设置确认表单
               </el-button>
-              <el-button
+              <PendingActionButton
                 :type="templateNeedsAdmin && auth.isAdmin ? 'default' : 'primary'"
-                :loading="drafts.loadingReimbursementOptions"
+                :busy="drafts.loadingReimbursementOptions"
                 @click="refreshFormOptions"
               >
                 {{ templateNeedsAdmin ? '重新检查表单' : '刷新表单与审批' }}
-              </el-button>
+              </PendingActionButton>
             </template>
           </ActionableAlert>
           <ActionableAlert
@@ -3364,6 +3500,7 @@ onBeforeUnmount(() => {
                   <ExpenseSummaryCard
                     :mobile="props.mobile"
                     :preview-disabled-reason="historyOrigin ? '' : previewDisabledReason"
+                    :preview-pending="!historyOrigin && outputAvailability.previewPending"
                     :history="Boolean(historyOrigin)"
                     readonly
                     preview-only
@@ -3392,7 +3529,7 @@ onBeforeUnmount(() => {
                   <dt>{{ isGeneral ? '报销主体' : '所属公司' }}</dt><dd>{{ receiptDetails.companyLabel }}</dd>
                 </div>
                 <div v-if="receiptDetails?.budgetLabel">
-                  <dt>{{ isGeneral ? '预算代码' : '预算代码 / 项目' }}</dt><dd>{{ receiptDetails.budgetLabel }}</dd>
+                  <dt>预算代码</dt><dd>{{ receiptDetails.budgetLabel }}</dd>
                 </div>
                 <div v-if="receiptDetails?.travelTypeLabel">
                   <dt>出差类别</dt><dd>{{ receiptDetails.travelTypeLabel }}</dd>
@@ -3694,11 +3831,12 @@ onBeforeUnmount(() => {
               </template>
             </ActionableAlert>
             <SubmissionServiceNotice
-              v-if="!submittedResult && showSubmissionServiceInWorkspace && submissionServiceMessage"
-              :message="submissionServiceMessage"
+              v-if="!submittedResult && showSubmissionServiceInWorkspace && (displayedSubmissionServiceMessage || serviceRefreshError)"
+              :message="displayedSubmissionServiceMessage"
+              :refresh-error="serviceRefreshError"
               :loading="refreshingServiceStatus"
               :checking="submission.oaSubmissionEnabled === null"
-              @refresh="refreshSubmissionService()"
+              @refresh="refreshSubmissionService(false, $event)"
             />
             <template v-if="submittedReimbursement">
               <ExpenseItemsCard
@@ -3888,7 +4026,7 @@ onBeforeUnmount(() => {
                       <dd>{{ displayedCompanyLabel || '选择出差审批后自动填入' }}</dd>
                     </div>
                     <div class="derived-accounting-list__row">
-                      <dt>预算代码 / 项目</dt>
+                      <dt>预算代码</dt>
                       <dd>{{ displayedBudgetLabel || '选择出差审批后自动填入' }}</dd>
                     </div>
                     <div class="derived-accounting-list__row">
@@ -3945,7 +4083,7 @@ onBeforeUnmount(() => {
               v-if="!submittedResult"
               v-show="!props.mobile || mobileStep === materialStep || (!isGeneral && mobileStep === 1)"
               class="editor-fieldset"
-              :disabled="formReadOnly"
+              :disabled="formOperationBlocked"
             >
               <section
                 v-if="!isGeneral"
@@ -3981,9 +4119,6 @@ onBeforeUnmount(() => {
                   class="mobile-step-heading"
                 >
                   <h2>费用与材料</h2>
-                  <p>
-                    可从文件管理器或系统相册上传票据和证明材料。
-                  </p>
                   <p v-if="!isGeneral">
                     仅申请出差补助时无需添加费用或上传材料。
                   </p>
@@ -3994,8 +4129,11 @@ onBeforeUnmount(() => {
                   :readonly="formReadOnly"
                   :dialog-container="reimbursementPage"
                   :refreshing-material-status="refreshingMaterialStatus"
+                  :material-status-error="materialStatusError"
+                  :refreshing-draft="reloadingMaterialDraft"
+                  :draft-refresh-error="materialDraftReloadError"
                   :save-error="saveError"
-                  @refresh-draft="openSavedReimbursement(drafts.currentDraft.id)"
+                  @refresh-draft="reloadMaterialDraft"
                   @refresh-material-status="refreshMaterialStatus"
                   @material-revision-changed="reconcileMaterialRevision"
                 />
@@ -4007,6 +4145,7 @@ onBeforeUnmount(() => {
               :id="`reimbursement-step-${reviewStep}`"
               class="mobile-step-panel"
               data-testid="mobile-review-step"
+              tabindex="-1"
             >
               <header
                 v-if="props.mobile"
@@ -4030,6 +4169,8 @@ onBeforeUnmount(() => {
                 :mobile="props.mobile"
                 :readonly="formReadOnly"
                 :preview-disabled-reason="previewDisabledReason"
+                :preview-disabled-description-id="materialPreviewNotice ? materialPreviewNoticeId : undefined"
+                :preview-pending="outputAvailability.previewPending"
                 :before-preview="props.mobile || formReadOnly ? undefined : prepareExcelPreview"
               >
                 <template #submission>
@@ -4037,14 +4178,15 @@ onBeforeUnmount(() => {
                     v-if="!formReadOnly && (localUploadFailureReason || drafts.pendingUploads.length || missingMaterialItems.length || materialSubmissionIssues.length)"
                     class="material-checklist"
                     data-testid="material-checklist"
-                    role="status"
                   >
-                    <MaterialStatusRow
+                    <ActionableAlert
                       v-if="localUploadFailureReason"
-                      class="material-checklist-row"
+                      message="有文件上传失败，暂不能预览 Excel 或提交 OA。"
+                      :message-id="materialPreviewNotice === 'failed-upload' ? materialPreviewNoticeId : undefined"
+                      type="warning"
+                      role="status"
                       data-testid="local-upload-failure"
                     >
-                      <span>有文件上传失败，暂不能预览 Excel 或提交 OA。</span>
                       <template #actions>
                         <el-button
                           link
@@ -4054,14 +4196,14 @@ onBeforeUnmount(() => {
                           去处理失败文件
                         </el-button>
                       </template>
-                    </MaterialStatusRow>
-                    <MaterialStatusRow
+                    </ActionableAlert>
+                    <ActionableAlert
                       v-if="drafts.pendingUploads.length"
-                      class="material-checklist-row"
+                      :message="`还有 ${drafts.pendingUploads.length} 份材料尚未完成上传，暂不能预览 Excel 或提交 OA。`"
+                      :message-id="materialPreviewNotice === 'pending-upload' ? materialPreviewNoticeId : undefined"
+                      type="warning"
+                      role="status"
                     >
-                      <strong>
-                        还有 {{ drafts.pendingUploads.length }} 份材料尚未完成上传，暂不能预览 Excel 或提交 OA。
-                      </strong>
                       <template #actions>
                         <el-button
                           link
@@ -4071,19 +4213,15 @@ onBeforeUnmount(() => {
                           去查看上传进度
                         </el-button>
                       </template>
-                    </MaterialStatusRow>
-                    <MaterialStatusRow
+                    </ActionableAlert>
+                    <ActionableAlert
                       v-for="(entry, index) in missingMaterialItems"
                       :key="entry.item.id"
-                      class="material-checklist-row"
+                      :message="index === 0 ? `还有 ${missingMaterialItems.length} 笔费用需补材料，补齐后才能提交 OA。` : ''"
+                      type="warning"
+                      role="status"
                     >
-                      <span>
-                        <strong
-                          v-if="index === 0"
-                          class="material-checklist-heading"
-                        >
-                          还有 {{ missingMaterialItems.length }} 笔费用需补材料，补齐后才能提交 OA。
-                        </strong>
+                      <span :class="{ 'material-checklist-detail': index === 0 }">
                         {{ entry.item.description || '费用明细' }} · ¥{{ entry.item.amount }} · 缺{{ entry.missing.join('、') }}
                       </span>
                       <template #actions>
@@ -4095,19 +4233,16 @@ onBeforeUnmount(() => {
                           去补齐
                         </el-button>
                       </template>
-                    </MaterialStatusRow>
-                    <MaterialStatusRow
+                    </ActionableAlert>
+                    <ActionableAlert
                       v-for="(issue, index) in materialSubmissionIssues"
                       :key="issue.file.id"
-                      class="material-checklist-row"
+                      :message="index === 0 ? `还有 ${materialSubmissionIssues.length} 份材料待处理，处理后才能预览 Excel 或提交 OA。` : ''"
+                      :message-id="index === 0 && materialPreviewNotice === 'material-issue' ? materialPreviewNoticeId : undefined"
+                      type="warning"
+                      role="status"
                     >
-                      <span>
-                        <strong
-                          v-if="index === 0"
-                          class="material-checklist-heading"
-                        >
-                          还有 {{ materialSubmissionIssues.length }} 份材料待处理，处理后才能预览 Excel 或提交 OA。
-                        </strong>
+                      <span :class="{ 'material-checklist-detail': index === 0 }">
                         {{ issue.file.name }} · {{ issue.reason }}
                       </span>
                       <template #actions>
@@ -4119,7 +4254,7 @@ onBeforeUnmount(() => {
                           去处理
                         </el-button>
                       </template>
-                    </MaterialStatusRow>
+                    </ActionableAlert>
                   </div>
                   <div class="review-submission-controls">
                     <div class="submission-actions">
@@ -4144,6 +4279,7 @@ onBeforeUnmount(() => {
                         v-if="!props.mobile"
                         type="primary"
                         size="large"
+                        data-oa-submit-action
                         :loading="submitFlowPending || submission.submitting"
                         :disabled="Boolean(submissionButtonReason)"
                         :title="submissionButtonReason"
@@ -4153,12 +4289,13 @@ onBeforeUnmount(() => {
                       </el-button>
                     </div>
                     <SubmissionServiceNotice
-                      v-if="!showSubmissionServiceInWorkspace && submissionServiceMessage"
+                      v-if="!showSubmissionServiceInWorkspace && (displayedSubmissionServiceMessage || serviceRefreshError)"
                       class="submission-service-notice--review"
-                      :message="submissionServiceMessage"
+                      :message="displayedSubmissionServiceMessage"
+                      :refresh-error="serviceRefreshError"
                       :loading="refreshingServiceStatus"
                       :checking="submission.oaSubmissionEnabled === null"
-                      @refresh="refreshSubmissionService()"
+                      @refresh="refreshSubmissionService(false, $event)"
                     />
                   </div>
                 </template>
@@ -4183,6 +4320,7 @@ onBeforeUnmount(() => {
                   </el-button>
                   <el-button
                     type="primary"
+                    :data-oa-submit-action="mobileStep === reviewStep ? '' : undefined"
                     :loading="mobileStep === reviewStep && (canReplaceOutdatedForm
                       ? replacingTemplate
                       : submitFlowPending || submission.submitting)"
@@ -4270,9 +4408,10 @@ onBeforeUnmount(() => {
       <template #service-error>
         <ActionableAlert
           class="workspace-service-status"
-          :class="props.mobile ? 'hero-service-status--mobile workspace-notice-inline-action' : 'hero-service-status'"
+          :class="props.mobile ? 'hero-service-status--mobile' : 'hero-service-status'"
           message="服务暂不可用"
           omit-retry-hint
+          compact
         >
           <template #actions>
             <PendingActionButton
@@ -4828,9 +4967,8 @@ p.reimbursement-switch-note {
   border-top: 1px solid var(--el-border-color-lighter);
 }
 .submission-feedback-actions .el-button { min-height: 36px; margin: 0; }
-.material-checklist { margin-top: 16px; padding: 14px 16px; border-radius: 10px; background: var(--expense-material-warning-background); color: var(--expense-warning-text-color); font-size: var(--expense-font-size-supporting); }
-.material-checklist-row + .material-checklist-row { margin-top: 8px; }
-.material-checklist-heading { display: block; margin-bottom: 4px; }
+.material-checklist { display: grid; gap: 8px; margin-top: 16px; }
+.material-checklist-detail { display: block; margin-top: 4px; color: var(--expense-warning-text-color); }
 .page-shell--mobile {
   --workspace-gap: 14px;
   --workspace-card-padding: 16px;

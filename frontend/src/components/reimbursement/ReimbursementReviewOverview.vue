@@ -33,7 +33,7 @@ const emit = defineEmits<{ approvals: [] }>()
       <div><dt>{{ general ? '报销主体' : '所属公司' }}</dt><dd>{{ company || (general ? '待选择' : '尚未关联审批') }}</dd></div>
       <div><dt>报销部门</dt><dd>{{ department }}</dd></div>
       <div>
-        <dt>{{ general ? '预算代码' : '预算代码 / 项目' }}</dt><dd>{{ budget || (general ? '待选择' : '尚未关联审批') }}</dd>
+        <dt>预算代码</dt><dd>{{ budget || (general ? '待选择' : '尚未关联审批') }}</dd>
       </div>
       <template v-if="general">
         <div><dt>关联审批单</dt><dd>{{ approvalCount ? `已关联 ${approvalCount} 张` : '未关联' }}</dd></div>

@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, useId } from 'vue'
 import RequestErrorMessage from '@/components/RequestErrorMessage.vue'
-import type { MaterialRecognitionStatus } from '@/utils/receiptFiles'
+import PendingActionButton from '@/components/PendingActionButton.vue'
+import type { MaterialRecognitionStatus, MaterialRecovery } from '@/utils/receiptFiles'
+import MaterialStateRecoveryNotice from './MaterialStateRecoveryNotice.vue'
 
 const props = withDefaults(defineProps<{
   name: string
@@ -10,12 +12,12 @@ const props = withDefaults(defineProps<{
   previewLabel?: string
   summary?: string
   inlineActions?: boolean
-  mobile?: boolean
   actionReason?: string
   sharedActionReason?: { id: string; text: string }
   recognition?: MaterialRecognitionStatus
-}>(), { summary: '', previewLabel: undefined, actionReason: '', sharedActionReason: undefined, recognition: undefined })
-defineEmits<{ preview: []; retry: [] }>()
+  recovery?: MaterialRecovery
+}>(), { summary: '', previewLabel: undefined, actionReason: '', sharedActionReason: undefined, recognition: undefined, recovery: undefined })
+defineEmits<{ preview: []; retry: [event: MouseEvent]; reconcile: [event: MouseEvent] }>()
 const reasonId = useId()
 const describedBy = computed(() => {
   if (!props.actionReason) return undefined
@@ -26,10 +28,7 @@ const describedBy = computed(() => {
 <template>
   <div
     class="expense-material-file"
-    :class="{
-      'expense-material-file--inline-actions': inlineActions,
-      'expense-material-file--mobile': mobile,
-    }"
+    :class="{ 'expense-material-file--inline-actions': inlineActions }"
   >
     <button
       v-if="previewAvailable"
@@ -55,25 +54,33 @@ const describedBy = computed(() => {
       v-if="$slots.actions || recognition"
       class="material-actions"
     >
+      <PendingActionButton
+        v-if="recognition"
+        class="material-recognition-retry"
+        type="primary"
+        plain
+        size="small"
+        :busy="recognition.retrying"
+        :disabled="Boolean(actionReason)"
+        :aria-describedby="describedBy"
+        @click="$emit('retry', $event)"
+      >
+        重新识别
+      </PendingActionButton>
       <slot
         name="actions"
         :described-by="describedBy"
       />
-      <el-button
-        v-if="recognition"
-        type="primary"
-        plain
-        size="small"
-        :loading="recognition.retrying"
-        :disabled="Boolean(actionReason)"
-        :aria-describedby="describedBy"
-        @click="$emit('retry')"
-      >
-        重新识别
-      </el-button>
     </div>
+    <MaterialStateRecoveryNotice
+      v-if="recovery"
+      :message="recovery.message"
+      :busy="recovery.busy"
+      :loading="recovery.loading"
+      @reload="$emit('reconcile', $event)"
+    />
     <p
-      v-if="recognition?.error"
+      v-else-if="recognition?.error"
       class="field-error expense-material-file__recognition-error"
     >
       <RequestErrorMessage
@@ -99,10 +106,15 @@ const describedBy = computed(() => {
 :is(.linked-proof-summary, .expense-material-file__action-reason) { margin: 0; color: var(--expense-supporting-text-color); overflow-wrap: anywhere; }
 .material-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; }
 .material-actions :deep(.el-button) { margin-left: 0; }
+.material-actions :deep(.material-recognition-retry[aria-busy='true'])::after { inset-inline-start: 1px; }
 .expense-material-file__recognition-error { margin: 0; overflow-wrap: anywhere; }
 .expense-material-file--inline-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
 .expense-material-file--inline-actions :is(.material-preview, .expense-material-file__name) { flex: 1 1 5.5em; min-width: 0; }
-.expense-material-file--inline-actions :is(.linked-proof-summary, .expense-material-file__action-reason, .expense-material-file__recognition-error) { flex-basis: 100%; order: 1; }
+.expense-material-file--inline-actions :is(.linked-proof-summary, .expense-material-file__action-reason, .expense-material-file__recognition-error, .material-state-recovery) { flex-basis: 100%; order: 1; }
 .expense-material-file--inline-actions .material-actions { flex: none; margin-inline-start: auto; }
-.expense-material-file--inline-actions.expense-material-file--mobile :deep(.material-actions .el-button) { min-height: 44px; }
+@media (max-width: 360px) {
+  .expense-material-file--inline-actions :is(.material-preview, .expense-material-file__name) {
+    flex-basis: 100%;
+  }
+}
 </style>

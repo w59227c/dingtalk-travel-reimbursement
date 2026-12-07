@@ -18,7 +18,11 @@ from app.core.errors import ApiError
 from app.domain.categories import ExpenseCategory
 from app.domain.expenses import calculate_expense_totals
 from app.domain.material_classification import material_classification
-from app.domain.reimbursement_proofs import payment_proof_required
+from app.domain.reimbursement_proofs import (
+    has_non_rail_evidence,
+    payment_proof_category,
+    payment_proof_required,
+)
 from app.integrations.dingtalk.client import DINGTALK_ACCESS_CONFIGURATION_ERRORS
 from app.integrations.dingtalk.workflow import DingTalkWorkflowClient, FormOption
 from app.models.reimbursement import (
@@ -1423,9 +1427,11 @@ def validate_submission_evidence(
         if (
             payment_proof_required(
                 amount=item.amount,
-                category=_proof_category(item),
-                rail_type=_authoritative_rail_type(item, evidence),
+                category=payment_proof_category(
+                    item.category, item.subject_value, item.transport_type
+                ),
                 receipt_count=1 if item.source_file_id else item.receipt_count,
+                source_category=evidence.get("categoryId"),
             )
             and not item.payment_proof_file_ids
         ):
@@ -1445,11 +1451,10 @@ def _evidence_requires_cny_confirmation(evidence: dict[str, object]) -> bool:
 def _authoritative_rail_type(
     item: ReimbursementDraftExpenseItemInput, evidence: dict[str, object]
 ) -> str:
-    # "other" is an unclassified fallback, not positive non-rail evidence.
-    if _proof_category(item) is not ExpenseCategory.RAIL_FARE or evidence.get("categoryId") not in (
-        None,
-        "other",
-        "rail_fare",
+    if (
+        payment_proof_category(item.category, item.subject_value, item.transport_type)
+        is not ExpenseCategory.RAIL_FARE
+        or has_non_rail_evidence(evidence.get("categoryId"))
     ):
         return "unknown"
     observed = evidence.get("railType")
@@ -1458,16 +1463,6 @@ def _authoritative_rail_type(
             return str(observed)
         return item.rail_type if item.rail_type != "unknown" else str(observed)
     return item.rail_type
-
-
-def _proof_category(item: ReimbursementDraftExpenseItemInput) -> ExpenseCategory:
-    if (
-        item.subject_value
-        and item.category == ExpenseCategory.LOCAL_TRANSPORT
-        and item.transport_type == "rail"
-    ):
-        return ExpenseCategory.RAIL_FARE
-    return item.category
 
 
 def file_ocr_evidence(file: ReimbursementDraftFile | None) -> dict[str, object]:

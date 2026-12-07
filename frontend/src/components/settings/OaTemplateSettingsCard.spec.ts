@@ -203,7 +203,7 @@ function findButton(wrapper: Pick<ReturnType<typeof mount>, 'findAll'>, text: st
   return wrapper.findAll('button').find((button) => button.text().trim() === text)
 }
 
-function mountSettingsPage(mobile: boolean) {
+function mountSettingsPage(mobile: boolean, attachTo?: HTMLElement) {
   const pinia = createPinia()
   useAuthStore(pinia).session = {
     user: { userId: 'synthetic-admin', name: '合成管理员' },
@@ -211,6 +211,7 @@ function mountSettingsPage(mobile: boolean) {
   }
   return mount(SettingsAdminView, {
     props: { mobile },
+    attachTo,
     global: {
       plugins: [pinia, ElementPlus],
       stubs: {
@@ -255,6 +256,39 @@ describe('OaTemplateSettingsCard', () => {
     })
     vi.mocked(inspectOaTemplateCatalog).mockResolvedValue(inspection())
     vi.mocked(confirmOaTemplateCatalog).mockResolvedValue(catalog(4))
+  })
+
+  it.each([false, true])('focuses the invalid template field after inspection is requested (mobile=%s)', async mobile => {
+    const page = mountSettingsPage(mobile, document.body)
+    try {
+      await flushPromises()
+      const reimbursement = page.get<HTMLInputElement>('input[aria-label="报销 processCode"]')
+      const travel = page.get<HTMLInputElement>('input[aria-label="出差模板 1 profileKey"]')
+      const inspect = findButton(page, '读取并检查模板')!
+      const inspectButton = inspect.element as HTMLButtonElement
+      for (const field of [reimbursement, travel]) {
+        const value = field.element.value
+        const formItem = field.element.closest<HTMLElement>('.el-form-item')!
+        const scroll = vi.fn()
+        formItem.scrollIntoView = scroll
+        await field.setValue('')
+        inspectButton.focus()
+        await inspect.trigger('click')
+        await flushPromises()
+
+        expect(inspectOaTemplateCatalog).not.toHaveBeenCalled()
+        const explanation = formItem.querySelector('.el-form-item__error')
+        expect(explanation?.textContent).toContain('只能包含')
+        expect(field.attributes('aria-invalid')).toBe('true')
+        expect(field.attributes('aria-describedby')).toBe(explanation?.id)
+        expect(document.activeElement).toBe(field.element)
+        expect(scroll).toHaveBeenCalledExactlyOnceWith({ block: 'center', behavior: 'instant' })
+        await field.setValue(value)
+        expect(field.attributes('aria-describedby')).toBeUndefined()
+      }
+    } finally {
+      page.unmount()
+    }
   })
 
   it.each([false, true])('shows the ready reimbursement template in a disclosure (mobile=%s)', async (mobile) => {

@@ -51,12 +51,11 @@ describe('rail expense applicability', () => {
 
 describe('payment proof requirement', () => {
   it.each([
-    ['500.00', 'hotel', 'unknown', false], ['500.01', 'hotel', 'unknown', true],
-    ['600.00', 'rail_fare', 'high_speed', false], ['600.00', 'rail_fare', 'regular', true],
-    ['600.00', 'rail_fare', 'emu', true], ['600.00', 'hotel', 'high_speed', true],
-    ['', 'hotel', 'unknown', false],
-  ] as const)('requires proof for %s %s %s: %s', (amount, category, railType, expected) => {
-    expect(requiresPaymentProof({ amount, category, railType })).toBe(expected)
+    ['500.00', 'lodging', false], ['500.01', 'lodging', true],
+    ['600.00', 'rail_fare', false], ['600.00', 'office', true],
+    ['', 'lodging', false],
+  ] as const)('requires proof for %s %s: %s', (amount, category, expected) => {
+    expect(requiresPaymentProof({ amount, category })).toBe(expected)
   })
 
   it('exempts manual aggregates and keeps source receipts subject to the single-ticket rule', () => {
@@ -68,11 +67,10 @@ describe('payment proof requirement', () => {
   })
 
   it.each([
-    { subjectValue: undefined, transportType: 'rail', railType: 'high_speed', expected: true },
-    { subjectValue: 'synthetic-transport', transportType: 'rail', railType: 'high_speed', expected: false },
-    { subjectValue: 'synthetic-transport', transportType: 'rail', railType: 'emu', expected: true },
-    { subjectValue: 'synthetic-transport', transportType: 'taxi', railType: 'high_speed', expected: true },
-  ] as const)('keeps the high-speed exemption scoped to the chosen expense subject and transport: %j', ({ expected, ...item }) => {
+    { subjectValue: undefined, transportType: 'rail', expected: true },
+    { subjectValue: 'synthetic-transport', transportType: 'rail', expected: false },
+    { subjectValue: 'synthetic-transport', transportType: 'taxi', expected: true },
+  ] as const)('scopes the train-ticket exemption to railway transport in ordinary expenses: %j', ({ expected, ...item }) => {
     expect(requiresPaymentProof({ ...item, amount: '600.00', category: 'local_transport' })).toBe(expected)
   })
 

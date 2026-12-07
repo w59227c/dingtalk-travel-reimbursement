@@ -24,14 +24,14 @@ describe('itinerary option presentation', () => {
     const result = itineraryOptionPresentation(file)
     expect(result.label).toContain('行程明细未识别')
     expect(result.summary).toContain('行程明细未识别')
-    expect(result.summary).not.toContain('0 次行程')
+    expect(result.summary).not.toContain('0 段行程')
   })
 
   it('includes useful amounts, date, trip count, route, and file name without guessing unrecognized fields', () => {
     const result = itineraryOptionPresentation(proof())
-    expect(result.label).toBe('打车行程单3.pdf · ¥9.20 · 1 次行程')
-    expect(result.summary).toBe('合计 ¥9.20 · 2026-07-06 · 1 次行程')
-    expect(result.route).toBe('示例存储 → 示例酒店')
+    expect(result.label).toBe('打车行程单3.pdf · ¥9.20 · 1 段行程')
+    expect(result.summary).toBe('合计 ¥9.20 · 2026-07-06 · 1 段行程')
+    expect(result.route?.text).toBe('示例存储 → 示例酒店')
     expect(result.association).toBe('尚未关联')
     for (const term of ['9.20', '2026-07-06', '示例存储', '示例酒店', '打车行程单3.pdf']) expect(result.searchText).toContain(term)
     const file = proof()
@@ -63,16 +63,18 @@ describe('itinerary option presentation', () => {
     const result = file.ocrResult as ItineraryOcrResult
     result.summary.amount = '29.20'
     result.summary.endDate = '2026-07-07'
-    result.trips.push({ ...result.trips[0]!, row: 2, date: '2026-07-07', amount: '20.00', origin: '示例酒店', destination: '示例存储' })
+    result.trips.push({ ...result.trips[0]!, row: 2, date: '2026-07-07', time: '08:15:00', amount: '20.00', origin: '示例酒店', destination: '示例机场' })
     const presentation = itineraryOptionPresentation(file, [], {
       sourceFileId: 'invoice', itineraryFileId: 'proof', basis: 'amount_date_route',
-      transportType: 'ride_hailing', trip: result.trips[0]!,
+      transportType: 'ride_hailing', trip: result.trips[1]!,
     })
-    expect(presentation.summary).toBe('合计 ¥29.20 · 2026-07-06 至 2026-07-07 · 2 次行程')
-    expect(presentation.matchedTripSummary).toBe('推荐行程 ¥9.20 · 2026-07-06')
-    expect(presentation.route).toBe('示例存储 → 示例酒店')
-    expect(presentation.searchText).toContain('20.00')
-    expect(itineraryOptionPresentation(file).route).toContain('多行程：')
+    expect(presentation.summary).toBe('合计 ¥29.20 · 2026-07-06 至 2026-07-07 · 2 段行程')
+    expect(presentation.matchedTripSummary).toBe('推荐行程 ¥20.00 · 2026-07-07')
+    expect(presentation.route?.text).toBe('示例酒店 → 示例机场')
+    expect(presentation.searchText).toContain('示例存储 → 示例酒店')
+    expect(presentation.tripRoutes[1]?.searchText).toContain('20.00')
+    expect(presentation.tripRoutes[1]?.searchText).toContain('08:15:00')
+    expect(itineraryOptionPresentation(file).route?.text).toBe('示例存储 → 示例酒店')
   })
 
   it('shows existing associations and uncertainty instead of approval or zero amounts', () => {

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Download } from '@element-plus/icons-vue'
-import { ElMessage } from 'element-plus'
+import { shortNotice } from '@/utils/shortNotice'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { apiErrorMessage } from '@/api/errors'
 import { downloadBlob } from '@/api/excel'
@@ -38,18 +38,18 @@ async function download(): Promise<void> {
     if (controller !== pending) return
     const count = report.scope === 'system' ? report.systemEvents.length : report.requests.length
     if (!count) {
-      ElMessage.info('所选范围内暂无可导出的日志')
+      shortNotice.info('所选范围内暂无可导出的日志')
       return
     }
     const timestamp = report.generatedAt.slice(0, 19).replaceAll(':', '-') + 'Z'
     const filename = `报销排查-${labels[report.scope]}-${timestamp}.private.json`
     downloadBlob(new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' }), filename)
     if (report.eventLimitReached || ('requestLimitReached' in report && report.requestLimitReached)) {
-      ElMessage.warning({ message: '已导出部分日志，文件内已标明达到导出上限。', showClose: true })
+      shortNotice.warning('已导出部分日志，文件内已标明达到导出上限。', { showClose: true })
     }
   } catch (failure) {
     if (controller === pending) {
-      ElMessage.error({ message: apiErrorMessage(failure, '日志导出失败，请重试'), showClose: true })
+      shortNotice.error(apiErrorMessage(failure, '日志导出失败，请重试'), { showClose: true })
     }
   } finally {
     if (controller === pending) cancel()

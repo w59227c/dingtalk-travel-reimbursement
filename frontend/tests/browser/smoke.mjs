@@ -182,6 +182,128 @@ async function openKind(page, kind, mobile) {
   if (mobile) await page.locator('.mobile-step-nav').getByRole('button', { name: /费用材料/ }).click()
 }
 
+async function inlineReimbursementFeedback(page, mobile, png) {
+  currentCase = `inline-reimbursement-feedback-${page.viewportSize().width}`
+  const origin = new URL(page.url()).origin
+  const drafts = '**/api/reimbursements/drafts'
+  const uploads = '**/api/reimbursements/drafts/*/files?*'
+  const workspace = '**/api/reimbursements/workspace*'
+  const retryResult = Promise.withResolvers()
+  let attempts = 0
+  await page.route(drafts, localRoute(origin, async route => {
+    if (route.request().method() !== 'POST') return route.fallback()
+    attempts += 1
+    if (attempts === 2) await retryResult.promise
+    return route.fulfill(failure(503, 'SYNTHETIC_TIMEOUT', `新开报销暂时失败 ${attempts}`))
+  }))
+  await page.route(uploads, localRoute(origin, route => route.request().method() === 'POST'
+    ? route.fulfill(failure(409, 'REIMBURSEMENT_FILE_DUPLICATE', '合成文件已在本次报销中上传'))
+    : route.fallback()))
+  try {
+    await page.goto(mobile ? '/m' : '/')
+    await openKind(page, 'travel', mobile)
+    const row = page.locator('.el-table__row:visible, .expense-mobile-card:visible').filter({ hasText: '合成原票.png' })
+    await row.getByTestId('edit-expense-item').click()
+    const editor = page.getByRole('dialog', { name: '编辑费用明细', exact: true })
+    const amount = editor.getByLabel('金额（元）', { exact: true })
+    const error = editor.locator('.el-form-item').filter({
+      has: page.getByLabel('金额（元）', { exact: true }),
+    }).locator('.el-form-item__error')
+    await amount.fill('36.001')
+    await editor.getByRole('button', { name: '保存', exact: true }).click()
+    await error.waitFor()
+    assert.equal(await error.innerText(), '金额必须为非负数，且最多两位小数')
+    assert(await error.evaluate(element => {
+      const field = element.closest('.el-form-item')
+      const input = field.querySelector('input')
+      return element.getBoundingClientRect().top >= input.getBoundingClientRect().bottom
+        && element.getBoundingClientRect().right <= field.getBoundingClientRect().right + 1
+    }))
+    assert(await amount.evaluate(element => element === document.activeElement))
+    assert.equal(await page.locator('.el-message:visible').count(), 0)
+    await amount.fill('36.00')
+    await error.waitFor({ state: 'hidden' })
+    await editor.getByRole('button', { name: '取消', exact: true }).click()
+    await editor.waitFor({ state: 'hidden' })
+
+    const upload = page.getByRole('button', { name: '上传报销材料', exact: true })
+    const chooser = page.waitForEvent('filechooser')
+    await upload.click()
+    await (await chooser).setFiles(['合成重复甲.png', '合成重复乙.png'].map(name => ({
+      name, mimeType: 'image/png', buffer: png,
+    })))
+    const batch = page.getByTestId('batch-progress')
+    await batch.getByText(/已跳过 2 份重复文件/).waitFor()
+    assert.equal(await batch.getByTestId('batch-file').count(), 0)
+    assert.equal(await page.locator('.el-message:visible').count(), 0)
+
+    const confirm = page.locator('.el-message-box:visible').getByRole('button', { name: '确认新开', exact: true })
+    const feedback = page.locator('[data-attention-target="workspace"]')
+    await page.getByRole('button', { name: '新开一笔', exact: true }).click()
+    await confirm.click()
+    await feedback.getByText('新开报销暂时失败 1', { exact: true }).waitFor()
+    const retry = feedback.getByRole('button', { name: '重试新开', exact: true })
+    await retry.click()
+    const retryTop = await elementTop(retry)
+    const retryWidth = (await retry.boundingBox()).width
+    await confirm.click()
+    await retry.and(page.locator('[aria-busy="true"]')).waitFor()
+    assertStablePosition(await elementTop(retry), retryTop, 'New reimbursement retry while pending')
+    assert.equal((await retry.boundingBox()).width, retryWidth)
+    retryResult.resolve()
+    await feedback.getByText('新开报销暂时失败 2', { exact: true }).waitFor()
+    assertStablePosition(await elementTop(retry), retryTop, 'New reimbursement retry after another failure')
+    assert(await retry.isEnabled())
+
+    await page.route(workspace, localRoute(origin, route => route.fulfill(failure(
+      503, 'SYNTHETIC_TIMEOUT', '暂时无法读取当前报销',
+    ))), { times: 1 })
+    await retry.click()
+    await confirm.click()
+    await feedback.getByText('无法确认新开结果，请先核对当前报销', { exact: true }).waitFor()
+    const confirmCurrent = feedback.getByRole('button', { name: '核对当前报销', exact: true })
+    await confirmCurrent.click()
+    await feedback.waitFor({ state: 'hidden' })
+    assert.equal(attempts, 3)
+    assert.equal(await page.locator('.el-message:visible').count(), 0)
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
+  } finally {
+    retryResult.resolve()
+    await page.unroute(drafts)
+    await page.unroute(uploads)
+    await page.unroute(workspace)
+  }
+  console.log(`PASS ${currentCase}`)
+}
+
+async function railwayPaymentProof(page, mobile) {
+  for (const kind of ['travel', 'general']) {
+    currentCase = `railway-payment-proof-${kind}-${page.viewportSize().width}`
+    await openKind(page, kind, mobile)
+    const row = page.locator('.el-table__row:visible, .expense-mobile-card:visible')
+      .filter({ hasText: '合成原票.png' })
+    await row.locator('[aria-label="来源票据"]').getByRole('button', { name: '编辑', exact: true }).waitFor()
+    await row.getByTestId('edit-expense-item').click()
+    const dialog = page.getByRole('dialog', { name: '编辑费用明细', exact: true })
+    const required = dialog.getByText('单张票据超过 500 元须附付款凭证。', { exact: true })
+    await dialog.getByLabel('金额（元）', { exact: true }).fill('680.00')
+    await required.waitFor()
+    await dialog.locator('.expense-editor-basics .el-select__wrapper').click()
+    await page.getByRole('option', { name: kind === 'travel' ? '火车票' : '交通费', exact: true }).click()
+    if (kind === 'general') {
+      await dialog.locator('.el-select__wrapper').filter({
+        has: page.getByRole('combobox', { name: '打车类型', exact: true }),
+      }).click()
+      await page.getByRole('option', { name: '铁路', exact: true }).click()
+    }
+    await required.waitFor({ state: 'hidden' })
+    assert.equal(await dialog.getByText('铁路票种', { exact: true }).count(), 0)
+    await dialog.getByRole('button', { name: '取消', exact: true }).click()
+    await dialog.waitFor({ state: 'hidden' })
+    console.log(`PASS ${currentCase}`)
+  }
+}
+
 async function reviewSourceReceipt(page, mobile) {
   currentCase = `${mobile ? 'mobile' : 'desktop'}-review-source-receipt`
   await openKind(page, 'travel', mobile)
@@ -455,23 +577,48 @@ async function reviewSourceReceipt(page, mobile) {
   assert.deepEqual(labels.map(label => label.trim()).filter(label => expectedLabels.includes(label)), expectedLabels)
   const originalViewport = page.viewportSize()
   if (mobile) await page.setViewportSize({ width: 320, height: originalViewport.height })
+  const match = dialog.getByRole('button', { name: '自动匹配行程单', exact: true })
+  await match.click()
+  const matchNotice = page.locator('.short-notice:visible')
+  await matchNotice.getByText('本笔费用缺少可用于匹配的来源票据', { exact: true }).waitFor()
+  const firstMessageId = await matchNotice.getAttribute('id')
+  const firstMessageTop = await matchNotice.evaluate(node => getComputedStyle(node).top)
+  await match.click()
+  await page.waitForFunction(id => {
+    const notice = document.querySelector('.short-notice:not(.el-message-fade-leave-active)[style]:not([style*="display: none"])')
+    return notice?.id && notice.id !== id
+  }, firstMessageId)
+  assert.equal(await matchNotice.count(), 1)
+  assert.equal(await matchNotice.evaluate(node => getComputedStyle(node).top), firstMessageTop)
+  assert.equal(await matchNotice.locator('.el-message__badge:visible').count(), 0)
   const uploadPattern = '**/api/reimbursements/drafts/*/files?*'
   const requestId = 'upload-77a09b03f487c52ac91dfa496b2de53ab12cd987fe0034a1ef6a0a003'
+  const finishFirstUpload = Promise.withResolvers()
   let uploadAttempts = 0
-  await page.route(uploadPattern, localRoute(new URL(page.url()).origin, route => {
+  await page.route(uploadPattern, localRoute(new URL(page.url()).origin, async route => {
     if (route.request().method() !== 'POST') return route.fallback()
     uploadAttempts += 1
+    if (uploadAttempts === 1) await finishFirstUpload.promise
     return route.fulfill({ status: 504, json: {
       error: { code: 'FILE_UPLOAD_TIMEOUT', message: '文件检查超时，请重试' }, requestId,
     } })
   }))
   try {
+    await itineraryUpload.scrollIntoViewIfNeeded()
+    const [beforeUpload, beforeMatch] = await Promise.all([itineraryUpload.boundingBox(), match.boundingBox()])
+    await itineraryUpload.focus()
     const chooser = page.waitForEvent('filechooser')
     await itineraryUpload.click()
     await (await chooser).setFiles({ name: '合成行程单.png', mimeType: 'image/png', buffer: await readFile(join(root, 'synthetic.png')) })
+    await dialog.locator('[data-testid="editor-itinerary-upload"][aria-busy="true"]:focus').waitFor()
+    const [uploading, matching] = await Promise.all([itineraryUpload.boundingBox(), match.boundingBox()])
+    assertStablePosition(uploading.width, beforeUpload.width, 'Itinerary upload button width during upload')
+    assertStablePosition(matching.x, beforeMatch.x, 'Auto match position during itinerary upload')
+    finishFirstUpload.resolve()
     const failure = dialog.locator('.expense-upload-batch__file, .itinerary-upload-error')
     await failure.getByText('合成行程单.png', { exact: true }).waitFor()
     await failure.getByText(requestId, { exact: true }).waitFor()
+    await dialog.locator('.itinerary-upload-trigger:focus').waitFor()
     await page.context().grantPermissions(['clipboard-read', 'clipboard-write'])
     await failure.getByRole('button', { name: '复制请求编号' }).click()
     assert.equal(await page.evaluate(() => navigator.clipboard.readText()), requestId)
@@ -492,6 +639,7 @@ async function reviewSourceReceipt(page, mobile) {
     await remove.click()
     await failure.waitFor({ state: 'hidden' })
   } finally {
+    finishFirstUpload.resolve()
     await page.unroute(uploadPattern)
     await page.setViewportSize(originalViewport)
   }
@@ -532,6 +680,19 @@ async function resizeItineraryEditor(page, context, mobile, draft, csrfToken, pn
     if (route.request().method() !== 'GET') return route.continue()
     const response = await route.fetch()
     const body = await response.json()
+    const candidate = body.data.items.find(item => item.id === file.id)
+    assert(candidate)
+    candidate.materialEdits = {
+      kind: 'itinerary', amount: '199.00', startDate: '2026-11-13', endDate: '2026-11-14',
+      trips: [
+        {
+          date: '2026-11-13', amount: '61.60',
+          origin: '示例东区火车站社会停车库地下一层网约车上客区临时车辆停靠点北侧出入口',
+          destination: '示例机场商务酒店二号楼会议中心东侧门访客临时停车区东南角出入口',
+        },
+        { date: '2026-11-14', amount: '137.40', origin: '示例商务酒店', destination: '示例西站' },
+      ],
+    }
     body.data.items.push(...Array.from({ length: 12 }, (_, index) => ({
       ...file, id: `synthetic-itinerary-layout-${index}`, name: `合成额外行程单 ${index + 1}.png`,
     })))
@@ -571,6 +732,11 @@ async function resizeItineraryEditor(page, context, mobile, draft, csrfToken, pn
     assertStablePosition(await elementTop(save), saveTop, 'Expense save action after clearing itinerary search')
     await search.fill('合成响应式')
     await dialog.getByTestId('proof-material-list').locator('label').filter({ hasText: name }).click()
+    const candidate = dialog.locator('.proof-list-entry').filter({ hasText: name })
+    const shownRoute = candidate.locator('.proof-list-route-text')
+    await candidate.getByText(/2 段行程/).waitFor()
+    assert.match(await shownRoute.textContent(), /示例东区火车站/)
+    let checkedClippedRoute = false
     for (const width of [690, 320, viewport.width]) {
       await page.setViewportSize({ ...viewport, width })
       const tabbed = mobile || width <= 690
@@ -578,7 +744,55 @@ async function resizeItineraryEditor(page, context, mobile, draft, csrfToken, pn
       else await dialog.getByRole('region', { name: '费用明细', exact: true }).waitFor()
       assert.equal(await search.inputValue(), '合成响应式')
       assert(await checkbox.isChecked())
+      assert(await candidate.evaluate((row, mobile) => {
+        const name = row.querySelector('.proof-list-name')
+        const preview = row.querySelector('.material-selection-row__preview')
+        const previewText = preview.querySelector('span').getBoundingClientRect()
+        const titleTop = name.getBoundingClientRect().top
+        const titleHeight = parseFloat(getComputedStyle(name).lineHeight)
+        return Math.abs(titleTop - row.getBoundingClientRect().top - 6) <= 1
+          && Math.abs(titleTop + titleHeight / 2 - (previewText.top + previewText.height / 2)) <= 1
+          && preview.offsetHeight >= (mobile ? 44 : 32)
+      }, mobile), `File name and preview align at ${width}px with the same row padding`)
+      assert(await shownRoute.evaluate(element => {
+        const height = element.getBoundingClientRect().height
+        const destination = element.querySelector('.proof-list-route-destination')
+        return height <= 2 * parseFloat(getComputedStyle(element).lineHeight) + 1
+          && (destination?.getBoundingClientRect().width ?? 0) > 0
+      }), `Itinerary route shows both endpoints within two lines at ${width}px`)
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+      const gaps = await shownRoute.evaluate(element => {
+        const origin = element.querySelector('.proof-list-route-origin')
+        const end = element.querySelector('.proof-list-route-end')
+        const from = origin.getBoundingClientRect()
+        const arrow = end.firstElementChild.getBoundingClientRect()
+        const destination = end.lastElementChild.getBoundingClientRect()
+        const wraps = Math.abs(arrow.top - from.top) > 1
+        const clipped = origin.scrollWidth > origin.clientWidth
+        const characterWidth = parseFloat(getComputedStyle(origin).fontSize)
+        const occupied = clipped ? Math.floor((from.width + 0.01) / characterWidth) * characterWidth : from.width
+        return { wraps, clipped, left: arrow.left - from.left - occupied, right: destination.left - arrow.right,
+          offset: parseFloat(getComputedStyle(end).insetInlineStart) }
+      })
+      if (gaps.wraps) assertStablePosition(gaps.offset, 0, 'Arrow in a wrapped route')
+      else {
+        assertStablePosition(gaps.left, gaps.right, 'Spacing around inline itinerary arrow')
+        checkedClippedRoute ||= gaps.clipped
+      }
     }
+    assert(checkedClippedRoute, 'A long itinerary stays inline and truncates at the wider test size')
+    await search.fill('示例西站')
+    await shownRoute.filter({ hasText: /示例商务酒店\s*→\s*示例西站/ }).waitFor()
+    assert(await checkbox.isChecked())
+    assert.equal(await candidate.getByText(/另有 \d+ 段/).count(), 0)
+    await page.setViewportSize({ ...viewport, width: 320 })
+    await dialog.getByRole('tab', { name: '费用明细', exact: true }).waitFor()
+    assert(await shownRoute.evaluate(element =>
+      element.getBoundingClientRect().height <= parseFloat(getComputedStyle(element).lineHeight) + 1,
+    ), 'A short matched route stays on one line at 320px')
+    await page.setViewportSize(viewport)
+    await search.clear()
+    await shownRoute.filter({ hasText: /示例东区火车站/ }).waitFor()
     await dialog.getByRole('button', { name: '取消', exact: true }).click()
     await dialog.waitFor({ state: 'hidden' })
     await showItineraries()
@@ -586,6 +800,67 @@ async function resizeItineraryEditor(page, context, mobile, draft, csrfToken, pn
     assert.equal(await checkbox.isChecked(), false)
     await dialog.getByRole('button', { name: '取消', exact: true }).click()
     await dialog.waitFor({ state: 'hidden' })
+
+    const draftUrl = new URL(draft.path, page.url()).href
+    const linkedItinerary = localRoute(new URL(page.url()).origin, async request => {
+      if (request.request().method() !== 'GET') return request.fallback()
+      const response = await request.fetch()
+      const envelope = await response.json()
+      const item = envelope.data.input.items.find(item => item.sourceFileId)
+      assert(item)
+      Object.assign(item, {
+        category: 'local_transport', transportType: 'ride_hailing', requiresItinerary: true,
+        itineraryFileIds: [file.id], itineraryAutoMatchDisabled: true,
+      })
+      await request.fulfill({ response, json: envelope })
+    })
+    await page.route(draftUrl, linkedItinerary)
+    try {
+      await page.goto(route)
+      await openKind(page, 'travel', mobile)
+      const group = page.locator('.expense-material-group:visible').filter({
+        has: page.getByRole('button', { name: '关联行程单', exact: true }),
+      })
+      for (const width of mobile ? [viewport.width, 320] : [viewport.width]) {
+        await page.setViewportSize({ ...viewport, width })
+        const buttons = ['关联行程单', '编辑', '重新识别'].map(name => group.getByRole('button', { name, exact: true }))
+        await buttons[0].waitFor()
+        const boxes = await Promise.all(buttons.map(button => button.boundingBox()))
+        assert(boxes.every(Boolean))
+        for (const box of boxes) assertStablePosition(box.height, boxes[0].height, `Material action height at ${width}px`)
+        if (mobile) {
+          assertStablePosition(boxes[0].height, 34, `Compact linked material action height at ${width}px`)
+          const pending = page.locator('[data-material-file-id="synthetic-itinerary-layout-0"].receipt-row--association:visible')
+          const pendingHeights = await pending.locator('.receipt-actions .el-button').evaluateAll(buttons =>
+            buttons.map(button => button.getBoundingClientRect().height),
+          )
+          assert(pendingHeights.length >= 3)
+          for (const height of pendingHeights) assertStablePosition(height, 34, `Compact pending material action height at ${width}px`)
+        }
+      }
+      if (mobile) {
+        await page.setViewportSize({ width: 320, height: 568 })
+        await group.getByRole('button', { name: '关联行程单', exact: true }).click()
+        const dialog = page.getByTestId('proof-association-dialog')
+        await waitForDialogAnimation(dialog)
+        await dialog.getByRole('button', { name: '自动匹配行程单', exact: true }).click()
+        const notice = page.locator('.short-notice:visible')
+        await notice.getByText(/未匹配到行程单|缺少可用于匹配/).waitFor()
+        const header = await dialog.locator('.el-dialog__header').boundingBox()
+        assert(header && (await elementTop(notice)) >= header.y + header.height,
+          'The notice stays below the short-screen dialog header')
+        await dialog.getByRole('button', { name: '取消', exact: true }).click()
+        await dialog.waitFor({ state: 'hidden' })
+      }
+      await page.setViewportSize({ width: 320, height: 568 })
+      const file = group.locator('.expense-material-file').filter({ hasText: name })
+      const filename = await file.locator('.material-preview').boundingBox()
+      const actions = await file.locator('.material-actions').boundingBox()
+      assert(filename && actions && actions.y >= filename.y + filename.height,
+        'The material filename and actions stay on separate lines at 320px in either route')
+    } finally {
+      await page.unroute(draftUrl, linkedItinerary)
+    }
   } finally {
     await page.unroute(files, itineraryAliases)
     const latest = await data(await context.request.get(draft.path))
@@ -611,6 +886,7 @@ async function previewMaterials(page, mobile, kind, png) {
   let pageRequests = 0
   let failSecondPage = true
   const retryPage = Promise.withResolvers()
+  const firstCompatiblePage = Promise.withResolvers()
   const routePattern = '**/files/*/preview/pages/*'
   const contents = '**/files/*/content'
   const content = Promise.withResolvers()
@@ -622,6 +898,7 @@ async function previewMaterials(page, mobile, kind, png) {
   await page.route(routePattern, localRoute(new URL(page.url()).origin, async route => {
     const pageNumber = Number(new URL(route.request().url()).pathname.split('/').at(-1))
     pageRequests++
+    if (pageRequests === 1) await firstCompatiblePage.promise
     // Inject bounded failures and synthetic pages; this smoke needs no OCR renderer/model.
     if (pageRequests === 1 || (pageNumber === 2 && failSecondPage)) {
       if (pageNumber === 2) failSecondPage = false
@@ -641,12 +918,22 @@ async function previewMaterials(page, mobile, kind, png) {
     const dialog = page.getByRole('dialog', { name: '票据预览：合成票据.pdf' })
     await dialog.getByText('正在读取票据…', { exact: true }).waitFor()
     const close = dialog.getByRole('button', { name: '关闭', exact: true })
+    const frame = dialog.locator('.receipt-preview-surface')
+    const zoomControl = dialog.getByRole('button', { name: '放大票据', exact: true })
     await waitForDialogAnimation(dialog)
     const loadingTop = await elementTop(close)
+    const frameBeforeLoad = await frame.boundingBox()
+    const zoomBeforeLoad = await zoomControl.boundingBox()
     content.resolve()
     const client = dialog.getByTestId('client-pdf-preview')
-    await client.getByText('第 1 / 2 页').waitFor()
+    await dialog.getByText('第 1 / 2 页').waitFor()
     assertStablePosition(await elementTop(close), loadingTop, 'Close button during PDF preview')
+    const frameLoaded = await frame.boundingBox()
+    assertStablePosition(frameLoaded.y, frameBeforeLoad.y, 'PDF surface top when pagination becomes available')
+    assertStablePosition(frameLoaded.height, frameBeforeLoad.height, 'PDF surface height when pagination becomes available')
+    const zoomLoaded = await zoomControl.boundingBox()
+    assertStablePosition(zoomLoaded.x, zoomBeforeLoad.x, 'Horizontal position of zoom control when pagination becomes available')
+    assertStablePosition(zoomLoaded.y, zoomBeforeLoad.y, 'Vertical position of zoom control when pagination becomes available')
     for (const width of mobile ? [viewport.width, 320] : [viewport.width]) {
       await page.setViewportSize({ width, height: viewport.height })
       const canvas = client.locator('canvas')
@@ -664,18 +951,18 @@ async function previewMaterials(page, mobile, kind, png) {
           if (Math.abs(box.height - box.width * bitmap.height / bitmap.width) > 2) throw new Error('PDF aspect ratio is distorted')
         }
       })
-      await client.getByRole('button', { name: '放大票据' }).click()
-      await client.getByText('125%', { exact: true }).waitFor()
+      await dialog.getByRole('button', { name: '放大票据' }).click()
+      await dialog.getByText('125%', { exact: true }).waitFor()
       await surface.waitFor()
       assert(Math.abs((await canvas.boundingBox()).width - initial * 1.25) < 2)
-      await client.getByRole('button', { name: '恢复 100%', exact: true }).click()
+      await dialog.getByRole('button', { name: '恢复 100%', exact: true }).click()
       await surface.waitFor()
     }
     await page.setViewportSize(viewport)
     if (mobile && kind === 'travel') await page.setViewportSize({ width: 320, height: 568 })
     if (kind === 'travel') {
       await client.locator('.client-pdf-preview__surface[aria-busy="false"]').waitFor()
-      const directToolbar = client.getByTestId('pdf-preview-page-status')
+      const directToolbar = dialog.getByTestId('pdf-preview-page-status')
       const directToolbarTop = await elementTop(directToolbar)
       await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
       await page.evaluate(() => {
@@ -688,9 +975,9 @@ async function previewMaterials(page, mobile, kind, png) {
           return getContext.apply(this, args)
         }
       })
-      await client.getByRole('button', { name: '下一页', exact: true }).click()
+      await dialog.getByRole('button', { name: '下一页', exact: true }).click()
       await client.getByText('无法显示请求的 PDF 页面，当前页面已保留', { exact: true }).waitFor()
-      await client.getByText('第 1 / 2 页', { exact: true }).waitFor()
+      await directToolbar.getByText('第 1 / 2 页', { exact: true }).waitFor()
       assertStablePosition(await elementTop(directToolbar), directToolbarTop, 'PDF toolbar after a direct render failure')
       const directSurface = await client.locator('.client-pdf-preview__surface').boundingBox()
       assert(directSurface.y + directSurface.height <= await elementTop(client.locator('.receipt-preview-error')) + 1)
@@ -711,11 +998,22 @@ async function previewMaterials(page, mobile, kind, png) {
       await directRetry.press('Enter')
       await client.locator('.client-pdf-preview__surface:focus').waitFor()
     } else {
-      await client.getByRole('button', { name: '下一页', exact: true }).click()
+      await dialog.getByRole('button', { name: '下一页', exact: true }).click()
     }
-    await client.getByText('第 2 / 2 页').waitFor()
+    await dialog.getByText('第 2 / 2 页').waitFor()
     assert.equal(await dialog.locator('iframe').count(), 0)
-    await dialog.getByRole('button', { name: '用图片预览' }).press('Enter')
+    const mode = dialog.locator('.receipt-preview-mode')
+    const originalMode = await mode.boundingBox()
+    const originalFrame = await frame.boundingBox()
+    await mode.press('Enter')
+    await dialog.getByText('正在读取票据…', { exact: true }).waitFor()
+    for (const [locator, before] of [[mode, originalMode], [frame, originalFrame]]) {
+      const loadingBox = await locator.boundingBox()
+      for (const key of ['x', 'y', 'height']) {
+        assertStablePosition(loadingBox[key], before[key], 'PDF preview mode switch')
+      }
+    }
+    firstCompatiblePage.resolve()
     await dialog.getByTestId('pdf-preview-page-status').getByText('第 1 / 2 页').waitFor()
     assert(await dialog.getByRole('button', { name: '用 PDF 预览' }).evaluate(button => button === document.activeElement))
     await dialog.getByRole('button', { name: '放大票据', exact: true }).click()
@@ -804,6 +1102,7 @@ async function previewMaterials(page, mobile, kind, png) {
     await page.waitForFunction(() => window.smokePreviewUrls.size === 0)
   } finally {
     content.resolve()
+    firstCompatiblePage.resolve()
     retryPage.resolve()
     await page.unroute(contents, holdContent)
     await page.unroute(routePattern)
@@ -822,6 +1121,7 @@ async function focusUploadIssue(page, mobile, png) {
   const retryUpload = Promise.withResolvers()
   await page.route(session, enableDelegation)
   let pending = false
+  let failStatusRead = false
   let attempts = 0
   await page.route(files, localRoute(origin, async route => {
     if (!new URL(route.request().url()).pathname.endsWith('/files')) return route.fallback()
@@ -834,6 +1134,10 @@ async function focusUploadIssue(page, mobile, png) {
       } })
     }
     if (!pending) return route.fallback()
+    if (failStatusRead) {
+      failStatusRead = false
+      return route.fulfill(failure(504, 'SYNTHETIC_TIMEOUT', '材料状态刷新超时', 'synthetic-material-refresh'))
+    }
     const response = await route.fetch()
     const payload = await response.json()
     payload.data.pendingUploads = [{ id: 'synthetic-pending', name: '合成未完成文件.png', status: 'WRITING' }]
@@ -895,15 +1199,35 @@ async function focusUploadIssue(page, mobile, png) {
     assert(retryBox && removeBox)
     assert.deepEqual([retryBox.width, retryBox.height], [removeBox.width, removeBox.height])
     await waiting.waitFor()
+    const refreshMaterials = waiting.getByRole('button', { name: '刷新材料状态', exact: true })
+    await refreshMaterials.evaluate(button => button.scrollIntoView({ block: 'center', behavior: 'instant' }))
+    await refreshMaterials.focus()
+    const refreshTop = await elementTop(refreshMaterials)
+    failStatusRead = true
+    await page.keyboard.press('Enter')
+    const refreshError = page.locator('.receipt-alert.actionable-alert').filter({ hasText: '材料状态刷新超时' })
+    await refreshError.getByText('synthetic-material-refresh', { exact: true }).waitFor()
+    assertStablePosition(await elementTop(refreshMaterials), refreshTop, 'Material status retry after a refresh failure')
+    assert(await refreshMaterials.evaluate(button => button === document.activeElement))
+    assert.equal(await page.locator('.short-notice:visible').count(), 0)
+    await refreshMaterials.click()
+    await refreshError.waitFor({ state: 'hidden' })
     const checklist = page.getByTestId('material-checklist')
+    const failureNotice = checklist.getByTestId('local-upload-failure')
     for (const [action, target] of [['去处理失败文件', batch], ['去查看上传进度', waiting]]) {
       if (mobile) await page.locator('.mobile-step-nav').getByRole('button', { name: /核对提交/ }).click()
-      await assertColor(checklist, 'background-color', 'rgb(255, 248, 237)')
+      await assertColor(failureNotice, 'background-color', 'rgb(253, 246, 236)')
+      const preview = page.locator('.excel-download-action:visible button')
+      assert(await preview.isDisabled())
+      const explanationId = await preview.getAttribute('aria-describedby')
+      assert(explanationId)
+      assert.match(await failureNotice.locator(`[id="${explanationId}"]`).innerText(), /有文件上传失败/)
+      assert.equal(await page.locator('.excel-download-action:visible .field-error').count(), 0)
       await checklist.getByRole('button', { name: action, exact: true }).click()
       assert(await target.evaluate(element => element === document.activeElement), action)
     }
     pending = false
-    const options = '**/api/oa/reimbursements/options?*'
+    const options = '**/api/oa/reimbursements/options*'
     await page.clock.install()
     await page.clock.fastForward(31_000)
     await page.route(options, localRoute(new URL(page.url()).origin, route => route.fulfill({
@@ -916,6 +1240,13 @@ async function focusUploadIssue(page, mobile, png) {
     const warningDetail = page.locator('.el-alert--warning .save-error-detail').filter({ hasText: '合成 OA 模板字段变化' })
     await assertColor(warningDetail, 'color', 'rgb(184, 130, 48)')
     assert(await retry.isDisabled())
+    const recheck = page.getByRole('button', { name: '重新检查表单', exact: true })
+    await page.route(options, localRoute(origin, route => route.fulfill(failure(
+      409, 'OA_TEMPLATE_SCHEMA_CHANGED', '合成 OA 模板仍需确认',
+    ))), { times: 1 })
+    await recheck.click()
+    await page.locator('[data-attention-target="options"]').getByText('合成 OA 模板仍需确认', { exact: true }).waitFor()
+    assert.equal(await page.locator('.el-message:visible').count(), 0)
     const confirmation = page.locator('.el-message-box:visible')
     await settings.click()
     await confirmation.getByText(/舍弃本页未上传成功的文件/).waitFor()
@@ -1411,6 +1742,14 @@ async function stableReimbursementHeader(page, mobile, draftPath) {
     await assertStable('unavailable')
     const notice = mobile ? page.getByTestId('mobile-workspace-notice') : page.locator('.hero-service-status')
     const retry = notice.getByRole('button', { name: '重新检查服务', exact: true })
+    const serviceMessage = notice.getByText('服务暂不可用', { exact: true })
+    const assertNoticeActionOnSameLine = async () => {
+      const [message, action] = await Promise.all([serviceMessage.boundingBox(), retry.boundingBox()])
+      assert(message && action)
+      assert(action.x >= message.x + message.width, 'Service action is to the right of the message')
+      assertStablePosition(action.y + action.height / 2, message.y + message.height / 2, 'Service action centered on the message')
+    }
+    await assertNoticeActionOnSameLine()
     await retry.hover()
     await assertColor(retry, 'color', actionHoverBlue)
     const assertNoticeAlignment = async () => {
@@ -1445,6 +1784,7 @@ async function stableReimbursementHeader(page, mobile, draftPath) {
     await page.keyboard.press('Enter')
     await pending.waitFor()
     await assertColor(retry)
+    await assertNoticeActionOnSameLine()
     assert(await retry.evaluate(button => button === document.activeElement))
     assertStablePosition(await elementTop(retry), retryTop, 'Service retry during the connection check')
     assertStablePosition(await elementTop(basics), loadingCardTop, 'Basic information while reconnecting')
@@ -1861,7 +2201,14 @@ async function settingsNavigation(page, mobile) {
   await recovery.getByRole('textbox', { name: '提交编号', exact: true }).fill('synthetic-settings-recovery')
   await recovery.locator('label.el-radio').filter({ hasText: '确认未创建' }).click()
   const note = recovery.getByTestId('verification-note')
+  await recovery.getByRole('button', { name: '确认未创建并清理', exact: true }).click()
+  const noteError = recovery.locator('.el-form-item').filter({ has: page.getByTestId('verification-note') })
+    .locator('.el-form-item__error')
+  await noteError.waitFor()
+  assert.equal(await noteError.innerText(), '请填写核对说明')
+  assert.equal(await page.locator('.el-message:visible').count(), 0)
   await note.fill('合成核对说明')
+  await noteError.waitFor({ state: 'hidden' })
 
   const authReads = []
   const onRequest = request => {
@@ -3430,6 +3777,16 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
     const upload = dialog.getByRole('button', { name: '上传付款凭证', exact: true })
     const confirm = dialog.getByRole('button', { name: '确认关联', exact: true })
     await waitForDialogAnimation(dialog)
+    const viewport = page.viewportSize()
+    const buttonHeights = () => Promise.all([upload, confirm].map(button => button.evaluate(element => element.offsetHeight)))
+    const height = viewport.width <= 640 && mobile ? 40 : 32
+    assert.deepEqual(await buttonHeights(), [height, height])
+    if (mobile && kind === 'travel' && viewport.width === 390) {
+      await page.setViewportSize({ ...viewport, width: 1440 })
+      assert.deepEqual(await buttonHeights(), [32, 32])
+      await page.setViewportSize(viewport)
+      assert.deepEqual(await buttonHeights(), [40, 40])
+    }
     await confirm.hover()
     assert(await confirm.isDisabled())
     await assertColor(confirm, 'background-color', actionDisabledBlue)
@@ -3443,7 +3800,7 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
     const proofRow = dialog.getByTestId('proof-material-list').locator('label').filter({ hasText: '合成付款凭证.png' })
     const checkbox = proofRow.getByRole('checkbox')
     assert.equal(await checkbox.isChecked(), false)
-    await assertColor(proofRow.locator('.proof-list-meta'), 'color', supportingTextColor)
+    assert.equal(await proofRow.locator('.proof-list-meta').count(), 0)
     const opener = dialog.getByRole('button', { name: '预览 合成付款凭证.png', exact: true })
     await opener.focus()
     await opener.press('Enter')
@@ -3456,7 +3813,6 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
     assert.equal(await checkbox.isChecked(), false)
     await proofRow.click()
     assert(await checkbox.isChecked())
-    await assertColor(proofRow.locator('.proof-list-meta'), 'color', supportingTextColor)
     await assertColor(upload)
     await assertColor(confirm, 'background-color')
   }
@@ -3913,8 +4269,10 @@ async function run() {
       await stableDelegationOnReload(page)
       if (!mobile) await concurrentWorkspaceNotices(page, fixture.drafts.travel.path)
       await stableReturnToPersonal(page, mobile)
+      await inlineReimbursementFeedback(page, mobile, fixture.png)
       for (const kind of ['travel', 'general']) await previewMaterials(page, mobile, kind, fixture.png)
       await reviewSourceReceipt(page, mobile)
+      await railwayPaymentProof(page, mobile)
       await resizeItineraryEditor(page, context, mobile, fixture.drafts.travel, session.csrfToken, fixture.png)
       await approvalSelection(page, mobile)
       if (!mobile) await travelApprovalClickKeepsScroll(page)
@@ -3947,6 +4305,8 @@ async function run() {
         await narrow.setViewportSize({ width: 320, height: 568 })
         await unknownRoute(narrow, true)
         await stableReimbursementHeader(narrow, true, fixture.drafts.travel.path)
+        await inlineReimbursementFeedback(narrow, true, fixture.png)
+        await railwayPaymentProof(narrow, true)
         await delegationSearchAndSwitchFailure(narrow, true)
         await concurrentWorkspaceNotices(narrow, fixture.drafts.travel.path, true)
         await narrow.setViewportSize({ width: 320, height: 844 })
@@ -3991,7 +4351,7 @@ try {
   const interrupted = new Promise((_, reject) => {
     process.once('SIGINT', () => reject(new Error('Browser smoke interrupted')))
     process.once('SIGTERM', () => reject(new Error('Browser smoke terminated')))
-    deadline = setTimeout(() => reject(new Error(`Browser smoke timed out during ${currentCase}`)), 300_000)
+    deadline = setTimeout(() => reject(new Error(`Browser smoke timed out during ${currentCase}`)), 360_000)
   })
   await Promise.race([run(), interrupted])
   succeeded = true

@@ -1295,15 +1295,17 @@ def test_general_directory_permission_failure_explains_the_required_action_and_c
 
 
 @pytest.mark.parametrize(
-    "subject,category,amount,extra",
+    "subject,category,amount,extra,reviewable",
     [
-        (0, "office", "500.01", {}),
-        (13, "lodging", "50.00", {}),
-        (1, "local_transport", "50.00", {"transportType": "ride_hailing"}),
+        (0, "office", "500.01", {}, False),
+        (13, "lodging", "50.00", {}, False),
+        (1, "local_transport", "50.00", {"transportType": "ride_hailing"}, False),
+        (1, "local_transport", "600.00", {"transportType": "taxi"}, False),
+        (1, "local_transport", "600.00", {"transportType": "rail", "railType": "regular"}, True),
     ],
 )
-def test_general_can_preview_missing_supporting_proofs_but_cannot_review(
-    client_factory, subject, category, amount, extra
+def test_general_preview_and_review_distinguish_required_proofs(
+    client_factory, subject, category, amount, extra, reviewable
 ):
     client = client_factory(auth_mock_enabled=True)
     headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
@@ -1364,9 +1366,21 @@ def test_general_can_preview_missing_supporting_proofs_but_cannot_review(
         headers={"X-Reimbursement-Download-Token": ticket.json()["data"]["downloadToken"]},
     )
     assert native.status_code == 200, native.text[:250]
-    rejected = client.post(path + "/review", headers=headers, json=revision)
-    assert rejected.status_code == 409, rejected.text
-    assert rejected.json()["error"]["code"] == "REIMBURSEMENT_DRAFT_NOT_READY"
+    review = client.post(path + "/review", headers=headers, json=revision)
+    if reviewable:
+        assert review.status_code == 200, review.text
+        checked = review.json()["data"]
+        assert checked["input"]["items"][0]["paymentProofFileIds"] == []
+        client.app.state.settings.dingtalk_oa_worker_enabled = True
+        submission = client.post(
+            f"/api/oa/reimbursements/{draft['id']}/submit",
+            headers={**headers, "Idempotency-Key": "42000000-0000-4000-8000-000000000024"},
+            json={"expectedRevision": checked["revision"]},
+        )
+        assert submission.status_code == 202, submission.text
+        return
+    assert review.status_code == 409, review.text
+    assert review.json()["error"]["code"] == "REIMBURSEMENT_DRAFT_NOT_READY"
     current = client.get(path).json()["data"]
     assert current["status"] == "DRAFT"
     assert current["revision"] == revision["expectedRevision"]

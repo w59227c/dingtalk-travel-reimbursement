@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import ActionableAlert from '@/components/ActionableAlert.vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessageBox } from 'element-plus'
+import { shortNotice } from '@/utils/shortNotice'
 import { computed, onMounted, ref, useId } from 'vue'
 import { apiErrorCode, apiErrorMessage } from '@/api/errors'
 import { confirmGeneralOaTemplate, getGeneralOaTemplate, inspectGeneralOaTemplate } from '@/api/oaTemplates'
@@ -119,7 +120,7 @@ async function save(): Promise<void> {
       schemaFingerprint: inspectedTemplate.schemaFingerprint,
       expectedConfigVersion: confirmed.value?.configVersion ?? 0,
     })
-    ElMessage.success('普通费用 OA 模板已保存')
+    shortNotice.success('普通费用 OA 模板已保存')
   } catch (error) {
     actionError.value = apiErrorMessage(error, '普通费用 OA 模板保存失败，请重试')
     if (apiErrorCode(error) === 'OA_GENERAL_TEMPLATE_CHANGED') needsReload.value = true

@@ -1,5 +1,6 @@
+import { shortNotice } from '@/utils/shortNotice'
 import { createPinia } from 'pinia'
-import ElementPlus, { ElMessage, ElMessageBox } from 'element-plus'
+import ElementPlus, { ElMessageBox } from 'element-plus'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -38,7 +39,7 @@ const instanceInput = 'input[placeholder="填写已找到的钉钉审批实例 I
 
 describe('SubmissionRecoveryCard', () => {
   it.each([false, true])('keeps cleanup recovery usable after an unsupported attachment attempt, mobile=%s', async (mobile) => {
-    vi.spyOn(ElMessage, 'success').mockImplementation(() => undefined as never)
+    vi.spyOn(shortNotice, 'success').mockImplementation(() => undefined as never)
     vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue({} as never)
     vi.mocked(recoverReimbursementSubmission).mockRejectedValueOnce({
       isAxiosError: true,
@@ -75,8 +76,8 @@ describe('SubmissionRecoveryCard', () => {
   })
 
   it.each([false, true])('requires and submits the administrator verification note when attaching an OA instance, mobile=%s', async (mobile) => {
-    const error = vi.spyOn(ElMessage, 'error').mockImplementation(() => undefined as never)
-    vi.spyOn(ElMessage, 'success').mockImplementation(() => undefined as never)
+    const error = vi.spyOn(shortNotice, 'error').mockImplementation(() => undefined as never)
+    vi.spyOn(shortNotice, 'success').mockImplementation(() => undefined as never)
     const wrapper = mount(SubmissionRecoveryCard, { props: { mobile }, global: { plugins: [createPinia(), ElementPlus] } })
     expect(wrapper.get('details').attributes('open')).toBeUndefined()
     expect(wrapper.text()).not.toContain('管理员工具')
@@ -92,14 +93,22 @@ describe('SubmissionRecoveryCard', () => {
     await instance.setValue('oa-1')
 
     await wrapper.findAll('button').find((button) => button.text().includes('绑定审批'))!.trigger('click')
-    expect(error).toHaveBeenCalledWith('请填写提交编号、钉钉审批实例 ID 和核对说明')
+    await vi.waitFor(() => expect(wrapper.get('[data-testid="verification-note"]').element.closest('.el-form-item')
+      ?.querySelector('.el-form-item__error')?.textContent).toContain('请填写核对说明'))
+    const note = wrapper.get('[data-testid="verification-note"]')
+    expect(note.attributes('aria-invalid')).toBe('true')
+    expect(wrapper.get(`[id="${note.attributes('aria-describedby')}"]`).text()).toContain('请填写核对说明')
     expect(recoverReimbursementSubmission).not.toHaveBeenCalled()
 
     await wrapper.get('[data-testid="verification-note"]').setValue('已按发起人、时间和全部表单字段核对')
     expect(instance.attributes('maxlength')).toBeUndefined()
     await instance.setValue('x'.repeat(129))
     await wrapper.findAll('button').find((button) => button.text().includes('绑定审批'))!.trigger('click')
-    expect(error).toHaveBeenCalledWith('钉钉审批实例 ID 最多 128 字符，请核对后重新填写')
+    await vi.waitFor(() => expect(instance.element.closest('.el-form-item')?.querySelector('.el-form-item__error')?.textContent)
+      .toContain('钉钉审批实例 ID 最多 128 字符'))
+    expect(instance.attributes('aria-invalid')).toBe('true')
+    expect(wrapper.get(`[id="${instance.attributes('aria-describedby')}"]`).text()).toContain('钉钉审批实例 ID 最多 128 字符')
+    expect(error).not.toHaveBeenCalled()
     expect(recoverReimbursementSubmission).not.toHaveBeenCalled()
 
     await instance.setValue('oa-1')
@@ -125,7 +134,7 @@ describe('SubmissionRecoveryCard', () => {
   })
 
   it.each([false, true])('carries the same verification note into the not-created recovery decision, mobile=%s', async (mobile) => {
-    vi.spyOn(ElMessage, 'success').mockImplementation(() => undefined as never)
+    vi.spyOn(shortNotice, 'success').mockImplementation(() => undefined as never)
     vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue({} as never)
     vi.mocked(recoverReimbursementSubmission).mockResolvedValueOnce({
       submissionId: 'submission-1',
@@ -163,7 +172,7 @@ describe('SubmissionRecoveryCard', () => {
 
   it.each([false, true])('blocks duplicate recovery and discards a response after identity changes, mobile=%s', async (mobile) => {
     const pinia = createPinia()
-    const success = vi.spyOn(ElMessage, 'success').mockImplementation(() => undefined as never)
+    const success = vi.spyOn(shortNotice, 'success').mockImplementation(() => undefined as never)
     let finish!: (value: ReimbursementSubmission) => void
     vi.mocked(recoverReimbursementSubmission).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
     const wrapper = mount(SubmissionRecoveryCard, { props: { mobile }, global: { plugins: [pinia, ElementPlus] } })
@@ -189,7 +198,7 @@ describe('SubmissionRecoveryCard', () => {
 
   it.each([false, true])('keeps the second remote-file confirmation and audit note, mobile=%s', async (mobile) => {
     vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue({} as never)
-    vi.spyOn(ElMessage, 'success').mockImplementation(() => undefined as never)
+    vi.spyOn(shortNotice, 'success').mockImplementation(() => undefined as never)
     vi.mocked(recoverReimbursementSubmission).mockRejectedValueOnce({
       isAxiosError: true, response: { data: { error: { code: 'OA_REMOTE_FILE_CONFIRMATION_REQUIRED' } } },
     }).mockResolvedValueOnce({ ...verifying, status: 'ORPHAN_CLEANUP' })
@@ -251,7 +260,7 @@ describe('SubmissionRecoveryCard', () => {
   })
 
   it.each([false, true])('shows the returned failure and its original request number, mobile=%s', async (mobile) => {
-    const success = vi.spyOn(ElMessage, 'success').mockImplementation(() => undefined as never)
+    const success = vi.spyOn(shortNotice, 'success').mockImplementation(() => undefined as never)
     vi.mocked(recoverReimbursementSubmission).mockResolvedValueOnce({
       ...verifying, status: 'MANUAL_REVIEW', error: {
         code: 'DINGTALK_API_QUOTA_EXHAUSTED', message: '钉钉 API 调用额度不足', requestId: 'synthetic-quota-request',

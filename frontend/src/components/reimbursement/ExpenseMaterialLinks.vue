@@ -6,7 +6,7 @@ import type { ExpenseItem } from '@/types/expenses'
 import type { ReimbursementDraftFile } from '@/types/reimbursements'
 import { hasCourierInvoice, isCourierExpense, linkedExpenseProofs, missingExpenseMaterials } from '@/utils/expenseProofs'
 import { effectiveMaterialDetails } from '@/utils/materialDetails'
-import { durableOcrSummary, proofAmountText, type MaterialRecognitionStatus } from '@/utils/receiptFiles'
+import { durableOcrSummary, proofAmountText, type MaterialRecognitionStatus, type MaterialRecovery } from '@/utils/receiptFiles'
 
 const props = withDefaults(defineProps<{
   item: ExpenseItem
@@ -15,16 +15,17 @@ const props = withDefaults(defineProps<{
   editDisabledReason: (file: ReimbursementDraftFile) => string
   sharedActionReason?: { id: string; text: string }
   proofRecognition: (file: ReimbursementDraftFile) => MaterialRecognitionStatus | undefined
+  recovery?: MaterialRecovery
   previewLoading: boolean
-  mobile?: boolean
   hasItinerarySuggestion?: boolean
   allowPurged?: boolean
   allowPreview?: boolean
   canAddOptionalPaymentProof?: boolean
-}>(), { allowPreview: true, sharedActionReason: undefined })
+}>(), { allowPreview: true, sharedActionReason: undefined, recovery: undefined })
 const emit = defineEmits<{
   preview: [file: ReimbursementDraftFile]
-  retry: [file: ReimbursementDraftFile]
+  retry: [file: ReimbursementDraftFile, event: MouseEvent]
+  reconcile: [event: MouseEvent]
   purpose: [file: ReimbursementDraftFile]
   manage: [kind: 'payment_proof' | 'hotel_bill' | 'waybill']
   itinerary: []
@@ -91,14 +92,15 @@ function hotelSummary(file: ReimbursementDraftFile): string {
         :name="file.name"
         :summary="durableOcrSummary(file)"
         :inline-actions="allowPreview"
-        :mobile="mobile"
         :preview-available="allowPreview && file.status !== 'PURGED'"
         :preview-loading="previewLoading"
         :shared-action-reason="sharedActionReason"
         :action-reason="canLinkWaybill ? editDisabledReason(file) : ''"
         :recognition="canLinkWaybill ? proofRecognition(file) : undefined"
+        :recovery="recovery?.fileId === file.id ? recovery : undefined"
         @preview="emit('preview', file)"
-        @retry="emit('retry', file)"
+        @retry="emit('retry', file, $event)"
+        @reconcile="emit('reconcile', $event)"
       >
         <template
           v-if="canLinkWaybill"
@@ -132,10 +134,11 @@ function hotelSummary(file: ReimbursementDraftFile): string {
         :preview-loading="previewLoading"
         data-testid="manual-receipt-attached"
         :inline-actions="allowPreview"
-        :mobile="mobile"
         :shared-action-reason="sharedActionReason"
         :action-reason="allowPreview ? editDisabledReason(file) : ''"
+        :recovery="recovery?.fileId === file.id ? recovery : undefined"
         @preview="emit('preview', file)"
+        @reconcile="emit('reconcile', $event)"
       >
         <template
           v-if="allowPreview"
@@ -193,13 +196,14 @@ function hotelSummary(file: ReimbursementDraftFile): string {
         :summary="hotelSummary(file)"
         class="attached-material"
         :inline-actions="allowPreview"
-        :mobile="mobile"
         data-testid="hotel-bill-attached"
         :shared-action-reason="sharedActionReason"
         :action-reason="allowPreview ? editDisabledReason(file) : ''"
         :recognition="allowPreview ? proofRecognition(file) : undefined"
+        :recovery="recovery?.fileId === file.id ? recovery : undefined"
         @preview="emit('preview', file)"
-        @retry="emit('retry', file)"
+        @retry="emit('retry', file, $event)"
+        @reconcile="emit('reconcile', $event)"
       >
         <template
           v-if="allowPreview"
@@ -280,11 +284,12 @@ function hotelSummary(file: ReimbursementDraftFile): string {
         :preview-loading="previewLoading"
         class="attached-material"
         :inline-actions="allowPreview"
-        :mobile="mobile"
         data-testid="payment-proof-attached"
         :shared-action-reason="sharedActionReason"
         :action-reason="allowPreview ? editDisabledReason(file) : ''"
+        :recovery="recovery?.fileId === file.id ? recovery : undefined"
         @preview="emit('preview', file)"
+        @reconcile="emit('reconcile', $event)"
       >
         <template
           v-if="allowPreview"
@@ -311,5 +316,5 @@ function hotelSummary(file: ReimbursementDraftFile): string {
 <style scoped>
 .expense-materials { display: grid; gap: 12px; margin-top: 4px; padding-top: 12px; border-top: 1px solid var(--el-border-color-light); outline-offset: 4px; }
 .expense-materials:empty { display: none; }
-.material-needed { margin: 0; padding: 8px 10px; border-radius: 8px; background: var(--expense-material-warning-background); color: var(--expense-warning-text-color); font-size: var(--expense-font-size-meta); line-height: 1.6; }
+.material-needed { margin: 0; padding: 8px 10px; border-radius: 8px; background: var(--el-color-warning-light-9); color: var(--expense-warning-text-color); font-size: var(--expense-font-size-meta); line-height: 1.6; }
 </style>

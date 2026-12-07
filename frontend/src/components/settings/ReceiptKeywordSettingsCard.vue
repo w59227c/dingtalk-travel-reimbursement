@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import ActionableAlert from '@/components/ActionableAlert.vue'
 import { Close } from '@element-plus/icons-vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessageBox } from 'element-plus'
+import { shortNotice } from '@/utils/shortNotice'
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 
 import { apiErrorCode, apiErrorMessage } from '@/api/errors'
@@ -25,6 +26,7 @@ const loadError = ref('')
 const dialogOpen = ref(false)
 const editingKeywordId = ref<number | null>(null)
 const validationError = ref('')
+const categoryError = ref('')
 const saveError = ref('')
 const deleteError = ref('')
 const form = reactive({ keyword: '', categoryId: '', transportType: 'other' as ReceiptKeywordTransportType,
@@ -103,6 +105,7 @@ function openCreate(categoryId: string, subgroup: ReceiptKeywordTransportType | 
   editorVersion++
   editingKeywordId.value = null
   validationError.value = ''
+  categoryError.value = ''
   saveError.value = ''
   Object.assign(form, { keyword: '', categoryId,
     transportType: subgroup === 'express' ? 'other' : subgroup,
@@ -116,6 +119,7 @@ function openEdit(mapping: ReceiptKeywordMapping): void {
   editorVersion++
   editingKeywordId.value = mapping.id
   validationError.value = ''
+  categoryError.value = ''
   saveError.value = ''
   Object.assign(form, {
     keyword: mapping.keyword,
@@ -149,7 +153,7 @@ async function save(): Promise<void> {
   }
   validationError.value = ''
   if (!configurableCategories.value.some((category) => category.id === form.categoryId)) {
-    ElMessage.warning('请选择费用类别')
+    categoryError.value = '请选择费用类别'
     return
   }
   saving.value = true
@@ -179,12 +183,12 @@ async function save(): Promise<void> {
     if (disposed || version !== editorVersion) return
     if (editorSignature() === signature) {
       dialogOpen.value = false
-      ElMessage.success('分类关键词已保存')
+      shortNotice.success('分类关键词已保存')
     } else {
       // A model update queued before disabling remains editable, on this same
       // saved row rather than creating a second keyword on the next save.
       editingKeywordId.value = saved.id
-      ElMessage.warning('先前关键词已保存，当前输入还有修改，请再次保存')
+      shortNotice.warning('先前关键词已保存，当前输入还有修改，请再次保存')
     }
     await load()
   } catch (error) {
@@ -212,7 +216,7 @@ async function remove(mapping: ReceiptKeywordMapping): Promise<void> {
     if (disposed) return
     await deleteReceiptKeyword(mapping.id)
     if (disposed) return
-    ElMessage.success('分类关键词已删除')
+    shortNotice.success('分类关键词已删除')
     await load()
   } catch (error) {
     if (disposed || error === 'cancel' || error === 'close') return
@@ -366,6 +370,7 @@ async function remove(mapping: ReceiptKeywordMapping): Promise<void> {
     :class="{ 'settings-dialog--mobile': mobile }"
   >
     <el-form
+      class="field-errors-in-flow"
       label-position="top"
       :disabled="saving"
     >
@@ -429,12 +434,14 @@ async function remove(mapping: ReceiptKeywordMapping): Promise<void> {
         </el-select>
       </el-form-item>
       <el-form-item
-        v-if="editingKeywordId !== null"
-        label="移动到类别"
+        v-if="editingKeywordId !== null || categoryError"
+        :label="editingKeywordId !== null ? '移动到类别' : '费用类别'"
+        :error="categoryError"
       >
         <el-select
           v-model="form.categoryId"
           class="full-width"
+          @change="categoryError = ''"
         >
           <el-option
             v-for="category in configurableCategories"

@@ -1,6 +1,6 @@
 import type { ExpenseItem, RailType } from '@/types/expenses'
 import type { OcrReceiptCandidate } from '@/types/receipts'
-import type { ReimbursementAttachmentKind, ReimbursementDraftFile } from '@/types/reimbursements'
+import { receiptOcrResult, type ReimbursementAttachmentKind, type ReimbursementDraftFile } from '@/types/reimbursements'
 import { moneyToCents } from '@/utils/money'
 
 export const MAX_EXPENSE_MATERIALS_PER_KIND = 100
@@ -25,12 +25,15 @@ export function isRailExpense(
     || (generalMode && item.category === 'local_transport' && item.transportType === 'rail')
 }
 
-export function requiresPaymentProof(item: Pick<ExpenseItem, 'amount' | 'category' | 'railType'>
-  & Partial<Pick<ExpenseItem, 'receiptCount' | 'sourceFileId' | 'source' | 'subjectValue' | 'transportType'>>): boolean {
+export function requiresPaymentProof(
+  item: Pick<ExpenseItem, 'amount' | 'category'>
+    & Partial<Pick<ExpenseItem, 'receiptCount' | 'sourceFileId' | 'source' | 'subjectValue' | 'transportType'>>,
+  sourceFile?: ReimbursementDraftFile,
+): boolean {
   const count = item.sourceFileId || item.source === 'ocr' ? 1 : item.receiptCount ?? 1
-  const rail = isRailExpense(item, Boolean(item.subjectValue))
-  return count === 1 && (moneyToCents(item.amount) ?? 0) > 50_000
-    && !(rail && item.railType === 'high_speed')
+  const exemptRail = isRailExpense(item, Boolean(item.subjectValue))
+    && !hasKnownNonRailEvidence(receiptOcrResult(sourceFile))
+  return count === 1 && (moneyToCents(item.amount) ?? 0) > 50_000 && !exemptRail
 }
 
 export function isActiveProof(file: ReimbursementDraftFile, kind: ReimbursementAttachmentKind): boolean {
@@ -126,7 +129,8 @@ export function missingExpenseMaterials(
   const missing: string[] = []
   if (item.transportType !== 'taxi' && (item.requiresItinerary || item.transportType === 'ride_hailing')
     && !linkedExpenseProofs(item, files, 'itinerary', options).length) missing.push('行程单')
-  if (requiresPaymentProof(item) && !linkedExpenseProofs(item, files, 'payment_proof', options).length) missing.push('付款凭证')
+  const sourceFile = files.find(file => file.id === item.sourceFileId)
+  if (requiresPaymentProof(item, sourceFile) && !linkedExpenseProofs(item, files, 'payment_proof', options).length) missing.push('付款凭证')
   if (item.category === 'lodging' && !linkedExpenseProofs(item, files, 'hotel_bill', options).length) missing.push('住宿明细')
   return missing
 }
@@ -136,14 +140,12 @@ export function evidenceRailType(category: string, selected: RailType | undefine
   const observed = evidence?.railType
   if (!observed || observed === 'unknown') return selected ?? 'unknown'
   if (!selected || selected === 'unknown') return observed
-  // OCR evidence may grant the high-speed payment-proof exemption. Employees
-  // may safely correct it to a stricter non-exempt type, but not upgrade
-  // contrary non-high-speed evidence into an exemption.
+  // Keep saved classifications consistent with the original ticket evidence.
   if (selected === 'high_speed' && observed !== 'high_speed') return observed
   return selected
 }
 
-export function hasKnownNonRailEvidence(evidence: OcrReceiptCandidate | null): boolean {
+function hasKnownNonRailEvidence(evidence: OcrReceiptCandidate | null): boolean {
   return Boolean(evidence?.categoryId && !['rail_fare', 'other'].includes(evidence.categoryId))
 }
 

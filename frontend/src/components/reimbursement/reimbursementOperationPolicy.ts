@@ -131,8 +131,16 @@ export interface ReimbursementOutputInput {
 /** Preview may read frozen content; submitting always uses the editable saved workflow. */
 export function reimbursementOutputAvailability(
   state: ReimbursementOperationState, editing: EditingAvailability, input: ReimbursementOutputInput,
-) {
+): {
+  previewReason: string
+  submitReason: string
+  previewPending?: boolean
+  materialPreviewNotice?: 'failed-upload' | 'pending-upload' | 'material-issue'
+} {
   const { draft, activity, verification } = state
+  if (activity.initializing) {
+    return { previewReason: '请等待当前操作完成', previewPending: true, submitReason: '请等待当前操作完成' }
+  }
   const submitReason = editing.reason || input.failedUploadReason || input.companyError || input.budgetError
     || (input.accountingChanged ? '请重新关联出差审批' : '')
     || (input.approvalReconfirmationRequired ? '请先重新确认出差审批' : '')
@@ -143,13 +151,21 @@ export function reimbursementOutputAvailability(
     || (input.materialIssueCount ? `还有 ${input.materialIssueCount} 份材料需处理后才能提交 OA` : '')
     || (input.missingMaterialExpenseCount ? `还有 ${input.missingMaterialExpenseCount} 笔费用需补材料` : '')
 
-  const previewReason = (verification.initializationFailed ? '请先重新加载当前报销' : '')
-    || input.failedUploadReason
-    || (activity.processingFiles ? '请等待本批文件上传和识别完成后再预览 Excel' : '')
-    || (draft?.unavailable ? '当前报销记录已不可用，请新开一笔重新填写' : '')
+  if (verification.initializationFailed) return { previewReason: '请先重新加载当前报销', submitReason }
+  if (input.failedUploadReason) {
+    return { previewReason: input.failedUploadReason, submitReason, materialPreviewNotice: 'failed-upload' }
+  }
+
+  if (activity.processingFiles) {
+    return { previewReason: '请等待本批文件上传和识别完成后再预览 Excel', submitReason, previewPending: true }
+  }
+  const unavailableReason = (draft?.unavailable ? '当前报销记录已不可用，请新开一笔重新填写' : '')
     || (draft?.recoveryPending && draft.expired ? '保留的材料已过期，请新开报销并重新上传材料' : '')
-    || (draft?.recoveryPending || activity.recovering ? '请等待材料恢复完成后再预览 Excel' : '')
-    || (verification.workspaceUncertain ? '请先核对当前报销，确认新开结果后再预览 Excel' : '')
+  if (unavailableReason) return { previewReason: unavailableReason, submitReason }
+  if (draft?.recoveryPending || activity.recovering) {
+    return { previewReason: '请等待材料恢复完成后再预览 Excel', submitReason, previewPending: true }
+  }
+  const higherPriorityReason = (verification.workspaceUncertain ? '请先核对当前报销，确认新开结果后再预览 Excel' : '')
     || (draft?.retired && draft.status !== 'LOCKED' ? '请先打开当前报销' : '')
     || (state.mode.general && state.options.changed && draft?.status !== 'LOCKED' ? 'OA 表单已更新，请按新表单重新填写' : '')
     || input.companyError || input.budgetError || input.itemReadinessError
@@ -158,13 +174,24 @@ export function reimbursementOutputAvailability(
     || (verification.reloadRequired ? '请先核对最新报销内容' : '')
     || (input.accountingChanged ? '请重新关联出差审批' : '')
     || input.subsidyInputError || (editing.allowed ? input.subsidyCalculationReason : '')
-    || (editing.allowed && input.pendingUploadCount ? '请等待材料上传完成后再预览 Excel' : '')
-    || (editing.allowed && input.materialIssueCount ? '请先处理全部待确认或未完成的材料（含待关联材料），再预览 Excel' : '')
-    || (state.mode.general && !input.companySelected ? '请先选择报销主体' : '')
+  if (higherPriorityReason) return { previewReason: higherPriorityReason, submitReason }
+  if (editing.allowed && input.pendingUploadCount) {
+    return { previewReason: '请等待材料上传完成后再预览 Excel', submitReason, materialPreviewNotice: 'pending-upload' }
+  }
+  if (editing.allowed && input.materialIssueCount) {
+    return { previewReason: '请先处理全部待确认或未完成的材料（含待关联材料），再预览 Excel', submitReason, materialPreviewNotice: 'material-issue' }
+  }
+
+  const missingSelectionReason = (state.mode.general && !input.companySelected ? '请先选择报销主体' : '')
     || (!input.budgetSelected ? '请先选择预算代码' : '')
-    || (input.approvalVerificationPending ? '正在核验关联审批，请稍候' : '')
-    || (input.mobile && editing.allowed && input.saveError ? '保存失败，请重试保存后再打开 Excel' : '')
-    || (input.mobile && editing.allowed && (activity.saving || input.formDirty) ? '正在保存当前内容，请稍候' : '')
+  if (missingSelectionReason) return { previewReason: missingSelectionReason, submitReason }
+  if (input.approvalVerificationPending) {
+    return { previewReason: '正在核验关联审批，请稍候', submitReason, previewPending: true }
+  }
+  if (input.mobile && editing.allowed && input.saveError) {
+    return { previewReason: '保存失败，请重试保存后再打开 Excel', submitReason }
+  }
+  const previewReason = (input.mobile && editing.allowed && (activity.saving || input.formDirty) ? '正在保存当前内容，请稍候' : '')
     || (activity.submitting ? '正在提交，请稍候' : '')
-  return { previewReason, submitReason }
+  return previewReason ? { previewReason, submitReason, previewPending: true } : { previewReason, submitReason }
 }

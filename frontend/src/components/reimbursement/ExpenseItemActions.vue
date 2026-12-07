@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import PendingActionButton from '@/components/PendingActionButton.vue'
+
 const props = defineProps<{
   cardLayout?: boolean
   readonly: boolean
@@ -7,7 +9,7 @@ const props = defineProps<{
   recognition: { hasSource: boolean; retryable: boolean; retrying: boolean }
 }>()
 
-defineEmits<{ edit: []; delete: []; retry: [] }>()
+defineEmits<{ edit: []; delete: []; retry: [event: MouseEvent] }>()
 </script>
 
 <template>
@@ -35,19 +37,19 @@ defineEmits<{ edit: []; delete: []; retry: [] }>()
     >
       删除
     </el-button>
-    <el-button
-      v-if="props.recognition.retryable"
+    <PendingActionButton
+      v-if="props.recognition.retryable || props.recognition.retrying"
       class="recognition-retry-button"
       type="primary"
       plain
       size="small"
-      :loading="props.recognition.retrying"
+      :busy="props.recognition.retrying"
       :disabled="props.readonly || Boolean(props.disabledReason)"
       :title="props.disabledReason"
-      @click="$emit('retry')"
+      @click="$emit('retry', $event)"
     >
       重试识别
-    </el-button>
+    </PendingActionButton>
   </component>
 </template>
 
@@ -81,13 +83,7 @@ defineEmits<{ edit: []; delete: []; retry: [] }>()
   grid-column: 1 / -1;
   position: relative;
 }
-:is(.expense-desktop-actions, .expense-item-card__actions) > .recognition-retry-button.is-loading :deep(.el-icon.is-loading) {
-  position: absolute;
+:is(.expense-desktop-actions, .expense-item-card__actions) > .recognition-retry-button[aria-busy='true']::after {
   inset-inline-start: calc(50% - 3.45em);
-  inset-block: 0;
-  margin-block: auto;
-}
-:is(.expense-desktop-actions, .expense-item-card__actions) > .recognition-retry-button.is-loading :deep(.el-icon.is-loading + span) {
-  margin-inline-start: 0;
 }
 </style>
