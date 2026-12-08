@@ -123,6 +123,11 @@ html .el-pagination {
   --el-pagination-font-size-small: var(--expense-font-size-meta);
 }
 
+html .el-date-range-picker {
+  --el-datepicker-inrange-bg-color: var(--el-color-primary-light-8);
+  --el-datepicker-inrange-hover-bg-color: var(--el-color-primary-light-7);
+}
+
 html :is(.el-button--small, .el-input--small),
 html :is(.el-date-table, .el-month-table, .el-year-table),
 html :is(.el-input, .el-textarea) .el-input__count,

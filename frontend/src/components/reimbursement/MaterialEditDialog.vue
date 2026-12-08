@@ -4,6 +4,7 @@ import ActionableAlert from '@/components/ActionableAlert.vue'
 import PendingActionButton from '@/components/PendingActionButton.vue'
 import type { MaterialEdits } from '@/types/materialDetails'
 import type { ReimbursementDraftFile } from '@/types/reimbursements'
+import { requiresSinglePageInvoice } from '@/utils/expenseProofs'
 import { attachmentKindLabels } from '@/utils/receiptFiles'
 import { materialFieldError, materialForm, materialFormEdits, materialForms, materialPurpose, type MaterialField, type MaterialForm, type MaterialPurpose } from '@/utils/materialDetails'
 import ExpenseReceiptReviewLayout from './ExpenseReceiptReviewLayout.vue'
@@ -174,6 +175,7 @@ function dismissError(event: MouseEvent): void {
               <el-option
                 value="expense"
                 label="票据（生成费用明细）"
+                :disabled="requiresSinglePageInvoice(file)"
               />
               <el-option
                 v-for="(label, kind) in attachmentKindLabels"

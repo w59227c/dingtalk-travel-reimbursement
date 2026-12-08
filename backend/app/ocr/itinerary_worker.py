@@ -12,6 +12,7 @@ from pypdf.errors import PdfReadError
 
 from app.core.errors import ApiError
 from app.core.ocr_stages import measure_ocr_stage
+from app.domain.material_classification import INCOMPLETE_MATERIAL_READ_REASON
 from app.ocr.diagnostics import RecognitionDiagnostics
 from app.ocr.engine import OcrRuntimeError
 from app.ocr.extractors import normalized_lines
@@ -399,7 +400,7 @@ def recognize_itinerary_worker(
             if problems or len(pages) != page_count:
                 if mode == "expense":
                     raise ApiError("OCR_FAILED", "票据未完整识别，请重试或手工填写", 422)
-                kind, reason = "unknown", "材料未完整识别，请确认用途或拆分后重传"
+                kind, reason = "unknown", INCOMPLETE_MATERIAL_READ_REASON
             elif mixed_invoice_and_waybill and mode == "auto":
                 kind, reason = "unknown", MIXED_WAYBILL_REASON
             elif mixed_invoice_and_proof:

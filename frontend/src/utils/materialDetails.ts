@@ -6,10 +6,12 @@ import { isItineraryOcrResult } from '@/types/receipts'
 export type MaterialPurpose = ReimbursementAttachmentKind | 'expense'
 
 export function fileRecognitionEvidence(file: ReimbursementDraftFile): string {
+  const classification = file.materialClassification
   return JSON.stringify([
     file.ocrStatus, file.ocrStale ?? false, file.ocrInterruptedRequestId ?? null, file.ocrResult,
     file.hotelBillDetails ?? null, file.waybillDetails ?? null, file.paymentDetails ?? null,
-    file.materialClassification?.error ?? null,
+    classification?.status ?? null, classification?.kind ?? null, classification?.reasonCode ?? null,
+    classification?.reason ?? null, classification?.pageCount ?? null, classification?.error ?? null,
   ])
 }
 

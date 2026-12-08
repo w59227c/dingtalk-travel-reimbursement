@@ -6,6 +6,8 @@ import re
 from collections.abc import Sequence
 from unicodedata import normalize
 
+from app.domain.material_classification import MULTIPLE_INVOICES_REASON, SINGLE_PAGE_INVOICE_REASON
+from app.ocr.document_evidence import extract_document_numbers
 from app.ocr.itinerary import ItineraryPage
 from app.ocr.payment_proofs import classify_bank_payment
 from app.ocr.special_receipts import PhysicalTaxiReceiptParser
@@ -153,7 +155,16 @@ def classify_material(
         return "waybill", None
     if _has_invoice_evidence(lines):
         if page_count != 1:
-            return "unknown", "多页或混合票据请拆分为单张发票，或确认作为证明材料"
+            invoice_numbers = set()
+            for page in pages:
+                if _has_invoice_evidence(page.lines):
+                    numbers, _ = extract_document_numbers(page.lines)
+                    if len(numbers) == 1:
+                        invoice_numbers.add(numbers[0])
+            reason = (
+                MULTIPLE_INVOICES_REASON if len(invoice_numbers) > 1 else SINGLE_PAGE_INVOICE_REASON
+            )
+            return "unknown", reason
         if itinerary or payment:
             return "unknown", MIXED_INVOICE_PROOF_REASON
         return "expense", None

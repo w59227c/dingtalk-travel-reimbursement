@@ -57,6 +57,7 @@ import {
   missingExpenseMaterials,
   needsMaterialConfirmation,
   requiresPaymentProof,
+  requiresSinglePageInvoice,
   unlinkedProofLabel,
 } from '@/utils/expenseProofs'
 import { itineraryConfirmationWarnings, recognizedItinerarySource, suggestItineraries } from '@/utils/itineraryMatching'
@@ -137,7 +138,6 @@ interface BatchFile extends DurableSelectionOptions {
   uploaded?: ReimbursementDraftFile
   includeInRecognitionProgress?: boolean
   recognized?: boolean
-  retryInMaterials?: boolean
   error?: string
   skippedForLimit?: boolean
 }
@@ -217,9 +217,8 @@ function batchDisposition(file: BatchFile): string | undefined {
   if (expense.dismissedOcrFileIds.includes(fileId)) return '已保留为附件'
 }
 const batchCompletedCount = computed(() => batchFiles.value.filter(file =>
-  file.status === 'done' || batchDisposition(file)).length)
-const batchPendingCount = computed(() => batchFiles.value.filter(file =>
-  batchResultNeedsAttention(file) && !batchDisposition(file)).length)
+  (file.status === 'done' || batchDisposition(file)) && !batchNeedsFollowup(file)).length)
+const batchPendingCount = computed(() => batchFiles.value.filter(batchNeedsFollowup).length)
 const batchRecognizingAgain = computed(() =>
   batchFiles.value.some(entry => isRetryingDurableRecognition(batchRecognitionFile(entry))))
 const batchBusy = computed(() =>
@@ -242,26 +241,42 @@ const batchStages = computed(() => {
 function batchRecognitionFile(entry: BatchFile): ReimbursementDraftFile | undefined {
   return drafts.files.find(file => file.id === entry.uploaded?.id)
 }
-function batchRecognitionEntry(file: ReimbursementDraftFile): BatchFile | undefined {
-  if (fileRecovery.value?.fileId === file.id) return
-  return batchFiles.value.find(entry => entry.uploaded?.id === file.id && !entry.retryInMaterials
-    && (entry.status === 'failed' || isRetryingDurableRecognition(file)))
-}
-function batchRecognitionCanRetry(file: BatchFile): boolean {
-  const current = batchRecognitionFile(file)
-  return Boolean(current && batchRecognitionEntry(current)
-    && (isRetryingDurableRecognition(current) || canRetryDurableRecognition(current)))
-}
 function batchIsRetrying(file: BatchFile): boolean {
   return isRetryingDurableRecognition(batchRecognitionFile(file)) || retryingBatchFile.value === file.key
 }
+function batchExpenseToComplete(file: BatchFile): ExpenseItem | undefined {
+  if ((file.status !== 'done' && file.status !== 'failed') || !file.uploaded) return
+  return expense.items.find(item => item.sourceFileId === file.uploaded?.id && (!item.date || !item.amount))
+}
+function batchNeedsFollowup(file: BatchFile): boolean {
+  if (batchExpenseToComplete(file)) return true
+  if (batchResultNeedsAttention(file)) return !batchDisposition(file)
+  const current = batchRecognitionFile(file)
+  return file.status === 'done' && Boolean(current && isUnresolvedDurableOcrFile(current))
+}
+function batchMaterialToReview(file: BatchFile): ExpenseMaterialFocus | undefined {
+  const incomplete = batchExpenseToComplete(file)
+  if (incomplete) return { itemId: incomplete.id }
+  const current = batchRecognitionFile(file)
+  if (!current || current.status !== 'ACTIVE' || batchDisposition(file)) return
+  if (!batchNeedsFollowup(file) && !batchIsRetrying(file)) return
+  const item = expense.items.find(item => linksMaterial(item, current.id))
+  return item ? { itemId: item.id } : { fileId: current.id }
+}
+function focusBatchMaterial(file: BatchFile): void {
+  const target = batchMaterialToReview(file)
+  if (target) focusMaterial(target, Boolean(batchExpenseToComplete(file)))
+}
 function batchStatus(file: BatchFile): string {
   if (batchIsRetrying(file)) return '重试中'
+  if (batchExpenseToComplete(file)) return '待补费用信息'
   const disposition = batchDisposition(file)
   if (disposition) return disposition
+  const current = batchRecognitionFile(file)
+  if (file.status === 'done' && current && isUnresolvedDurableOcrFile(current)) return '待确认入账'
   if (file.status === 'failed') {
-    const current = batchRecognitionFile(file)
-    if (current && needsMaterialConfirmation(current) && !current.ocrStale) return '待确认用途'
+    if (current && requiresSinglePageInvoice(current)) return '需拆分'
+    if (current && needsMaterialConfirmation(current) && current.ocrStatus === 'COMPLETE' && !current.ocrStale) return '待确认用途'
     return file.uploaded ? '识别失败' : '上传失败'
   }
   if (file.skippedForLimit) return '超出上限'
@@ -269,8 +284,9 @@ function batchStatus(file: BatchFile): string {
 }
 function batchStatusType(file: BatchFile): 'info' | 'primary' | 'danger' | 'warning' {
   if (batchIsRetrying(file) || file.status === 'uploading' || file.status === 'recognizing') return 'primary'
+  if (batchExpenseToComplete(file)) return 'warning'
   if (batchDisposition(file)) return 'info'
-  if (file.status === 'needs_review' || batchStatus(file) === '待确认用途') return 'warning'
+  if (file.status === 'needs_review' || ['待确认用途', '需拆分', '待确认入账'].includes(batchStatus(file))) return 'warning'
   if (file.status === 'failed' || file.status === 'rejected') return 'danger'
   return 'info'
 }
@@ -290,17 +306,12 @@ async function retryBatchFile(file: BatchFile, event: MouseEvent): Promise<void>
     const active = document.activeElement
     if (!wasFocused || active !== (button.isConnected ? button : document.body) || materialDialogOpen()) return
     const target = button.isConnected ? button : row?.isConnected
-      ? row.querySelector<HTMLElement>('[data-batch-retry]:not([aria-disabled="true"])') ?? row
+      ? row.querySelector<HTMLElement>('[data-batch-retry]:not([aria-disabled="true"]), [data-batch-review]') ?? row
       : nextRow instanceof HTMLElement && nextRow.isConnected ? nextRow : section?.querySelector<HTMLElement>('[data-testid="batch-end"]')
     if (target?.isConnected) focusMaterialDestination(target, startedInView && window.scrollY === scrollStart)
   }
-  const uploaded = batchRecognitionFile(file)
-  if (uploaded) {
-    await retryDurableRecognition(uploaded, event, undefined, restoreFocus)
-  } else {
-    await retryFailedBatchUpload(file, event)
-    await restoreFocus()
-  }
+  await retryFailedBatchUpload(file, event)
+  await restoreFocus()
 }
 
 function focusMaterialDestination(target: HTMLElement, reveal: boolean): void {
@@ -768,13 +779,13 @@ async function onReceiptDrop(event: DragEvent): Promise<void> {
   if (!showFileDrop.value) return
   await processDurableFiles([...event.dataTransfer.files], 'ATTACHMENT_ONLY', 'other', true)
 }
+const expenseItemLimitReason = computed(() => expense.items.length >= expense.maxExpenseItems
+  ? `费用明细已达到 ${expense.maxExpenseItems} 条上限` : '')
 const newItemDisabledReason = computed(() => {
   if (durableMutationDisabledReason.value) return durableMutationDisabledReason.value
   if (props.readonly) return '当前操作进行中，费用明细暂不可修改'
   if (batchActive.value) return '请等待本批文件处理完成'
-  if (expense.items.length >= expense.maxExpenseItems) {
-    return `费用明细已达到 ${expense.maxExpenseItems} 条上限`
-  }
+  if (expenseItemLimitReason.value) return expenseItemLimitReason.value
   if (categoryOptionsLoading.value) return `${expenseCategoryLabel.value}正在加载`
   if (categoryOptionsError.value) return categoryOptionsError.value
   if (!expenseCategoryOptions.value.length) return `暂无可手工选择的${expenseCategoryLabel.value}`
@@ -788,10 +799,7 @@ const headerActionHelp = computed(() => {
   if (durableFiles.value.length >= expense.receiptUploadLimits.maxFiles) {
     return `本次报销已达到 ${expense.receiptUploadLimits.maxFiles} 个附件上限`
   }
-  if (expense.items.length >= expense.maxExpenseItems) {
-    return `费用明细已达到 ${expense.maxExpenseItems} 条上限`
-  }
-  return ''
+  return expenseItemLimitReason.value
 })
 
 interface DurableOperationScope {
@@ -1040,9 +1048,10 @@ function durableStatusLabel(file: ReimbursementDraftFile): string {
   if (file.status === 'DELETING') return '删除中'
   if (file.status === 'PURGED') return props.submitted ? '' : '已删除'
   if (file.ocrStale) return '识别已中断'
-  if (needsMaterialConfirmation(file)) return file.materialClassification?.status === 'pending' ? '等待分类识别' : '待确认用途'
   if (file.ocrStatus === 'RUNNING') return '识别中'
-  if (file.ocrStatus === 'FAILED') return '识别失败'
+  if (file.ocrStatus === 'FAILED' || (file.ocrStatus === 'NOT_REQUESTED' && durableErrors[file.id])) return '识别失败'
+  if (requiresSinglePageInvoice(file)) return '需拆分'
+  if (needsMaterialConfirmation(file)) return file.materialClassification?.status === 'pending' ? '等待分类识别' : '待确认用途'
   if (!props.submitted && unlinkedProofLabel(file, expense.items)) return '待关联'
   if (file.ocrStatus === 'COMPLETE') return '识别完成'
   if (file.role === 'ATTACHMENT_ONLY' && file.attachmentKind !== 'itinerary') return ''
@@ -1058,9 +1067,9 @@ function durableStatusType(
   if (file.status === 'FAILED' || file.ocrStale) return 'danger'
   if (file.status === 'PURGED') return 'info'
   if (file.status === 'RESERVED') return 'warning'
-  if (needsMaterialConfirmation(file)) return 'warning'
   if (file.ocrStatus === 'RUNNING') return 'primary'
-  if (file.ocrStatus === 'FAILED') return 'danger'
+  if (file.ocrStatus === 'FAILED' || (file.ocrStatus === 'NOT_REQUESTED' && durableErrors[file.id])) return 'danger'
+  if (needsMaterialConfirmation(file)) return 'warning'
   if (!props.submitted && unlinkedProofLabel(file, expense.items)) return 'warning'
   if (file.ocrStatus === 'COMPLETE' || (file.role === 'ATTACHMENT_ONLY' && file.attachmentKind !== 'itinerary')) return 'success'
   return 'warning'
@@ -1279,8 +1288,8 @@ async function saveMaterialKind(values: { purpose: MaterialPurpose; materialEdit
         if (expenseItemSnapshot(expense.items.find((item) => item.sourceFileId === file.id)) !== expenseBeforeChange
           || (!dismissedBeforeChange && expense.dismissedOcrFileIds.includes(file.id))) {
           notifyMaterialResult('warning', '识别结果已更新；保留你刚才对费用的修改，未自动新增或覆盖')
-        } else if (!expense.upsertDraftOcrItem(recognized)) {
-          durableErrors[file.id] = '识别结果不完整，请重试或手工添加费用明细'
+        } else {
+          publishRecognizedExpense(recognized)
         }
       }
     }
@@ -1302,12 +1311,9 @@ function durableFileError(file: ReimbursementDraftFile | undefined): string {
 }
 
 function materialPurposeGuidance(file: ReimbursementDraftFile): string {
-  const classification = file.materialClassification
-  if (classification?.status !== 'needs_confirmation' || classification.error) return ''
-  const batchEntry = batchRecognitionEntry(file)
-  const reason = visibleFileError(batchEntry?.error)
-  if (batchEntry && !batchDisposition(batchEntry) && reason && reason === recognitionFailure(file)) return ''
-  return userFacingRecognitionMessage(classification.reason) || '请在「编辑」里确认材料用途。'
+  const classification = recognitionDisplayFile(file).materialClassification
+  if (classification?.status !== 'needs_confirmation' || durableFileError(file)) return ''
+  return userFacingRecognitionMessage(classification.reason) || '请确认材料用途。'
 }
 
 function visibleFileError(error?: string): string {
@@ -1346,9 +1352,10 @@ function hasUsableCompletedRecognition(file: ReimbursementDraftFile): boolean {
 }
 
 function canRetryDurableRecognition(file: ReimbursementDraftFile | undefined): boolean {
-  return Boolean(file
-    && file.status === 'ACTIVE'
-    && (file.role === 'EXPENSE_SOURCE' || isActiveProof(file, 'itinerary')
+  if (!file || file.status !== 'ACTIVE' || requiresSinglePageInvoice(file)) return false
+  if (needsMaterialConfirmation(file) && file.ocrStatus === 'COMPLETE' && !file.ocrStale
+    && file.materialClassification?.reasonCode !== 'incomplete_read' && !durableFileError(file)) return false
+  return Boolean((file.role === 'EXPENSE_SOURCE' || isActiveProof(file, 'itinerary')
       || isActiveProof(file, 'hotel_bill') || isActiveProof(file, 'waybill') || needsMaterialConfirmation(file))
     && (file.ocrStatus !== 'RUNNING' || file.ocrStale === true)
     && !hasUsableCompletedRecognition(file))
@@ -1376,6 +1383,12 @@ function isUnresolvedDurableOcrFile(file: ReimbursementDraftFile): boolean {
   return isUnresolvedExpenseSourceFile(file, expense.items, expense.dismissedOcrFileIds)
 }
 
+function publishRecognizedExpense(file: ReimbursementDraftFile, incompleteMessage = '识别结果不完整，请重试或手工添加费用明细'): boolean {
+  if (expense.upsertDraftOcrItem(file)) return true
+  if (!expenseItemLimitReason.value) durableErrors[file.id] = incompleteMessage
+  return false
+}
+
 function hasUnrecognizedReceiptFailure(file: ReimbursementDraftFile | null): boolean {
   return file !== null && file.ocrStatus === 'FAILED' && !file.ocrStale
     && !needsMaterialConfirmation(file) && isUnresolvedDurableOcrFile(file)
@@ -1388,6 +1401,9 @@ function durableSubmissionBlockReason(file: ReimbursementDraftFile): string {
 function materialBlockingDetail(file: ReimbursementDraftFile): string {
   file = recognitionDisplayFile(file)
   if (props.submitted || needsMaterialConfirmation(file)) return ''
+  if (isUnresolvedDurableOcrFile(file) && expenseItemLimitReason.value) {
+    return `${expenseItemLimitReason.value}，请先移除一笔费用，或将此文件保留为材料。`
+  }
   if (hasUnrecognizedReceiptFailure(file)) return '识别失败，未计入费用。'
   if (isUnresolvedDurableOcrFile(file) || (file.attachmentKind === 'waybill' && unlinkedProofLabel(file, expense.items))) {
     return durableSubmissionBlockReason(file)
@@ -1603,14 +1619,24 @@ function previewSuggestedItinerary(item: ExpenseItem): void {
   if (file) void openMaterialPreview(file)
 }
 
-function focusMaterial({ itemId, fileId, upload }: ExpenseMaterialFocus): void {
+function expenseEditTarget(itemId: string, scope: Element | typeof document = document): HTMLElement | undefined {
+  const description = [...scope.querySelectorAll<HTMLElement>('[data-expense-focus-id]')]
+    .find(entry => entry.dataset.expenseFocusId === itemId && entry.getClientRects().length > 0)
+  return description?.closest('tr, .expense-mobile-card')
+    ?.querySelector<HTMLElement>('[data-testid="edit-expense-item"]:not(:disabled)') ?? description
+}
+
+function focusMaterial({ itemId, fileId, upload }: ExpenseMaterialFocus, preferExpenseEdit = false): void {
   const selector = upload === 'failed' ? '[data-testid="batch-progress"]'
     : upload === 'pending' ? '[data-pending-uploads]'
       : itemId ? '[data-expense-material-id]' : '[data-material-file-id]'
-  const element = [...document.querySelectorAll<HTMLElement>(selector)].find((entry) =>
+  let element = [...document.querySelectorAll<HTMLElement>(selector)].find((entry) =>
     (!itemId || entry.dataset.expenseMaterialId === itemId)
     && (!fileId || entry.dataset.materialFileId === fileId)
     && entry.getClientRects().length > 0)
+  if (itemId && (preferExpenseEdit || !element)) {
+    element = expenseEditTarget(itemId) ?? element
+  }
   element?.scrollIntoView({ behavior: 'smooth', block: 'center' })
   element?.focus({ preventScroll: true })
 }
@@ -1885,7 +1911,7 @@ function settlePendingRecognitions(scope?: DurableOperationScope): void {
       && !expense.dismissedOcrFileIds.includes(fileId)) {
       // Publishing a row can save the draft and invalidate other live OCR requests.
       if (drafts.runningOcrFiles.length) continue
-      if (!expense.upsertDraftOcrItem(file)) durableErrors[fileId] = '识别结果不完整，请重试或手工添加费用明细'
+      publishRecognizedExpense(file)
     }
     finishPendingRecognition(fileId)
   }
@@ -2086,7 +2112,7 @@ async function processDurableFiles(
         const file = drafts.files.find(current => current.id === entry.uploaded?.id)
         if (!file || file.status !== 'ACTIVE') continue
         if (pipelineId !== undefined || file.role !== 'EXPENSE_SOURCE' || !recognizedFileIds.has(file.id)) continue
-        if (!expense.upsertDraftOcrItem(file)) durableErrors[file.id] = '识别结果不完整，请重试或手工添加费用明细'
+        publishRecognizedExpense(file)
       }
       const uploaded = entries.flatMap(entry => entry.uploaded ? [entry.uploaded] : [])
       preselectUploadedMaterials(uploaded, options)
@@ -2198,8 +2224,8 @@ async function retryFailedBatchUpload(entry: BatchFile, event?: MouseEvent): Pro
     if (!acceptsDurableOperation(scope) || !synchronized) return
     const current = drafts.files.find((file) => file.id === uploaded.id) ?? recognized
     settlePendingRecognitions(scope)
-    if (pipelineId === undefined && current?.role === 'EXPENSE_SOURCE' && recognized && !expense.upsertDraftOcrItem(current)) {
-      durableErrors[current.id] = '识别结果不完整，请重试或手工添加费用明细'
+    if (pipelineId === undefined && current?.role === 'EXPENSE_SOURCE' && recognized) {
+      publishRecognizedExpense(current)
     }
     if (current?.role === 'EXPENSE_SOURCE') void expense.refreshCalculations()
     if (current) preselectUploadedMaterials([current], entry)
@@ -2248,7 +2274,6 @@ async function retryDurableRecognition(
   file: ReimbursementDraftFile,
   event?: MouseEvent,
   itemId?: string,
-  restoreBatchFocus?: () => Promise<void>,
 ): Promise<void> {
   if (props.readonly || durableBusy.value || !canRetryDurableRecognition(file)) return
   const scope = beginDurableOperation()
@@ -2273,7 +2298,6 @@ async function retryDurableRecognition(
   const previouslyDismissed = expense.dismissedOcrFileIds.includes(file.id)
   const batchEntry = batchFiles.value.find(entry => entry.uploaded?.id === file.id)
   const retry = reactive<NonNullable<PendingRecognition['retry']>>({ file, reason: durableFileError(file) })
-  if (batchEntry && trigger) batchEntry.retryInMaterials = !trigger.closest('.batch-progress')
   retryingRecognition.value = {
     fileId: file.id,
     fileName: file.name,
@@ -2300,10 +2324,7 @@ async function retryDurableRecognition(
       notifyMaterialResult('warning', '自动识别结果已更新；已保留现有费用明细，未自动新增或覆盖')
       return
     }
-    if (!expense.upsertDraftOcrItem(recognized)) {
-      durableErrors[file.id] = '识别结果不完整，请重试或手工添加费用明细'
-      return
-    }
+    if (!publishRecognizedExpense(recognized)) return
     void expense.refreshCalculations()
     if (!durableErrors[recognized.id] && showSuccessNotice) {
       shortNotice.success('已用新的自动识别结果更新明细')
@@ -2320,12 +2341,11 @@ async function retryDurableRecognition(
     recordFileFailure(file.id, failure, { itemId, batchEntry })
   } finally {
     finishDurableOperation(scope)
-    const restoreFocus = restoreBatchFocus ?? restoreMaterialFocus
     if (activeRecognitionRetry(file.id)) {
       retry.onSettled = () => {
-        if (trigger === document.activeElement) void restoreFocus()
+        if (trigger === document.activeElement) void restoreMaterialFocus()
       }
-    } else await restoreFocus()
+    } else await restoreMaterialFocus()
   }
 
   async function restoreMaterialFocus(): Promise<void> {
@@ -2340,7 +2360,7 @@ async function retryDurableRecognition(
             ?? expenseRow?.querySelector<HTMLButtonElement>(recoverySelector)
             ?? [...(receiptCard?.querySelectorAll<HTMLButtonElement>(recoverySelector) ?? [])].find(button => button.getClientRects().length)
           : undefined
-        let action = recovery ?? (trigger.isConnected ? trigger : undefined)
+        let action: HTMLElement | undefined = recovery ?? (trigger.isConnected ? trigger : undefined)
         if (!action && actions?.isConnected) {
           action = actions.querySelector<HTMLButtonElement>('[data-testid="edit-reimbursement-material"], [data-testid="edit-expense-item"]') ?? undefined
         }
@@ -2348,7 +2368,15 @@ async function retryDurableRecognition(
           action = [...receiptCard.querySelectorAll<HTMLButtonElement>('[data-itinerary-edit-id]')]
             .find(button => button.dataset.itineraryEditId === file.id && !button.disabled && button.getClientRects().length)
         }
-        if (action && !action.disabled) {
+        if (!action && fileRow && receiptCard) {
+          const movedRow = [...receiptCard.querySelectorAll<HTMLElement>('[data-material-file-id]')]
+            .find(row => row.dataset.materialFileId === file.id && row.getClientRects().length > 0)
+          action = movedRow?.querySelector<HTMLElement>('[data-testid="edit-reimbursement-material"]:not(:disabled)')
+            ?? movedRow
+          const itemId = expense.items.find(item => item.sourceFileId === file.id)?.id
+          if (!action && itemId) action = expenseEditTarget(itemId, receiptCard) ?? expenseItemsHeading.value ?? undefined
+        }
+        if (action && !action.matches(':disabled')) {
           action.focus({ preventScroll: true })
           const box = action.getBoundingClientRect()
           if (viewport && triggerBox && triggerBox.top >= viewport.top && triggerBox.bottom <= viewport.bottom
@@ -2506,16 +2534,14 @@ async function adoptDurableRecognition(file: ReimbursementDraftFile, event: Mous
   if (
     props.readonly
     || durableActionDisabledReason.value
+    || expenseItemLimitReason.value
     || !canAdoptDurableRecognition(file)
   ) return
   const trigger = event.currentTarget as HTMLButtonElement
   const card = trigger.closest<HTMLElement>('.reimbursement-card')
   const wasFocused = trigger === document.activeElement
   const scrollStart = window.scrollY
-  if (!expense.upsertDraftOcrItem(file)) {
-    durableErrors[file.id] = '识别结果不完整，请手工添加费用明细'
-    return
-  }
+  if (!publishRecognizedExpense(file, '识别结果不完整，请手工添加费用明细')) return
   delete durableErrors[file.id]
   shortNotice.success('已将识别结果添加到费用明细')
   void expense.refreshCalculations()
@@ -3033,9 +3059,11 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
         >
           <div class="batch-progress-stage-label">
             <span>{{ stage.label }}</span>
-            <strong> {{ stage.count }}/{{ stage.total }}</strong>
+            <strong v-if="batchBusy">{{ stage.count }}/{{ stage.total }}</strong>
+            <strong v-else>{{ stage.count }} 份</strong>
           </div>
           <el-progress
+            v-if="batchBusy"
             :percentage="Math.round(stage.count * 100 / stage.total)"
             :stroke-width="4"
             :show-text="false"
@@ -3068,17 +3096,27 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
             class="batch-progress-name"
             :title="file.name"
           >{{ file.name }}</span>
-          <el-tag
-            class="batch-progress-status"
-            size="small"
-            effect="light"
-            :type="batchStatusType(file)"
-          >
-            {{ batchStatus(file) }}
-          </el-tag>
+          <div class="batch-progress-status">
+            <el-tag
+              size="small"
+              effect="light"
+              :type="batchStatusType(file)"
+            >
+              {{ batchStatus(file) }}
+            </el-tag>
+            <el-button
+              v-if="!batchActive && batchMaterialToReview(file)"
+              type="primary"
+              link
+              data-batch-review
+              @click="focusBatchMaterial(file)"
+            >
+              {{ batchExpenseToComplete(file) ? '去补填' : '去处理' }}
+            </el-button>
+          </div>
         </div>
         <div
-          v-if="!file.retryInMaterials && !batchDisposition(file) && (batchIsRetrying(file) || ['failed', 'rejected'].includes(file.status))"
+          v-if="retryingBatchFile === file.key || (!file.uploaded && ['failed', 'rejected'].includes(file.status))"
           class="batch-progress-recovery"
         >
           <p
@@ -3093,46 +3131,28 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
           <p v-else-if="retryingBatchFile === file.key && file.uploaded">
             已上传，正在识别
           </p>
-          <div
-            v-if="retryingBatchFile === file.key || !file.uploaded || batchRecognitionCanRetry(file)"
-            class="batch-progress-actions"
-            :class="{ 'batch-progress-actions--upload': !file.uploaded || retryingBatchFile === file.key }"
-          >
+          <div class="batch-progress-actions batch-progress-actions--upload">
             <PendingActionButton
-              v-if="file.uploaded && retryingBatchFile !== file.key"
+              v-if="file.status !== 'rejected'"
               type="primary"
               plain
               size="small"
               data-batch-retry
-              :busy="batchIsRetrying(file)"
+              :busy="retryingBatchFile === file.key"
               :disabled="durableBusy"
               @click="retryBatchFile(file, $event)"
             >
-              重新识别
+              重试上传
             </PendingActionButton>
-            <template v-else>
-              <PendingActionButton
-                v-if="file.status !== 'rejected'"
-                type="primary"
-                plain
-                size="small"
-                data-batch-retry
-                :busy="retryingBatchFile === file.key"
-                :disabled="durableBusy"
-                @click="retryBatchFile(file, $event)"
-              >
-                重试上传
-              </PendingActionButton>
-              <el-button
-                type="danger"
-                plain
-                size="small"
-                :disabled="durableBusy"
-                @click="removeFailedBatchFile(file, $event)"
-              >
-                移除
-              </el-button>
-            </template>
+            <el-button
+              type="danger"
+              plain
+              size="small"
+              :disabled="durableBusy"
+              @click="removeFailedBatchFile(file, $event)"
+            >
+              移除
+            </el-button>
           </div>
         </div>
       </div>
@@ -3207,7 +3227,7 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
                   {{ file.role === 'ATTACHMENT_ONLY' ? attachmentKindLabels[file.attachmentKind ?? 'other'] : durableRoleLabels[file.role] }}
                 </el-tag>
                 <el-tag
-                  v-if="durableStatusLabel(file) && !hasUnrecognizedReceiptFailure(file) && !batchRecognitionEntry(file)"
+                  v-if="durableStatusLabel(file) && !hasUnrecognizedReceiptFailure(file)"
                   size="small"
                   :type="durableStatusType(file)"
                 >
@@ -3235,7 +3255,7 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
               @reload="emit('refresh-draft', $event)"
             />
             <p
-              v-else-if="durableFileError(file) && batchRecognitionEntry(file)?.error !== durableFileError(file)"
+              v-else-if="durableFileError(file)"
               class="field-error receipt-error"
               role="alert"
             >
@@ -3246,7 +3266,7 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
               class="receipt-submit-impact"
               :class="{ 'receipt-submit-impact--error': hasDurableFileFailure(file) }"
             >
-              {{ hasUnrecognizedReceiptFailure(file) && batchRecognitionEntry(file) ? '尚未计入费用。' : materialBlockingDetail(file) }}
+              {{ materialBlockingDetail(file) }}
             </p>
             <p
               v-if="!props.submitted && visibleUnlinkedProofLabel(file) && !proofAssociationCandidates(recognitionDisplayFile(file)).length"
@@ -3264,8 +3284,9 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
             class="receipt-actions"
           >
             <PendingActionButton
-              v-if="!batchRecognitionEntry(file) && (isRetryingDurableRecognition(file) || canRetryDurableRecognition(file))"
+              v-if="isRetryingDurableRecognition(file) || canRetryDurableRecognition(file)"
               class="receipt-action recognition-retry-button material-recognition-retry"
+              data-testid="retry-material-recognition"
               :size="props.mobile ? 'default' : 'small'"
               :plain="!hasUnrecognizedReceiptFailure(file)"
               type="primary"
@@ -3321,8 +3342,8 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
               :size="props.mobile ? 'default' : 'small'"
               plain
               type="primary"
-              :disabled="Boolean(durableActionDisabledReason)"
-              :title="durableActionDisabledReason"
+              :disabled="Boolean(durableActionDisabledReason || expenseItemLimitReason)"
+              :title="durableActionDisabledReason || expenseItemLimitReason"
               @click="adoptDurableRecognition(file, $event)"
             >
               添加到费用明细
@@ -3350,7 +3371,7 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
                 data-testid="edit-reimbursement-material"
                 @click="openMaterialEditor(file)"
               >
-                编辑
+                {{ needsMaterialConfirmation(file) && !requiresSinglePageInvoice(file) ? '确认用途' : '编辑' }}
               </el-button>
               <el-button
                 class="receipt-action receipt-action--delete"
@@ -4713,7 +4734,18 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
   line-height: 1.5;
 }
 .batch-progress-name { overflow-wrap: anywhere; }
-.batch-progress-status { justify-self: end; }
+.batch-progress-status {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 4px 8px;
+}
+.batch-progress-status :deep(.el-button) { margin: 0; }
+.reimbursement-card--mobile .batch-progress-status :deep(.el-button) { min-height: 36px; }
+@container expense-card (width < 330px) {
+  .batch-progress-status { flex-direction: column; align-items: flex-end; }
+}
 .batch-progress-recovery {
   display: flex;
   flex-wrap: wrap;

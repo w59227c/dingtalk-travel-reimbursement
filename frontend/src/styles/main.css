@@ -137,6 +137,16 @@ html :is(.el-date-table, .el-month-table, .el-year-table) td:is(.current, .start
   background: var(--el-color-primary-light-9);
   box-shadow: inset 0 0 0 1px var(--expense-action-color);
 }
+html .el-date-range-picker .el-date-table td.in-range:not(.disabled, .prev-month, .next-month) .el-date-table-cell {
+  color: var(--expense-info-text-color);
+}
+html .el-date-range-picker .el-date-table td.disabled .el-date-table-cell {
+  background-color: var(--el-color-info-light-9);
+}
+html .el-date-range-picker .el-date-table td.disabled .el-date-table-cell__text {
+  color: var(--el-text-color-placeholder);
+  background-color: transparent;
+}
 
 /* A disabled field still displays its saved value. */
 html :is(.el-input.is-disabled .el-input__inner, .el-range-editor.is-disabled .el-range-input, .el-textarea.is-disabled .el-textarea__inner):not(:placeholder-shown) {

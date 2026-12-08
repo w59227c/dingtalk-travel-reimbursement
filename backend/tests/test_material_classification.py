@@ -77,8 +77,38 @@ def test_routing_uses_document_structure_not_keywords_alone(text, kind):
     assert classify_material(_pages(text), page_count=1)[0] == kind
 
 
-def test_multi_page_invoice_and_mixed_documents_are_not_silently_first_page_expenses():
-    assert classify_material(_pages(INVOICE), page_count=2)[0] == "unknown"
+@pytest.mark.parametrize(
+    "numbers,reason",
+    [
+        ([None, None], "此 PDF 有多页，请上传单页发票原件。"),
+        ([1, 1], "此 PDF 有多页，请上传单页发票原件。"),
+        ([1, 2], "此文件包含多张发票，请将每张发票单独上传。"),
+        ([1, 2, 3, 4], "此文件包含多张发票，请将每张发票单独上传。"),
+    ],
+)
+def test_multi_page_invoice_guidance_requires_evidence_for_multiple_invoices(numbers, reason):
+    pages = [
+        replace(
+            _pages(INVOICE + (f"\n发票号码：{number:020d}" if number is not None else ""))[0],
+            number=index,
+        )
+        for index, number in enumerate(numbers, 1)
+    ]
+    assert classify_material(pages, page_count=len(pages)) == ("unknown", reason)
+    raw = json.dumps({"_materialClassification": {
+        "status": "needs_confirmation", "reason": reason,
+    }})
+    assert material_classification(raw)["reasonCode"] == "single_page_required"
+
+
+def test_existing_multi_page_classification_keeps_split_guidance_on_readback():
+    raw = json.dumps({"_materialClassification": {
+        "status": "needs_confirmation", "pageCount": 2,
+        "reason": "多页或混合票据请拆分为单张发票，或确认作为证明材料",
+    }})
+    result = material_classification(raw)
+    assert result["reason"] == "此 PDF 有多页，请上传单页发票原件。"
+    assert result["reasonCode"] == "single_page_required"
 
 
 def test_photographed_meter_receipt_with_obscured_title_uses_one_ocr_pass(

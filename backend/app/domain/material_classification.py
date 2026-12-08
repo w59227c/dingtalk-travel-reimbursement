@@ -4,6 +4,10 @@ import json
 
 MATERIAL_CLASSIFICATION_KEY = "_materialClassification"
 MATERIAL_EDITS_KEY = "_materialEdits"
+SINGLE_PAGE_INVOICE_REASON = "此 PDF 有多页，请上传单页发票原件。"
+MULTIPLE_INVOICES_REASON = "此文件包含多张发票，请将每张发票单独上传。"
+INCOMPLETE_MATERIAL_READ_REASON = "材料未完整识别，请确认用途或拆分后重传"
+_LEGACY_MULTI_PAGE_REASON = "多页或混合票据请拆分为单张发票，或确认作为证明材料"
 PENDING_CLASSIFICATION_STATUSES = frozenset({"pending", "needs_confirmation"})
 HOTEL_DATE_FIELDS = ("checkIn", "checkOut")
 ITINERARY_DATE_FIELDS = ("startDate", "endDate")
@@ -65,13 +69,19 @@ def material_classification(raw_json: str | None) -> dict[str, object] | None:
     if MATERIAL_CLASSIFICATION_KEY not in payload:
         return None
     value = payload[MATERIAL_CLASSIFICATION_KEY]
-    return (
-        value
-        if isinstance(value, dict)
-        else {
+    if not isinstance(value, dict):
+        return {
             "status": "needs_confirmation",
             "kind": "unknown",
             "reason": "请确认材料用途",
             "pageCount": None,
         }
-    )
+    if value.get("status") == "needs_confirmation" and not value.get("error"):
+        reason = value.get("reason")
+        if reason == _LEGACY_MULTI_PAGE_REASON:
+            reason = SINGLE_PAGE_INVOICE_REASON
+        if reason in (SINGLE_PAGE_INVOICE_REASON, MULTIPLE_INVOICES_REASON):
+            return {**value, "reason": reason, "reasonCode": "single_page_required"}
+        if reason == INCOMPLETE_MATERIAL_READ_REASON:
+            return {**value, "reasonCode": "incomplete_read"}
+    return value

@@ -777,7 +777,7 @@ describe('ExpenseItemsCard durable files', () => {
     const uploadButton = wrapper.get('[data-testid="manual-receipt-upload"]')
     expect(uploadButton.attributes('disabled')).toBeUndefined()
     expect(document.activeElement).toBe(uploadButton.element)
-    expect(wrapper.get('[data-testid="batch-progress"]').findAll('.el-progress')).toHaveLength(1)
+    expect(wrapper.get('[data-testid="batch-progress"] [data-stage="upload"] strong').text()).toBe('1 份')
     expect(drafts.files.map(file => file.name)).toEqual(['成功.png'])
     expect(wrapper.findComponent({ name: 'ExpenseFileSelect' }).props('modelValue')).toEqual(['photo-1'])
     wrapper.unmount()
@@ -1027,9 +1027,9 @@ describe('ExpenseItemsCard durable files', () => {
     expect(preview.text()).toBe('名称非常长的待确认报销材料文件.pdf')
     expect(preview.attributes('title')).toBe('名称非常长的待确认报销材料文件.pdf')
     expect(pending.findAllComponents({ name: 'ElTag' })).toHaveLength(1)
-    expect(pending.get('.receipt-tags').text()).toBe('待确认用途')
+    expect(pending.get('.receipt-tags').text()).toBe('识别失败')
     expect(pending.get('.receipt-guidance').text()).toBe('材料识别未完成，请重试或确认用途')
-    expect(pending.get('.receipt-actions').text()).toContain('编辑')
+    expect(pending.get('.receipt-actions').text()).toContain('确认用途')
     expect(pending.get('.receipt-actions').text()).toContain('重新识别')
     expect(pending.get('.receipt-actions').text()).toContain('删除')
     expect(pending.findAll('button').every((button) => !button.classes().includes('is-link'))).toBe(true)
@@ -1623,7 +1623,7 @@ describe('ExpenseItemsCard durable files', () => {
       ])
       expect(statuses.find('.field-error, .request-reference').exists()).toBe(false)
       const batch = wrapper.get('[data-testid="batch-progress"]')
-      expect(batch.get('[data-stage="upload"] [role="progressbar"]').attributes('aria-valuetext')).toBe('1/1 份')
+      expect(batch.get('[data-stage="upload"] strong').text()).toBe('1 份')
       expect(batch.text()).toContain('超出关联上限 1 份')
     } finally { wrapper.unmount() }
   })
@@ -1960,8 +1960,8 @@ describe('ExpenseItemsCard durable files', () => {
       await flushPromises()
       expect(upload).toHaveBeenCalledTimes(2)
       expect(recognize).toHaveBeenCalledOnce()
-      expect(batch.get('[data-stage="upload"] [role="progressbar"]').attributes('aria-valuetext')).toBe('1/1 份')
-      expect(batch.get('[data-stage="recognition"] [role="progressbar"]').attributes('aria-valuetext')).toBe('1/1 份')
+      expect(batch.get('[data-stage="upload"] strong').text()).toBe('1 份')
+      expect(batch.get('[data-stage="recognition"] strong').text()).toBe('1 份')
       expect(state.hasUnpersistedFailedUploads).toBe(true)
 
       await wrapper.get('.clear-files-button').trigger('click')
@@ -2389,9 +2389,10 @@ describe('ExpenseItemsCard durable files', () => {
       await flushPromises()
       const batch = wrapper.get('[data-testid="batch-progress"]')
       const pending = wrapper.get('[data-material-file-id="hotel-1"]')
-      expect(batch.text()).toContain(reason)
-      expect(batch.text()).toContain('重新识别')
-      expect(pending.text()).not.toContain('重新识别')
+      expect(batch.text()).not.toContain(reason)
+      expect(batch.get('[data-batch-review]').text()).toBe('去处理')
+      expect(pending.text()).toContain(reason)
+      expect(pending.text()).toContain('重新识别')
       if (mobile) {
         await pending.get('button[aria-haspopup="dialog"]').trigger('click')
         const picker = wrapper.findAllComponents({ name: 'ElDialog' }).find(entry => entry.props('title') === '关联费用')!
@@ -2404,10 +2405,103 @@ describe('ExpenseItemsCard durable files', () => {
       expect(batch.text()).toContain('已关联费用')
       expect(batch.text()).not.toContain(reason)
       expect(batch.text()).not.toContain('重新识别')
-      expect(batch.get('[data-stage="recognition"] [role="progressbar"]').attributes('aria-valuetext')).toBe('0/1 份')
+      expect(batch.get('[data-stage="recognition"] strong').text()).toBe('0 份')
       const attached = wrapper.get(mobile ? '.expense-mobile-card' : '.el-table__row').get('.expense-material-file')
       expect(attached.text()).toContain(reason)
       expect(attached.findAll('button').filter(button => button.text() === '重新识别')).toHaveLength(1)
+    } finally { wrapper.unmount() }
+  })
+
+  it.each([false, true])('shows batch actions only for materials or expenses needing review, mobile=%s', async mobile => {
+    const expense = useExpenseStore()
+    expense.categories = [{ id: 'rail_fare', name: '火车票', order: 1, manualSelectable: true }]
+    useReimbursementDraftStore().currentDraft = draft()
+    const splitReason = '此文件包含多张发票，请将每张发票单独上传。'
+    const purposeReason = '材料同时包含行程和付款信息，请确认用途'
+    const split = serverFile('split', '合并发票.pdf', 'ATTACHMENT_ONLY', {
+      ocrStatus: 'COMPLETE', materialClassification: {
+        status: 'needs_confirmation', kind: 'unknown', reason: splitReason, reasonCode: 'single_page_required', pageCount: 4,
+      },
+    })
+    const ambiguous = serverFile('ambiguous', '待确认的材料.pdf', 'ATTACHMENT_ONLY', {
+      ocrStatus: 'COMPLETE', materialClassification: {
+        status: 'needs_confirmation', kind: 'unknown', reason: purposeReason, pageCount: 1,
+      },
+    })
+    const hotel = serverFile('hotel', '账单明细.pdf', 'ATTACHMENT_ONLY', {
+      attachmentKind: 'hotel_bill', ocrStatus: 'COMPLETE', hotelBillDetails: { guest: '合成员工' },
+    })
+    const receipt = recognizedFile('receipt', '待填金额的票据.pdf', '')
+    const materialFiles = [split, ambiguous, hotel, receipt]
+    vi.mocked(uploadReimbursementDraftFile).mockImplementation(async (draftId, _revision, file) => {
+      const stored = materialFiles.find(entry => entry.name === file.name)!
+      return { draftId, revision: 2, file: { ...stored, ocrStatus: 'NOT_REQUESTED', ocrResult: null } }
+    })
+    vi.mocked(recognizeReimbursementDraftFile).mockImplementation(async (draftId, id) => ({
+      draftId, revision: 2, file: materialFiles.find(file => file.id === id)!,
+    }))
+    const wrapper = mount(ExpenseItemsCard, { attachTo: document.body, props: { mobile }, global: { plugins: [pinia, ElementPlus] } })
+    try {
+      await selectFiles(wrapper, 'durable-expense-input', materialFiles.map(file => new File(['pdf'], file.name, { type: 'application/pdf' })))
+      await flushPromises()
+      const batch = wrapper.get('[data-testid="batch-progress"]')
+      expect(batch.find('[role="progressbar"]').exists()).toBe(false)
+      expect(batch.get('[data-stage="upload"] strong').text()).toBe('4 份')
+      const batchRows = batch.findAll('[data-testid="batch-file"]')
+      const receiptResult = batchRows.find(row => row.text().includes(receipt.name))!
+      expect(receiptResult.text()).toContain('待补费用信息')
+      expect(receiptResult.get('[data-batch-review]').text()).toBe('去补填')
+      const hotelResult = batchRows.find(row => row.text().includes(hotel.name))!
+      expect(hotelResult.get('.el-tag').text()).toBe('已完成')
+      expect(hotelResult.find('[data-batch-review]').exists()).toBe(false)
+      expect(wrapper.get('[data-material-file-id="hotel"]').text()).toContain('关联费用')
+      expect(batch.text()).not.toContain(splitReason)
+      expect(batch.text()).not.toContain(purposeReason)
+      const splitRow = wrapper.get('[data-material-file-id="split"]')
+      expect(splitRow.text()).toContain(splitReason)
+      expect(splitRow.text()).not.toContain('重新识别')
+      vi.spyOn(splitRow.element, 'getClientRects').mockReturnValue({ length: 1 } as DOMRectList)
+      const scrollIntoView = vi.fn()
+      Object.defineProperty(splitRow.element, 'scrollIntoView', { value: scrollIntoView })
+      const batchSplitRow = batchRows.find(row => row.text().includes(split.name))!
+      expect(batchSplitRow.text()).toContain('需拆分')
+      await batchSplitRow.get('[data-batch-review]').trigger('click')
+      expect(scrollIntoView).toHaveBeenCalledOnce()
+      expect(document.activeElement).toBe(splitRow.element)
+      const ambiguousRow = wrapper.get('[data-material-file-id="ambiguous"]')
+      expect(ambiguousRow.text()).toContain(purposeReason)
+      expect(ambiguousRow.text()).not.toContain('重新识别')
+      await ambiguousRow.get('[data-testid="edit-reimbursement-material"]').trigger('click')
+      expect(materialEditor(wrapper).text()).toContain('材料用途')
+    } finally { wrapper.unmount() }
+  })
+
+  it.each([false, true])('keeps a recognized receipt pending when the expense limit is reached, mobile=%s', async mobile => {
+    const expense = useExpenseStore()
+    expense.categories = [{ id: 'rail_fare', name: '火车票', order: 1, manualSelectable: true }]
+    expense.setExpenseItemLimit(1)
+    useReimbursementDraftStore().currentDraft = draft()
+    const files = [recognizedFile('first', '第一张发票.pdf'), recognizedFile('second', '第二张发票.pdf')]
+    for (const [index, file] of files.entries()) {
+      vi.mocked(uploadReimbursementDraftFile).mockResolvedValueOnce({ draftId: 'draft-1', revision: index + 2,
+        file: serverFile(file.id, file.name, 'ATTACHMENT_ONLY') })
+      vi.mocked(recognizeReimbursementDraftFile).mockResolvedValueOnce({ draftId: 'draft-1', revision: index + 2, file })
+    }
+    const wrapper = mount(ExpenseItemsCard, { props: { mobile }, global: { plugins: [pinia, ElementPlus] } })
+    try {
+      await selectFiles(wrapper, 'durable-expense-input', files.map(file => new File(['pdf'], file.name, { type: 'application/pdf' })))
+      await flushPromises()
+      const batch = wrapper.get('[data-testid="batch-progress"]')
+      expect(expense.items.map(item => item.sourceFileId)).toEqual(['first'])
+      expect(batch.get('[data-stage="recognition"] strong').text()).toBe('2 份')
+      expect(batch.get('[data-testid="batch-outcome"]').text()).toContain('1 份已完成 · 1 份待处理')
+      const second = batch.findAll('[data-testid="batch-file"]').find(row => row.text().includes(files[1]!.name))!
+      expect(second.text()).toContain('待确认入账')
+      expect(second.get('[data-batch-review]').text()).toBe('去处理')
+      const pending = wrapper.get('[data-material-file-id="second"]')
+      expect(pending.text()).toContain('费用明细已达到 1 条上限')
+      expect(pending.text()).not.toContain('识别结果不完整')
+      expect(pending.findAll('button').find(button => button.text() === '添加到费用明细')!.attributes()).toHaveProperty('disabled')
     } finally { wrapper.unmount() }
   })
 
@@ -4295,7 +4389,8 @@ describe('ExpenseItemsCard durable files', () => {
     expect(recognizeReimbursementDraftFile).toHaveBeenCalledTimes(3)
     expect(expense.items.map((item) => item.description)).toEqual(['成功一.pdf 的行程', '成功二.pdf 的行程'])
     expect(wrapper.get('[data-testid="batch-progress"]').text()).toContain('单张上传失败')
-    expect(wrapper.get('[data-testid="batch-progress"]').text()).toContain('单张识别失败')
+    expect(wrapper.get('[data-testid="batch-progress"]').text()).not.toContain('单张识别失败')
+    expect(wrapper.get('[data-material-file-id] .receipt-error').text()).toContain('单张识别失败')
     const failedUploadRow = wrapper.findAll('[data-testid="batch-file"]')
       .find((row) => row.text().includes('上传失败.pdf'))
     expect(failedUploadRow).toBeDefined()
@@ -4345,9 +4440,11 @@ describe('ExpenseItemsCard durable files', () => {
 
     const batch = wrapper.get('[data-testid="batch-progress"]')
     expect(batch.text()).toContain('1 份待处理')
-    expect(batch.get('[data-stage="recognition"] [role="progressbar"]').attributes('aria-valuetext')).toBe('0/1 份')
-    expect(batch.text()).toContain('自动识别繁忙')
-    expect(batch.get('.request-reference').text()).toContain('synthetic-classification-timeout')
+    expect(batch.get('[data-stage="recognition"] strong').text()).toBe('0 份')
+    expect(batch.text()).not.toContain('自动识别繁忙')
+    const pending = wrapper.get('[data-material-file-id="file-1"]')
+    expect(pending.text()).toContain('自动识别繁忙')
+    expect(pending.get('.request-reference').text()).toContain('synthetic-classification-timeout')
     expect(batch.text()).not.toContain('已处理完成')
     expect(expense.items).toHaveLength(0)
     wrapper.unmount()
@@ -4385,17 +4482,25 @@ describe('ExpenseItemsCard durable files', () => {
         await flushPromises()
         const batch = wrapper.get('[data-testid="batch-progress"]')
         const pending = wrapper.get('[data-material-file-id="file-1"]')
-        expect(batch.text()).toContain('合成票面读取失败')
-        expect(pending.text()).not.toContain('合成票面读取失败')
-        expect(pending.text()).not.toContain('重新识别')
+        expect(batch.text()).not.toContain('合成票面读取失败')
+        expect(pending.text()).toContain('合成票面读取失败')
+        expect(pending.text()).toContain('重新识别')
         const action = keep ? '保留为附件' : '添加到费用明细'
         await pending.findAll('button').find(button => button.text() === action)!.trigger('click')
         await flushPromises()
+        if (!keep) {
+          expect(batch.get('[data-testid="batch-outcome"]').text()).toContain('1 份待处理')
+          expect(batch.text()).toContain('待补费用信息')
+          expect(batch.get('[data-batch-review]').text()).toBe('去补填')
+          expect(expense.items[0]?.amount).toBe('')
+          expense.items[0]!.amount = '45.00'
+          await flushPromises()
+        }
         expect(batch.get('[data-testid="batch-outcome"]').text()).toContain('1 份已完成')
         expect(batch.text()).toContain(keep ? '已保留为附件' : '已添加到费用明细')
         expect(batch.text()).not.toContain('待处理')
         expect(batch.text()).not.toContain('重新识别')
-        expect(batch.get('[data-stage="recognition"] [role="progressbar"]').attributes('aria-valuetext')).toBe('0/1 份')
+        expect(batch.get('[data-stage="recognition"] strong').text()).toBe('0 份')
         expect(expense.dismissedOcrFileIds).toEqual(keep ? [id] : [])
         expect(expense.items.map(item => item.sourceFileId)).toEqual(keep ? [] : [id])
       } finally {
@@ -4449,7 +4554,7 @@ describe('ExpenseItemsCard durable files', () => {
       expect(expense.items.map(item => item.sourceFileId)).toEqual([complete.id, second.id])
       const batch = wrapper.get('[data-testid="batch-progress"]')
       expect(batch.text()).toContain('2 份已完成')
-      expect(batch.get('[data-stage="recognition"] [role="progressbar"]').attributes('aria-valuetext')).toBe('2/2 份')
+      expect(batch.get('[data-stage="recognition"] strong').text()).toBe('2 份')
       expect(wrapper.text()).not.toContain('首次识别响应丢失')
     } finally { wrapper.unmount() }
   })
@@ -4506,7 +4611,7 @@ describe('ExpenseItemsCard durable files', () => {
           expect(wrapper.find('[data-testid="batch-progress"]').exists()).toBe(false)
           const row = wrapper.get('[data-material-file-id="file-1"]')
           expect(row.text()).toContain('未能确定材料用途，请手动确认')
-          expect(row.findAll('button').some(button => button.text() === '编辑')).toBe(true)
+          expect(row.findAll('button').some(button => button.text() === '确认用途')).toBe(true)
         }
         expect(drafts.files).toEqual(finalFiles)
         expect(recognizeReimbursementDraftFile).not.toHaveBeenCalled()
@@ -4614,12 +4719,13 @@ describe('ExpenseItemsCard durable files', () => {
         }
         if (outcome === 'failed') {
           expect(batch.text()).toContain('1 份待处理')
-          expect(batch.text()).toContain('无法读取材料版面')
-          expect(batch.get('.request-reference').text()).toContain('synthetic-ocr-read-failed')
+          const pending = wrapper.get('[data-material-file-id="file-1"]')
+          expect(pending.text()).toContain('无法读取材料版面')
+          expect(pending.get('.request-reference').text()).toContain('synthetic-ocr-read-failed')
           expect(expense.items).toHaveLength(0)
         } else {
           expect(batch.text()).toContain('1 份已完成')
-          expect(batch.get('[data-stage="recognition"] [role="progressbar"]').attributes('aria-valuetext')).toBe('1/1 份')
+          expect(batch.get('[data-stage="recognition"] strong').text()).toBe('1 份')
           expect(expense.items.map(item => item.sourceFileId)).toEqual([complete.id])
         }
         expect(recognizeReimbursementDraftFile).toHaveBeenCalledOnce()
@@ -4649,13 +4755,13 @@ describe('ExpenseItemsCard durable files', () => {
     try {
       await selectFiles(wrapper, 'durable-expense-input', [new File(['pdf'], '合成失败票据.pdf', { type: 'application/pdf' })])
       await flushPromises()
-      const progress = wrapper.get('[data-stage="recognition"] [role="progressbar"]')
+      const progress = () => wrapper.get('[data-stage="recognition"] strong').text()
       const picker = await openProofPicker(wrapper)
       await picker.get('[data-testid="proof-picker-upload"]').trigger('click')
       await selectFiles(wrapper, 'durable-payment-proof-input', [new File(['image'], proof.name, { type: 'image/jpeg' })])
       await flushPromises()
       await picker.findAll('button').find(button => button.text() === '取消')!.trigger('click')
-      expect(progress.attributes('aria-valuetext')).toBe('0/1 份')
+      expect(progress()).toBe('0 份')
 
       const row = wrapper.get('[data-material-file-id="payment-1"]')
       await row.findAll('button').find(button => button.text() === '编辑')!.trigger('click')
@@ -4665,12 +4771,12 @@ describe('ExpenseItemsCard durable files', () => {
       vi.mocked(recognizeReimbursementDraftFile).mockReturnValueOnce(recognition.promise)
       await editor.findAll('button').find(button => button.text() === '保存')!.trigger('click')
       await flushPromises()
-      expect(progress.attributes('aria-valuetext')).toBe('0/2 份')
+      expect(progress()).toBe('0/2')
       expect(wrapper.get('.batch-progress-title').text()).toBe('正在处理材料')
 
       recognition.resolve({ draftId: 'draft-1', revision: 4, file: { ...recognizedItinerary(proof.id), name: proof.name } })
       await flushPromises()
-      expect(progress.attributes('aria-valuetext')).toBe('1/2 份')
+      expect(progress()).toBe('1 份')
       const failed = wrapper.findAll('[data-testid="batch-file"]').find(file => file.text().includes('合成失败票据.pdf'))!
       expect(failed.text()).toContain('重试上传')
     } finally {
@@ -4700,8 +4806,8 @@ describe('ExpenseItemsCard durable files', () => {
       await selectFiles(wrapper, 'durable-expense-input', [new File(['image'], name, { type: 'image/jpeg' })])
       await flushPromises()
       const batch = wrapper.get('[data-testid="batch-progress"]')
-      const progress = batch.get('[data-stage="recognition"] [role="progressbar"]')
-      expect(progress.attributes('aria-valuetext')).toBe('1/1 份')
+      const progress = () => batch.get('[data-stage="recognition"] strong').text()
+      expect(progress()).toBe('1 份')
 
       await wrapper.get('[data-material-file-id="payment-1"] [data-testid="edit-reimbursement-material"]').trigger('click')
       const editor = materialEditor(wrapper)
@@ -4712,26 +4818,26 @@ describe('ExpenseItemsCard durable files', () => {
       await flushPromises()
       if (purpose === 'other') {
         expect(batch.get('.batch-progress-title').text()).toBe('本批材料已处理')
-        expect(batch.get('[data-stage="upload"] [role="progressbar"]').attributes('aria-valuetext')).toBe('1/1 份')
+        expect(batch.get('[data-stage="upload"] strong').text()).toBe('1 份')
         expect(batch.find('[data-stage="recognition"]').exists()).toBe(false)
         expect(recognizeReimbursementDraftFile).toHaveBeenCalledOnce()
         return
       }
       expect(batch.get('.batch-progress-title').text()).toBe('正在处理材料')
       expect(batch.get('[data-testid="batch-file"]').text()).toContain('识别中')
-      expect(progress.attributes('aria-valuetext')).toBe('0/1 份')
+      expect(progress()).toBe('0/1')
 
       recognition.resolve({ draftId: 'draft-1', revision: 4, file: { ...recognizedItinerary(uploaded.id), name } })
       await flushPromises()
       expect(batch.get('.batch-progress-title').text()).toBe('本批材料已处理')
-      expect(progress.attributes('aria-valuetext')).toBe('1/1 份')
+      expect(progress()).toBe('1 份')
     } finally {
       wrapper.unmount()
     }
   })
 
   it.each(
-    [false, true].flatMap(mobile => (['retry', 'retryResponseLost', 'retryRunning', 'retryRunningFailed', 'confirm', 'confirmAfterFailure', 'change', 'failed', 'rejected', 'responseLost'] as const)
+    [false, true].flatMap(mobile => (['retry', 'retryResponseLost', 'retrySplitResponseLost', 'retryRunning', 'retryRunningFailed', 'confirm', 'confirmAfterFailure', 'change', 'failed', 'rejected', 'responseLost'] as const)
       .map(action => ({ mobile, action }))),
   )('keeps unknown material pending until $action resolves it, mobile=$mobile', async ({ mobile, action }) => {
     const expense = useExpenseStore()
@@ -4745,7 +4851,7 @@ describe('ExpenseItemsCard durable files', () => {
     const unknown = serverFile('file-1', name, 'ATTACHMENT_ONLY', {
       ocrStatus: action === 'confirmAfterFailure' ? 'FAILED' : 'COMPLETE',
       materialClassification: {
-        status: 'needs_confirmation', kind: 'unknown', reason: '材料未完整识别，请确认用途或拆分后重传', pageCount: 1,
+        status: 'needs_confirmation', kind: 'unknown', reason: '材料未完整识别，请确认用途或拆分后重传', reasonCode: 'incomplete_read', pageCount: 1,
       },
     })
     vi.mocked(uploadReimbursementDraftFile).mockResolvedValue({
@@ -4767,6 +4873,13 @@ describe('ExpenseItemsCard durable files', () => {
     })
     const pollsRetry = action === 'retryRunning' || action === 'retryRunningFailed'
     if (pollsRetry) vi.useFakeTimers()
+    const splitReason = '此 PDF 有多页，请上传单页发票原件。'
+    const measure = HTMLElement.prototype.getClientRects
+    const layout = action === 'retryRunning' ? vi.spyOn(HTMLElement.prototype, 'getClientRects')
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.matches('.expense-mobile-card [data-expense-focus-id]')) return { length: 1 } as DOMRectList
+        return measure.call(this)
+      }) : undefined
     const wrapper = mount(ExpenseItemsCard, { props: { mobile }, attachTo: document.body, global: { plugins: [pinia, ElementPlus] } })
     try {
       await selectFiles(wrapper, 'durable-expense-input', [
@@ -4775,11 +4888,11 @@ describe('ExpenseItemsCard durable files', () => {
       await flushPromises()
       const batch = wrapper.get('[data-testid="batch-progress"]')
       expect(batch.text()).toContain('1 份待处理')
-      expect(batch.get('[data-stage="recognition"] [role="progressbar"]').attributes('aria-valuetext')).toBe('0/1 份')
-      expect(batch.text()).toContain('材料未完整识别，请确认用途或拆分后重传')
+      expect(batch.get('[data-stage="recognition"] strong').text()).toBe('0 份')
+      expect(batch.get('[data-batch-review]').text()).toBe('去处理')
       const row = wrapper.get('[data-material-file-id="file-1"]')
-      expect(row.text()).not.toContain('材料未完整识别，请确认用途或拆分后重传')
-      expect(row.findAll('button').some(button => button.text() === '编辑')).toBe(true)
+      expect(row.text()).toContain('材料未完整识别，请确认用途或拆分后重传')
+      expect(row.findAll('button').some(button => button.text() === '确认用途')).toBe(true)
       const recognized = recognizedFile('file-1', name)
       const loseRecognitionResponse = (revision: number, file: ReimbursementDraftFile = recognized) => {
         vi.mocked(recognizeReimbursementDraftFile).mockImplementationOnce(async () => {
@@ -4788,16 +4901,21 @@ describe('ExpenseItemsCard durable files', () => {
           throw new Error('重新识别响应丢失')
         })
       }
-      const retryButton = batch.get<HTMLButtonElement>('[data-batch-retry]')
-      if (action === 'retry' || action === 'retryResponseLost' || pollsRetry) {
+      const retryButton = row.get<HTMLButtonElement>('[data-testid="retry-material-recognition"]')
+      if (action === 'retry' || action === 'retryResponseLost' || action === 'retrySplitResponseLost' || pollsRetry) {
         recognized.materialClassification = { status: 'classified', kind: 'expense', reason: null, pageCount: 1 }
         if (pollsRetry) loseRecognitionResponse(3, { ...unknown, ocrStatus: 'RUNNING' })
         else if (action === 'retryResponseLost') loseRecognitionResponse(3)
+        else if (action === 'retrySplitResponseLost') loseRecognitionResponse(3, {
+          ...unknown, materialClassification: {
+            status: 'needs_confirmation', kind: 'unknown', reason: splitReason, reasonCode: 'single_page_required', pageCount: 2,
+          },
+        })
         else vi.mocked(recognizeReimbursementDraftFile).mockResolvedValueOnce({ draftId: 'draft-1', revision: 3, file: recognized })
         retryButton.element.focus()
         await retryButton.trigger('click')
       } else {
-        await row.findAll('button').find(button => button.text() === '编辑')!.trigger('click')
+        await row.get('[data-testid="edit-reimbursement-material"]').trigger('click')
         const dialog = wrapper.findAllComponents({ name: 'ElDialog' }).find(item => item.props('title') === '编辑')!
         if (!confirmsOther) {
           dialog.findComponent({ name: 'ElSelect' }).vm.$emit('update:modelValue', 'expense')
@@ -4823,8 +4941,8 @@ describe('ExpenseItemsCard durable files', () => {
       if (pollsRetry) {
         expect(batch.text()).toContain('重试中')
         expect(batch.text()).not.toContain('待处理')
-        expect(batch.text()).toContain('材料未完整识别，请确认用途或拆分后重传')
-        expect(batch.get('[data-batch-retry]').element).toBe(retryButton.element)
+        expect(row.text()).toContain('材料未完整识别，请确认用途或拆分后重传')
+        expect(row.get('[data-testid="retry-material-recognition"]').element).toBe(retryButton.element)
         expect(retryButton.attributes('aria-busy')).toBe('true')
         expect(document.activeElement).toBe(retryButton.element)
         const terminal: ReimbursementDraftFile = action === 'retryRunning' ? recognized : {
@@ -4837,25 +4955,32 @@ describe('ExpenseItemsCard durable files', () => {
         await flushPromises()
         expect(batch.text()).not.toContain('材料未完整识别，请确认用途或拆分后重传')
         if (action === 'retryRunningFailed') {
-          expect(batch.text()).toContain('合成材料再次识别失败')
+          expect(row.text()).toContain('合成材料再次识别失败')
           expect(retryButton.attributes('aria-busy')).toBe('false')
           expect(document.activeElement).toBe(retryButton.element)
         } else {
           expect(batch.find('[data-batch-retry]').exists()).toBe(false)
-          expect(document.activeElement).toBe(batch.get('[data-testid="batch-file"]').element)
+          const edit = wrapper.get('.expense-mobile-card [data-testid="edit-expense-item"]')
+          expect(document.activeElement).toBe(edit.element)
         }
       }
       expect(recognizeReimbursementDraftFile).toHaveBeenCalledTimes(confirmsOther ? 1 : 2)
-      const remainsPending = action === 'failed' || action === 'rejected' || action === 'retryRunningFailed'
+      const remainsPending = ['failed', 'rejected', 'retryRunningFailed', 'retrySplitResponseLost'].includes(action)
       expect(batch.text()).toContain(remainsPending ? '1 份待处理' : '1 份已完成')
-      if (action === 'failed') expect(batch.text()).toContain('重新识别失败')
+      if (action === 'retrySplitResponseLost') {
+        expect(batch.text()).toContain('需拆分')
+        expect(row.text()).toContain(splitReason)
+        expect(row.find('[data-testid="retry-material-recognition"]').exists()).toBe(false)
+        expect(wrapper.text()).not.toContain('重新识别响应丢失')
+      }
+      if (action === 'failed') expect(row.text()).toContain('重新识别失败')
       if (action === 'rejected') {
         expect(wrapper.get('[data-material-file-id="file-1"] .material-state-recovery').text()).toContain('重新识别请求失败')
         expect(batch.text()).not.toContain('重新识别请求失败')
       }
       const identified = !confirmsOther && !remainsPending
       if (confirmsOther) expect(batch.find('[data-stage="recognition"]').exists()).toBe(false)
-      else expect(batch.get('[data-stage="recognition"] [role="progressbar"]').attributes('aria-valuetext')).toBe(identified ? '1/1 份' : '0/1 份')
+      else expect(batch.get('[data-stage="recognition"] strong').text()).toBe(identified ? '1 份' : '0 份')
       expect(expense.items).toHaveLength(identified ? 1 : 0)
       if (identified) expect(wrapper.text()).not.toContain('重新识别响应丢失')
       if (action === 'failed') {
@@ -4876,6 +5001,7 @@ describe('ExpenseItemsCard durable files', () => {
       }
     } finally {
       wrapper.unmount()
+      layout?.mockRestore()
       if (pollsRetry) vi.useRealTimers()
     }
   })
@@ -4926,8 +5052,8 @@ describe('ExpenseItemsCard durable files', () => {
     expect(notice).not.toHaveBeenCalled()
     const batch = wrapper.get('[data-testid="batch-progress"]')
     expect(batch.text()).toContain('已跳过 1')
-    expect(batch.get('[data-stage="upload"] [role="progressbar"]').attributes('aria-valuetext')).toBe('1/1 份')
-    expect(batch.get('[data-stage="recognition"] [role="progressbar"]').attributes('aria-valuetext')).toBe('1/1 份')
+    expect(batch.get('[data-stage="upload"] strong').text()).toBe('1 份')
+    expect(batch.get('[data-stage="recognition"] strong').text()).toBe('1 份')
     expect(batch.text()).not.toContain('重复票据.png')
     expect(batch.text()).not.toContain('重试上传')
 
@@ -4991,8 +5117,8 @@ describe('ExpenseItemsCard durable files', () => {
     expect(expense.items.map((item) => item.id)).toEqual(['ocr-a', 'ocr-b', 'ocr-c'])
     expect(wrapper.find('.expense-table').exists()).toBe(true)
     expect(wrapper.findAll('.el-table__row')).toHaveLength(3)
-    expect(wrapper.get('[data-testid="batch-lane-counts"]').get('[data-stage="upload"] [role="progressbar"]').attributes('aria-valuetext')).toBe('3/3 份')
-    expect(wrapper.get('[data-testid="batch-lane-counts"]').get('[data-stage="recognition"] [role="progressbar"]').attributes('aria-valuetext')).toBe('3/3 份')
+    expect(wrapper.get('[data-testid="batch-lane-counts"]').get('[data-stage="upload"] strong').text()).toBe('3 份')
+    expect(wrapper.get('[data-testid="batch-lane-counts"]').get('[data-stage="recognition"] strong').text()).toBe('3 份')
     expect(drafts.processingFiles).toBe(false)
     expect(calculate).not.toHaveBeenCalled()
     wrapper.unmount()
@@ -5931,7 +6057,7 @@ describe('ExpenseItemsCard durable files', () => {
         const batch = wrapper.get('[data-testid="batch-progress"]')
         expect(batch.text()).toContain('1 份待处理')
         expect(batch.get('[data-testid="batch-file"]').text()).toContain('待核对')
-        expect(batch.get('[data-stage="recognition"] [role="progressbar"]').attributes('aria-valuetext')).toBe('0/1 份')
+        expect(batch.get('[data-stage="recognition"] strong').text()).toBe('0 份')
       }
       const card = wrapper.get('.receipt-row--association')
       expect(card.get('.receipt-tags').text()).toBe('行程单待关联')
@@ -5968,8 +6094,9 @@ describe('ExpenseItemsCard durable files', () => {
         await retry.trigger('click')
         await flushPromises()
         const batch = wrapper.get('[data-testid="batch-progress"]')
-        expect(batch.get('[data-testid="batch-file"]').text()).toContain('已完成')
-        expect(batch.get('[data-stage="recognition"] [role="progressbar"]').attributes('aria-valuetext')).toBe('1/1 份')
+        expect(batch.get('[data-testid="batch-file"] .el-tag').text()).toBe('已完成')
+        expect(batch.find('[data-batch-review]').exists()).toBe(false)
+        expect(batch.get('[data-stage="recognition"] strong').text()).toBe('1 份')
       }
     } finally {
       response.resolve({ draftId: 'draft-1', revision: 2, file })

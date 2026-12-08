@@ -66,6 +66,12 @@ export function needsMaterialConfirmation(file: ReimbursementDraftFile): boolean
   return file.status !== 'PURGED' && ['pending', 'needs_confirmation'].includes(file.materialClassification?.status ?? '')
 }
 
+export function requiresSinglePageInvoice(file: ReimbursementDraftFile): boolean {
+  const classification = file.materialClassification
+  return classification?.status === 'needs_confirmation' && !classification.error
+    && classification.reasonCode === 'single_page_required'
+}
+
 export function isUnresolvedExpenseSourceFile(
   file: ReimbursementDraftFile,
   items: ReadonlyArray<Pick<ExpenseItem, 'sourceFileId'>>,
@@ -90,6 +96,7 @@ export function materialSubmissionBlockReason(
   if (file.status !== 'ACTIVE') return ''
   if (file.ocrStatus === 'RUNNING') return '材料仍在识别'
   if (needsMaterialConfirmation(file)) {
+    if (requiresSinglePageInvoice(file)) return '需上传单页发票'
     return file.materialClassification?.status === 'pending' ? '材料用途仍在识别' : '材料用途待确认'
   }
   if (file.role === 'EXPENSE_SOURCE' && file.ocrStatus === 'NOT_REQUESTED') return '票据尚未识别'

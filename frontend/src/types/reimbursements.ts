@@ -272,6 +272,7 @@ export interface ReimbursementDraftFile {
     status: 'pending' | 'classified' | 'needs_confirmation' | 'confirmed'
     kind: 'expense' | ReimbursementAttachmentKind | 'unknown'
     reason: string | null
+    reasonCode?: 'single_page_required' | 'incomplete_read'
     pageCount: number | null
     manualAssociation?: boolean
     error?: OcrReceiptError | null

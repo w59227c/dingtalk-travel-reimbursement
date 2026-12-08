@@ -100,7 +100,7 @@ OCR 请求体可传严格布尔值 `allowUploadOverlap: true`，仅供本批新�
 }
 ```
 
-`reason` 和 `pageCount` 可为 `null`。状态转换与重识别规则见[文件角色、预览和保存位置](TECHNICAL_REFERENCE.md#文件角色预览和保存位置)。识别失败保存原请求编号，普通 OCR 从 `ocrResult.error.requestId` 回读，分类失败从 `materialClassification.error.requestId` 回读。已进入执行的请求中断时沿用同一编号。
+`reason` 和 `pageCount` 可为 `null`。可选的 `reasonCode` 区分需上传单页票据的 `single_page_required` 和未读全、可重试的 `incomplete_read`。状态转换与重识别规则见[文件角色、预览和保存位置](TECHNICAL_REFERENCE.md#文件角色预览和保存位置)。识别失败保存原请求编号，普通 OCR 从 `ocrResult.error.requestId` 回读，分类失败从 `materialClassification.error.requestId` 回读。已进入执行的请求中断时沿用同一编号。
 
 活动文件待分类、待确认、正在识别，或有来源票据尚未归入费用且尚未确认保留为材料时，预览、复核和提交返回 `409 / REIMBURSEMENT_DRAFT_NOT_READY`。已上传的运单明细须关联到有活动来源票据或手工发票原件的快递费用，否则返回同一错误。下载及凭证签发共用预览状态校验，生成后再次核对版本与登录会话。原生凭证在使用时重新核验对应报销。[预览与冻结输入](TECHNICAL_REFERENCE.md#excel-预览与最终-excel)
 
