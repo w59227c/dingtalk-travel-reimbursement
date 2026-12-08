@@ -327,6 +327,15 @@ describe('TripSubsidyCard', () => {
     expect(expense.tripPayloads()).toEqual([])
     const first = expense.subsidyTrips[0]!.excludedPeriods![0]!
     const editor = wrapper.get('.excluded-period-editor')
+    const dateError = editor.get('.excluded-period__field-error')
+    expect(dateError.text()).toBe('请选择离开和返回日期')
+    const dateInputs = editor.findAll('input.el-range-input')
+    expect(dateInputs).toHaveLength(2)
+    for (const input of dateInputs) {
+      expect(input.attributes('aria-describedby')).toBe(dateError.attributes('id'))
+      expect(input.attributes('aria-invalid')).toBe('true')
+    }
+    expect(wrapper.find('.field-error').exists()).toBe(false)
     const leaving = editor.get('[aria-label="补助 1 非补助时段 1 离开"]')
     const returning = editor.get('[aria-label="补助 1 非补助时段 1 返回"]')
     expect(editor.findAll('.subsidy-endpoint-controls')).toHaveLength(2)
@@ -338,6 +347,11 @@ describe('TripSubsidyCard', () => {
     await nextTick()
     expect(first.startDate).toBe('2026-09-01')
     expect(first.endDate).toBe('2026-09-02')
+    expect(editor.find('.excluded-period__field-error').exists()).toBe(false)
+    for (const input of dateInputs) {
+      expect(input.attributes('aria-describedby')).toBeUndefined()
+      expect(input.attributes('aria-invalid')).toBeUndefined()
+    }
     await leaving.get('[aria-label="补助 1 非补助时段 1 离开时段"] input[value="afternoon"]').setValue()
     await returning.get('[aria-label="补助 1 非补助时段 1 返回时段"] input[value="afternoon"]').setValue()
     expect(first.startTime).toBe('18:00')
@@ -368,6 +382,58 @@ describe('TripSubsidyCard', () => {
     locked.findComponent({ name: 'ElRadioGroup' }).vm.$emit('update:modelValue', 'afternoon')
     await nextTick()
     expect(JSON.stringify(expense.subsidyTrips)).toBe(saved)
+  })
+
+  it.each([false, true])('shows each restored date and half-day error and clears only the corrected field, mobile=%s', async (mobile) => {
+    const wrapper = mountCard('business', approvals, false, mobile)
+    const expense = useExpenseStore()
+    expense.subsidyTrips[0]!.excludedPeriods = [
+      { startDate: '2026-09-01', endDate: '2026-09-01', startTime: '', endTime: '' },
+      { startDate: '', endDate: '', startTime: '09:00', endTime: '18:00' },
+    ]
+    await nextTick()
+    const [first, second] = wrapper.findAll('.excluded-period-editor')
+    const departure = first!.get('[aria-label="补助 1 非补助时段 1 离开"]')
+    const returning = first!.get('[aria-label="补助 1 非补助时段 1 返回"]')
+    for (const [field, message] of [[departure, '请选择离开时段'], [returning, '请选择返回时段']] as const) {
+      const error = field.get('.excluded-period__field-error')
+      expect(error.text()).toBe(message)
+      for (const input of field.findAll('input[type="radio"]')) {
+        expect(input.attributes('aria-describedby')).toBe(error.attributes('id'))
+      }
+    }
+    expect(second!.get('.excluded-period__field-error').text()).toBe('请选择离开和返回日期')
+    expect(expense.tripPayloads()).toEqual([])
+    expect(wrapper.find('.field-error').exists()).toBe(false)
+
+    await departure.get('input[value="morning"]').setValue()
+    expect(departure.find('.excluded-period__field-error').exists()).toBe(false)
+    expect(departure.get('input[value="morning"]').attributes('aria-describedby')).toBeUndefined()
+    expect(returning.get('.excluded-period__field-error').text()).toBe('请选择返回时段')
+    await returning.get('input[value="afternoon"]').setValue()
+    expect(second!.get('.excluded-period__field-error').text()).toBe('请选择离开和返回日期')
+    expect(expense.tripPayloads()).toEqual([])
+
+    second!.getComponent({ name: 'ElDatePicker' }).vm.$emit('update:modelValue', ['2026-09-02', '2026-09-02'])
+    await nextTick()
+    expect(wrapper.find('.excluded-period__field-error').exists()).toBe(false)
+    expect(expense.policyInputError).toBe('')
+    expect(expense.tripPayloads()[0]?.excludedPeriods).toHaveLength(2)
+  })
+
+  it.each([false, true])('keeps focus by the deleted excluded period, mobile=%s', async (mobile) => {
+    const wrapper = mountCard('business', approvals, false, mobile)
+    document.body.append(wrapper.element)
+    const add = wrapper.get<HTMLButtonElement>('[aria-label="补助 1 添加非补助时段"]')
+    await add.trigger('click')
+    await add.trigger('click')
+    const removeFirst = () => wrapper.get<HTMLButtonElement>('[aria-label="补助 1 删除非补助时段 1"]')
+    removeFirst().element.focus()
+    await removeFirst().trigger('click')
+    expect(document.activeElement).toBe(wrapper.get('.excluded-period__title').element)
+    removeFirst().element.focus()
+    await removeFirst().trigger('click')
+    expect(document.activeElement).toBe(add.element)
   })
 
   it.each([false, true])('limits absence calendars to their current subsidy window and updates after edits and reset, mobile=%s', async (mobile) => {
@@ -512,6 +578,12 @@ describe('TripSubsidyCard', () => {
     expect(periods[0]!.classes()).toContain('excluded-period--invalid')
     expect(periods[0]!.text()).toContain('超出补助时段，请修改')
     expect(periods[1]!.classes()).not.toContain('excluded-period--invalid')
+    const issue = periods[0]!.get('.excluded-period__issue')
+    const dateInputs = periods[0]!.findAll('input.el-range-input')
+    for (const input of dateInputs) {
+      expect(input.attributes('aria-describedby')).toBe(issue.attributes('id'))
+      expect(input.attributes('aria-invalid')).toBe('true')
+    }
     expect(first.startDate).toBe('2026-09-02')
     expect(second.endDate).toBe('2026-09-07')
     expect(expense.tripPayloads()).toEqual([])
@@ -520,9 +592,16 @@ describe('TripSubsidyCard', () => {
     dates[0]!.vm.$emit('update:modelValue', ['2026-09-04', '2026-09-05'])
     await nextTick()
     expect(wrapper.find('.excluded-period--invalid').exists()).toBe(false)
+    for (const input of dateInputs) {
+      expect(input.attributes('aria-describedby')).toBeUndefined()
+      expect(input.attributes('aria-invalid')).toBeUndefined()
+    }
     expect(expense.tripPayloads()[0]?.excludedPeriods?.filter((item) => !item.type)).toHaveLength(2)
     await wrapper.get('[aria-label="补助 1 出发时段"] input[value="afternoon"]').setValue()
     expect(wrapper.findAll('.excluded-period')[0]!.text()).toContain('超出补助时段')
+    const period = periods[0]!.get('[aria-label="补助 1 非补助时段 1 离开时段"] input[value="afternoon"]')
+    expect(period.attributes('aria-describedby')).toBe(periods[0]!.get('.excluded-period__issue').attributes('id'))
+    expect(period.attributes('aria-invalid')).toBe('true')
     expect(trip.excludedPeriods?.filter((item) => !item.type)).toHaveLength(2)
     const saved = JSON.stringify(expense.subsidyTrips)
     const locked = mountCard('business', selected, true, mobile)
@@ -752,7 +831,8 @@ describe('TripSubsidyCard', () => {
     await nextTick()
     expect(expense.tripPayloads()).toEqual([])
     const dates = wrapper.findAllComponents({ name: 'ElDatePicker' })
-    expect(dates[0]!.props()).toMatchObject({ popperClass: 'subsidy-range-popper', singlePanel: mobile })
+    expect(dates[0]!.props('singlePanel')).toBe(mobile)
+    expect(dates[0]!.props('popperClass')?.split(' ')).toContain('date-range-popper')
     await wrapper.get('[aria-label="补助 1 恢复审批日期"]').trigger('click')
     expect(expense.tripPayloads()).toHaveLength(1)
     expect(expense.subsidyTrips[0]!.excludedPeriods).toEqual([])

@@ -1295,12 +1295,19 @@ async function focusAfterLastUploadRetry(page, png) {
   await page.route(files, localRoute(new URL(page.url()).origin, async route => {
     const request = route.request()
     if (!new URL(request.url()).pathname.endsWith('/files') || request.method() !== 'POST') return route.fallback()
-    if (++attempts === 6) await repeatFailure.promise
-    if (attempts > 6) {
+    attempts += 1
+    if (attempts === 1) return route.fulfill(failure(422, 'INVALID_IMAGE', '合成图片无法解码'))
+    if (attempts === 6) {
+      await repeatFailure.promise
+      return route.fulfill(failure(504, 'SYNTHETIC_TIMEOUT',
+        '合成上传超时，服务未在规定时间内处理完本次文件，请稍后重试', 'browser-batch-timeout'))
+    }
+    if (attempts === 7) return route.fulfill(failure(409, 'REIMBURSEMENT_FILE_DUPLICATE', '该文件已上传'))
+    if (attempts > 7) {
       await recovery.promise
       return route.fallback()
     }
-    return route.fulfill(failure(504, 'SYNTHETIC_TIMEOUT', '合成上传超时', 'browser-batch-timeout'))
+    return route.fulfill(failure(504, 'SYNTHETIC_TIMEOUT', '合成上传超时'))
   }))
   try {
     await openKind(page, 'travel', true)
@@ -1328,17 +1335,45 @@ async function focusAfterLastUploadRetry(page, png) {
     assertStablePosition(await elementTop(retry), top, 'Last retry action during upload')
     repeatFailure.resolve()
     await ready.waitFor()
-    assertStablePosition(await elementTop(retry), top, 'Last retry action after another failure')
-    assert(await retry.evaluate(button => button === document.activeElement))
+    await file.getByText('browser-batch-timeout', { exact: true }).waitFor()
+    assert(await retry.evaluate(button => {
+      const footer = document.querySelector('.mobile-step-footer-dock')
+      return button === document.activeElement && button.getBoundingClientRect().bottom <= footer.getBoundingClientRect().top
+    }), 'The focused retry remains above the footer after the error grows')
 
     await page.keyboard.press('Enter')
-    await busy.waitFor()
-    recovery.resolve()
-    await retry.waitFor({ state: 'hidden' })
+    await batch.getByText('已跳过 1 份重复文件', { exact: true }).waitFor()
+    await file.waitFor({ state: 'hidden' })
     assert(await batch.getByTestId('batch-end').evaluate(anchor => anchor === document.activeElement))
     await page.keyboard.press('Tab')
     assert(await page.evaluate(old => window.scrollY >= old - 32 && !document.activeElement?.closest('[data-testid="batch-file"]'), scroll),
+      'Tab continues past a skipped file at the end of the batch')
+
+    const remaining = batch.getByTestId('batch-file').filter({ hasText: '合成重试材料-4.png' })
+    const remainingRetry = remaining.getByRole('button', { name: '重试上传', exact: true })
+    await remainingRetry.focus()
+    await page.keyboard.press('Enter')
+    await remainingRetry.and(remaining.locator('[aria-busy="true"]')).waitFor()
+    recovery.resolve()
+    await remainingRetry.waitFor({ state: 'hidden' })
+    const recognize = remaining.getByRole('button', { name: '重新识别', exact: true })
+    await recognize.waitFor()
+    assert(await recognize.evaluate(button => button === document.activeElement))
+    await page.keyboard.press('Tab')
+    assert(await page.evaluate(() => !document.activeElement?.closest('[data-testid="batch-file"]')),
       'Tab continues past the last retry and does not return to the earlier file rows')
+
+    const second = batch.getByTestId('batch-file').filter({ hasText: '合成重试材料-2.png' })
+    for (const index of [1, 3, 2]) {
+      const removed = batch.getByTestId('batch-file').filter({ hasText: `合成重试材料-${index}.png` })
+      const remove = removed.getByRole('button', { name: '移除', exact: true })
+      await remove.focus()
+      await page.keyboard.press('Enter')
+      await removed.waitFor({ state: 'hidden' })
+      const destination = index === 2 ? remaining : second
+      assert(await destination.evaluate(row => row === document.activeElement),
+        'Removing a failed upload keeps keyboard focus on the nearby batch row')
+    }
   } finally {
     repeatFailure.resolve()
     recovery.resolve()
@@ -3781,6 +3816,21 @@ async function templateExclusions(page, context, mobile, fixture, csrfToken) {
   console.log(`PASS ${currentCase}`)
 }
 
+function longProofList(origin, proofId) {
+  return localRoute(origin, async route => {
+    if (route.request().method() !== 'GET') return route.fallback()
+    const response = await route.fetch()
+    const payload = await response.json()
+    const proof = payload.data.items.find(file => file.id === proofId)
+    payload.data.items.push(...Array.from({ length: 24 }, (_, i) => ({
+      ...proof, id: 'synthetic-proof-' + i, name: `合成付款凭证 ${i + 2}.png`,
+      paymentDetails: { date: '2026-11-24', amount: '127.50' },
+      materialEdits: null,
+    })))
+    await route.fulfill({ response, json: payload })
+  })
+}
+
 async function associatePaymentProof(page, context, mobile, kind, draft, csrfToken) {
   currentCase = `${mobile ? 'mobile' : 'desktop'}-${kind}-proof-association`
   await openKind(page, kind, mobile)
@@ -3889,18 +3939,7 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
     } },
   }))
   const filesPath = new URL(draft.path + '/files', page.url()).href
-  const listFixture = localRoute(new URL(page.url()).origin, async route => {
-    if (route.request().method() !== 'GET') return route.fallback()
-    const response = await route.fetch()
-    const payload = await response.json()
-    const proof = payload.data.items.find(file => file.id === draft.proofId)
-    payload.data.items.push(...Array.from({ length: 24 }, (_, i) => ({
-      ...proof, id: 'synthetic-proof-' + i, name: `合成付款凭证 ${i + 2}.png`,
-      paymentDetails: { date: '2026-11-24', amount: '127.50' },
-      materialEdits: null,
-    })))
-    await route.fulfill({ response, json: payload })
-  })
+  const listFixture = longProofList(new URL(filesPath).origin, draft.proofId)
   await page.route(filesPath, listFixture)
   await page.reload()
   await openKind(page, kind, mobile)
@@ -4217,6 +4256,156 @@ async function saveBeforeLeaving(page, context, mobile, kind, draft) {
   console.log(`PASS ${currentCase}`)
 }
 
+async function proofRetryKeyboardRecovery(page, draft, png) {
+  currentCase = 'proof-retry-and-remove-keyboard-320'
+  await page.goto('/m')
+  const viewport = page.viewportSize()
+  const origin = new URL(page.url()).origin
+  const listPath = new URL(`${draft.path}/files`, origin).href
+  const listFixture = longProofList(origin, draft.proofId)
+  await page.route(listPath, listFixture)
+  await page.reload()
+  await openKind(page, 'travel', true)
+  await page.getByRole('button', { name: '关联付款凭证', exact: true }).first().click()
+  const dialog = page.getByRole('dialog', { name: '关联付款凭证', exact: true })
+  const upload = dialog.getByTestId('proof-picker-upload')
+  const confirm = dialog.getByRole('button', { name: '确认关联', exact: true })
+  const files = `**${draft.path}/files?*`
+  const finishCandidateRetry = Promise.withResolvers()
+  let attempts = 0
+  const respond = localRoute(origin, async route => {
+    if (route.request().method() !== 'POST') return route.fallback()
+    attempts++
+    if (attempts === 4) await finishCandidateRetry.promise
+    if (attempts === 2 || attempts === 4) return route.fulfill(failure(409, 'REIMBURSEMENT_FILE_DUPLICATE', '该文件已上传'))
+    return route.fulfill(failure(504, 'FILE_UPLOAD_TIMEOUT', '合成上传超时，请重试'))
+  })
+  await page.route(files, respond)
+  const select = async names => {
+    const chooser = page.waitForEvent('filechooser')
+    await upload.press('Enter')
+    await (await chooser).setFiles(names.map(name => ({ name, mimeType: 'image/png', buffer: png })))
+  }
+  try {
+    await select(['合成重复凭证.png'])
+    const retry = dialog.getByRole('button', { name: '重试上传', exact: true })
+    await retry.press('Enter')
+    await dialog.getByText('已跳过 1 份重复文件', { exact: true }).waitFor()
+    assert(await confirm.isDisabled())
+    await upload.and(dialog.locator(':focus')).waitFor()
+    await page.keyboard.press('Tab')
+    assert(await dialog.evaluate(element => element.contains(document.activeElement)))
+
+    await page.setViewportSize({ width: 320, height: 480 })
+    await select(['合成滚动中重复凭证.png'])
+    await retry.focus()
+    await retry.press('Enter')
+    await retry.and(dialog.locator('[aria-busy="true"]')).waitFor()
+    const candidates = dialog.locator('.material-association-content')
+    const summary = await dialog.getByTestId('proof-picker-summary').boundingBox()
+    await page.mouse.move(summary.x + summary.width / 2, summary.y + summary.height / 2)
+    await page.mouse.wheel(0, 420)
+    await page.waitForFunction(() => document.querySelector('.material-association-content').scrollTop > 20)
+    const readingPosition = await candidates.evaluate(element => element.scrollTop)
+    assert(await retry.evaluate(element => document.activeElement === element))
+    finishCandidateRetry.resolve()
+    await retry.waitFor({ state: 'hidden' })
+    await candidates.locator(':focus').waitFor()
+    assert(await confirm.isDisabled())
+    const afterRetry = await candidates.evaluate(element => ({ top: element.scrollTop, max: element.scrollHeight - element.clientHeight }))
+    assertStablePosition(afterRetry.top, Math.min(readingPosition, afterRetry.max), 'Proof candidate reading position after a duplicate retry')
+    await page.setViewportSize(viewport)
+
+    const names = Array.from({ length: 4 }, (_, i) => `合成超时凭证-${i + 1}.png`)
+    await select(names)
+    const feedback = dialog.getByRole('group', { name: '材料操作结果' })
+    const rowFor = name => feedback.getByRole('group', { name, exact: true })
+    await rowFor(names[3]).waitFor()
+    for (const index of [3, 2, 1]) {
+      const remove = rowFor(names[index]).getByRole('button', { name: '移除', exact: true })
+      await remove.focus()
+      await remove.evaluate(button => {
+        const list = button.closest('.material-association-feedback')
+        list.scrollTop += button.getBoundingClientRect().top - list.getBoundingClientRect().top - 8
+      })
+      await page.keyboard.press('Enter')
+      await rowFor(names[index]).waitFor({ state: 'hidden' })
+      const next = rowFor(names[index - 1])
+      await next.and(feedback.locator(':focus')).waitFor()
+      assert(await next.evaluate(row => {
+        const label = row.querySelector('.batch-file-name').getBoundingClientRect()
+        const list = row.closest('.material-association-feedback').getBoundingClientRect()
+        return label.top >= list.top - 1 && label.bottom <= list.bottom + 1
+      }), 'The focused filename must be visible inside the feedback list')
+    }
+    await rowFor(names[0]).getByRole('button', { name: '移除', exact: true }).press('Enter')
+    await upload.and(dialog.locator(':focus')).waitFor()
+  } finally {
+    finishCandidateRetry.resolve()
+    await page.unroute(files, respond)
+    await page.unroute(listPath, listFixture)
+    await dialog.getByRole('button', { name: '取消', exact: true }).click()
+    await dialog.waitFor({ state: 'hidden' })
+    await page.setViewportSize(viewport)
+  }
+  console.log(`PASS ${currentCase}`)
+}
+
+async function manualRetryKeepsReadingPosition(page, draft, png, csrfToken) {
+  currentCase = 'manual-retry-preserves-reading-position-320'
+  await page.goto('/m')
+  await openKind(page, 'travel', true)
+  const files = `**${draft.path}/files?*`
+  const finishRetry = Promise.withResolvers()
+  let attempts = 0
+  let uploaded
+  const respond = localRoute(new URL(page.url()).origin, async route => {
+    if (route.request().method() !== 'POST') return route.fallback()
+    if (++attempts === 1) return route.fulfill(failure(504, 'FILE_UPLOAD_TIMEOUT', '合成上传超时，请重试'))
+    await finishRetry.promise
+    const response = await route.fetch()
+    uploaded = (await data(response)).file.id
+    return route.fulfill({ response })
+  })
+  await page.route(files, respond)
+  await page.getByRole('button', { name: '手动添加', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: '新增费用明细', exact: true })
+  try {
+    const upload = dialog.getByTestId('manual-receipt-upload')
+    const chooser = page.waitForEvent('filechooser')
+    await upload.click()
+    await (await chooser).setFiles({ name: '合成手工票据.png', mimeType: 'image/png', buffer: Buffer.concat([png, Buffer.from(currentCase)]) })
+    const retry = dialog.getByRole('button', { name: '重试上传', exact: true })
+    await retry.focus()
+    await retry.press('Enter')
+    await retry.and(dialog.locator('[aria-busy="true"]')).waitFor()
+    const body = dialog.locator('.el-dialog__body')
+    const frame = await body.boundingBox()
+    await page.mouse.move(frame.x + frame.width / 2, frame.y + frame.height / 2)
+    await page.mouse.wheel(0, -frame.height * 4)
+    await page.waitForFunction(() => document.querySelector('.expense-item-editor .el-dialog__body').scrollTop === 0)
+    assert(await retry.evaluate(button => document.activeElement === button))
+    finishRetry.resolve()
+    await dialog.getByText('已上传 1 份', { exact: true }).waitFor()
+    await body.locator(':focus').waitFor()
+    assert.equal(await body.evaluate(element => element.scrollTop), 0)
+    await page.keyboard.press('Tab')
+    assert(await body.evaluate(element => element.contains(document.activeElement) && element.scrollTop === 0))
+  } finally {
+    finishRetry.resolve()
+    await page.unroute(files, respond)
+    await dialog.getByRole('button', { name: '取消', exact: true }).click()
+    await dialog.waitFor({ state: 'hidden' })
+    if (uploaded) {
+      const latest = await data(await page.request.get(draft.path))
+      await data(await page.request.delete(`${draft.path}/files/${uploaded}?expectedRevision=${latest.revision}`, {
+        headers: { 'X-CSRF-Token': csrfToken },
+      }))
+    }
+  }
+  console.log(`PASS ${currentCase}`)
+}
+
 async function associatePendingWaybill(page, context, mobile, draft, csrfToken) {
   currentCase = `courier-waybill-association-${page.viewportSize().width}`
   const headers = { 'X-CSRF-Token': csrfToken }
@@ -4244,13 +4433,7 @@ async function associatePendingWaybill(page, context, mobile, draft, csrfToken) 
   try {
     await page.reload()
     await openKind(page, 'travel', mobile)
-    const jump = page.getByRole('button', { name: /^已计入 \d+ 笔$/u })
-    await jump.click()
-    assert(await page.getByTestId('expense-items-group').evaluate(heading => {
-      const nav = document.querySelector('.mobile-step-nav')?.getBoundingClientRect()
-      const rect = heading.getBoundingClientRect()
-      return document.activeElement === heading && rect.top >= (nav?.height ? nav.bottom : 0)
-    }))
+    assert.equal(await page.getByRole('button', { name: /^已计入 \d+ 笔$/u }).count(), 0)
     const pending = page.locator(`[data-material-file-id="${uploaded.file.id}"]`)
     await pending.getByText(/运单明细须关联到已附对应发票的快递费用/).waitFor()
     await page.mouse.move(0, 0)
@@ -4305,6 +4488,70 @@ async function associatePendingWaybill(page, context, mobile, draft, csrfToken) 
       `${draft.path}/files/${uploaded.file.id}?expectedRevision=${latest.revision}`, { headers },
     ))
     await save(deleted.revision, before.input)
+  }
+  console.log(`PASS ${currentCase}`)
+}
+
+async function restoredSubsidyFieldErrors(page, path, csrfToken) {
+  currentCase = 'restored-subsidy-field-errors-320'
+  const original = await data(await page.request.get(path))
+  const approval = original.relatedApprovals[0]
+  const trip = {
+    relatedApprovalId: approval.processInstanceId, tripType: 'short_term_project',
+    startDate: approval.startDate, endDate: approval.endDate, startTime: '09:00', endTime: '18:00',
+    excludedPeriods: [
+      { startDate: approval.startDate, endDate: approval.startDate, startTime: '', endTime: '09:00' },
+      { startDate: '', endDate: '', startTime: '09:00', endTime: '09:00' },
+      { startDate: approval.endDate, endDate: approval.endDate, startTime: '09:00', endTime: '18:00' },
+      { startDate: approval.startDate, endDate: approval.startDate, startTime: '09:00', endTime: '18:00' },
+    ],
+  }
+  const save = (revision, input) => page.request.put(path, {
+    headers: { 'X-CSRF-Token': csrfToken }, data: { expectedRevision: revision, input },
+  }).then(data)
+  await save(original.revision, { ...original.input, trip: null, trips: [],
+    editingState: { includeSubsidy: true, trip, trips: [trip] } })
+  try {
+    await page.goto('/m')
+    await openKind(page, 'travel', false)
+    await page.locator('.mobile-step-nav').getByRole('button', { name: /范围补助/ }).click()
+    const rows = page.locator('.excluded-period')
+    const describedBy = inputs => inputs.map(input =>
+      document.getElementById(input.getAttribute('aria-describedby'))?.textContent.trim())
+    const periods = rows.first().getByRole('radiogroup', { name: /离开时段/ }).locator('input')
+    const dates = rows.nth(1).getByRole('combobox', { name: /日期范围/ })
+    await rows.first().getByText('请选择离开时段', { exact: true }).waitFor()
+    await rows.nth(1).getByText('请选择离开和返回日期', { exact: true }).waitFor()
+    assert.deepEqual(await periods.evaluateAll(describedBy), ['请选择离开时段', '请选择离开时段'])
+    assert.deepEqual(await dates.evaluateAll(describedBy), ['请选择离开和返回日期', '请选择离开和返回日期'])
+    const subsidyDeparture = page.getByRole('radiogroup', { name: '补助 1 出发时段', exact: true })
+    await subsidyDeparture.locator('input[value="afternoon"]').focus()
+    await page.keyboard.press('Space')
+    const sameDay = rows.nth(3)
+    const repair = sameDay.getByRole('radiogroup', { name: /离开时段/ }).locator('input[value="afternoon"]')
+    const periodError = sameDay.getByText('超出补助时段，请修改', { exact: true })
+    await periodError.waitFor()
+    await repair.focus()
+    assert.deepEqual(await repair.evaluateAll(describedBy), ['超出补助时段，请修改'])
+    await page.keyboard.press('Space')
+    await periodError.waitFor({ state: 'hidden' })
+    assert.deepEqual(await repair.evaluateAll(describedBy), [undefined])
+    await subsidyDeparture.locator('input[value="morning"]').focus()
+    await page.keyboard.press('Space')
+    const completed = rows.nth(2).getByRole('combobox', { name: /日期范围/ })
+    assert.deepEqual(await completed.evaluateAll(describedBy), [undefined, undefined])
+    await page.locator('.subsidy-date-editor').first().getByRole('combobox', { name: /日期范围/ }).first().click()
+    const day = Number(approval.startDate.slice(-2))
+    const cell = page.locator('.subsidy-range-popper:visible td.available:not(.prev-month):not(.next-month)')
+      .filter({ hasText: new RegExp(`^${day}$`) })
+    await cell.click()
+    await cell.click()
+    await rows.nth(2).getByText('超出补助时段，请修改', { exact: true }).waitFor()
+    assert.deepEqual(await completed.evaluateAll(describedBy), ['超出补助时段，请修改', '超出补助时段，请修改'])
+    await page.getByTestId('autosave-status').getByText('已保存', { exact: true }).waitFor()
+  } finally {
+    const latest = await data(await page.request.get(path))
+    await save(latest.revision, original.input)
   }
   console.log(`PASS ${currentCase}`)
 }
@@ -4373,6 +4620,7 @@ async function run() {
         narrow.on('pageerror', error => errors.push(error.message))
         await narrow.setViewportSize({ width: 320, height: 568 })
         await unknownRoute(narrow, true)
+        await restoredSubsidyFieldErrors(narrow, fixture.drafts.travel.path, session.csrfToken)
         await stableReimbursementHeader(narrow, true, fixture.drafts.travel.path)
         await inlineReimbursementFeedback(narrow, true, fixture.png)
         await railwayPaymentProof(narrow, true)
@@ -4393,6 +4641,8 @@ async function run() {
         await narrow.setViewportSize({ width: 320, height: 568 })
         await narrow.goto('/m')
         await associatePaymentProof(narrow, context, true, 'travel', fixture.drafts.travel, session.csrfToken)
+        await proofRetryKeyboardRecovery(narrow, fixture.drafts.travel, fixture.png)
+        await manualRetryKeepsReadingPosition(narrow, fixture.drafts.travel, fixture.png, session.csrfToken)
         await focusUploadIssue(narrow, true, fixture.png)
         await narrow.setViewportSize({ width: 320, height: 844 })
         await longApprovalSummary(narrow, true)

@@ -8,7 +8,7 @@ const props = defineProps<{
   disabled?: boolean
   failureTestId?: string
 }>()
-defineEmits<{ retry: [entry: Entry, event: MouseEvent]; remove: [entry: Entry] }>()
+defineEmits<{ retry: [entry: Entry, event: MouseEvent]; remove: [entry: Entry, event: MouseEvent] }>()
 
 const uploaded = computed(() => props.entries.filter(entry => entry.uploaded).length)
 const uploading = computed(() => props.entries.filter(entry => entry.status === 'queued' || entry.status === 'uploading').length)
@@ -46,7 +46,7 @@ const failures = computed(() => props.entries.filter(entry => !entry.uploaded
       :retrying="entry.status === 'uploading'"
       :show-status="false"
       @retry="$emit('retry', entry, $event)"
-      @remove="$emit('remove', entry)"
+      @remove="$emit('remove', entry, $event)"
     />
   </section>
 </template>

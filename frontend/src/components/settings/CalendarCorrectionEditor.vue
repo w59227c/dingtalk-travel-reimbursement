@@ -2,6 +2,8 @@
 import { computed } from 'vue'
 import zhCn from 'element-plus/es/locale/lang/zh-cn'
 import type { AttendanceCalendarCorrection, AttendanceCorrectionRange } from '@/types/attendance'
+import { dateRangePopperOptions } from '@/utils/dateRangePopper'
+import { restoreFocusAfterRowRemoval } from '@/utils/visibleAction'
 
 const props = defineProps<{ modelValue: AttendanceCalendarCorrection; disabled?: boolean; mobile?: boolean; standalone?: boolean; yearLocked?: boolean }>()
 const emit = defineEmits<{ 'update:modelValue': [value: AttendanceCalendarCorrection] }>()
@@ -13,7 +15,17 @@ function update(index: number, value: Partial<AttendanceCorrectionRange>): void 
 function add(): void {
   emit('update:modelValue', { ...props.modelValue, ranges: [...props.modelValue.ranges, { name: '', startDate: '', endDate: '', working: false }] })
 }
-function remove(index: number): void { emit('update:modelValue', { ...props.modelValue, ranges: props.modelValue.ranges.filter((_, position) => position !== index) }) }
+function remove(index: number, event: MouseEvent): void {
+  emit('update:modelValue', { ...props.modelValue, ranges: props.modelValue.ranges.filter((_, position) => position !== index) })
+  const trigger = event.currentTarget
+  void restoreFocusAfterRowRemoval({
+    trigger,
+    list: trigger instanceof HTMLElement ? trigger.closest<HTMLElement>('.calendar-correction-editor') : null,
+    rowHeading: '.correction-row-heading strong',
+    removedIndex: index,
+    fallback: '.correction-add',
+  })
+}
 function outside(date: Date): boolean { return !year.value || Math.abs(date.getFullYear() - year.value) > 1 }
 const initialMonth = computed(() => {
   const date = new Date(0)
@@ -54,12 +66,12 @@ function updateDates(index: number, dates: unknown): void {
           :aria-label="`修正安排 ${index + 1}`"
         >
           <div class="correction-row-heading">
-            <strong>安排 {{ index + 1 }}</strong><el-button
+            <strong tabindex="-1">安排 {{ index + 1 }}</strong><el-button
               link
               type="danger"
               :disabled="disabled"
               :aria-label="`删除修正安排 ${index + 1}`"
-              @click="remove(index)"
+              @click="remove(index, $event)"
             >
               删除
             </el-button>
@@ -106,7 +118,9 @@ function updateDates(index: number, dates: unknown): void {
                 :default-value="initialMonth"
                 :editable="false"
                 :aria-label="`安排 ${index + 1} 日期范围`"
-                popper-class="calendar-correction-picker"
+                popper-class="calendar-correction-picker date-range-popper"
+                :popper-options="dateRangePopperOptions"
+                :fallback-placements="['top']"
                 @update:model-value="updateDates(index, $event)"
               />
               <small v-if="Boolean(item.startDate) !== Boolean(item.endDate)">
@@ -117,6 +131,7 @@ function updateDates(index: number, dates: unknown): void {
         </section>
       </div>
       <el-button
+        class="correction-add"
         :disabled="disabled || modelValue.ranges.length >= 80"
         @click="add"
       >
@@ -141,9 +156,4 @@ function updateDates(index: number, dates: unknown): void {
   .correction-fields { grid-template-columns: minmax(0, 1fr) max-content; }
   .correction-date { grid-column: 1 / -1; }
 }
-</style>
-<style>
-.calendar-correction-picker { max-width: calc(100vw - 24px); }
-.calendar-correction-picker .el-date-picker { width: min(322px,calc(100vw - 24px)); }
-.calendar-correction-picker .el-picker-panel__content { width: auto; margin: 10px; }
 </style>

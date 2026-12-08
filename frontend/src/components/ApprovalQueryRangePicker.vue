@@ -4,6 +4,7 @@ import { computed, onBeforeUnmount, onMounted, ref, useId } from 'vue'
 import {
   approvalQueryDateDisabled, defaultApprovalQueryWindow, shanghaiToday, type ApprovalQueryRange,
 } from '@/utils/approvalQueryDates'
+import { dateRangePopperOptions } from '@/utils/dateRangePopper'
 
 defineProps<{ mobile?: boolean; disabled?: boolean; label: string }>()
 const emit = defineEmits<{ dayChange: [day: string] }>()
@@ -81,7 +82,9 @@ const inputId = useId()
         :clearable="range !== null"
         :value-on-clear="null"
         :disabled-date="(date: Date) => approvalQueryDateDisabled(date, anchor, today)"
-        popper-class="approval-query-picker"
+        popper-class="approval-query-picker date-range-popper"
+        :popper-options="dateRangePopperOptions"
+        :fallback-placements="['top']"
         @update:model-value="updateRange"
         @calendar-change="trackSelection"
         @visible-change="trackVisibility"

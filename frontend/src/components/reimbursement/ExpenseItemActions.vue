@@ -6,7 +6,8 @@ const props = defineProps<{
   readonly: boolean
   batchActive: boolean
   disabledReason: string
-  recognition: { hasSource: boolean; retryable: boolean; retrying: boolean }
+  deleteDisabledReason: string
+  recognition: { retryable: boolean; retrying: boolean }
 }>()
 
 defineEmits<{ edit: []; delete: []; retry: [event: MouseEvent] }>()
@@ -31,8 +32,8 @@ defineEmits<{ edit: []; delete: []; retry: [event: MouseEvent] }>()
       type="danger"
       plain
       size="small"
-      :disabled="props.readonly || props.batchActive || (props.recognition.hasSource && Boolean(props.disabledReason))"
-      :title="props.recognition.hasSource ? props.disabledReason : ''"
+      :disabled="props.readonly || props.batchActive || Boolean(props.deleteDisabledReason)"
+      :title="props.deleteDisabledReason || undefined"
       @click="$emit('delete')"
     >
       删除

@@ -27,6 +27,7 @@ const props = withDefaults(defineProps<{
   editDisabledReason: (file: ReimbursementDraftFile) => string
   sharedActionReason?: { id: string; text: string }
   proofRecognition: (file: ReimbursementDraftFile) => MaterialRecognitionStatus | undefined
+  recognitionDisplayFile: (file: ReimbursementDraftFile) => ReimbursementDraftFile
   previewLoading: boolean
 }>(), { source: undefined, recovery: undefined, suggestion: undefined, sharedActionReason: undefined })
 
@@ -148,7 +149,7 @@ function fileName(file: ReimbursementDraftFile): string {
         :name="fileName(file)"
         :preview-available="!submitted && file.status !== 'PURGED'"
         :preview-loading="previewLoading"
-        :summary="durableOcrSummary(file)"
+        :summary="durableOcrSummary(recognitionDisplayFile(file))"
         :inline-actions="!submitted"
         :shared-action-reason="sharedActionReason"
         :action-reason="submitted ? '' : editDisabledReason(file)"
@@ -192,6 +193,7 @@ function fileName(file: ReimbursementDraftFile): string {
       :edit-disabled-reason="editDisabledReason"
       :shared-action-reason="sharedActionReason"
       :proof-recognition="proofRecognition"
+      :recognition-display-file="recognitionDisplayFile"
       :recovery="recovery"
       :item="item"
       :files="files"

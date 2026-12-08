@@ -15,6 +15,7 @@ const props = withDefaults(defineProps<{
   editDisabledReason: (file: ReimbursementDraftFile) => string
   sharedActionReason?: { id: string; text: string }
   proofRecognition: (file: ReimbursementDraftFile) => MaterialRecognitionStatus | undefined
+  recognitionDisplayFile: (file: ReimbursementDraftFile) => ReimbursementDraftFile
   recovery?: MaterialRecovery
   previewLoading: boolean
   hasItinerarySuggestion?: boolean
@@ -89,7 +90,7 @@ function hotelSummary(file: ReimbursementDraftFile): string {
         v-for="file in waybills"
         :key="file.id"
         :name="file.name"
-        :summary="durableOcrSummary(file)"
+        :summary="durableOcrSummary(recognitionDisplayFile(file))"
         :inline-actions="allowPreview"
         :preview-available="allowPreview && file.status !== 'PURGED'"
         :preview-loading="previewLoading"
@@ -192,7 +193,7 @@ function hotelSummary(file: ReimbursementDraftFile): string {
         :name="file.name"
         :preview-available="allowPreview && file.status !== 'PURGED'"
         :preview-loading="previewLoading"
-        :summary="hotelSummary(file)"
+        :summary="hotelSummary(recognitionDisplayFile(file))"
         class="attached-material"
         :inline-actions="allowPreview"
         data-testid="hotel-bill-attached"
@@ -278,7 +279,7 @@ function hotelSummary(file: ReimbursementDraftFile): string {
         v-for="file in paymentFiles"
         :key="file.id"
         :name="file.name"
-        :summary="durableOcrSummary(file)"
+        :summary="durableOcrSummary(recognitionDisplayFile(file))"
         :preview-available="allowPreview && file.status !== 'PURGED'"
         :preview-loading="previewLoading"
         class="attached-material"

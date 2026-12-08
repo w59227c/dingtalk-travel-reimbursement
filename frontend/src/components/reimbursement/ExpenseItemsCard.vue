@@ -2,7 +2,7 @@
 import axios from 'axios'
 import { Refresh } from '@element-plus/icons-vue'
 import { ElMessageBox, type ButtonInstance } from 'element-plus'
-import { computed, nextTick, onBeforeUnmount, reactive, ref, useId, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, reactive, ref, shallowReactive, useId, watch } from 'vue'
 import ActionableAlert from '@/components/ActionableAlert.vue'
 import AccessibleFormItem from '@/components/AccessibleFormItem.vue'
 import RequestErrorMessage from '@/components/RequestErrorMessage.vue'
@@ -61,7 +61,7 @@ import {
 } from '@/utils/expenseProofs'
 import { itineraryConfirmationWarnings, recognizedItinerarySource, suggestItineraries } from '@/utils/itineraryMatching'
 import { itineraryOptionPresentation } from '@/utils/itineraryPresentation'
-import { firstVisibleWorkspaceAction, keepActionVisible, workspaceViewport } from '@/utils/visibleAction'
+import { captureVerticalScroll, firstVisibleDialogAction, firstVisibleWorkspaceAction, keepActionVisible, restoreFocusAfterRowRemoval, workspaceViewport } from '@/utils/visibleAction'
 import { moneyToCents } from '@/utils/money'
 import { closeShortNotice, shortNotice } from '@/utils/shortNotice'
 
@@ -118,7 +118,7 @@ const retryingRecognition = ref<{
 const durableErrors = reactive<Record<string, string>>({})
 const fileRecovery = ref<{ fileId: string; itemId?: string }>()
 watch(() => drafts.mutationError, () => { fileRecovery.value = undefined }, { flush: 'sync' })
-type BatchFileStatus = 'queued' | 'uploading' | 'uploaded' | 'recognizing' | 'done' | 'skipped' | 'rejected' | 'failed'
+type BatchFileStatus = 'queued' | 'uploading' | 'uploaded' | 'recognizing' | 'needs_review' | 'done' | 'skipped' | 'rejected' | 'failed'
 interface DurableSelectionOptions {
   manualReceiptTarget?: ManualReceiptTarget
   manualItineraryAssociation?: boolean
@@ -135,7 +135,9 @@ interface BatchFile extends DurableSelectionOptions {
   autoClassify: boolean
   status: BatchFileStatus
   uploaded?: ReimbursementDraftFile
+  includeInRecognitionProgress?: boolean
   recognized?: boolean
+  retryInMaterials?: boolean
   error?: string
   skippedForLimit?: boolean
 }
@@ -146,8 +148,9 @@ interface PendingRecognition {
   manualState: string
   acknowledgedInGeneration?: number
   observedRunning: boolean
+  retry?: { file: ReimbursementDraftFile; reason: string; onSettled?: () => void }
 }
-const pendingRecognitions = new Map<string, PendingRecognition>()
+const pendingRecognitions = shallowReactive(new Map<string, PendingRecognition>())
 const batchFiles = ref<BatchFile[]>([])
 const batchPhase = ref<'processing' | 'uploading' | 'recognizing' | 'done' | null>(null)
 const retryingBatchFile = ref<string>()
@@ -163,12 +166,9 @@ let batchPipelineId: number | null = null
 let batchOriginalFileIds = new Set<string>()
 const batchActive = computed(() => batchPhase.value !== null && batchPhase.value !== 'done')
 const batchWaitingForOcr = computed(() => batchFiles.value.some(file => file.status === 'recognizing'))
-const batchUploadedCount = computed(() => batchFiles.value.filter((file) => file.uploaded).length)
-const batchRecognizedCount = computed(() => batchFiles.value.filter((file) => file.recognized).length)
-const batchFailedCount = computed(() => batchFiles.value.filter((file) => file.status === 'failed').length)
 const batchSkippedCount = computed(() => batchFiles.value.filter((file) => file.status === 'skipped').length)
 const duplicateUploadCount = computed(() => batchFiles.value.filter(isDuplicateUpload).length)
-const batchRejectedCount = computed(() => batchFiles.value.filter((file) => file.status === 'rejected').length)
+const batchRejectedCount = computed(() => batchFiles.value.filter(file => file.status === 'rejected' && !file.error).length)
 const visibleMutationError = computed(() => {
   const message = drafts.mutationError
   if (!message) return message
@@ -183,34 +183,136 @@ function matchesUploadFailure(message: string, file: BatchFile): boolean {
     && failure.requestId === reported.requestId
 }
 function showsUploadFailure(file: BatchFile): boolean {
-  return !file.uploaded && (file.status === 'failed' || (file.status === 'uploading' && Boolean(file.error)))
+  return !file.uploaded && (file.status === 'failed'
+    || (['uploading', 'rejected'].includes(file.status) && Boolean(file.error)))
+}
+function needsLocalUploadAction(file: BatchFile): boolean {
+  if (file.uploaded) return false
+  return file.status === 'rejected' ? Boolean(file.error) : file.status === 'failed' && Boolean(file.source)
 }
 function isDuplicateUpload(file: BatchFile): boolean {
   return file.status === 'skipped' && !file.skippedForLimit
 }
 const uploadOperationActive = computed(() => batchActive.value && batchFiles.value.some((file) =>
   ['queued', 'uploading'].includes(file.status)))
-const visibleBatchFiles = computed(() => batchFiles.value.filter(file => !isDuplicateUpload(file)
-  && (batchActive.value && !retryingBatchFile.value ? file.status !== 'rejected'
-    : file.key === retryingBatchFile.value || ['recognizing', 'failed', 'skipped'].includes(file.status))))
-const batchProgress = computed(() => {
-  const stages = batchNeedsOcr.value ? 2 : 1
-  const completed = batchFiles.value.reduce((sum, file) => sum
-    + (['done', 'failed', 'skipped', 'rejected'].includes(file.status) ? stages
-      : file.status === 'uploaded' || file.status === 'recognizing' ? 1 : 0), 0)
-  return batchFiles.value.length ? Math.round(completed / (batchFiles.value.length * stages) * 100) : 0
-})
 const shouldPollDurableOcr = computed(() =>
   isDurableDraftEditable() && drafts.runningOcrFiles.length > 0)
 const batchStatusLabels: Record<BatchFileStatus, string> = {
   queued: '等待上传', uploading: '上传中', uploaded: '等待识别', recognizing: '识别中', done: '已完成', skipped: '重复，已跳过', failed: '需要处理',
-  rejected: '未上传',
+  needs_review: '待核对', rejected: '未上传',
 }
 const proofLimitMessage = (kind: ReimbursementAttachmentKind) => `每笔费用最多关联 ${MAX_EXPENSE_MATERIALS_PER_KIND} 份${attachmentKindLabels[kind]}`
 const manualReceiptLimitMessage = `每笔手工费用最多关联 ${MAX_EXPENSE_MATERIALS_PER_KIND} 份票据材料`
 function batchStatusLabel(file: BatchFile): string {
   return file.skippedForLimit ? proofLimitMessage(file.attachmentKind) : batchStatusLabels[file.status]
 }
+function batchResultNeedsAttention(file: BatchFile): boolean {
+  return file.status === 'failed' || file.status === 'needs_review' || needsLocalUploadAction(file)
+}
+function batchDisposition(file: BatchFile): string | undefined {
+  const fileId = file.uploaded?.id
+  if (!batchResultNeedsAttention(file) || !fileId) return
+  if (expense.items.some(item => item.sourceFileId === fileId)) return '已添加到费用明细'
+  if (expense.items.some(item => linksMaterial(item, fileId))) return '已关联费用'
+  if (expense.dismissedOcrFileIds.includes(fileId)) return '已保留为附件'
+}
+const batchCompletedCount = computed(() => batchFiles.value.filter(file =>
+  file.status === 'done' || batchDisposition(file)).length)
+const batchPendingCount = computed(() => batchFiles.value.filter(file =>
+  batchResultNeedsAttention(file) && !batchDisposition(file)).length)
+const batchRecognizingAgain = computed(() =>
+  batchFiles.value.some(entry => isRetryingDurableRecognition(batchRecognitionFile(entry))))
+const batchBusy = computed(() =>
+  batchActive.value || batchWaitingForOcr.value || batchRecognizingAgain.value)
+const batchTitle = computed(() => batchBusy.value ? '正在处理材料'
+  : batchPendingCount.value ? '本批处理结果' : '本批材料已处理')
+const batchProgressFiles = computed(() => batchFiles.value.filter(file => file.status !== 'skipped' && file.status !== 'rejected'))
+const visibleBatchFiles = computed(() => batchFiles.value.filter(file =>
+  !isDuplicateUpload(file) && (file.status !== 'rejected' || needsLocalUploadAction(file))))
+const batchStages = computed(() => {
+  const files = batchProgressFiles.value
+  if (!files.length) return []
+  const upload = { key: 'upload', label: '已上传', count: files.filter(file => file.uploaded).length, total: files.length }
+  const recognitionFiles = files.filter(file => file.includeInRecognitionProgress ?? materialUploadNeedsOcr(file))
+  return recognitionFiles.length ? [upload, {
+    key: 'recognition', label: '已识别',
+    count: recognitionFiles.filter(file => file.recognized).length, total: recognitionFiles.length,
+  }] : [upload]
+})
+function batchRecognitionFile(entry: BatchFile): ReimbursementDraftFile | undefined {
+  return drafts.files.find(file => file.id === entry.uploaded?.id)
+}
+function batchRecognitionEntry(file: ReimbursementDraftFile): BatchFile | undefined {
+  if (fileRecovery.value?.fileId === file.id) return
+  return batchFiles.value.find(entry => entry.uploaded?.id === file.id && !entry.retryInMaterials
+    && (entry.status === 'failed' || isRetryingDurableRecognition(file)))
+}
+function batchRecognitionCanRetry(file: BatchFile): boolean {
+  const current = batchRecognitionFile(file)
+  return Boolean(current && batchRecognitionEntry(current)
+    && (isRetryingDurableRecognition(current) || canRetryDurableRecognition(current)))
+}
+function batchIsRetrying(file: BatchFile): boolean {
+  return isRetryingDurableRecognition(batchRecognitionFile(file)) || retryingBatchFile.value === file.key
+}
+function batchStatus(file: BatchFile): string {
+  if (batchIsRetrying(file)) return '重试中'
+  const disposition = batchDisposition(file)
+  if (disposition) return disposition
+  if (file.status === 'failed') {
+    const current = batchRecognitionFile(file)
+    if (current && needsMaterialConfirmation(current) && !current.ocrStale) return '待确认用途'
+    return file.uploaded ? '识别失败' : '上传失败'
+  }
+  if (file.skippedForLimit) return '超出上限'
+  return batchStatusLabel(file)
+}
+function batchStatusType(file: BatchFile): 'info' | 'primary' | 'danger' | 'warning' {
+  if (batchIsRetrying(file) || file.status === 'uploading' || file.status === 'recognizing') return 'primary'
+  if (batchDisposition(file)) return 'info'
+  if (file.status === 'needs_review' || batchStatus(file) === '待确认用途') return 'warning'
+  if (file.status === 'failed' || file.status === 'rejected') return 'danger'
+  return 'info'
+}
+
+async function retryBatchFile(file: BatchFile, event: MouseEvent): Promise<void> {
+  const button = event.currentTarget as HTMLButtonElement
+  const row = button.closest<HTMLElement>('.batch-progress-row')
+  const section = row?.closest<HTMLElement>('.batch-progress')
+  const nextRow = row?.nextElementSibling
+  const wasFocused = button === document.activeElement
+  const scrollStart = window.scrollY
+  const triggerBox = button.getBoundingClientRect()
+  const bounds = workspaceViewport(button)
+  const startedInView = triggerBox.bottom > bounds.top && triggerBox.top < bounds.bottom
+  async function restoreFocus(): Promise<void> {
+    await nextTick()
+    const active = document.activeElement
+    if (!wasFocused || active !== (button.isConnected ? button : document.body) || materialDialogOpen()) return
+    const target = button.isConnected ? button : row?.isConnected
+      ? row.querySelector<HTMLElement>('[data-batch-retry]:not([aria-disabled="true"])') ?? row
+      : nextRow instanceof HTMLElement && nextRow.isConnected ? nextRow : section?.querySelector<HTMLElement>('[data-testid="batch-end"]')
+    if (target?.isConnected) focusMaterialDestination(target, startedInView && window.scrollY === scrollStart)
+  }
+  const uploaded = batchRecognitionFile(file)
+  if (uploaded) {
+    await retryDurableRecognition(uploaded, event, undefined, restoreFocus)
+  } else {
+    await retryFailedBatchUpload(file, event)
+    await restoreFocus()
+  }
+}
+
+function focusMaterialDestination(target: HTMLElement, reveal: boolean): void {
+  target.focus({ preventScroll: true })
+  if (!reveal) return
+  const { top, bottom } = workspaceViewport(target)
+  const box = target.getBoundingClientRect()
+  const isButton = target instanceof HTMLButtonElement
+  if ((isButton ? box.top : box.bottom) < top) window.scrollBy(0, Math.floor(box.top - top) - 4)
+  else if ((isButton ? box.bottom : box.top) > bottom) window.scrollBy(0, Math.ceil(box.bottom - bottom) + 4)
+}
+
 let durableOperationGeneration = 0
 let durableUnmounted = false
 let activeDurableOperation: DurableOperationScope | null = null
@@ -363,7 +465,7 @@ const activeRecognitionStatus = computed(() => {
   return running
     ? {
         fileId: running.id,
-        title: `正在识别“${running.name}”`,
+        title: `正在${activeRecognitionRetry(running.id) ? '重新识别' : '识别'}“${running.name}”`,
       }
     : null
 })
@@ -395,11 +497,11 @@ const linkedMaterialRecovery = computed(() => {
   }
 })
 const blockingUnlinkedDurableFiles = computed(() => unlinkedDurableFiles.value.filter((file) =>
-  Boolean(durableSubmissionBlockReason(file)) && !unlinkedProofLabel(file, expense.items),
+  Boolean(durableSubmissionBlockReason(file)) && !visibleUnlinkedProofLabel(file),
 ))
-const awaitingAssociationFiles = computed(() => unlinkedDurableFiles.value.filter(file => unlinkedProofLabel(file, expense.items)))
+const awaitingAssociationFiles = computed(() => unlinkedDurableFiles.value.filter(visibleUnlinkedProofLabel))
 const optionalUnlinkedDurableFiles = computed(() => unlinkedDurableFiles.value.filter((file) =>
-  !durableSubmissionBlockReason(file),
+  !durableSubmissionBlockReason(file) && !visibleUnlinkedProofLabel(file),
 ))
 const unlinkedMaterialGroups = computed(() => (props.submitted
   ? [{ key: 'submitted', blocking: false, files: unlinkedDurableFiles.value }]
@@ -594,6 +696,12 @@ const durableMutationDisabledReason = computed(() => {
 })
 const durableActionDisabledReason = computed(() => durableMutationDisabledReason.value
   || (durableBusy.value ? receiptOperationStatus.value : ''))
+const clearFilesWaitingReason = computed(() => {
+  if (drafts.pendingUploads.length) return '还有材料在上传，完成后可清空'
+  return drafts.runningOcrFiles.length ? '还有材料在识别，完成后可清空' : ''
+})
+const clearFilesDisabledReason = computed(() => durableActionDisabledReason.value || clearFilesWaitingReason.value)
+const headerActionHelpId = useId()
 const inlineCategoryDisabled = computed(() => !isDurableDraftEditable()
   || durableBusy.value || batchActive.value || hasOpenMaterialEditor.value
   || categoryOptionsLoading.value || Boolean(categoryOptionsError.value)
@@ -676,6 +784,7 @@ const headerActionHelp = computed(() => {
   const current = drafts.currentDraft
   if (current?.status === 'LOCKED') return '当前报销已进入提交处理，不能再修改附件'
   if (current?.status === 'EXPIRED') return '当前报销已过期，不能再修改附件'
+  if (clearFilesWaitingReason.value) return clearFilesWaitingReason.value
   if (durableFiles.value.length >= expense.receiptUploadLimits.maxFiles) {
     return `本次报销已达到 ${expense.receiptUploadLimits.maxFiles} 个附件上限`
   }
@@ -775,9 +884,10 @@ watch(
     materialEditorSaving.value = false
     const keepLocalUploads = draftId === previousDraftId && drafts.revisionConflict
       && ['DRAFT', 'REVIEW_READY'].includes(drafts.currentDraft?.status ?? '')
-    batchFiles.value = keepLocalUploads ? batchFiles.value.filter(entry => !entry.uploaded && entry.source) : []
+    batchFiles.value = keepLocalUploads ? batchFiles.value.filter(entry =>
+      needsLocalUploadAction(entry) || (!entry.uploaded && entry.source)) : []
     for (const entry of batchFiles.value) {
-      if (entry.status === 'failed') continue
+      if (needsLocalUploadAction(entry)) continue
       entry.status = 'failed'
       entry.error = '材料上传已中断，请核对最新报销内容后重试'
     }
@@ -923,6 +1033,7 @@ function openItineraryPicker(item: ExpenseItem): void {
 
 function durableStatusLabel(file: ReimbursementDraftFile): string {
   if (showRetryInMaterialTag(file)) return '重新识别中'
+  file = recognitionDisplayFile(file)
   if (file.status === 'RESERVED') return '等待上传'
   if (file.status === 'WRITING') return '上传中'
   if (file.status === 'FAILED') return '上传失败'
@@ -941,7 +1052,9 @@ function durableStatusLabel(file: ReimbursementDraftFile): string {
 function durableStatusType(
   file: ReimbursementDraftFile,
 ): 'primary' | 'success' | 'warning' | 'danger' | 'info' {
-  if (showRetryInMaterialTag(file) || file.status === 'WRITING' || file.status === 'DELETING') return 'primary'
+  if (showRetryInMaterialTag(file)) return 'primary'
+  file = recognitionDisplayFile(file)
+  if (file.status === 'WRITING' || file.status === 'DELETING') return 'primary'
   if (file.status === 'FAILED' || file.ocrStale) return 'danger'
   if (file.status === 'PURGED') return 'info'
   if (file.status === 'RESERVED') return 'warning'
@@ -954,11 +1067,24 @@ function durableStatusType(
 }
 
 function isRetryingDurableRecognition(file: ReimbursementDraftFile | undefined): boolean {
-  return Boolean(file && retryingRecognition.value?.fileId === file.id)
+  return Boolean(file && (retryingRecognition.value?.fileId === file.id || activeRecognitionRetry(file.id)))
 }
 
 function showRetryInMaterialTag(file: ReimbursementDraftFile): boolean {
-  return isRetryingDurableRecognition(file) && !unlinkedProofLabel(file, expense.items)
+  return isRetryingDurableRecognition(file) && !visibleUnlinkedProofLabel(file)
+}
+
+function activeRecognitionRetry(fileId: string): PendingRecognition['retry'] {
+  const attempt = pendingRecognitions.get(fileId)
+  if (attempt?.observedRunning || retryingRecognition.value?.fileId === fileId) return attempt?.retry
+}
+
+function recognitionDisplayFile(file: ReimbursementDraftFile): ReimbursementDraftFile {
+  return activeRecognitionRetry(file.id)?.file ?? file
+}
+
+function visibleUnlinkedProofLabel(file: ReimbursementDraftFile): string {
+  return unlinkedProofLabel(recognitionDisplayFile(file), expense.items)
 }
 
 function isDurableRecognitionRunning(file: ReimbursementDraftFile | undefined): boolean {
@@ -973,11 +1099,23 @@ function materialEditDisabledReason(file: ReimbursementDraftFile): string {
   return durableActionDisabledReason.value
 }
 
+function materialDeleteDisabledReason(file: ReimbursementDraftFile): string {
+  if (durableActionDisabledReason.value) return durableActionDisabledReason.value
+  if (isDurableRecognitionRunning(file)) return '材料识别中，完成后可删除'
+  if (!['ACTIVE', 'DELETING'].includes(file.status)) return '当前材料暂不可删除'
+  return ''
+}
+
 function durableFileByItemId(itemId: string): ReimbursementDraftFile | undefined {
   const sourceFileId = expense.items.find((item) => item.id === itemId)?.sourceFileId
   return sourceFileId
     ? durableFiles.value.find((file) => file.id === sourceFileId)
     : undefined
+}
+
+function itemDeleteDisabledReason(itemId: string): string {
+  const file = durableFileByItemId(itemId)
+  return file ? materialDeleteDisabledReason(file) : ''
 }
 
 function itemSourceMaterial(itemId: string) {
@@ -988,7 +1126,6 @@ function itemSourceMaterial(itemId: string) {
 function itemRecognitionState(itemId: string) {
   const file = durableFileByItemId(itemId)
   return {
-    hasSource: Boolean(file),
     retryable: canRetryDurableRecognition(file),
     retrying: isRetryingDurableRecognition(file),
   }
@@ -1116,7 +1253,10 @@ async function saveMaterialKind(values: { purpose: MaterialPurpose; materialEdit
     const batchEntry = batchFiles.value.find(entry => entry.uploaded?.id === file.id)
     if (!shouldRecognize && change.role !== undefined && !needsMaterialConfirmation(result.file)) {
       pendingRecognitions.delete(file.id)
-      if (batchEntry?.status === 'failed' || batchEntry?.status === 'recognizing') finishRecognitionWithoutResult(batchEntry)
+      const needsOcr = materialUploadNeedsOcr({ ...result.file, autoClassify: false })
+      if (batchEntry && (!needsOcr || batchResultNeedsAttention(batchEntry) || batchEntry.status === 'recognizing')) {
+        finishRecognitionWithoutResult(batchEntry)
+      }
     }
     expense.reconcileDraftProofs(drafts.files)
     if (convertsExpenseSource) {
@@ -1125,6 +1265,7 @@ async function saveMaterialKind(values: { purpose: MaterialPurpose; materialEdit
       expense.removeDraftFileAssociation(file.id)
     }
     if (shouldRecognize) {
+      markBatchRecognizing(batchEntry)
       const recognized = await recognizeDurableFile(result.file, scope).catch((error: unknown) => {
         if (acceptsDurableOperation(scope)) {
           const message = readableOperationError(error, '自动识别未完成，请在材料列表中重试')
@@ -1151,13 +1292,22 @@ async function saveMaterialKind(values: { purpose: MaterialPurpose; materialEdit
 
 function durableFileError(file: ReimbursementDraftFile | undefined): string {
   if (!file) return ''
-  const error = durableErrors[file.id]
+  const error = activeRecognitionRetry(file.id)?.reason ?? durableErrors[file.id]
     ?? (file.ocrStale
       ? interruptedRecognitionMessage(file)
       : storedRecognitionError(file)
         ?? (isItineraryOcrResult(file.ocrResult) && file.ocrResult.warnings.includes('ITINERARY_AMOUNT_NEEDS_REVIEW')
           ? '历史识别金额待核对，重新识别后可自动匹配' : ''))
   return userFacingRecognitionMessage(visibleFileError(error))
+}
+
+function materialPurposeGuidance(file: ReimbursementDraftFile): string {
+  const classification = file.materialClassification
+  if (classification?.status !== 'needs_confirmation' || classification.error) return ''
+  const batchEntry = batchRecognitionEntry(file)
+  const reason = visibleFileError(batchEntry?.error)
+  if (batchEntry && !batchDisposition(batchEntry) && reason && reason === recognitionFailure(file)) return ''
+  return userFacingRecognitionMessage(classification.reason) || '请在「编辑」里确认材料用途。'
 }
 
 function visibleFileError(error?: string): string {
@@ -1236,6 +1386,7 @@ function durableSubmissionBlockReason(file: ReimbursementDraftFile): string {
 }
 
 function materialBlockingDetail(file: ReimbursementDraftFile): string {
+  file = recognitionDisplayFile(file)
   if (props.submitted || needsMaterialConfirmation(file)) return ''
   if (hasUnrecognizedReceiptFailure(file)) return '识别失败，未计入费用。'
   if (isUnresolvedDurableOcrFile(file) || (file.attachmentKind === 'waybill' && unlinkedProofLabel(file, expense.items))) {
@@ -1307,15 +1458,6 @@ function restoreExpenseAssociationFocus(): void {
     : (list && firstVisibleWorkspaceAction(list, true)) ?? visibleHeading ?? (card && firstVisibleWorkspaceAction(card, true))
       ?? list?.previousElementSibling ?? heading
   if (target instanceof HTMLElement) target.focus({ preventScroll: true })
-}
-
-function jumpToExpenseItems(): void {
-  const heading = expenseItemsHeading.value
-  if (!heading) return
-  heading.scrollIntoView?.({ block: 'start', behavior: 'instant' })
-  const { top } = workspaceViewport(heading)
-  if (top) window.scrollBy({ top: -top - 8, behavior: 'instant' })
-  heading.focus({ preventScroll: true })
 }
 
 function hasDurableFileFailure(file: ReimbursementDraftFile): boolean {
@@ -1472,9 +1614,7 @@ function focusMaterial({ itemId, fileId, upload }: ExpenseMaterialFocus): void {
   element?.scrollIntoView({ behavior: 'smooth', block: 'center' })
   element?.focus({ preventScroll: true })
 }
-const hasUnpersistedFailedUploads = computed(() => batchFiles.value.some(
-  (entry) => entry.status === 'failed' && !entry.uploaded && Boolean(entry.source),
-))
+const hasUnpersistedFailedUploads = computed(() => batchFiles.value.some(needsLocalUploadAction))
 defineExpose({ focusMaterial, hasOpenMaterialEditor, hasUnpersistedFailedUploads })
 
 async function previewItemReceipt(itemId: string): Promise<void> {
@@ -1499,7 +1639,7 @@ function readableOperationError(error: unknown, fallback: string): string {
     || (error instanceof Error && error.message ? error.message : fallback)
 }
 
-const editorUploadRejectionReasons: Readonly<Record<string, string>> = {
+const uploadRejectionReasons: Readonly<Record<string, string>> = {
   EMPTY_FILE: '文件为空，请更换文件',
   REQUEST_TOO_LARGE: '上传大小超出限制，请选择较小的文件',
   UNSUPPORTED_FILE: '格式不支持，请选择 JPG、PNG 或 PDF 文件',
@@ -1530,7 +1670,7 @@ function isCurrentEditorUpload({ manualReceiptTarget, itineraryEditorRevision, t
     : itineraryEditorRevision === editorRevision.value)
 }
 
-function oversizedEditorUploadReason(): string {
+function oversizedUploadReason(): string {
   return `超过 ${formatFileSize(expense.receiptUploadLimits.maxFileBytes)}，请选择较小的文件`
 }
 
@@ -1546,33 +1686,39 @@ function closeEditorUploadRejection(): void {
   editorUploadRejection.value = undefined
 }
 
+const enabledUploadButton = 'button:is(.receipt-upload-button, .mobile-upload-button, [data-testid="manual-receipt-upload"], [data-testid="editor-itinerary-upload"], [data-testid="proof-picker-upload"]):not(:disabled):not([aria-disabled="true"])'
+const enabledMaterialSearch = '.proof-search input:not(:disabled), .el-select__input:not(:disabled)'
+
+function focusEditorUpload(field: HTMLElement, dialog: HTMLElement | null): void {
+  const target = field.querySelector<HTMLElement>(enabledUploadButton)
+    ?? field.querySelector<HTMLElement>('.batch-file--upload-failed button.upload-failure-action:not(:disabled):not([aria-disabled="true"])')
+    ?? field.querySelector<HTMLElement>(enabledMaterialSearch)
+    ?? dialog?.querySelector<HTMLElement>('.el-dialog__footer button:not(:disabled)')
+  target?.focus()
+}
+
 async function dismissEditorUploadRejection(event: MouseEvent): Promise<void> {
   const trigger = event.currentTarget as HTMLButtonElement
-  const dialog = trigger.closest('.el-dialog')
-  const field = trigger.closest('.el-form-item') ?? dialog
+  const dialog = trigger.closest<HTMLElement>('.el-dialog')
+  const field = trigger.closest<HTMLElement>('.el-form-item') ?? dialog
   const wasFocused = trigger === document.activeElement
   closeEditorUploadRejection()
   if (!wasFocused || !field) return
   await nextTick()
   if (document.activeElement !== document.body && document.activeElement !== trigger) return
-  const upload = field.querySelector<HTMLButtonElement>(
-    'button:is([data-testid="manual-receipt-upload"], [data-testid="editor-itinerary-upload"], [data-testid="proof-picker-upload"]):not(:disabled):not([aria-disabled="true"])',
-  )
-  const target = upload ?? field.querySelector<HTMLElement>('.proof-search input:not(:disabled), .el-select__input:not(:disabled)')
-    ?? dialog?.querySelector<HTMLButtonElement>('.el-dialog__footer button:not(:disabled)')
-  if (target?.isConnected) target.focus()
+  if (field.isConnected) focusEditorUpload(field, dialog)
 }
 
-function discardRejectedEditorUpload(entry: BatchFile, error: unknown): RejectedEditorFile | undefined {
-  if (entry.uploaded || !editorUploadLabel(entry)) return undefined
+function rejectBatchUpload(entry: BatchFile, error: unknown): RejectedEditorFile | undefined {
+  if (entry.uploaded) return undefined
   const code = apiErrorCode(error)
-  const reason = code === 'FILE_TOO_LARGE' ? oversizedEditorUploadReason() : editorUploadRejectionReasons[code ?? '']
+  const reason = code === 'FILE_TOO_LARGE' ? oversizedUploadReason() : uploadRejectionReasons[code ?? '']
   if (!reason) return undefined
 
+  const message = apiErrorMessage(error, '')
   entry.status = 'rejected'
   entry.source = undefined
-  entry.error = undefined
-  const message = apiErrorMessage(error, '')
+  entry.error = editorUploadLabel(entry) ? undefined : withRequestId(reason, splitRequestError(message).requestId)
   if (!drafts.revisionConflict && message && drafts.mutationError.replace(/；已同步报销内容最新状态$/u, '') === message) {
     drafts.mutationError = ''
   }
@@ -1605,7 +1751,7 @@ async function uploadBatchEntry(
 }
 
 function recordBatchUploadFailure(entry: BatchFile, error: unknown): RejectedEditorFile | undefined {
-  const rejection = discardRejectedEditorUpload(entry, error)
+  const rejection = rejectBatchUpload(entry, error)
   if (rejection) return rejection
   if (apiErrorCode(error) === 'REIMBURSEMENT_FILE_DUPLICATE') {
     entry.status = 'skipped'
@@ -1635,10 +1781,17 @@ function recognitionFailure(file: ReimbursementDraftFile): string | null {
     ?? '识别未完成，请重新识别或手动处理')
 }
 
-function updateBatchRecognition(entry: BatchFile | undefined, failure: string | null): void {
+function markBatchRecognizing(entry: BatchFile | undefined, keepPreviousError = false): void {
   if (!entry) return
-  entry.recognized = failure === null
-  entry.status = failure === null ? 'done' : 'failed'
+  entry.status = 'recognizing'
+  entry.recognized = false
+  if (!keepPreviousError) entry.error = undefined
+}
+
+function updateBatchRecognition(entry: BatchFile | undefined, failure: string | null, needsReview = false): void {
+  if (!entry) return
+  entry.recognized = failure === null && !needsReview
+  entry.status = failure !== null ? 'failed' : needsReview ? 'needs_review' : 'done'
   entry.error = failure ?? undefined
 }
 
@@ -1656,21 +1809,19 @@ function recordFileFailure(fileId: string, message: string, options: { itemId?: 
 
 function applyRecognitionStatus(entry: BatchFile | undefined, file: ReimbursementDraftFile): boolean {
   if (file.ocrStatus === 'RUNNING' && !file.ocrStale) {
-    if (entry) {
-      entry.status = 'recognizing'
-      entry.recognized = false
-      entry.error = undefined
-    }
+    markBatchRecognizing(entry, isRetryingDurableRecognition(file))
     return false
   }
   const failure = recognitionFailure(file)
-  updateBatchRecognition(entry, failure)
-  return failure === null
+  const needsReview = isItineraryOcrResult(file.ocrResult) && !file.ocrResult.complete
+  updateBatchRecognition(entry, failure, needsReview)
+  return failure === null && !needsReview
 }
 
 function finishRecognitionWithoutResult(entry: BatchFile | undefined): void {
   if (!entry) return
   entry.status = 'done'
+  entry.includeInRecognitionProgress = false
   entry.recognized = false
   entry.error = undefined
 }
@@ -1680,6 +1831,12 @@ function forgetDeletedFile(fileId: string): void {
   delete durableErrors[fileId]
   batchFiles.value = batchFiles.value.filter(entry => entry.uploaded?.id !== fileId)
   if (!batchFiles.value.length) batchPhase.value = null
+}
+
+function finishPendingRecognition(fileId: string): void {
+  const attempt = pendingRecognitions.get(fileId)
+  pendingRecognitions.delete(fileId)
+  attempt?.retry?.onSettled?.()
 }
 
 function settlePendingRecognitions(scope?: DurableOperationScope): void {
@@ -1694,12 +1851,12 @@ function settlePendingRecognitions(scope?: DurableOperationScope): void {
     const file = drafts.files.find(candidate => candidate.id === fileId)
     const entry = batchFiles.value.find(candidate => candidate.uploaded?.id === fileId)
     if (!file || file.status !== 'ACTIVE') {
-      pendingRecognitions.delete(fileId)
+      finishPendingRecognition(fileId)
       finishRecognitionWithoutResult(entry)
       continue
     }
     if (manualMaterialState(file) !== attempt.manualState) {
-      pendingRecognitions.delete(fileId)
+      finishPendingRecognition(fileId)
       delete durableErrors[fileId]
       if (!materialUploadNeedsOcr({
         role: file.role, attachmentKind: file.attachmentKind, autoClassify: needsMaterialConfirmation(file),
@@ -1716,7 +1873,7 @@ function settlePendingRecognitions(scope?: DurableOperationScope): void {
     }
     if (!acknowledgedInBatch && fileRecognitionEvidence(file) === attempt.evidence) {
       if (attempt.observedRunning) {
-        pendingRecognitions.delete(fileId)
+        finishPendingRecognition(fileId)
         const message = '识别结束，已保留上一次结果，请核对材料'
         durableErrors[fileId] = message
         updateBatchRecognition(entry, message)
@@ -1730,7 +1887,7 @@ function settlePendingRecognitions(scope?: DurableOperationScope): void {
       if (drafts.runningOcrFiles.length) continue
       if (!expense.upsertDraftOcrItem(file)) durableErrors[fileId] = '识别结果不完整，请重试或手工添加费用明细'
     }
-    pendingRecognitions.delete(fileId)
+    finishPendingRecognition(fileId)
   }
 }
 
@@ -1738,12 +1895,15 @@ async function recognizeDurableFile(
   file: ReimbursementDraftFile,
   scope: DurableOperationScope,
   pipelineId?: number,
+  retry?: PendingRecognition['retry'],
 ): Promise<ReimbursementDraftFile | null> {
   if (!acceptsDurableOperation(scope)) return null
-  const attempt: PendingRecognition = {
+  const entry = batchFiles.value.find(entry => entry.uploaded?.id === file.id)
+  if (entry) entry.includeInRecognitionProgress = true
+  const attempt = reactive<PendingRecognition>({
     draftId: scope.draftId, fileReadVersion: drafts.fileReadVersion, evidence: fileRecognitionEvidence(file),
-    manualState: manualMaterialState(file), observedRunning: false,
-  }
+    manualState: manualMaterialState(file), observedRunning: false, retry,
+  })
   pendingRecognitions.set(file.id, attempt)
   try {
     const result = await drafts.recognizeFile(file.id, durableTripYear(), pipelineId)
@@ -1776,7 +1936,7 @@ async function recognizeBatchEntry(
     && (pipelineId === undefined || drafts.isFilePipelineActive(pipelineId))
   const uploaded = entry.uploaded
   if (!uploaded || !active()) return null
-  entry.status = 'recognizing'
+  markBatchRecognizing(entry)
   try {
     const result = await recognizeDurableFile(uploaded, scope, pipelineId)
     if (!result || !active()) return null
@@ -1829,7 +1989,7 @@ async function processDurableFiles(
     : [])
   const rejections: RejectedEditorFile[] = Array.from(oversizedFiles, file => ({
     name: file.name,
-    reason: oversizedEditorUploadReason(),
+    reason: oversizedUploadReason(),
   }))
   if (uploadLabel && oversizedFiles.size === files.length) {
     showEditorUploadRejection(uploadLabel, rejections, options)
@@ -1856,8 +2016,7 @@ async function processDurableFiles(
   batchOriginalFileIds = new Set(drafts.files.map((file) => file.id))
   batchNeedsOcr.value = materialUploadNeedsOcr({ role, attachmentKind, autoClassify })
   batchPhase.value = pipelineId === undefined ? 'uploading' : 'processing'
-  const unresolvedUploads = batchFiles.value.filter(entry =>
-    entry.status === 'failed' && !entry.uploaded && entry.source)
+  const unresolvedUploads = batchFiles.value.filter(needsLocalUploadAction)
   const selectedEntries: BatchFile[] = files.map((file, index) => ({
     key: `${scope.generation}-${index}`,
     name: file.name,
@@ -1939,7 +2098,7 @@ async function processDurableFiles(
       batchPipelineId = null
       if (batchPhase.value !== 'done') {
         for (const entry of entries) {
-          if (!['done', 'failed', 'skipped', 'rejected'].includes(entry.status)) {
+          if (!['done', 'failed', 'needs_review', 'skipped', 'rejected'].includes(entry.status)) {
             entry.status = 'failed'
             entry.error = '本批处理已中断，请检查已上传材料后重试'
           }
@@ -1955,11 +2114,29 @@ async function processDurableFiles(
   }
 }
 
-function removeFailedBatchFile(entry: BatchFile): void {
-  if (durableBusy.value || entry.status !== 'failed' || entry.uploaded) return
+function removeFailedBatchFile(entry: BatchFile, event: MouseEvent): void {
+  if (durableActionDisabledReason.value || !needsLocalUploadAction(entry)) return
+  const trigger = event.currentTarget instanceof HTMLElement ? event.currentTarget : null
+  const list = trigger?.closest<HTMLElement>('.expense-material-field, .el-dialog, .reimbursement-card') ?? null
+  const mainBatch = list?.matches('.reimbursement-card')
+  const failureRow = mainBatch ? '.batch-progress .batch-file--upload-failed' : '.batch-file--upload-failed'
+  const rowHeading = mainBatch && list?.querySelectorAll(failureRow).length === 1
+    ? '.batch-progress-row' : failureRow
+  const removedRow = trigger?.closest(rowHeading)
+  const removedIndex = list && removedRow ? Array.from(list.querySelectorAll(rowHeading)).indexOf(removedRow) : -1
   if (!drafts.revisionConflict && matchesUploadFailure(drafts.mutationError, entry)) drafts.mutationError = ''
   batchFiles.value = batchFiles.value.filter((candidate) => candidate.key !== entry.key)
   if (!batchFiles.value.length) batchPhase.value = null
+  void restoreFocusAfterRowRemoval({
+    trigger, list, removedIndex, rowHeading,
+    rowLabel: '.batch-file-name, .batch-progress-name, .itinerary-upload-error__filename',
+    fallback: [
+      '.batch-progress',
+      enabledUploadButton,
+      enabledMaterialSearch,
+      '.receipt-card-heading, .el-dialog__headerbtn',
+    ],
+  })
 }
 
 async function retryFailedBatchUpload(entry: BatchFile, event?: MouseEvent): Promise<void> {
@@ -1967,11 +2144,11 @@ async function retryFailedBatchUpload(entry: BatchFile, event?: MouseEvent): Pro
   const target = entry.target
   const manualTarget = entry.manualReceiptTarget
   const button = event?.currentTarget
-  const wasFocused = button instanceof HTMLElement && document.activeElement === button
-  const association = button instanceof HTMLElement && button.closest('.material-association-dialog')
-  const batchRow = button instanceof HTMLElement && button.closest('.batch-progress')
-    ? button.closest('.batch-file--upload-failed') : null
-  const keepRetryVisible = keepActionVisible(event, '.material-association-feedback')
+  const dialog = button instanceof HTMLElement ? button.closest<HTMLElement>('.material-association-dialog, .expense-item-editor') : null
+  const field = button instanceof HTMLElement ? button.closest<HTMLElement>('.expense-material-field') ?? dialog : null
+  const wasFocused = document.activeElement === button
+  const positionChanged = dialog && captureVerticalScroll(dialog)
+  const keepRetryVisible = keepActionVisible(event, '.material-association-feedback, .expense-review-pane, .el-dialog__body')
   if (manualTarget && manualTarget.draftId !== drafts.currentDraft?.id) {
     entry.error = '报销表单已变化，请在当前手工费用中重新选择文件'
     return
@@ -2011,12 +2188,6 @@ async function retryFailedBatchUpload(entry: BatchFile, event?: MouseEvent): Pro
   batchPipelineId = pipelineId ?? null
   batchOriginalFileIds = new Set(drafts.files.map((file) => file.id))
   batchPhase.value = pipelineId === undefined ? 'uploading' : 'processing'
-  const stopFocusTransfer = batchRow ? watch(() => showsUploadFailure(entry), (visible) => {
-    if (visible || document.activeElement !== button) return
-    // Continue from this file's place in the tab order before Vue removes its retry button.
-    const next = batchRow.nextElementSibling
-    if (next instanceof HTMLElement) next.focus({ preventScroll: true })
-  }, { flush: 'sync' }) : undefined
   retryingBatchFile.value = entry.key
   try {
     const uploaded = await uploadBatchEntry(entry, scope, pipelineId)
@@ -2044,7 +2215,6 @@ async function retryFailedBatchUpload(entry: BatchFile, event?: MouseEvent): Pro
       showEditorUploadRejection(uploadLabel, [rejection], entry)
     }
   } finally {
-    stopFocusTransfer?.()
     if (scope.generation === durableOperationGeneration) {
       if (pipelineId !== undefined) drafts.cancelFilePipeline(pipelineId)
       batchPipelineId = null
@@ -2054,21 +2224,36 @@ async function retryFailedBatchUpload(entry: BatchFile, event?: MouseEvent): Pro
       batchScope = null
     }
     finishDurableOperation(scope)
-    if (association && acceptsDurableOperation(scope) && associationVisible.value) {
-      keepRetryVisible()
+    if (dialog && acceptsDurableOperation(scope) && isCurrentEditorUpload(entry)) {
+      const scrolledWhileWaiting = positionChanged?.() ?? false
+      if (!scrolledWhileWaiting) keepRetryVisible()
       await nextTick()
-      if (wasFocused && !button.isConnected && document.activeElement === document.body
-        && acceptsDurableOperation(scope) && associationVisible.value && association.getClientRects().length) {
-        associationDialog.value?.focusConfirm()
+      if (wasFocused && button instanceof HTMLElement && !button.isConnected && document.activeElement === document.body
+        && acceptsDurableOperation(scope) && isCurrentEditorUpload(entry) && field?.isConnected) {
+        if (scrolledWhileWaiting) {
+          const body = dialog.querySelector<HTMLElement>('.el-dialog__body')
+          const next = (body && firstVisibleDialogAction(body)) ?? dialog.querySelector<HTMLElement>('.el-dialog__headerbtn')
+          next?.focus({ preventScroll: true })
+        } else if (dialog.matches('.material-association-dialog') && !associationConfirmDisabled.value) {
+          associationDialog.value?.focusConfirm()
+        } else {
+          focusEditorUpload(field, dialog)
+        }
       }
     }
   }
 }
 
-async function retryDurableRecognition(file: ReimbursementDraftFile, event?: MouseEvent, itemId?: string): Promise<void> {
+async function retryDurableRecognition(
+  file: ReimbursementDraftFile,
+  event?: MouseEvent,
+  itemId?: string,
+  restoreBatchFocus?: () => Promise<void>,
+): Promise<void> {
   if (props.readonly || durableBusy.value || !canRetryDurableRecognition(file)) return
   const scope = beginDurableOperation()
   if (!scope) return
+  const { draftId } = scope
   const trigger = event?.currentTarget as HTMLButtonElement | undefined
   const actions = trigger?.closest('.material-actions, .receipt-actions, .expense-desktop-actions, .expense-item-card__actions')
   const fileRow = trigger?.closest('.receipt-row, .expense-material-file')
@@ -2086,15 +2271,17 @@ async function retryDurableRecognition(file: ReimbursementDraftFile, event?: Mou
   )
   const linkedItemHadEmployeeEdits = expense.hasEmployeeEditsForOcrFile(file)
   const previouslyDismissed = expense.dismissedOcrFileIds.includes(file.id)
+  const batchEntry = batchFiles.value.find(entry => entry.uploaded?.id === file.id)
+  const retry = reactive<NonNullable<PendingRecognition['retry']>>({ file, reason: durableFileError(file) })
+  if (batchEntry && trigger) batchEntry.retryInMaterials = !trigger.closest('.batch-progress')
   retryingRecognition.value = {
     fileId: file.id,
     fileName: file.name,
     generation: scope.generation,
   }
   durableOperating.value = true
-  const batchEntry = batchFiles.value.find(entry => entry.uploaded?.id === file.id)
   try {
-    const recognized = await recognizeDurableFile(file, scope)
+    const recognized = await recognizeDurableFile(file, scope, undefined, retry)
     if (!recognized) return
     if (!applyRecognitionStatus(batchEntry, recognized)) return
     const showSuccessNotice = !preview.visible && !hasOpenMaterialEditor.value
@@ -2133,9 +2320,19 @@ async function retryDurableRecognition(file: ReimbursementDraftFile, event?: Mou
     recordFileFailure(file.id, failure, { itemId, batchEntry })
   } finally {
     finishDurableOperation(scope)
+    const restoreFocus = restoreBatchFocus ?? restoreMaterialFocus
+    if (activeRecognitionRetry(file.id)) {
+      retry.onSettled = () => {
+        if (trigger === document.activeElement) void restoreFocus()
+      }
+    } else await restoreFocus()
+  }
+
+  async function restoreMaterialFocus(): Promise<void> {
     if (trigger) {
       await nextTick()
-      if (acceptsDurableOperation(scope) && wasFocused && !materialDialogOpen()
+      if (!durableUnmounted && drafts.currentDraft?.id === draftId && isDurableDraftEditable()
+        && wasFocused && !materialDialogOpen()
         && (document.activeElement === trigger || document.activeElement === document.body)) {
         const recoverySelector = '[data-testid="reconcile-material-state"]'
         const recovery = fileRecovery.value?.fileId === file.id
@@ -2184,7 +2381,7 @@ async function retryDurableRecognition(file: ReimbursementDraftFile, event?: Mou
 }
 
 async function clearDurableFiles(): Promise<void> {
-  if (durableActionDisabledReason.value || !clearableDurableFiles.value.length) return
+  if (clearFilesDisabledReason.value || !clearableDurableFiles.value.length) return
   const scope = beginDurableOperation()
   if (!scope) return
   const targets = [...clearableDurableFiles.value]
@@ -2202,6 +2399,10 @@ async function clearDurableFiles(): Promise<void> {
       )
     } catch { return }
     if (!acceptsDurableOperation(scope)) return
+    if (clearFilesWaitingReason.value) {
+      shortNotice.info(clearFilesWaitingReason.value)
+      return
+    }
     batchScope = scope
     drafts.processingFiles = true
     try {
@@ -2227,8 +2428,7 @@ async function clearDurableFiles(): Promise<void> {
       expense.removeDraftFileAssociation(file.id)
       deletedCount += 1
     }
-    batchFiles.value = batchFiles.value.filter(entry =>
-      entry.status === 'failed' && !entry.uploaded && entry.source)
+    batchFiles.value = batchFiles.value.filter(needsLocalUploadAction)
     batchPhase.value = batchFiles.value.length ? 'done' : null
     shortNotice.success(`已清空 ${deletedCount} 个上传文件，手工费用和基本信息已保留`)
   } finally {
@@ -2242,7 +2442,7 @@ async function clearDurableFiles(): Promise<void> {
 }
 
 async function removeDurableFile(file: ReimbursementDraftFile): Promise<void> {
-  if (props.readonly || durableBusy.value || !['ACTIVE', 'DELETING'].includes(file.status)) return
+  if (materialDeleteDisabledReason(file)) return
   const scope = beginDurableOperation()
   if (!scope) return
   const linked = expense.items.some((item) => item.sourceFileId === file.id)
@@ -2264,6 +2464,10 @@ async function removeDurableFile(file: ReimbursementDraftFile): Promise<void> {
       }
     }
     if (!acceptsDurableOperation(scope)) return
+    if (drafts.runningOcrFiles.some(current => current.id === file.id)) {
+      shortNotice.info('材料识别中，完成后可删除')
+      return
+    }
     const result = await drafts.removeFile(file.id)
     if (
       !acceptsDurableOperation(scope)
@@ -2298,12 +2502,16 @@ async function removeDurableFile(file: ReimbursementDraftFile): Promise<void> {
   }
 }
 
-function adoptDurableRecognition(file: ReimbursementDraftFile): void {
+async function adoptDurableRecognition(file: ReimbursementDraftFile, event: MouseEvent): Promise<void> {
   if (
     props.readonly
     || durableActionDisabledReason.value
     || !canAdoptDurableRecognition(file)
   ) return
+  const trigger = event.currentTarget as HTMLButtonElement
+  const card = trigger.closest<HTMLElement>('.reimbursement-card')
+  const wasFocused = trigger === document.activeElement
+  const scrollStart = window.scrollY
   if (!expense.upsertDraftOcrItem(file)) {
     durableErrors[file.id] = '识别结果不完整，请手工添加费用明细'
     return
@@ -2311,9 +2519,17 @@ function adoptDurableRecognition(file: ReimbursementDraftFile): void {
   delete durableErrors[file.id]
   shortNotice.success('已将识别结果添加到费用明细')
   void expense.refreshCalculations()
+  if (!wasFocused) return
+  await nextTick()
+  if (trigger.isConnected || document.activeElement !== document.body) return
+  const item = expense.items.find(item => item.sourceFileId === file.id)
+  if (!item || !card?.isConnected) return
+  const targets = card.querySelectorAll<HTMLElement>(`[data-expense-focus-id="${CSS.escape(item.id)}"]`)
+  const target = [...targets].find(element => element.getClientRects().length)
+  if (target) focusMaterialDestination(target, window.scrollY === scrollStart)
 }
 
-async function ignoreDurableRecognition(file: ReimbursementDraftFile): Promise<void> {
+async function ignoreDurableRecognition(file: ReimbursementDraftFile, event: MouseEvent): Promise<void> {
   if (
     props.readonly
     || durableActionDisabledReason.value
@@ -2322,31 +2538,40 @@ async function ignoreDurableRecognition(file: ReimbursementDraftFile): Promise<v
   const scope = beginDurableOperation()
   if (!scope) return
   const keepAsAttachment = hasUnrecognizedReceiptFailure(file)
+  const trigger = event.currentTarget as HTMLButtonElement
+  const card = trigger.closest<HTMLElement>('.reimbursement-card')
+  const wasFocused = trigger === document.activeElement
+  let kept: boolean
+  let scrollBeforeKeep: number
   durableOperating.value = true
   try {
-    try {
-      await ElMessageBox.confirm(
-        keepAsAttachment ? '原文件会作为附件随本次 OA 报销提交，不计入报销金额。'
-          : '忽略后该文件仍作为 OA 附件保留，但识别结果不计入费用金额。是否继续？',
-        keepAsAttachment ? '保留为附件' : '忽略此票据',
-        {
-          confirmButtonText: keepAsAttachment ? '确认保留' : '确认忽略',
-          cancelButtonText: '返回检查',
-          type: 'warning',
-        },
-      )
-    } catch {
-      return
-    }
+    const confirmed = await ElMessageBox.confirm(
+      keepAsAttachment ? '原文件会作为附件随本次 OA 报销提交，不计入报销金额。'
+        : '忽略后该文件仍作为 OA 附件保留，但识别结果不计入费用金额。是否继续？',
+      keepAsAttachment ? '保留为附件' : '忽略此票据',
+      {
+        confirmButtonText: keepAsAttachment ? '确认保留' : '确认忽略',
+        cancelButtonText: '返回检查',
+        type: 'warning',
+      },
+    ).then(() => true, () => false)
     if (!acceptsDurableOperation(scope)) return
+    scrollBeforeKeep = window.scrollY
     const current = drafts.files.find((candidate) => candidate.id === file.id)
-    if (!current || !isUnresolvedDurableOcrFile(current)) return
-    if (expense.dismissDraftOcrFile(file.id)) {
+    kept = confirmed && !!current && isUnresolvedDurableOcrFile(current) && expense.dismissDraftOcrFile(file.id)
+    if (kept) {
       shortNotice.success(keepAsAttachment ? '已保留为附件，不计入报销金额' : '已忽略该票据的识别结果，原文件仍会作为附件提交')
     }
   } finally {
     finishDurableOperation(scope)
   }
+  if (!wasFocused) return
+  await nextTick()
+  if (!acceptsDurableOperation(scope) || (document.activeElement !== document.body && document.activeElement !== trigger)) return
+  const target = kept
+    ? card?.querySelector<HTMLElement>(`[data-material-file-id="${CSS.escape(file.id)}"] .receipt-file-preview-link`)
+    : trigger
+  if (target?.isConnected) focusMaterialDestination(target, window.scrollY === scrollBeforeKeep)
 }
 
 function saveItineraryPicker(): void {
@@ -2514,17 +2739,11 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
         class="card-header"
         :class="{ 'card-header--mobile': props.mobile && !props.submitted }"
       >
-        <div class="receipt-card-heading">
+        <div
+          class="receipt-card-heading"
+          tabindex="-1"
+        >
           <strong>费用明细</strong>
-          <el-button
-            v-if="!props.submitted && expense.items.length && unlinkedMaterialGroups.length"
-            class="expense-items-jump"
-            type="primary"
-            link
-            @click="jumpToExpenseItems"
-          >
-            已计入 {{ expense.items.length }} 笔
-          </el-button>
           <span
             v-if="!props.submitted && expense.generalMode"
             class="section-note"
@@ -2542,8 +2761,9 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
             type="danger"
             :plain="!props.mobile"
             :link="props.mobile"
-            :disabled="Boolean(durableActionDisabledReason) || !clearableDurableFiles.length"
-            :title="durableActionDisabledReason || '清空当前报销已上传的文件，保留手工费用和基本信息'"
+            :disabled="Boolean(clearFilesDisabledReason) || !clearableDurableFiles.length"
+            :title="clearFilesDisabledReason || '清空当前报销已上传的文件，保留手工费用和基本信息'"
+            :aria-describedby="clearFilesWaitingReason && headerActionHelp === clearFilesWaitingReason ? headerActionHelpId : undefined"
             @click="clearDurableFiles"
           >
             清空文件
@@ -2631,6 +2851,7 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
         >
         <p
           v-if="headerActionHelp && !props.submitted"
+          :id="headerActionHelpId"
           class="field-help action-help"
           role="status"
         >
@@ -2753,83 +2974,174 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
       show-icon
       class="receipt-alert"
     />
-    <div
+    <section
       v-if="batchFiles.length"
       class="batch-progress"
-      role="status"
-      aria-live="polite"
       data-testid="batch-progress"
       tabindex="-1"
     >
-      <p>
-        {{ batchPhase !== 'done' || batchWaitingForOcr
-          ? `正在处理本批 ${batchFiles.length} 个文件`
-          : batchFailedCount
-            ? `本批 ${batchFiles.length} 个文件，${batchFailedCount} 个待处理`
-            : `本批 ${batchFiles.length} 个文件已处理完成` }}
+      <header
+        class="expense-section-heading batch-progress-heading"
+        :class="batchBusy ? 'batch-progress-heading--active'
+          : batchPendingCount ? 'expense-section-heading--warning' : 'expense-section-heading--neutral'"
+      >
+        <strong
+          class="batch-progress-title"
+          role="status"
+          aria-live="polite"
+        >
+          <i
+            v-if="batchBusy"
+            class="batch-progress-spinner"
+            aria-hidden="true"
+          />
+          {{ batchTitle }}
+        </strong>
+        <span class="batch-progress-summary">
+          <span
+            v-if="!batchBusy"
+            class="batch-progress-outcome"
+            data-testid="batch-outcome"
+            role="status"
+          >
+            <span class="batch-progress-outcome--full">
+              {{ batchCompletedCount }} 份已完成<span
+                v-if="batchPendingCount"
+                class="batch-progress-outcome-attention"
+              > · {{ batchPendingCount }} 份待处理</span>
+            </span>
+            <span class="batch-progress-outcome--short">
+              完成 {{ batchCompletedCount }}<span
+                v-if="batchPendingCount"
+                class="batch-progress-outcome-attention"
+              > · 待处理 {{ batchPendingCount }}</span>
+            </span>
+          </span>
+          <span v-else>共 {{ batchProgressFiles.length }} 份</span>
+        </span>
+      </header>
+      <div
+        v-if="batchStages.length"
+        class="batch-progress-stages"
+        data-testid="batch-lane-counts"
+      >
+        <div
+          v-for="stage in batchStages"
+          :key="stage.key"
+          class="batch-progress-stage"
+          :data-stage="stage.key"
+        >
+          <div class="batch-progress-stage-label">
+            <span>{{ stage.label }}</span>
+            <strong> {{ stage.count }}/{{ stage.total }}</strong>
+          </div>
+          <el-progress
+            :percentage="Math.round(stage.count * 100 / stage.total)"
+            :stroke-width="4"
+            :show-text="false"
+            :aria-label="stage.label"
+            :aria-valuetext="`${stage.count}/${stage.total} 份`"
+          />
+        </div>
+      </div>
+      <p
+        v-if="batchSkippedCount || batchRejectedCount"
+        class="batch-progress-skipped"
+        role="status"
+      >
+        <span v-if="duplicateUploadCount">已跳过 {{ duplicateUploadCount }} 份重复文件</span>
+        <span v-if="batchSkippedCount > duplicateUploadCount">超出关联上限 {{ batchSkippedCount - duplicateUploadCount }} 份</span>
+        <span v-if="batchRejectedCount">未上传 {{ batchRejectedCount }} 份</span>
       </p>
-      <p data-testid="batch-lane-counts">
-        已上传 {{ batchUploadedCount }}/{{ batchFiles.length }}
-        <template v-if="batchNeedsOcr">
-          · 已识别 {{ batchRecognizedCount }}/{{ batchFiles.length }}
-        </template>
-        <template v-if="batchFailedCount && !retryingBatchFile && (batchPhase !== 'done' || batchWaitingForOcr)">
-          · 需要处理 {{ batchFailedCount }}
-        </template>
-        <template v-if="duplicateUploadCount">
-          · 已跳过 {{ duplicateUploadCount }} 份重复文件
-        </template>
-        <template v-if="batchSkippedCount > duplicateUploadCount">
-          · 超出关联上限 {{ batchSkippedCount - duplicateUploadCount }}
-        </template>
-        <template v-if="batchRejectedCount">
-          · 未上传 {{ batchRejectedCount }}
-        </template>
-      </p>
-      <el-progress
-        v-if="!retryingBatchFile && (batchPhase !== 'done' || batchWaitingForOcr || !(batchFailedCount || batchSkippedCount || batchRejectedCount))"
-        :percentage="batchProgress"
-      />
-      <template
+      <div
         v-for="file in visibleBatchFiles"
         :key="file.key"
+        class="batch-progress-row"
+        :class="{ 'batch-file--upload-failed': showsUploadFailure(file) }"
+        data-testid="batch-file"
+        tabindex="-1"
+        role="group"
+        :aria-label="`${file.name} · ${batchStatus(file)}`"
       >
-        <UploadFailureRow
-          v-if="showsUploadFailure(file)"
-          :name="file.name"
-          :message="file.error"
-          :disabled="durableBusy"
-          :retrying="file.status === 'uploading'"
-          data-testid="batch-file"
-          tabindex="-1"
-          @retry="retryFailedBatchUpload(file, $event)"
-          @remove="removeFailedBatchFile(file)"
-        />
+        <div class="batch-progress-line">
+          <span
+            class="batch-progress-name"
+            :title="file.name"
+          >{{ file.name }}</span>
+          <el-tag
+            class="batch-progress-status"
+            size="small"
+            effect="light"
+            :type="batchStatusType(file)"
+          >
+            {{ batchStatus(file) }}
+          </el-tag>
+        </div>
         <div
-          v-else
-          class="batch-file"
-          data-testid="batch-file"
-          tabindex="-1"
+          v-if="!file.retryInMaterials && !batchDisposition(file) && (batchIsRetrying(file) || ['failed', 'rejected'].includes(file.status))"
+          class="batch-progress-recovery"
         >
-          <span>{{ file.name }}</span>
-          <span class="batch-file-status">{{ batchStatusLabel(file) }}</span>
           <p
             v-if="visibleFileError(file.error)"
             class="field-error"
           >
             <RequestErrorMessage
               :message="visibleFileError(file.error)"
-              :omit-retry-hint="!file.uploaded"
+              omit-retry-hint
             />
           </p>
+          <p v-else-if="retryingBatchFile === file.key && file.uploaded">
+            已上传，正在识别
+          </p>
+          <div
+            v-if="retryingBatchFile === file.key || !file.uploaded || batchRecognitionCanRetry(file)"
+            class="batch-progress-actions"
+            :class="{ 'batch-progress-actions--upload': !file.uploaded || retryingBatchFile === file.key }"
+          >
+            <PendingActionButton
+              v-if="file.uploaded && retryingBatchFile !== file.key"
+              type="primary"
+              plain
+              size="small"
+              data-batch-retry
+              :busy="batchIsRetrying(file)"
+              :disabled="durableBusy"
+              @click="retryBatchFile(file, $event)"
+            >
+              重新识别
+            </PendingActionButton>
+            <template v-else>
+              <PendingActionButton
+                v-if="file.status !== 'rejected'"
+                type="primary"
+                plain
+                size="small"
+                data-batch-retry
+                :busy="retryingBatchFile === file.key"
+                :disabled="durableBusy"
+                @click="retryBatchFile(file, $event)"
+              >
+                重试上传
+              </PendingActionButton>
+              <el-button
+                type="danger"
+                plain
+                size="small"
+                :disabled="durableBusy"
+                @click="removeFailedBatchFile(file, $event)"
+              >
+                移除
+              </el-button>
+            </template>
+          </div>
         </div>
-      </template>
+      </div>
       <span
         class="visually-hidden"
         data-testid="batch-end"
         tabindex="-1"
       >本批文件列表结束</span>
-    </div>
+    </section>
     <template
       v-for="group in unlinkedMaterialGroups"
       :key="group.key"
@@ -2895,7 +3207,7 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
                   {{ file.role === 'ATTACHMENT_ONLY' ? attachmentKindLabels[file.attachmentKind ?? 'other'] : durableRoleLabels[file.role] }}
                 </el-tag>
                 <el-tag
-                  v-if="durableStatusLabel(file) && !hasUnrecognizedReceiptFailure(file)"
+                  v-if="durableStatusLabel(file) && !hasUnrecognizedReceiptFailure(file) && !batchRecognitionEntry(file)"
                   size="small"
                   :type="durableStatusType(file)"
                 >
@@ -2904,16 +3216,16 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
               </span>
             </div>
             <p
-              v-if="file.materialClassification?.status === 'needs_confirmation' && !file.materialClassification.error"
+              v-if="materialPurposeGuidance(file)"
               class="field-help receipt-guidance"
             >
-              {{ userFacingRecognitionMessage(file.materialClassification.reason) || '请在「编辑」里确认材料用途。' }}
+              {{ materialPurposeGuidance(file) }}
             </p>
             <p
-              v-if="durableOcrSummary(file)"
+              v-if="durableOcrSummary(recognitionDisplayFile(file))"
               class="receipt-meta"
             >
-              {{ durableOcrSummary(file) }}
+              {{ durableOcrSummary(recognitionDisplayFile(file)) }}
             </p>
             <MaterialStateRecoveryNotice
               v-if="materialRecoveryFileId === file.id"
@@ -2923,7 +3235,7 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
               @reload="emit('refresh-draft', $event)"
             />
             <p
-              v-else-if="durableFileError(file)"
+              v-else-if="durableFileError(file) && batchRecognitionEntry(file)?.error !== durableFileError(file)"
               class="field-error receipt-error"
               role="alert"
             >
@@ -2934,10 +3246,10 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
               class="receipt-submit-impact"
               :class="{ 'receipt-submit-impact--error': hasDurableFileFailure(file) }"
             >
-              {{ materialBlockingDetail(file) }}
+              {{ hasUnrecognizedReceiptFailure(file) && batchRecognitionEntry(file) ? '尚未计入费用。' : materialBlockingDetail(file) }}
             </p>
             <p
-              v-if="!props.submitted && unlinkedProofLabel(file, expense.items) && !proofAssociationCandidates(file).length"
+              v-if="!props.submitted && visibleUnlinkedProofLabel(file) && !proofAssociationCandidates(recognitionDisplayFile(file)).length"
               class="field-help receipt-guidance"
             >
               {{ file.attachmentKind === 'payment_proof' && expense.items.length
@@ -2952,7 +3264,7 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
             class="receipt-actions"
           >
             <PendingActionButton
-              v-if="isRetryingDurableRecognition(file) || canRetryDurableRecognition(file)"
+              v-if="!batchRecognitionEntry(file) && (isRetryingDurableRecognition(file) || canRetryDurableRecognition(file))"
               class="receipt-action recognition-retry-button material-recognition-retry"
               :size="props.mobile ? 'default' : 'small'"
               :plain="!hasUnrecognizedReceiptFailure(file)"
@@ -2965,7 +3277,7 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
               重新识别
             </PendingActionButton>
             <el-button
-              v-if="props.mobile && unlinkedProofLabel(file, expense.items)"
+              v-if="props.mobile && visibleUnlinkedProofLabel(file)"
               class="receipt-action"
               type="primary"
               plain
@@ -2976,7 +3288,7 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
               关联费用
             </el-button>
             <el-dropdown
-              v-else-if="unlinkedProofLabel(file, expense.items)"
+              v-else-if="visibleUnlinkedProofLabel(file)"
               class="receipt-action"
               trigger="click"
               :max-height="300"
@@ -3011,7 +3323,7 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
               type="primary"
               :disabled="Boolean(durableActionDisabledReason)"
               :title="durableActionDisabledReason"
-              @click="adoptDurableRecognition(file)"
+              @click="adoptDurableRecognition(file, $event)"
             >
               添加到费用明细
             </el-button>
@@ -3023,7 +3335,7 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
               :type="hasUnrecognizedReceiptFailure(file) ? 'default' : 'warning'"
               :disabled="Boolean(durableActionDisabledReason)"
               :title="durableActionDisabledReason"
-              @click="ignoreDurableRecognition(file)"
+              @click="ignoreDurableRecognition(file, $event)"
             >
               {{ hasUnrecognizedReceiptFailure(file) ? '保留为附件' : '仅作为材料保留' }}
             </el-button>
@@ -3045,9 +3357,8 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
                 :size="props.mobile ? 'default' : 'small'"
                 plain
                 type="danger"
-                :disabled="Boolean(durableActionDisabledReason)
-                  || !['ACTIVE', 'DELETING'].includes(file.status)"
-                :title="durableActionDisabledReason"
+                :disabled="Boolean(materialDeleteDisabledReason(file))"
+                :title="materialDeleteDisabledReason(file) || undefined"
                 @click="removeDurableFile(file)"
               >
                 {{ file.status === 'DELETING' ? '重试删除' : '删除' }}
@@ -3158,6 +3469,7 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
             :edit-disabled-reason="materialEditDisabledReason"
             :shared-action-reason="sharedMaterialActionReason"
             :proof-recognition="linkedProofRecognition"
+            :recognition-display-file="recognitionDisplayFile"
             :item="scope.row"
             :files="durableFiles"
             :source="itemSourceMaterial(scope.row.id)"
@@ -3215,6 +3527,7 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
             :readonly="props.readonly"
             :batch-active="batchActive"
             :disabled-reason="durableActionDisabledReason"
+            :delete-disabled-reason="itemDeleteDisabledReason(scope.row.id)"
             :recognition="itemRecognitionState(scope.row.id)"
             @edit="openExpenseReview(scope.row)"
             @delete="removeItem(scope.row.id)"
@@ -3305,6 +3618,7 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
           :edit-disabled-reason="materialEditDisabledReason"
           :shared-action-reason="sharedMaterialActionReason"
           :proof-recognition="linkedProofRecognition"
+          :recognition-display-file="recognitionDisplayFile"
           :item="item"
           :files="durableFiles"
           :source="itemSourceMaterial(item.id)"
@@ -3333,6 +3647,7 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
           :readonly="props.readonly"
           :batch-active="batchActive"
           :disabled-reason="durableActionDisabledReason"
+          :delete-disabled-reason="itemDeleteDisabledReason(item.id)"
           :recognition="itemRecognitionState(item.id)"
           @edit="openExpenseReview(item)"
           @delete="removeItem(item.id)"
@@ -3436,7 +3751,7 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
             :disabled="durableBusy"
             :retrying="entry.status === 'uploading'"
             @retry="retryFailedBatchUpload(entry, $event)"
-            @remove="removeFailedBatchFile(entry)"
+            @remove="removeFailedBatchFile(entry, $event)"
           />
           <p
             v-else
@@ -3642,6 +3957,7 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
             label="票据照片/文件"
             :error="editorFieldErrors?.receipts"
             class="expense-material-field"
+            tabindex="-1"
           >
             <input
               ref="manualReceiptInput"
@@ -3720,6 +4036,7 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
             label="对应行程单（必填）"
             :error="editorFieldErrors?.itinerary"
             class="expense-material-field"
+            tabindex="-1"
           >
             <ItineraryPickerActions
               class="itinerary-field-actions"
@@ -3787,7 +4104,8 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
                 :key="entry.key"
                 :message="`行程单上传失败，${entry.error ?? '请重试上传'}`"
                 omit-retry-hint
-                class="itinerary-upload-error"
+                class="itinerary-upload-error batch-file--upload-failed"
+                tabindex="-1"
               >
                 <template #context>
                   <span class="itinerary-upload-error__filename">{{ entry.name }}</span>
@@ -3810,7 +4128,7 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
                     plain
                     size="small"
                     :disabled="durableBusy"
-                    @click="removeFailedBatchFile(entry)"
+                    @click="removeFailedBatchFile(entry, $event)"
                   >
                     移除
                   </el-button>
@@ -3926,8 +4244,6 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
 }
 .proof-association-menu { max-width: min(480px, calc(100vw - 32px)); }
 .proof-association-menu :deep(.el-dropdown-menu__item) { white-space: normal; overflow-wrap: anywhere; }
-.expense-items-jump { margin-inline-start: 8px; }
-.reimbursement-card--mobile .expense-items-jump { min-height: 34px; }
 .reimbursement-card--submitted :deep(.expense-materials .material-actions),
 .reimbursement-card--submitted :deep(.expense-materials .material-needed) { display: none; }
 .reimbursement-card--submitted :is(.expense-section-heading, .expense-table):first-child,
@@ -4312,11 +4628,116 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
   height: auto;
 }
 :global(.receipt-preview-dialog .material-review-dialog__body > .receipt-preview-loading) { margin: auto; }
-.batch-progress { margin-top: 16px; padding: 16px; border: 1px solid var(--el-border-color-light); border-radius: 8px; }
-.batch-file { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 8px 12px; padding-top: 12px; }
-.batch-file > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.batch-file > p { grid-column: 1 / -1; margin: 0; }
-.batch-file-status { white-space: nowrap; }
+.batch-progress { margin-top: 16px; }
+.batch-progress .batch-progress-heading { margin: 0; column-gap: 6px; }
+.batch-progress-heading--active { background: var(--el-color-primary-light-9); }
+.batch-progress-heading--active .batch-progress-title { color: var(--expense-info-text-color); }
+.batch-progress-title, .batch-progress-summary {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+}
+.batch-progress-title { white-space: nowrap; }
+.batch-progress-summary { font-variant-numeric: tabular-nums; }
+.batch-progress-spinner {
+  display: inline-block;
+  flex: 0 0 12px;
+  height: 12px;
+  border: 1.5px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: batch-progress-spin 900ms linear infinite;
+}
+@keyframes batch-progress-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .batch-progress-spinner { animation: none; } }
+.batch-progress-stages {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: center;
+  column-gap: 14px;
+  min-block-size: 44px;
+  padding: 6px 12px 8px;
+  border-bottom: 1px solid var(--el-border-color-lighter);
+  font-size: var(--expense-font-size-supporting);
+  color: var(--expense-supporting-text-color);
+}
+.batch-progress-stage-label {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  line-height: 18px;
+  margin-bottom: 4px;
+}
+.batch-progress-stage-label strong {
+  color: var(--expense-emphasis-text-color);
+  font-variant-numeric: tabular-nums;
+}
+.batch-progress-outcome { color: var(--expense-supporting-text-color); }
+.batch-progress-outcome-attention { color: var(--expense-warning-text-color); }
+.batch-progress-outcome--short { display: none; }
+@container expense-card (width < 330px) {
+  .batch-progress-outcome--full { display: none; }
+  .batch-progress-outcome--short { display: inline; }
+}
+.reimbursement-card--mobile .batch-progress-stages { padding-inline-end: 15px; }
+.batch-progress-skipped {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px 12px;
+  margin: 0;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--el-border-color-lighter);
+  color: var(--expense-supporting-text-color);
+  font-size: var(--expense-font-size-supporting);
+  text-align: end;
+}
+.batch-progress-row {
+  min-width: 0;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--el-border-color-lighter);
+}
+.batch-progress-row:focus-visible,
+.batch-progress:focus-visible {
+  outline: 2px solid var(--expense-action-color);
+  outline-offset: -2px;
+}
+.batch-progress-line {
+  display: grid;
+  align-items: start;
+  grid-template-columns: minmax(0, 1fr) minmax(64px, max-content);
+  gap: 10px;
+  font-size: var(--expense-font-size-body);
+  line-height: 1.5;
+}
+.batch-progress-name { overflow-wrap: anywhere; }
+.batch-progress-status { justify-self: end; }
+.batch-progress-recovery {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 6px;
+}
+.batch-progress-recovery > p {
+  flex: 1 1 200px;
+  margin: 0;
+  color: var(--expense-supporting-text-color);
+  font-size: var(--expense-font-size-supporting);
+  overflow-wrap: anywhere;
+}
+.batch-progress-actions { display: flex; gap: 8px; }
+.batch-progress-actions :deep(.el-button) { margin: 0; }
+.batch-progress-actions--upload :deep(.el-button) { inline-size: 72px; }
+.reimbursement-card--mobile .batch-progress-title { font-size: var(--expense-font-size-body); }
+.reimbursement-card--mobile .batch-progress-summary { gap: 6px; }
+/* Align with the material card's 14px padding and 1px border. */
+.reimbursement-card--mobile :is(.batch-progress-row, .batch-progress-skipped) { padding-inline-end: 15px; }
+.reimbursement-card--mobile .batch-progress-actions :deep(.el-button) { min-height: 36px; }
+
 .linked-itinerary { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-top: 6px; color: var(--expense-supporting-text-color); font-size: var(--expense-font-size-meta); }
 @media (max-width: 640px) {
   .receipt-header-actions > .el-button + .el-button { margin-left: 0; }
@@ -4328,12 +4749,6 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
 }
-.batch-progress > .batch-file--upload-failed {
-  border-top: 1px solid var(--el-border-color-lighter);
-  margin-top: 12px;
-  padding-top: 12px;
-}
-
 .receipt-row--recognition-failed > .receipt-main { grid-area: 1 / 1; }
 .receipt-list .receipt-row--recognition-failed > .receipt-actions {
   grid-area: 1 / 2;

@@ -1,16 +1,18 @@
 <script setup lang="ts">
 import RequestErrorMessage from '@/components/RequestErrorMessage.vue'
-import { computed, ref } from 'vue'
+import { computed, ref, useId, type DirectiveBinding } from 'vue'
 
 import ActionableAlert from '@/components/ActionableAlert.vue'
 import { useExpenseStore } from '@/stores/expense'
 import { useReimbursementDraftStore } from '@/stores/reimbursementDraft'
 import type { ExcludedPeriodInput, SubsidyResult, TripInput, TripType } from '@/types/expenses'
-import { adjustmentType, subsidyHalfDayIndex } from '@/utils/subsidyAdjustments'
+import { dateRangePopperOptions } from '@/utils/dateRangePopper'
+import { adjustmentType, INCOMPLETE_SUBSIDY_PERIOD, subsidyHalfDayIndex } from '@/utils/subsidyAdjustments'
 import { resetSubsidyWindow, subsidyAbsenceIssue, subsidyWindow, updateSubsidyWindow, updateSubsidyWindowRange } from '@/utils/subsidyWindow'
 import { groupOverlappingSubsidyTrips, type SubsidyTripGroup } from '@/utils/subsidyTripGroups'
 import { TRIP_PERIOD_TIME, tripPeriodFromTime, type TripDayPeriod } from '@/utils/tripPeriod'
 import { groupAttendanceDates, setGroupAttendanceDates } from '@/utils/attendanceDates'
+import { restoreFocusAfterRowRemoval } from '@/utils/visibleAction'
 import AttendanceDatesPicker from './AttendanceDatesPicker.vue'
 
 interface SubsidyApproval {
@@ -44,6 +46,29 @@ const excludedEndpoints = [
 
 const expense = useExpenseStore()
 const drafts = useReimbursementDraftStore()
+const absenceErrorId = useId()
+type AbsenceField = 'dates' | 'startTime' | 'endTime'
+
+function absenceFieldErrorId(groupIndex: number, rowIndex: number, field: AbsenceField | 'range'): string {
+  return `${absenceErrorId}-${groupIndex}-${rowIndex}-${field}`
+}
+
+// Element Plus places fallthrough attributes on the control wrapper, where inputs cannot read the error.
+function describeFieldInputs(element: HTMLElement, { value, oldValue }: DirectiveBinding<string | undefined>): void {
+  for (const input of element.querySelectorAll('input')) {
+    const descriptions = new Set(input.getAttribute('aria-describedby')?.split(/\s+/u).filter(Boolean))
+    if (oldValue) descriptions.delete(oldValue)
+    if (value) {
+      descriptions.add(value)
+      input.setAttribute('aria-invalid', 'true')
+    } else if (oldValue) input.removeAttribute('aria-invalid')
+    if (descriptions.size) input.setAttribute('aria-describedby', [...descriptions].join(' '))
+    else input.removeAttribute('aria-describedby')
+  }
+}
+
+const vDescribeFieldInputs = { mounted: describeFieldInputs, updated: describeFieldInputs }
+
 async function refreshCalendar(): Promise<void> {
   await drafts.loadReimbursementOptions()
 }
@@ -64,15 +89,45 @@ const absenceCalendarStarts = computed<Map<ExcludedPeriodInput, Date | undefined
   }
   return starts
 })
-const absenceIssues = computed(() => {
-  const issues = new Map<ExcludedPeriodInput, string>()
+const absenceFeedback = computed(() => {
+  const issues = new Map<ExcludedPeriodInput, Partial<Record<AbsenceField | 'range', string>>>()
   if (props.readonly) return issues
   for (const group of subsidyGroups.value) {
     for (const absence of group.excludedPeriods.filter((item) => adjustmentType(item) === 'temporary_absence')) {
-      issues.set(absence, attendanceMode(group) ? '旧时段，请核对后删除' : subsidyAbsenceIssue(group, absence))
+      if (attendanceMode(group)) {
+        issues.set(absence, { range: '旧时段，请核对后删除' })
+        continue
+      }
+      const range = subsidyAbsenceIssue(group, absence)
+      issues.set(absence, {
+        dates: subsidyHalfDayIndex(absence.startDate, '09:00') === null || subsidyHalfDayIndex(absence.endDate, '09:00') === null
+          ? '请选择离开和返回日期' : undefined,
+        startTime: period(absence.startTime) ? undefined : '请选择离开时段',
+        endTime: period(absence.endTime) ? undefined : '请选择返回时段',
+        range: range === '日期或时段无效' ? undefined : range,
+      })
     }
   }
   return issues
+})
+
+function absenceFieldDescription(absence: ExcludedPeriodInput, groupIndex: number, rowIndex: number, field: AbsenceField): string | undefined {
+  const issue = absenceFeedback.value.get(absence)
+  if (issue?.[field]) return absenceFieldErrorId(groupIndex, rowIndex, field)
+  if (issue?.range && props.approvalTripType !== 'same_city_project') return absenceFieldErrorId(groupIndex, rowIndex, 'range')
+}
+
+const subsidyInputNotice = computed(() => {
+  const error = expense.policyInputError
+  if (error !== INCOMPLETE_SUBSIDY_PERIOD) return error
+  const hasLocalFieldError = [...absenceFeedback.value.values()].some(issue => issue.dates || issue.startTime || issue.endTime)
+  const hasIncompleteBoundary = subsidyGroups.value.some(group => {
+    const window = subsidyWindow(group)
+    return subsidyHalfDayIndex(window.startDate, window.startTime) === null
+      || subsidyHalfDayIndex(window.endDate, window.endTime) === null
+  })
+  if (hasLocalFieldError && !hasIncompleteBoundary) return ''
+  return error
 })
 
 function attendanceMode(group: SubsidyTripGroup): boolean {
@@ -192,11 +247,19 @@ function addExcludedPeriod(group: SubsidyTripGroup): void {
   first.excludedPeriods.push({ startDate: '', startTime: '09:00', endDate: '', endTime: '09:00' })
 }
 
-function removeExcludedPeriod(group: SubsidyTripGroup, excluded: ExcludedPeriodInput): void {
+function removeExcludedPeriod(group: SubsidyTripGroup, excluded: ExcludedPeriodInput, index: number, event: MouseEvent): void {
   if (props.readonly) return
   for (const trip of group.trips) {
     trip.excludedPeriods = trip.excludedPeriods?.filter((item) => item !== excluded)
   }
+  const trigger = event.currentTarget
+  void restoreFocusAfterRowRemoval({
+    trigger,
+    list: trigger instanceof HTMLElement ? trigger.closest<HTMLElement>('.subsidy-item') : null,
+    rowHeading: '.excluded-period__title',
+    removedIndex: index,
+    fallback: attendanceMode(group) ? '.subsidy-item__heading > div' : '.excluded-periods__add',
+  })
 }
 
 function setExcludedPeriod(
@@ -295,7 +358,7 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
             class="subsidy-item__heading"
             :class="{ 'subsidy-item__heading--mobile': props.mobile }"
           >
-            <div>
+            <div tabindex="-1">
               <strong>补助 {{ index + 1 }}</strong>
               <p class="subsidy-approval-title">
                 {{ group.trips.map((item) => approvalFor(item)?.title || '出差审批').join('、') }}
@@ -311,7 +374,9 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
                 :model-value="dateRange(subsidyWindow(group).startDate, subsidyWindow(group).endDate)"
                 type="daterange"
                 :single-panel="props.mobile"
-                popper-class="subsidy-range-popper"
+                popper-class="subsidy-range-popper date-range-popper"
+                :popper-options="dateRangePopperOptions"
+                :fallback-placements="['top']"
                 value-format="YYYY-MM-DD"
                 range-separator="至"
                 start-placeholder="开始日期"
@@ -397,6 +462,7 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
               <strong>{{ attendanceMode(group) ? '原非补助时段（核对后逐项删除）' : '非补助时段' }}</strong>
               <el-button
                 v-if="!attendanceMode(group)"
+                class="excluded-periods__add"
                 :aria-label="`补助 ${index + 1} 添加非补助时段`"
                 :disabled="props.readonly || group.excludedPeriods.length >= 100"
                 @click="addExcludedPeriod(group)"
@@ -409,34 +475,44 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
               v-for="(excluded, excludedIndex) in group.excludedPeriods.filter((item) => adjustmentType(item) === 'temporary_absence')"
               :key="excludedIndex"
               class="excluded-period"
-              :class="{ 'excluded-period--invalid': absenceIssues.get(excluded) }"
+              :class="{ 'excluded-period--invalid': absenceFeedback.get(excluded)?.range }"
             >
               <div class="excluded-periods__heading">
-                <div class="excluded-period__title">
+                <div
+                  class="excluded-period__title"
+                  tabindex="-1"
+                >
                   <span>时段 {{ excludedIndex + 1 }}</span>
                   <small
-                    v-if="absenceIssues.get(excluded)"
+                    v-if="absenceFeedback.get(excluded)?.range"
+                    :id="absenceFieldErrorId(index, excludedIndex, 'range')"
                     class="excluded-period__issue"
                     role="status"
-                  >{{ absenceIssues.get(excluded) }}{{ attendanceMode(group) ? '' : '，请修改' }}</small>
+                  >{{ absenceFeedback.get(excluded)?.range }}{{ attendanceMode(group) ? '' : '，请修改' }}</small>
                 </div>
                 <el-button
                   type="danger"
                   link
                   :aria-label="`补助 ${index + 1} 删除非补助时段 ${excludedIndex + 1}`"
-                  @click="removeExcludedPeriod(group, excluded)"
+                  @click="removeExcludedPeriod(group, excluded, excludedIndex, $event)"
                 >
                   删除
                 </el-button>
               </div>
               <div class="subsidy-date-editor excluded-period-editor">
-                <el-form-item label="非补助日期范围">
+                <el-form-item
+                  v-describe-field-inputs="absenceFieldDescription(excluded, index, excludedIndex, 'dates')"
+                  label="非补助日期范围"
+                  :class="{ 'is-error': absenceFeedback.get(excluded)?.dates }"
+                >
                   <el-date-picker
                     :disabled="props.readonly || attendanceMode(group)"
                     :model-value="dateRange(excluded.startDate, excluded.endDate)"
                     type="daterange"
                     :single-panel="props.mobile"
-                    popper-class="subsidy-range-popper"
+                    popper-class="subsidy-range-popper date-range-popper"
+                    :popper-options="dateRangePopperOptions"
+                    :fallback-placements="['top']"
                     value-format="YYYY-MM-DD"
                     range-separator="至"
                     start-placeholder="离开日期"
@@ -450,6 +526,11 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
                   <small v-if="(excluded.startDate || excluded.endDate) && !dateRange(excluded.startDate, excluded.endDate)">
                     {{ excluded.startDate || '离开待选' }} 至 {{ excluded.endDate || '返回待选' }}
                   </small>
+                  <small
+                    v-if="absenceFeedback.get(excluded)?.dates"
+                    :id="absenceFieldErrorId(index, excludedIndex, 'dates')"
+                    class="excluded-period__field-error"
+                  >{{ absenceFeedback.get(excluded)?.dates }}</small>
                 </el-form-item>
                 <div
                   v-for="endpoint in excludedEndpoints"
@@ -458,7 +539,10 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
                   role="group"
                   :aria-label="`补助 ${index + 1} 非补助时段 ${excludedIndex + 1} ${endpoint.label}`"
                 >
-                  <el-form-item :label="`${endpoint.label}时段`">
+                  <el-form-item
+                    v-describe-field-inputs="absenceFieldDescription(excluded, index, excludedIndex, endpoint.timeField)"
+                    :label="`${endpoint.label}时段`"
+                  >
                     <div class="subsidy-endpoint-controls">
                       <el-radio-group
                         :disabled="props.readonly || attendanceMode(group)"
@@ -480,6 +564,11 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
                         </el-radio-button>
                       </el-radio-group>
                     </div>
+                    <small
+                      v-if="absenceFeedback.get(excluded)?.[endpoint.timeField]"
+                      :id="absenceFieldErrorId(index, excludedIndex, endpoint.timeField)"
+                      class="excluded-period__field-error"
+                    >{{ absenceFeedback.get(excluded)?.[endpoint.timeField] }}</small>
                   </el-form-item>
                 </div>
               </div>
@@ -506,10 +595,10 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
         </article>
 
         <p
-          v-if="!props.readonly && expense.policyInputError"
+          v-if="!props.readonly && subsidyInputNotice"
           class="field-error"
         >
-          {{ expense.policyInputError }}
+          {{ subsidyInputNotice }}
         </p>
         <ActionableAlert
           v-if="subsidyCalculationError"
@@ -613,6 +702,7 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
 }
 .subsidy-date-editor :deep(.el-form-item__content) { min-width: 0; }
 .subsidy-date-editor :deep(.el-date-editor) { width: 100%; min-width: 0; }
+.subsidy-endpoint-controls { width: 100%; min-width: 0; }
 .subsidy-date-editor :deep(.el-radio-group) { display: flex; width: 100%; }
 .subsidy-date-editor :deep(.el-radio-button) { flex: 1 1 0; }
 .subsidy-date-editor :deep(.el-radio-button__inner) { width: 100%; padding-inline: 8px; }
@@ -643,12 +733,16 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
 .excluded-period--invalid { border-top-color: var(--el-color-danger-light-5); }
 .excluded-period__title { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-width: 0; }
 .excluded-period__issue { color: var(--el-color-danger); font-size: var(--expense-font-size-meta); }
+.excluded-period__field-error {
+  width: 100%;
+  margin-top: 4px;
+  color: var(--expense-error-text-color);
+  font-size: var(--expense-font-size-meta);
+  line-height: 1.4;
+}
 .excluded-period-editor { margin-top: 12px; row-gap: 16px; }
 .excluded-period-editor :deep(.el-form-item) { margin-bottom: 0; }
 .excluded-periods--mobile .excluded-periods__heading { flex-wrap: wrap; }
-
-:global(.subsidy-range-popper .el-date-range-picker) { max-width: calc(100vw - 24px); }
-:global(.subsidy-range-popper .el-date-range-picker.single-panel .el-date-range-picker__content) { width: 100%; }
 
 .subsidy-preview {
   display: flex;

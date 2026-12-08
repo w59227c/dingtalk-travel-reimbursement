@@ -1,6 +1,8 @@
 import type { ExcludedPeriodInput, SubsidyAdjustmentType, TripInput } from '@/types/expenses'
 import { tripPeriodFromTime } from '@/utils/tripPeriod'
 
+export const INCOMPLETE_SUBSIDY_PERIOD = '请补齐每个非补助时段的日期和出发时段'
+
 export function adjustmentType(value: ExcludedPeriodInput): SubsidyAdjustmentType {
   return value.type ?? 'temporary_absence'
 }
@@ -44,7 +46,7 @@ export function adjustmentValidationError(
     if (!['temporary_absence', 'late_departure', 'early_end'].includes(type)) return '请选择有效的调整类型'
     const start = type === 'late_departure' ? lower : subsidyHalfDayIndex(value.startDate, value.startTime)
     const end = type === 'early_end' ? upper : subsidyHalfDayIndex(value.endDate, value.endTime)
-    if (start === null || end === null) return '请补齐每个非补助时段的日期和出发时段'
+    if (start === null || end === null) return INCOMPLETE_SUBSIDY_PERIOD
     if (start < lower || start > upper || end < lower || end > upper) return '非补助时段必须在本项出差时段内'
     if (end < start) return '非补助时段的结束时间不能早于开始时间'
     if (type === 'late_departure') actualStart = end

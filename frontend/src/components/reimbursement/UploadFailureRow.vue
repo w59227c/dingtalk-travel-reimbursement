@@ -9,11 +9,16 @@ withDefaults(defineProps<{
   retrying?: boolean
   showStatus?: boolean
 }>(), { message: '', disabled: false, showStatus: true })
-defineEmits<{ retry: [event: MouseEvent]; remove: [] }>()
+defineEmits<{ retry: [event: MouseEvent]; remove: [event: MouseEvent] }>()
 </script>
 
 <template>
-  <div class="batch-file--upload-failed">
+  <div
+    class="batch-file--upload-failed"
+    tabindex="-1"
+    role="group"
+    :aria-label="name"
+  >
     <div class="batch-file-info">
       <span
         class="batch-file-name"
@@ -54,7 +59,7 @@ defineEmits<{ retry: [event: MouseEvent]; remove: [] }>()
         size="small"
         plain
         :disabled="disabled"
-        @click="$emit('remove')"
+        @click="$emit('remove', $event)"
       >
         移除
       </el-button>

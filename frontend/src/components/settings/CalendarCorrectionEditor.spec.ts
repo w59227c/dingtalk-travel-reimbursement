@@ -1,6 +1,7 @@
 import ElementPlus from 'element-plus'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it } from 'vitest'
+import { defineComponent, h, ref } from 'vue'
 import type { DefineComponent } from 'vue'
 import type { AttendanceCalendarCorrection } from '@/types/attendance'
 import CalendarCorrectionEditor from './CalendarCorrectionEditor.vue'
@@ -52,6 +53,27 @@ describe.each([false, true])('correction fields, mobile=%s', (mobile) => {
     expect(wrapper.get('[aria-label="删除修正安排 1"]').attributes('disabled')).toBeDefined()
     await wrapper.setProps({ disabled: false, modelValue: { ...value, year: 0 } })
     expect(pickers.every((picker) => picker.props('disabled'))).toBe(true)
+  })
+  it('focuses the remaining arrangement or the add button when deleting', async () => {
+    const input = ref<AttendanceCalendarCorrection>({
+      year: value.year,
+      ranges: [...value.ranges, { name: '合成春节', startDate: '2042-02-01', endDate: '2042-02-03', working: false }],
+    })
+    const wrapper = mount(defineComponent({
+      setup: () => () => h(CalendarCorrectionEditor, {
+        modelValue: input.value,
+        mobile,
+        'onUpdate:modelValue': (updated: AttendanceCalendarCorrection) => { input.value = updated },
+      }),
+    }), { attachTo: document.body, global: { plugins: [ElementPlus] } })
+    const removeFirst = () => wrapper.get<HTMLButtonElement>('[aria-label="删除修正安排 1"]')
+    removeFirst().element.focus()
+    await removeFirst().trigger('click')
+    expect(input.value.ranges[0]?.name).toBe('合成春节')
+    expect(document.activeElement).toBe(wrapper.get('.correction-row-heading strong').element)
+    removeFirst().element.focus()
+    await removeFirst().trigger('click')
+    expect(document.activeElement).toBe(wrapper.get('.correction-add').element)
   })
   it('preserves an open calendar month when unrelated fields or parent rendering change', async () => {
     const wrapper = mount(component, { props: { modelValue: structuredClone(value), mobile }, global: { plugins: [ElementPlus] } })
