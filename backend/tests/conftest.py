@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from hashlib import sha256
 from pathlib import Path
 
 import httpx
@@ -12,6 +13,32 @@ from app.database.base import Base
 from app.main import create_app
 from app.ocr import itinerary_worker
 from app.ocr.types import LocalOcrEngine
+
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--ci-shard",
+        type=int,
+        choices=(1, 2),
+        help="Run one of the two backend CI test shards.",
+    )
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    shard = config.getoption("--ci-shard")
+    if shard is None:
+        return
+    if len({item.nodeid for item in items}) != len(items):
+        raise pytest.UsageError("CI test sharding requires unique pytest node IDs")
+
+    selected: list[pytest.Item] = []
+    deselected: list[pytest.Item] = []
+    for item in items:
+        # Each parameterized case has its own node ID. SHA-256 is stable across runners.
+        assigned_shard = 1 + sha256(item.nodeid.encode("utf-8")).digest()[0] % 2
+        (selected if assigned_shard == shard else deselected).append(item)
+    items[:] = selected
+    config.hook.pytest_deselected(items=deselected)
 
 
 @pytest.fixture

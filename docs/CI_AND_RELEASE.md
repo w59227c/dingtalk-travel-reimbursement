@@ -14,6 +14,12 @@
 
 PR 使用 `pull_request` 事件，不使用 `pull_request_target`；第三方 Actions 固定到完整 commit SHA，前后端构建使用独立缓存范围。
 
+## 后端测试分片
+
+CI 的后端测试在两台 Ubuntu runner 上并行执行，每台使用四个 pytest worker。两个分片按 pytest 用例 ID 分工，每个用例执行一次，参数化用例各有独立 ID。后端 Lint 在第一组执行。PR 镜像验证与正式镜像发布都要求两个分片和前端检查全部成功。
+
+本地 `make backend-test` 执行完整后端测试集。
+
 ## 发布标签和清单
 
 冒烟验证按不可变的本地镜像 ID 执行，并从检查镜像层的同一次导出中取得配置摘要。通过验证后，工作流按记录的 ID 以 `sha-<完整 commit SHA>-<run ID>-<attempt>` 推送，并逐一核对远端镜像的配置摘要。同一 commit 重新发布或重跑会使用新的发布标签。两份镜像校验通过后，按各自的 digest 更新 `main` 或版本标签，再核对标签所指向的 digest。
