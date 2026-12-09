@@ -36,12 +36,11 @@ CPU 生产环境使用 Linux x86_64/amd64（支持 AVX）与 Docker Compose v2�
 ## 常用检查
 
 ```bash
-make verify
-make browser-smoke
+make verify browser-smoke
 make ocr-runtime-check
 ```
 
-按改动范围选用检查。`make verify` 包含 Docker Compose 配置和 OCR 模型校验。首次运行浏览器回归需安装 Chromium，OCR 检查需准备固定模型及锁定依赖。[协作与验证要求](AGENTS.md#验证要求) · [本机回归步骤](docs/DEVELOPMENT.md#组合浏览器回归)
+`make verify` 包含 Docker Compose 配置和 OCR 模型校验。与浏览器回归一起运行时，前端只构建一次。首次运行浏览器回归需安装 Chromium，OCR 检查需准备固定模型及锁定依赖。[协作与验证要求](AGENTS.md#验证要求) · [本机回归步骤](docs/DEVELOPMENT.md#组合浏览器回归)
 
 ## 文档
 

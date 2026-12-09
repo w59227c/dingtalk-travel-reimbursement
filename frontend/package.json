@@ -10,7 +10,7 @@
     "typecheck:native": "tsc --noEmit -p tsconfig.app.json && tsc --noEmit -p tsconfig.node.json",
     "lint": "eslint . --max-warnings=0",
     "test": "vitest run",
-    "test:browser": "node tests/browser/smoke.mjs",
+    "test:browser": "node tests/browser/run-smoke.mjs",
     "test:browser:runner": "node --test tests/browser/runner-support.test.mjs",
     "test:browser:install": "playwright install chromium"
   },

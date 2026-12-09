@@ -16,7 +16,7 @@ PR 使用 `pull_request` 事件，不使用 `pull_request_target`；第三方 Ac
 
 ## 发布标签和清单
 
-两份本地镜像通过冒烟验证后，工作流以 `sha-<完整 commit SHA>-<run ID>-<attempt>` 推送，并逐一核对远端镜像配置。同一 commit 重新发布或重跑会使用新的发布标签。两份镜像校验通过后，按各自的 digest 更新 `main` 或版本标签，再核对标签所指向的 digest。
+冒烟验证按不可变的本地镜像 ID 执行，并从检查镜像层的同一次导出中取得配置摘要。通过验证后，工作流按记录的 ID 以 `sha-<完整 commit SHA>-<run ID>-<attempt>` 推送，并逐一核对远端镜像的配置摘要。同一 commit 重新发布或重跑会使用新的发布标签。两份镜像校验通过后，按各自的 digest 更新 `main` 或版本标签，再核对标签所指向的 digest。
 
 发布 `main` 前，工作流检查较新的发布是否已经进入标签更新阶段。较新任务已开始更新标签时，较早任务的重跑在推送前停止，即使较新任务只更新了一个标签，或之后上传 `release.json` 失败。较新任务在测试、构建或发布镜像校验阶段失败时，旧任务仍可继续。
 
@@ -46,7 +46,7 @@ ghcr.io/<owner>/<repository>-web
 ## 镜像验证
 
 工作流加载最终的 `linux/amd64` 镜像，运行[镜像冒烟脚本](../scripts/smoke-images.sh)验证镜像权限、凭据隔离、空库和旧库迁移、离线 OCR、内存及 Web 代理。标准和低内存 OCR 的核对步骤见[运行与运维](OPERATIONS.md#本地-ocr-制品上架步骤)。冒烟通过后才登录 GHCR 并推送镜像，再核对远端 digest。
-前端 CI 执行单测、Lint、生产构建和 Nginx 策略检查。Chromium 交互回归由本机按改动范围执行。[验证要求](../AGENTS.md#验证要求) · [组合浏览器回归](DEVELOPMENT.md#组合浏览器回归)
+前端 CI 任务执行单测、Lint、Nginx 策略和 Compose 配置检查。类型检查和生产构建由 PR 与发布共用的前端 Dockerfile 执行一次。Chromium 交互回归由本机按改动范围执行。[验证要求](../AGENTS.md#验证要求) · [组合浏览器回归](DEVELOPMENT.md#组合浏览器回归)
 
 ## 本地复现
 

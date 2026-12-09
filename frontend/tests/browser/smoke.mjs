@@ -8,6 +8,10 @@ import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright'
 import { localRoute, ownedProcess } from './runner-support.mjs'
 
+const mode = process.argv[2]
+if (mode !== 'desktop' && mode !== 'mobile') throw new Error('Expected a desktop or mobile smoke worker')
+const mobile = mode === 'mobile'
+
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 const backend = join(repository, 'backend')
 const root = await mkdtemp(join(tmpdir(), 'expense-browser-smoke-'))
@@ -26,7 +30,7 @@ server.stdout.pipe(log, { end: false })
 server.stderr.pipe(log, { end: false })
 let startupError
 server.on('error', error => { startupError = error })
-let browser
+let launchingBrowser
 let succeeded = false
 let deadline
 let currentCase = 'startup'
@@ -46,7 +50,7 @@ async function assertColor(control, property = 'color', expected = actionBlue) {
   }, property), expected)
 }
 
-async function originWhenReady() {
+async function originWhenReady(signal) {
   for (let attempt = 0; attempt < 200; attempt++) {
     if (startupError) throw startupError
     if (server.exitCode !== null) throw new Error('Synthetic server exited before becoming ready')
@@ -61,7 +65,7 @@ async function originWhenReady() {
         return { origin, date: fixture.date }
       }
     } catch { /* Startup includes migrations and fixture configuration. */ }
-    await delay(150)
+    await delay(150, undefined, { signal })
   }
   throw new Error('Synthetic server did not become ready within 30 seconds')
 }
@@ -4570,132 +4574,139 @@ async function restoredSubsidyFieldErrors(page, path, csrfToken) {
   console.log(`PASS ${currentCase}`)
 }
 
-async function run() {
-  const { origin, date } = await originWhenReady()
+async function run(signal) {
+  const { origin, date } = await originWhenReady(signal)
+  signal.throwIfAborted()
   const executablePath = process.env.BROWSER_SMOKE_EXECUTABLE_PATH
-  browser = await chromium.launch({ headless: true, ...(executablePath ? { executablePath } : {}) })
+  launchingBrowser = chromium.launch({ headless: true, ...(executablePath ? { executablePath } : {}) })
+  const browser = await launchingBrowser
+  signal.throwIfAborted()
   const bootstrap = await browser.newContext({ baseURL: origin })
   let fixture
   try { fixture = await seed(bootstrap, date) } finally { await bootstrap.close() }
-  for (const mobile of [false, true]) {
-    const context = await browser.newContext({ baseURL: origin, serviceWorkers: 'block',
-      viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 1100 } })
-    await context.route('**/*', route => {
-      const url = new URL(route.request().url())
-      if (!['http:', 'https:'].includes(url.protocol)) return route.continue()
-      if (url.origin === origin) return route.continue()
-      unexpectedNetwork.push(url.hostname)
-      return route.abort('blockedbyclient')
-    })
-    const page = await context.newPage()
-    let screenshotPage = page
-    page.setDefaultTimeout(15_000)
-    const errors = []
-    page.on('pageerror', error => errors.push(error.message))
-    try {
-      const session = await data(await context.request.post('/api/auth/mock'))
-      await unknownRoute(page, mobile)
-      await stableReimbursementHeader(page, mobile, fixture.drafts.travel.path)
-      await stableDelegationOnReload(page)
-      if (!mobile) await concurrentWorkspaceNotices(page, fixture.drafts.travel.path)
-      await stableReturnToPersonal(page, mobile)
-      await inlineReimbursementFeedback(page, mobile, fixture.png)
-      for (const kind of ['travel', 'general']) await previewMaterials(page, mobile, kind, fixture.png)
-      await reviewSourceReceipt(page, mobile)
-      await railwayPaymentProof(page, mobile)
-      await resizeItineraryEditor(page, context, mobile, fixture.drafts.travel, session.csrfToken, fixture.png)
-      await approvalSelection(page, mobile)
-      if (!mobile) await travelApprovalClickKeepsScroll(page)
-      await travelApprovalFiltering(page, mobile)
-      await settingsNavigation(page, mobile)
-      await settingsReloadPosition(page, mobile)
-      await loadVisibleRequestRecords(page, mobile)
-      await settingsErrors(page, mobile)
-      await requestDiagnostics(page, context, mobile, session.csrfToken)
-      await switchFromLongTimeline(page, mobile)
-      await openTimelineNeighborWhileLoading(page, mobile)
-      await attendanceSyncControls(page, mobile)
-      await calendarDateAlignment(page, mobile)
-      await departmentPickerLayout(page, mobile)
-      await stableTemplatePicker(page, mobile)
-      await templateExclusions(page, context, mobile, fixture, session.csrfToken)
-      for (const kind of ['travel', 'general']) {
-        await associatePaymentProof(page, context, mobile, kind, fixture.drafts[kind], session.csrfToken)
-        await saveBeforeLeaving(page, context, mobile, kind, fixture.drafts[kind])
-      }
-      await focusUploadIssue(page, mobile, fixture.png)
-      await longApprovalSummary(page, mobile)
-      await paymentProofCap(page, context, mobile, fixture.drafts.travel)
-      await associatePendingWaybill(page, context, mobile, fixture.drafts.travel, session.csrfToken)
-      await submissionNotices(page, mobile, fixture.drafts.travel)
-      if (mobile) {
-        const narrow = await context.newPage()
-        screenshotPage = narrow
-        narrow.on('pageerror', error => errors.push(error.message))
-        await narrow.setViewportSize({ width: 320, height: 568 })
-        await unknownRoute(narrow, true)
-        await restoredSubsidyFieldErrors(narrow, fixture.drafts.travel.path, session.csrfToken)
-        await stableReimbursementHeader(narrow, true, fixture.drafts.travel.path)
-        await inlineReimbursementFeedback(narrow, true, fixture.png)
-        await railwayPaymentProof(narrow, true)
-        await delegationSearchAndSwitchFailure(narrow, true)
-        await concurrentWorkspaceNotices(narrow, fixture.drafts.travel.path, true)
-        await narrow.setViewportSize({ width: 320, height: 844 })
-        await stableDelegationOnReload(narrow)
-        await stableReturnToPersonal(narrow, true)
-        await settingsReloadPosition(narrow, true)
-        await loadVisibleRequestRecords(narrow, true)
-        await settingsErrors(narrow, true)
-        await requestDiagnostics(narrow, context, true, session.csrfToken)
-        await switchFromLongTimeline(narrow, true)
-        await openTimelineNeighborWhileLoading(narrow, true)
-        await calendarDateAlignment(narrow, true)
-        await departmentPickerLayout(narrow, true)
-        await stableTemplatePicker(narrow, true)
-        await narrow.setViewportSize({ width: 320, height: 568 })
-        await narrow.goto('/m')
-        await associatePaymentProof(narrow, context, true, 'travel', fixture.drafts.travel, session.csrfToken)
-        await proofRetryKeyboardRecovery(narrow, fixture.drafts.travel, fixture.png)
-        await manualRetryKeepsReadingPosition(narrow, fixture.drafts.travel, fixture.png, session.csrfToken)
-        await focusUploadIssue(narrow, true, fixture.png)
-        await narrow.setViewportSize({ width: 320, height: 844 })
-        await longApprovalSummary(narrow, true)
-        await paymentProofCap(narrow, context, true, fixture.drafts.travel)
-        await narrow.setViewportSize({ width: 320, height: 568 })
-        await focusAfterLastUploadRetry(narrow, fixture.png)
-        await associatePendingWaybill(narrow, context, true, fixture.drafts.travel, session.csrfToken)
-        await narrow.setViewportSize({ width: 320, height: 844 })
-        await submissionNotices(narrow, true, fixture.drafts.travel)
-        assert.equal(await narrow.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
-        await narrow.close()
-        screenshotPage = page
-      }
-      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
-      assert.deepEqual(errors, [])
-    } catch (error) {
-      await screenshotPage.screenshot({ path: join(root, `${currentCase}.private.png`), animations: 'disabled' }).catch(() => {})
-      throw error
-    } finally { await context.close() }
-  }
+  const context = await browser.newContext({ baseURL: origin, serviceWorkers: 'block',
+    viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 1100 } })
+  await context.route('**/*', route => {
+    const url = new URL(route.request().url())
+    if (!['http:', 'https:'].includes(url.protocol)) return route.continue()
+    if (url.origin === origin) return route.continue()
+    unexpectedNetwork.push(url.hostname)
+    return route.abort('blockedbyclient')
+  })
+  const page = await context.newPage()
+  let screenshotPage = page
+  page.setDefaultTimeout(15_000)
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  try {
+    const session = await data(await context.request.post('/api/auth/mock'))
+    await unknownRoute(page, mobile)
+    await stableReimbursementHeader(page, mobile, fixture.drafts.travel.path)
+    await stableDelegationOnReload(page)
+    if (!mobile) await concurrentWorkspaceNotices(page, fixture.drafts.travel.path)
+    await stableReturnToPersonal(page, mobile)
+    await inlineReimbursementFeedback(page, mobile, fixture.png)
+    for (const kind of ['travel', 'general']) await previewMaterials(page, mobile, kind, fixture.png)
+    await reviewSourceReceipt(page, mobile)
+    await railwayPaymentProof(page, mobile)
+    await resizeItineraryEditor(page, context, mobile, fixture.drafts.travel, session.csrfToken, fixture.png)
+    await approvalSelection(page, mobile)
+    if (!mobile) await travelApprovalClickKeepsScroll(page)
+    await travelApprovalFiltering(page, mobile)
+    await settingsNavigation(page, mobile)
+    await settingsReloadPosition(page, mobile)
+    await loadVisibleRequestRecords(page, mobile)
+    await settingsErrors(page, mobile)
+    await requestDiagnostics(page, context, mobile, session.csrfToken)
+    await switchFromLongTimeline(page, mobile)
+    await openTimelineNeighborWhileLoading(page, mobile)
+    await attendanceSyncControls(page, mobile)
+    await calendarDateAlignment(page, mobile)
+    await departmentPickerLayout(page, mobile)
+    await stableTemplatePicker(page, mobile)
+    await templateExclusions(page, context, mobile, fixture, session.csrfToken)
+    for (const kind of ['travel', 'general']) {
+      await associatePaymentProof(page, context, mobile, kind, fixture.drafts[kind], session.csrfToken)
+      await saveBeforeLeaving(page, context, mobile, kind, fixture.drafts[kind])
+    }
+    await focusUploadIssue(page, mobile, fixture.png)
+    await longApprovalSummary(page, mobile)
+    await paymentProofCap(page, context, mobile, fixture.drafts.travel)
+    await associatePendingWaybill(page, context, mobile, fixture.drafts.travel, session.csrfToken)
+    await submissionNotices(page, mobile, fixture.drafts.travel)
+    if (mobile) {
+      const narrow = await context.newPage()
+      screenshotPage = narrow
+      narrow.on('pageerror', error => errors.push(error.message))
+      await narrow.setViewportSize({ width: 320, height: 568 })
+      await unknownRoute(narrow, true)
+      await restoredSubsidyFieldErrors(narrow, fixture.drafts.travel.path, session.csrfToken)
+      await stableReimbursementHeader(narrow, true, fixture.drafts.travel.path)
+      await inlineReimbursementFeedback(narrow, true, fixture.png)
+      await railwayPaymentProof(narrow, true)
+      await delegationSearchAndSwitchFailure(narrow, true)
+      await concurrentWorkspaceNotices(narrow, fixture.drafts.travel.path, true)
+      await narrow.setViewportSize({ width: 320, height: 844 })
+      await stableDelegationOnReload(narrow)
+      await stableReturnToPersonal(narrow, true)
+      await settingsReloadPosition(narrow, true)
+      await loadVisibleRequestRecords(narrow, true)
+      await settingsErrors(narrow, true)
+      await requestDiagnostics(narrow, context, true, session.csrfToken)
+      await switchFromLongTimeline(narrow, true)
+      await openTimelineNeighborWhileLoading(narrow, true)
+      await calendarDateAlignment(narrow, true)
+      await departmentPickerLayout(narrow, true)
+      await stableTemplatePicker(narrow, true)
+      await narrow.setViewportSize({ width: 320, height: 568 })
+      await narrow.goto('/m')
+      await associatePaymentProof(narrow, context, true, 'travel', fixture.drafts.travel, session.csrfToken)
+      await proofRetryKeyboardRecovery(narrow, fixture.drafts.travel, fixture.png)
+      await manualRetryKeepsReadingPosition(narrow, fixture.drafts.travel, fixture.png, session.csrfToken)
+      await focusUploadIssue(narrow, true, fixture.png)
+      await narrow.setViewportSize({ width: 320, height: 844 })
+      await longApprovalSummary(narrow, true)
+      await paymentProofCap(narrow, context, true, fixture.drafts.travel)
+      await narrow.setViewportSize({ width: 320, height: 568 })
+      await focusAfterLastUploadRetry(narrow, fixture.png)
+      await associatePendingWaybill(narrow, context, true, fixture.drafts.travel, session.csrfToken)
+      await narrow.setViewportSize({ width: 320, height: 844 })
+      await submissionNotices(narrow, true, fixture.drafts.travel)
+      assert.equal(await narrow.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
+      await narrow.close()
+      screenshotPage = page
+    }
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
+    assert.deepEqual(errors, [])
+  } catch (error) {
+    await screenshotPage.screenshot({ path: join(root, `${currentCase}.private.png`), animations: 'disabled' }).catch(() => {})
+    throw error
+  } finally { await context.close() }
   assert.deepEqual(unexpectedNetwork, [])
 }
 
+const controller = new AbortController()
 try {
   const interrupted = new Promise((_, reject) => {
-    process.once('SIGINT', () => reject(new Error('Browser smoke interrupted')))
-    process.once('SIGTERM', () => reject(new Error('Browser smoke terminated')))
-    deadline = setTimeout(() => reject(new Error(`Browser smoke timed out during ${currentCase}`)), 360_000)
+    function stop(message) {
+      const error = new Error(message)
+      reject(error)
+      controller.abort(error)
+    }
+    process.once('SIGINT', () => stop('Browser smoke interrupted'))
+    process.once('SIGTERM', () => stop('Browser smoke terminated'))
+    deadline = setTimeout(() => stop(`Browser smoke timed out during ${currentCase}`), 360_000)
   })
-  await Promise.race([run(), interrupted])
+  await Promise.race([run(controller.signal), interrupted])
   succeeded = true
-  console.log('PASS desktop/mobile browser smoke suite')
+  console.log(`PASS ${mode} browser smoke worker`)
 } catch (error) {
   log.write(`${error.stack}\n`)
-  console.error(`FAIL ${currentCase}: ${error.message}\nPrivate artifacts: ${root}`)
+  console.error(`FAIL ${mode} / ${currentCase}: ${error.message}\nPrivate artifacts: ${root}`)
   process.exitCode = 1
 } finally {
   clearTimeout(deadline)
-  await browser?.close().catch(() => {})
+  await launchingBrowser?.then(browser => browser.close()).catch(() => {})
   await ownedServer.stop()
   await new Promise(resolve => log.end(resolve))
   if (succeeded) await rm(root, { recursive: true, force: true })

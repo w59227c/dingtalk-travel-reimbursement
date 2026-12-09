@@ -2,12 +2,14 @@
 # Run against the exact two final images that will be pushed. No real secrets.
 set -euo pipefail
 
-if [[ $# -ne 2 ]]; then
-  echo "Usage: $0 BACKEND_IMAGE WEB_IMAGE" >&2
+if [[ $# -lt 2 || $# -gt 3 ]]; then
+  echo "Usage: $0 BACKEND_IMAGE WEB_IMAGE [TESTED_IMAGES_JSON]" >&2
   exit 2
 fi
-backend_image=$1
-web_image=$2
+# Keep every check and the publication handoff pinned to the same images.
+backend_image=$(docker image inspect --format '{{.Id}}' "$1")
+web_image=$(docker image inspect --format '{{.Id}}' "$2")
+identity_output=${3:-}
 repository_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 smoke_id="expense-smoke-$(python3 -c 'import uuid; print(uuid.uuid4().hex[:12])')"
 backend_container="$smoke_id-backend"
@@ -35,7 +37,9 @@ trap 'exit 143' TERM
 
 # Inspect saved layers, including files deleted by a later layer. Spooling one
 # layer at a time bounds memory and supports both Docker and OCI export layouts.
-python3 - "$backend_image" "$web_image" <<'PY'
+tested_images=$(python3 - "$backend_image" "$web_image" <<'PY'
+import json
+import re
 import subprocess
 import sys
 import tarfile
@@ -53,7 +57,9 @@ def copy_and_check(source, destination=None):
         if destination is not None:
             destination.write(chunk)
 
-for image in sys.argv[1:]:
+tested = {}
+for service, image in zip(("backend", "web"), sys.argv[1:]):
+    records = []
     process = subprocess.Popen(["docker", "image", "save", image], stdout=subprocess.PIPE)
     try:
         with tarfile.open(fileobj=process.stdout, mode="r|*") as exported:
@@ -63,6 +69,9 @@ for image in sys.argv[1:]:
                 with tempfile.SpooledTemporaryFile(max_size=4 * 1024 * 1024) as layer:
                     copy_and_check(exported.extractfile(entry), layer)
                     layer.seek(0)
+                    if entry.name == "manifest.json":
+                        records = json.load(layer)
+                        continue
                     try:
                         archive = tarfile.open(fileobj=layer, mode="r:*")
                     except tarfile.ReadError:
@@ -81,8 +90,17 @@ for image in sys.argv[1:]:
         if process.poll() is None:
             process.terminate()
         process.wait()
-print("Final image layers contain no environment canaries or application dotenv files")
+    if len(records) != 1:
+        raise SystemExit(f"Expected one exported image for {image}")
+    # With the containerd store, the local image ID can be the manifest digest.
+    config_hash = PurePosixPath(records[0]["Config"]).stem
+    if not re.fullmatch(r"[0-9a-f]{64}", config_hash):
+        raise SystemExit(f"Invalid configuration digest for {image}")
+    tested[service] = {"id": image, "config_digest": f"sha256:{config_hash}"}
+print(json.dumps(tested))
 PY
+)
+echo 'Final image layers contain no environment canaries or application dotenv files'
 
 for image in "$backend_image" "$web_image"; do
   docker image inspect "$image" | python3 -c '
@@ -245,4 +263,7 @@ for ((attempt = 0; attempt < 90; attempt++)); do
 done
 [[ "$migration_ready" == true ]] || { echo 'Populated database upgrade did not become ready' >&2; exit 1; }
 docker exec "$migration_container" python /migration-smoke.py verify
+if [[ -n "$identity_output" ]]; then
+  printf '%s\n' "$tested_images" > "$identity_output"
+fi
 echo 'Final images passed offline OCR, migrations, production readiness and Web/API checks'

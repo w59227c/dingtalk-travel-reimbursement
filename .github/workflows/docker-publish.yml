@@ -48,7 +48,7 @@ jobs:
         run: uv run --frozen --extra dev ruff check app tests migrations scripts
 
   frontend:
-    name: Frontend tests, lint and production build
+    name: Frontend tests, lint and config checks
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -62,7 +62,7 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci --ignore-scripts --no-audit --no-fund
         working-directory: frontend
-      - run: npm test && npm run lint && npm run build
+      - run: npm test && npm run lint
         working-directory: frontend
       - name: Check Nginx policy
         run: sh scripts/check-nginx-policy.sh
@@ -151,7 +151,7 @@ jobs:
           load: true
           provenance: false
       - name: Verify offline OCR and final image integration
-        run: bash scripts/smoke-images.sh expense-backend:ci expense-web:ci
+        run: bash scripts/smoke-images.sh expense-backend:ci expense-web:ci "$RUNNER_TEMP/tested-images.json"
       - name: Prevent older runs from replacing main
         if: github.ref == 'refs/heads/main'
         shell: bash
@@ -197,27 +197,7 @@ jobs:
           import os
           import re
           import subprocess
-          import tarfile
-          from pathlib import Path, PurePosixPath
-
-          def local_config_digest(image_id):
-              # The Docker store can use a manifest digest as the image ID.
-              # Docker exports identify the same configuration in either store.
-              command = ["docker", "image", "save", image_id]
-              records = []
-              with subprocess.Popen(command, stdout=subprocess.PIPE) as saved:
-                  with tarfile.open(fileobj=saved.stdout, mode="r|*") as archive:
-                      for member in archive:
-                          if member.name == "manifest.json":
-                              records = json.load(archive.extractfile(member))
-                  if saved.wait():
-                      raise SystemExit(f"Cannot export tested image {image_id}")
-              if len(records) != 1:
-                  raise SystemExit(f"Expected one exported image for {image_id}")
-              config_hash = PurePosixPath(records[0]["Config"]).stem
-              if not re.fullmatch(r"[0-9a-f]{64}", config_hash):
-                  raise SystemExit(f"Invalid configuration digest for {image_id}")
-              return f"sha256:{config_hash}"
+          from pathlib import Path
 
           def inspect_remote(reference):
               raw = subprocess.check_output([
@@ -257,13 +237,13 @@ jobs:
                   Path("backend/app/ocr/model_manifest.json").read_bytes()
               ).hexdigest(),
           }
-          tested = {
-              service: json.loads(subprocess.check_output([
-                  "docker", "image", "inspect", f"expense-{service}:ci"
-              ]))[0]["Id"]
-              for service in ("backend", "web")
-          }
-          configs = {service: local_config_digest(image_id) for service, image_id in tested.items()}
+          tested_path = Path(os.environ["RUNNER_TEMP"]) / "tested-images.json"
+          tested = json.loads(tested_path.read_text(encoding="utf-8"))
+          services = ("backend", "web")
+          for service in services:
+              for field in ("id", "config_digest"):
+                  if not re.fullmatch(r"sha256:[0-9a-f]{64}", tested[service][field]):
+                      raise SystemExit(f"Invalid tested image {field} for {service}")
           # Runs for main and tags may build the same commit independently.
           # Keep each attempt's tested pair addressable after later promotions.
           release_tag = (
@@ -271,13 +251,14 @@ jobs:
               f"-{os.environ['GITHUB_RUN_ATTEMPT']}"
           )
           release["image_tag"] = release_tag
-          for service, image_id in tested.items():
+          for service in services:
+              image = tested[service]
               repository = os.environ[f"{service.upper()}_REPOSITORY"]
               reference = f"{repository}:{release_tag}"
-              subprocess.run(["docker", "tag", image_id, reference], check=True)
+              subprocess.run(["docker", "tag", image["id"], reference], check=True)
               subprocess.run(["docker", "push", reference], check=True)
               digest, config_digest = inspect_remote(reference)
-              if config_digest != configs[service]:
+              if config_digest != image["config_digest"]:
                   raise SystemExit(f"Pushed {reference} differs from the tested image")
               release[f"{service}_image"] = f"{repository}@{digest}"
 

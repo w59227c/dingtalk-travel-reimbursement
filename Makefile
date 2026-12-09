@@ -12,8 +12,10 @@
 backend-install:
 	cd backend && uv sync --frozen --extra dev --extra ocr
 
+BACKEND_TEST_WORKERS ?= 4
+
 backend-test:
-	cd backend && uv run --frozen --extra dev pytest
+	cd backend && uv run --frozen --extra dev pytest -n $(BACKEND_TEST_WORKERS)
 
 backend-lint:
 	cd backend && uv run --frozen --extra dev ruff check app tests migrations scripts
@@ -75,7 +77,7 @@ ocr-memory-check:
 			--detection models/onnx/PP-OCRv6_small_det \
 			--recognition models/onnx/PP-OCRv6_small_rec --fixtures tests/fixtures/ocr
 
-verify: backend-test backend-lint frontend-test frontend-typecheck frontend-lint frontend-build compose-config-development nginx-policy-check ocr-models-check
+verify: backend-test backend-lint frontend-test frontend-lint frontend-build compose-config-development nginx-policy-check ocr-models-check
 
 deploy-check: compose-config nginx-policy-check ocr-models-check
 

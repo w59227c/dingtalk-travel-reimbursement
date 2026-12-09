@@ -65,12 +65,15 @@ make ocr-models-check
 make browser-smoke
 ```
 
+同时运行常规验证与浏览器回归时，使用 `make verify browser-smoke` 共用一次前端构建。构建包含两条类型检查链。
+后端全量测试默认使用 4 个进程。需要串行排查时可用 `make backend-test BACKEND_TEST_WORKERS=0`。
+
 该命令面向 macOS／Linux。`make browser-smoke` 先构建当前前端，执行请求守卫和进程清理检查，
-再使用锁定的 Playwright 和 Chromium 运行桌面、手机和 320 px 窄屏场景。浏览器安装独立于 `npm ci`；Playwright 版本变化后按
+再使用锁定的 Playwright 和 Chromium 并行运行桌面组和手机组。桌面组使用 1440 px，手机组依次覆盖 390 px 和 320 px。浏览器安装独立于 `npm ci`；Playwright 版本变化后按
 [官方浏览器安装说明](https://playwright.dev/docs/browsers)重新安装。也可通过
 `BROWSER_SMOKE_EXECUTABLE_PATH` 显式指定已经安装的 Chrome／Chromium 可执行文件。
 
-每轮检查使用新的操作系统临时目录、随机本地端口、SQLite 和 staging，执行当前 Alembic
+每组使用独立的操作系统临时目录、随机本地端口、SQLite 和 staging，执行当前 Alembic
 迁移并准备合成模板。测试配置忽略 `.env` 和业务环境变量；浏览器不读取现有登录状态，
 也不连接已经启动的开发或部署服务。后端使用合成审批和 Fake OCR，禁止外部钉钉请求、
 OA worker 和审批创建。合成后端仍需加载行程单 PDF 解析，因此使用锁定的 `dev` 和 `ocr` 依赖。
@@ -80,7 +83,7 @@ OA worker 和审批创建。合成后端仍需加载行程单 PDF 解析，因�
 
 检查结束后自动关闭浏览器和临时服务，超时强停覆盖服务子进程；成功时删除临时目录。
 失败时打印保留目录，内含 `server.private.log`；页面可用时另存失败场景的 `*.private.png`。
-场景执行总超时为 300 秒，随后执行有界退出清理，失败返回非零退出码。
+每组场景的超时为 360 秒，随后执行有界退出清理，任一组失败时命令返回非零退出码。
 此命令不验证真实 OCR 模型、服务端 PDF 渲染或真实钉钉／OA；这些能力仍使用对应专题检查。
 
 ### macOS arm64 本地 OCR 联调
