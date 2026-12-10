@@ -36,12 +36,14 @@ RUN apt-get update \
 COPY pyproject.toml uv.lock ./
 ARG INSTALL_OCR=true
 ARG TARGETARCH
-RUN if [ "$INSTALL_OCR" = "true" ]; then \
+# uv's temporary cache needs a build-time directory, before the runtime spool is created.
+RUN export TMPDIR=/tmp \
+    && if [ "$INSTALL_OCR" = "true" ]; then \
         test "$TARGETARCH" = "amd64" \
             || { echo "Linux OCR images require --platform linux/amd64" >&2; exit 1; }; \
-        uv sync --frozen --no-dev --no-install-project --extra ocr; \
+        uv sync --no-cache --frozen --no-dev --no-install-project --extra ocr; \
     else \
-        uv sync --frozen --no-dev --no-install-project; \
+        uv sync --no-cache --frozen --no-dev --no-install-project; \
     fi
 
 COPY app ./app
