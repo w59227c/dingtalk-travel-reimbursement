@@ -31,6 +31,7 @@ RUN apt-get update \
         libglib2.0-0t64 \
         libgomp1 \
         fonts-noto-cjk \
+        libreoffice-calc-nogui \
     && rm -rf /var/lib/apt/lists/*
 COPY pyproject.toml uv.lock ./
 ARG INSTALL_OCR=true

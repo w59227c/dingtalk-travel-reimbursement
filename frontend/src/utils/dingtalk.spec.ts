@@ -108,11 +108,15 @@ describe('downloadAndOpenDingTalkDocument', () => {
     expect(bridge.openDocument).not.toHaveBeenCalled()
   })
 
-  it('downloads with the native API and opens the returned local document', async () => {
+  it.each(['namespace', 'alias'])('downloads and opens the local document using the %s', async entry => {
     bridge.ready = (callback: () => void) => callback()
-    bridge.downloadFile = vi.fn((input: {
+    const download = vi.fn((input: {
       success?: (result: { filePath: string }) => void
     }) => input.success?.({ filePath: 'file:///local/preview.xlsx' }))
+    if (entry === 'namespace') {
+      bridge.biz = { file: { downloadFile: download } }
+      bridge.downloadFile = vi.fn()
+    } else bridge.downloadFile = download
     bridge.openDocument = vi.fn((input: {
       success?: (result: Record<string, never>) => void
     }) => input.success?.({}))
@@ -123,7 +127,7 @@ describe('downloadAndOpenDingTalkDocument', () => {
       fileType: 'xlsx',
     })
 
-    expect(bridge.downloadFile).toHaveBeenCalledWith(expect.objectContaining({
+    expect(download).toHaveBeenCalledWith(expect.objectContaining({
       url: 'https://expense.example/api/preview/native',
       header: { 'X-Reimbursement-Download-Token': 'signed-ticket' },
     }))
@@ -131,6 +135,7 @@ describe('downloadAndOpenDingTalkDocument', () => {
       filePath: 'file:///local/preview.xlsx',
       fileType: 'xlsx',
     }))
+    if (entry === 'namespace') expect(bridge.downloadFile).not.toHaveBeenCalled()
   })
 
   it('reports an unsupported DingTalk client instead of opening a browser', async () => {

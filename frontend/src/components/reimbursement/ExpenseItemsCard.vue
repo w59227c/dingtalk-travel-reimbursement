@@ -3430,7 +3430,7 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
     >
       <el-table-column
         label="类型"
-        :width="180"
+        :width="144"
       >
         <template #default="scope">
           <ExpenseItemCategory
@@ -3701,13 +3701,9 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
     @closed="restoreMaterialPreviewFocus"
   >
     <MaterialPreviewContent
+      class="receipt-preview--standalone"
       :controller="materialPreview"
     />
-    <template #footer>
-      <el-button @click="materialPreview.close">
-        关闭
-      </el-button>
-    </template>
   </el-dialog>
 
   <MaterialAssociationDialog
@@ -4639,16 +4635,6 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
 .upload-guidance--mobile :deep(.el-alert__content) { min-width: 0; }
 .upload-guidance--mobile :deep(.el-alert__title) { font-size: var(--expense-font-size-body); }
 .upload-guidance--mobile :deep(.el-alert__description) { margin-top: 2px; line-height: 1.5; }
-:global(.receipt-preview-dialog .material-review-dialog__body > .receipt-preview-page) {
-  flex: 1 0 0;
-  min-height: min(280px, 40dvh);
-}
-:global(.receipt-preview-dialog .receipt-preview-page > .receipt-preview-surface) {
-  flex: 1;
-  min-height: 0;
-  height: auto;
-}
-:global(.receipt-preview-dialog .material-review-dialog__body > .receipt-preview-loading) { margin: auto; }
 .batch-progress { margin-top: 16px; }
 .batch-progress .batch-progress-heading { margin: 0; column-gap: 6px; }
 .batch-progress-heading--active { background: var(--el-color-primary-light-9); }

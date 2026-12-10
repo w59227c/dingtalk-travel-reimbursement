@@ -125,7 +125,7 @@ describe.each([false, true])('approval query bounds, mobile=%s', (mobile) => {
     expect(load).toHaveBeenCalledWith({ from: '2025-10-30', to: '2025-11-28' })
     wrapper.unmount()
   })
-  it('marks cached approvals stale when the default range rolls over at Shanghai midnight', async () => {
+  it('keeps cached approvals until the user queries after Shanghai midnight', async () => {
     vi.useRealTimers()
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
     vi.setSystemTime(new Date('2026-10-29T23:59:00+08:00'))
@@ -137,13 +137,14 @@ describe.each([false, true])('approval query bounds, mobile=%s', (mobile) => {
     try {
       const picker = wrapper.getComponent({ name: 'ElDatePicker' })
       const action = wrapper.get('.travel-query-button')
-      expect(action.text()).toBe('刷新审批')
+      expect(action.text()).toBe('查询审批')
+      expect(wrapper.find('.travel-query-alert').exists()).toBe(false)
       expect(picker.props('modelValue')).toEqual(['2026-09-30', '2026-10-29'])
 
       await vi.advanceTimersByTimeAsync(60_000)
 
       expect(picker.props('modelValue')).toEqual(['2026-10-01', '2026-10-30'])
-      expect(wrapper.text()).toContain('当前仍显示上次查询结果')
+      expect(wrapper.find('.travel-query-alert').exists()).toBe(false)
       expect(wrapper.text()).toContain(candidate.title)
       expect(action.text()).toBe('查询审批')
       expect(load).not.toHaveBeenCalled()
@@ -187,7 +188,7 @@ describe.each([false, true])('approval query bounds, mobile=%s', (mobile) => {
     const keyword = wrapper.get('input[aria-label="搜索出差审批"]')
     const action = wrapper.get('.travel-query-button')
     const rows = () => wrapper.findAll('.travel-approval-row')
-    expect(action.text()).toBe('刷新审批')
+    expect(action.text()).toBe('查询审批')
     await keyword.setValue('无锡')
     expect(rows().map(row => row.text())).toEqual([
       expect.stringContaining('合肥出差申请'), expect.stringContaining('无锡出差申请'),
@@ -228,6 +229,9 @@ describe.each([false, true])('approval query bounds, mobile=%s', (mobile) => {
     await nextTick()
     const action = wrapper.get('.travel-query-button')
     expect(action.text()).toBe('查询审批')
+    expect(wrapper.find('.travel-query-alert').exists()).toBe(false)
+    expect(wrapper.findComponent({ name: 'ElEmpty' }).props('description')).toBe('上次查询未取得审批结果')
+    expect(load).not.toHaveBeenCalled()
     await action.trigger('click')
     expect(load).toHaveBeenCalledExactlyOnceWith({ from: '2026-08-01', to: '2026-08-30' })
     expect(wrapper.get<HTMLInputElement>('input[aria-label="搜索出差审批"]').element.value).toBe('合肥')

@@ -23,6 +23,7 @@ services:
     pids_limit: ${BACKEND_PIDS_LIMIT:-256}
     tmpfs:
       - /tmp/expense:uid=10001,gid=10001,mode=0700,size=1073741824
+      - /var/tmp:uid=10001,gid=10001,mode=0700,size=4194304
     healthcheck:
       test:
         - CMD

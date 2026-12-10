@@ -18,6 +18,7 @@ interface DingTalkBridge {
   downloadFile?: (
     input: NativeDownloadCallbacks,
   ) => Promise<NativeDownloadResult> | NativeDownloadResult | void
+  biz?: { file?: { downloadFile?: DingTalkBridge['downloadFile'] } }
   openDocument?: (
     input: NativeOpenCallbacks,
   ) => Promise<Record<string, never>> | Record<string, never> | void
@@ -151,12 +152,13 @@ export async function downloadAndOpenDingTalkDocument(
     const invoke = async (bridge: DingTalkBridge) => {
       if (inactive() || invoked) return
       invoked = true
-      if (!bridge.downloadFile || !bridge.openDocument) {
+      const downloadFile = bridge.biz?.file?.downloadFile ?? bridge.downloadFile
+      if (!downloadFile || !bridge.openDocument) {
         fail(new Error('当前钉钉客户端不支持文件预览，请升级钉钉后重试'))
         return
       }
       try {
-        const downloaded = await invokeBridge<NativeDownloadResult>(bridge.downloadFile, {
+        const downloaded = await invokeBridge<NativeDownloadResult>(downloadFile, {
           url: input.url,
           header: input.headers,
         })

@@ -48,6 +48,7 @@ Compose 将上传缓存保留在 `/tmp/expense` 的 tmpfs，同时把报销原�
 保存在独立的 `reimbursement_staging` named volume（容器内固定为 `/app/staging`）。两者不能
 相同或互相嵌套；不要把持久暂存路径改回 tmpfs。默认逻辑容量上限为 4 GiB，实际总量预留由
 报销状态服务在数据库事务中执行。
+后端只读容器为 LibreOffice 的进程套接字单独挂载有界 `/var/tmp`，预览文件仍在 `/tmp/expense` 中生成并清理。
 
 ## 运维与隐私
 

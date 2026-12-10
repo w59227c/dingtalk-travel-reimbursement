@@ -38,7 +38,7 @@ defineEmits<{ change: [value: unknown] }>()
         @update:model-value="$emit('change', $event)"
       >
         <template #label>
-          {{ name }}
+          <span :title="cardLayout ? undefined : name">{{ name }}</span>
         </template>
         <el-option
           v-for="option in options"

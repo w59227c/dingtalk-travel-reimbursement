@@ -72,18 +72,20 @@
 | `POST /api/reimbursements/drafts/{draftId}/review` | 检查完整性并标记 `REVIEW_READY` |
 | `GET /api/reimbursements/drafts/{draftId}/files` | 读取持久附件清单 |
 | `GET /api/reimbursements/drafts/{draftId}/files/{fileId}/content` | 返回图片或 PDF 原件 |
+| `GET /api/reimbursements/drafts/{draftId}/files/{fileId}/preview/layout` | PDF 兼容预览，按页序返回 `[{width,height}]`，单位为 PDF 点 |
 | `GET /api/reimbursements/drafts/{draftId}/files/{fileId}/preview/pages/{pageNumber}` | PDF 兼容预览，返回一页受限尺寸 PNG，`pageNumber` 可取 1–30 |
 | `POST /api/reimbursements/drafts/{draftId}/files?expectedRevision=&role=&attachmentKind=&autoClassify=` | 单文件上传，使用 multipart 字段 `files[]`。默认为 `EXPENSE_SOURCE/other/false`，统一入口用 `ATTACHMENT_ONLY/other/true`，明确付款凭证用 `ATTACHMENT_ONLY/payment_proof/false`。可另传 `manualItineraryAssociation` 和 `uploadOperationId` |
 | `PATCH /api/reimbursements/drafts/{draftId}/files/{fileId}` | 按 revision 修改文件名、角色、`attachmentKind` 或 `materialEdits`。显式传角色或用途（含同值）即人工确认。改为费用来源须核验原件并通过单页检查。原件丢失或损坏时返回 `REIMBURSEMENT_DRAFT_FILE_CHANGED`（409），提示重新上传 |
 | `DELETE /api/reimbursements/drafts/{draftId}/files/{fileId}?expectedRevision=` | 删除一份未锁定草稿文件 |
 | `POST /api/reimbursements/drafts/{draftId}/files/{fileId}/ocr` | 仅 `pending/needs_confirmation` 重新分类；`classified/confirmed` 的费用来源、行程单、住宿明细和运单明细沿用既定用途识别，其他材料和付款凭证拒绝单独 OCR 请求 |
-| `POST /api/reimbursements/drafts/{draftId}/excel-preview` | 传保存后的 `expectedRevision`，从该版本生成预览下载 |
+| `POST /api/reimbursements/drafts/{draftId}/attachment-preview/{kind}` | 使用有效 Session、CSRF 和已保存的 `expectedRevision`。`excel` 返回报销单打印版式 PDF，`bundle` 返回票据汇总 PDF。生成槽忙时返回 429，生成超时返回 504，客户端断开会取消生成 |
+| `POST /api/reimbursements/drafts/{draftId}/excel-preview` | 传保存后的 `expectedRevision`，下载原格式 Excel |
 | `GET /api/reimbursements/drafts/{draftId}/excel-preview?expectedRevision=` | 使用当前登录 Session 从指定 revision 生成预览 |
 | `POST /api/reimbursements/drafts/{draftId}/excel-preview-ticket` | 校验归属、状态、版本和材料后签发 60 秒有效的原生下载凭证 |
 | `GET /api/reimbursements/drafts/{draftId}/excel-preview/native` | 用 `X-Reimbursement-Download-Token` 校验凭证与绑定的 Session 后生成预览 |
 | `GET /api/reimbursements/drafts/{draftId}/excel-preview/native-failure` | 用当前登录 Session 和原签名凭证读取本次原生下载的业务错误及请求编号，无记录时返回空 |
 
-上传要求有效会话、草稿归属、可编辑状态、revision 和 CSRF，按企业、报销人及实际经办人校验归属。请求体上限默认 25 MiB。`attachmentKind` 可用 `other`、`itinerary`、`hotel_bill`、`payment_proof` 和 `waybill`，费用来源仅用 `other`。原件和单页预览统一校验归属、文件状态、有效期、大小与 SHA-256，响应禁止缓存。[材料限额](PRODUCT_CONTRACT.md#文件解析和资源防护)
+上传要求有效会话、草稿归属、可编辑状态、revision 和 CSRF，按企业、报销人及实际经办人校验归属。请求体上限默认 25 MiB。`attachmentKind` 可用 `other`、`itinerary`、`hotel_bill`、`payment_proof` 和 `waybill`，费用来源仅用 `other`。原件、页面尺寸和单页预览统一校验归属、文件状态、有效期、大小与 SHA-256，响应禁止缓存。[材料限额](PRODUCT_CONTRACT.md#文件解析和资源防护)
 
 OCR 请求体可传严格布尔值 `allowUploadOverlap: true`，仅供本批新上传、未被费用引用且仍为 `pending/NOT_REQUESTED` 的统一分类文件使用，默认 `false`。服务器在识别前后核对企业、报销人、实际经办人、代报授权和可编辑状态、上传时保存的输入指纹及文件状态标记，原子写回对应文件；这一路径不增加整份报销 revision，返回当时最新 revision。旧文件、失败后重试或不符合条件的请求返回 `409 / REIMBURSEMENT_FILE_PIPELINE_NOT_ALLOWED`，由普通严格 revision 路径处理重试。上传接口保持不变；输入指纹仅在服务器保存，不返回文件 API。上传安全检查使用独立的单槽验证进程，重 OCR 保持原单执行槽并共享进程内有界 FIFO 等待队列；两通道都随本次页面请求执行，沿用现有数据结构和接口。
 

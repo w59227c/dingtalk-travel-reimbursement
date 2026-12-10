@@ -15,14 +15,18 @@ const props = withDefaults(defineProps<{
   previewDisabledReason?: string
   previewDisabledDescriptionId?: string
   previewPending?: boolean
+  previewActive?: boolean
   beforePreview?: () => Promise<void>
+  openDocumentPreview?: (kind: 'excel' | 'bundle', trigger: HTMLElement | null) => void
 }>(), {
   mobile: false,
   readonly: false,
   previewOnly: false,
   previewDisabledReason: '',
   previewDisabledDescriptionId: undefined,
+  previewActive: true,
   beforePreview: undefined,
+  openDocumentPreview: undefined,
 })
 
 const expense = useExpenseStore()
@@ -35,10 +39,20 @@ const previewErrorId = useId()
 const previewFailureId = useId()
 let previewGeneration = 0
 let disposed = false
+let nativePreviewRequest: AbortController | undefined
 watch([() => drafts.currentDraft?.id, () => auth.status, () => auth.session?.user.userId,
   () => auth.session?.selectedDepartment?.id, () => auth.session?.selectedDepartment?.name,
-  () => auth.session?.csrfToken], () => { previewGeneration++; preparingPreview.value = false; previewFailure.value = ''  }, { flush: 'sync' })
-onBeforeUnmount(() => { disposed = true; previewGeneration++ })
+  () => auth.session?.csrfToken], () => {
+  previewGeneration++
+  nativePreviewRequest?.abort()
+  preparingPreview.value = false
+  previewFailure.value = ''
+}, { flush: 'sync' })
+onBeforeUnmount(() => {
+  disposed = true
+  previewGeneration++
+  nativePreviewRequest?.abort()
+})
 const summaryCalculationError = computed(() => {
   if (props.readonly) return ''
   const error = expense.expenseLimitError || expense.itemReadinessError || expense.calculationError
@@ -61,33 +75,43 @@ const previewError = computed(() => {
   if (!reason || sharedPreviewDescription.value || (!props.previewOnly && reason === summaryCalculationError.value)) return ''
   return reason
 })
-async function downloadExcel(): Promise<void> {
-  if (preparingPreview.value) return
+const previewDescription = computed(() => disabledReason.value
+  ? sharedPreviewDescription.value || (previewError.value ? previewErrorId : calculationErrorId)
+  : (previewFailure.value ? previewFailureId : undefined))
+async function openPreview(event: MouseEvent, kind: 'excel' | 'bundle' = 'excel'): Promise<void> {
+  if (!props.previewActive || preparingPreview.value || drafts.downloadingPreview) return
   if (disabledReason.value) {
     shortNotice.warning(disabledReason.value)
     return
   }
+  const trigger = event.currentTarget instanceof HTMLElement ? event.currentTarget : null
   const generation = previewGeneration
   const acceptsPreview = () => !disposed && generation === previewGeneration
   preparingPreview.value = true
   let openingPreview = false
+  let request: AbortController | undefined
   try {
     await props.beforePreview?.()
-    if (!acceptsPreview()) return
+    if (!acceptsPreview() || !props.previewActive) return
+    if (props.openDocumentPreview) {
+      props.openDocumentPreview(kind, trigger)
+      return
+    }
     openingPreview = true
     if (props.mobile) {
-      if (props.history) await drafts.openExcelPreviewInDingTalk(true)
-      else await drafts.openExcelPreviewInDingTalk()
+      request = new AbortController()
+      nativePreviewRequest = request
+      await drafts.openExcelPreviewInDingTalk(props.history, request.signal)
     } else {
       if (props.history) await drafts.downloadExcelPreview(true)
       else await drafts.downloadExcelPreview()
     }
-    if (acceptsPreview()) {
+    if (acceptsPreview() && !request?.signal.aborted) {
       previewFailure.value = ''
       shortNotice.success(props.mobile ? '已在钉钉中打开 Excel 预览' : '已生成报销单 Excel 预览')
     }
   } catch (error) {
-    if (!acceptsPreview() || (error instanceof DOMException && error.name === 'AbortError')) return
+    if (!acceptsPreview() || request?.signal.aborted || (error instanceof DOMException && error.name === 'AbortError')) return
     if (!openingPreview) {
       previewFailure.value = ''
       return
@@ -95,7 +119,10 @@ async function downloadExcel(): Promise<void> {
     previewFailure.value = drafts.mutationError
       || (error instanceof Error && error.message ? error.message : 'Excel 预览生成失败，请重试')
     if (drafts.mutationError === previewFailure.value && !drafts.revisionConflict) drafts.mutationError = ''
-  } finally { if (acceptsPreview()) preparingPreview.value = false }
+  } finally {
+    if (request && nativePreviewRequest === request) nativePreviewRequest = undefined
+    if (acceptsPreview()) preparingPreview.value = false
+  }
 }
 </script>
 
@@ -141,15 +168,17 @@ async function downloadExcel(): Promise<void> {
         </el-button>
       </template>
     </ActionableAlert>
-    <div class="excel-download-action">
+    <div
+      v-if="!props.openDocumentPreview || previewError"
+      class="excel-download-action"
+    >
       <el-button
+        v-if="!props.openDocumentPreview"
         :loading="preparingPreview || drafts.downloadingPreview"
         :disabled="Boolean(disabledReason)"
-        :aria-describedby="disabledReason
-          ? sharedPreviewDescription || (previewError ? previewErrorId : calculationErrorId)
-          : (previewFailure ? previewFailureId : undefined)"
+        :aria-describedby="previewDescription"
         :data-testid="props.mobile ? 'mobile-excel-preview-button' : undefined"
-        @click="downloadExcel"
+        @click="openPreview"
       >
         {{ previewFailure ? '重试预览' : (props.mobile ? '打开 Excel' : '预览 Excel') }}
       </el-button>
@@ -163,21 +192,21 @@ async function downloadExcel(): Promise<void> {
           inline
         />
       </p>
-      <p
-        v-else-if="!disabledReason && !previewFailure && !props.previewOnly && props.mobile"
-        class="field-help excel-preview-help"
-      >
-        点击后由钉钉下载并打开报销单。
-      </p>
     </div>
     <ActionableAlert
-      v-if="previewFailure"
+      v-if="previewFailure && !props.openDocumentPreview"
       :message="previewFailure"
       :message-id="previewFailureId"
       omit-retry-hint
       class="summary-calculation-error excel-preview-failure"
     />
-    <slot name="submission" />
+    <slot
+      name="submission"
+      :open-preview="openPreview"
+      :preview-disabled="Boolean(disabledReason)"
+      :preview-busy="preparingPreview || drafts.downloadingPreview"
+      :preview-description="previewDescription"
+    />
   </el-card>
 </template>
 

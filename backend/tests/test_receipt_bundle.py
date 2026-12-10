@@ -110,3 +110,16 @@ def test_bundle_has_output_size_and_page_limits(monkeypatch) -> None:
     with pytest.raises(ApiError) as caught:
         generate_receipt_bundle([source], max_bytes=1_000_000)
     assert caught.value.code == "REIMBURSEMENT_BUNDLE_TOO_MANY_PAGES"
+
+
+def test_bundle_resource_exhaustion_is_not_reported_as_a_bad_source(monkeypatch) -> None:
+    source = ReceiptBundleSource("synthetic.png", "png", image_bytes())
+
+    def exhaust_memory(*_args):
+        raise MemoryError
+
+    monkeypatch.setattr("app.services.receipt_bundle._append_image", exhaust_memory)
+    with pytest.raises(ApiError) as caught:
+        generate_receipt_bundle([source], max_bytes=1_000_000)
+    assert caught.value.code == "REIMBURSEMENT_BUNDLE_RESOURCE_LIMIT"
+    assert caught.value.status_code == 422

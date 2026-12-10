@@ -67,6 +67,8 @@ cd /opt/dingtalk-travel-reimbursement &&
 
 日常升级无需编辑 `.env`。本次标签通过命令传入，拉取失败会停止命令。用 `docker compose images` 查看运行中的镜像；需要核对时，以发布清单中的两份 digest 为准。日后执行可能重建容器的命令时，沿用当前部署的标签。
 
+启用连续附件预览的版本需同步更新后端 Compose 配置，保留只读根文件系统及新版 `compose.yaml` 中专用于 LibreOffice 套接字的 `/var/tmp` 临时挂载。
+
 ### 迁移故障
 
 遇到旧库升级错误时先保留现场并一致性备份，记录原 `alembic_version`。包含修复的镜像可核验并续跑早期 0029 留下的匹配结构。持续出现 I/O 错误时先排查存储。[迁移修复与兼容细节](../TECHNICAL_REFERENCE.md#数据库版本与历史兼容)

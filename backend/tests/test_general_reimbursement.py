@@ -24,6 +24,7 @@ from test_oa_reimbursement_integration import (
     _schemas,
     _worker,
 )
+from test_receipt_bundle import pdf_bytes
 from test_reimbursement_files import _upload
 
 from app.api import oa_reimbursements
@@ -37,11 +38,21 @@ from app.integrations.dingtalk.workflow import (
     WorkflowInstanceIdPage,
     WorkflowVisibleTemplate,
 )
+from app.models.oa_template_profile import OaTemplateProfile
 from app.models.reimbursement import ReimbursementDraft, ReimbursementSubmission
 from app.models.session import UserSession
-from app.services import general_approvals, reimbursement_drafts, reimbursement_files
+from app.services import (
+    general_approvals,
+    receipt_bundle,
+    reimbursement_drafts,
+    reimbursement_files,
+)
 from app.services.general_approval_browser import GeneralApprovalBrowser
-from app.services.general_reimbursement import confirm_general_catalog, refresh_general_catalog
+from app.services.general_reimbursement import (
+    PROFILE_KEY,
+    confirm_general_catalog,
+    refresh_general_catalog,
+)
 from app.services.oa_reimbursement_payload import parse_snapshot, serialize_snapshot
 from app.services.oa_template_profiles import TravelProfileConfirmation, confirm_template_catalog
 
@@ -387,6 +398,72 @@ def test_general_template_save_rechecks_session_after_remote_schema(client_facto
         "expectedConfigVersion": 0,
     })
     assert response.status_code == 401, response.text
+
+
+@pytest.mark.parametrize("kind", ["excel", "bundle"])
+def test_general_attachment_preview_rechecks_template_after_rendering(
+    client_factory, monkeypatch, kind
+):
+    client = client_factory(auth_mock_enabled=True)
+    token = mock_login(client)["csrfToken"]
+    headers = {"X-CSRF-Token": token}
+    asyncio.run(configure_profiles(client.app, GeneralWorkflow()))
+    root = "/api/reimbursements/drafts"
+    created = client.post(
+        root,
+        headers=headers,
+        json={"kind": "general", "expectedRevision": 0, "input": {"items": []}},
+    )
+    assert created.status_code == 201, created.text
+    draft = created.json()["data"]
+    uploaded = _upload(
+        client, token, draft["id"], revision=draft["revision"], name="synthetic-proof.png",
+        role="ATTACHMENT_ONLY", attachment_kind="other",
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    path = f"{root}/{draft['id']}"
+    saved = client.put(path, headers=headers, json={
+        "expectedRevision": uploaded.json()["data"]["revision"],
+        "input": {
+            "companyValue": "synthetic-company",
+            "budgetCodeValue": "synthetic-budget",
+            "items": [{
+                "category": "office", "subjectValue": "synthetic-subject-0", "date": "2026-11-10",
+                "displayDate": "11月10日", "amount": "12.50", "description": "合成费用",
+            }],
+        },
+    })
+    assert saved.status_code == 200, saved.text
+
+    def render(*_args, **_kwargs):
+        with client.app.state.database_session_factory() as database:
+            profile = database.get(OaTemplateProfile, PROFILE_KEY)
+            profile.compatibility_status = "DRIFTED"
+            database.commit()
+        return pdf_bytes("Synthetic attachment preview")
+
+    if kind == "excel":
+        async def convert(*args):
+            return render(*args)
+
+        monkeypatch.setattr(reimbursement_files, "render_workbook_pdf", convert)
+    else:
+        async def run_worker(function, *args, **_kwargs):
+            return function(*args)
+
+        def apply_limits(limits):
+            assert limits == client.app.state.settings.file_worker_limits
+
+        monkeypatch.setattr(client.app.state.bundle_preview_runner, "_run_sync", run_worker)
+        monkeypatch.setattr(receipt_bundle, "apply_worker_limits", apply_limits)
+        monkeypatch.setattr(receipt_bundle, "generate_receipt_bundle", render)
+    revision = saved.json()["data"]["revision"]
+    response = client.post(
+        f"{path}/attachment-preview/{kind}", headers=headers, json={"expectedRevision": revision}
+    )
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["code"] == "OA_GENERAL_TEMPLATE_CHANGED"
+    assert client.get(path, headers=headers).json()["data"]["revision"] == revision
 
 
 def test_general_template_confirmation_and_excel_share_draft_binding(client_factory, monkeypatch):

@@ -19,6 +19,7 @@ import ApprovalAccountingLine from '@/components/reimbursement/ApprovalAccountin
 import ReimbursementEmployeePicker from '@/components/reimbursement/ReimbursementEmployeePicker.vue'
 import ReimbursementReviewOverview from '@/components/reimbursement/ReimbursementReviewOverview.vue'
 import ExpenseSummaryCard from '@/components/reimbursement/ExpenseSummaryCard.vue'
+import ReviewAttachmentPreview from '@/components/reimbursement/ReviewAttachmentPreview.vue'
 import SubmissionServiceNotice from '@/components/reimbursement/SubmissionServiceNotice.vue'
 import ReimbursementAttentionNotice from '@/components/reimbursement/ReimbursementAttentionNotice.vue'
 import OaSubmissionSteps from '@/components/reimbursement/OaSubmissionSteps.vue'
@@ -220,8 +221,9 @@ const historyOpeningId = ref('')
 const historicalSubmission = ref<ReimbursementSubmission | null>(null)
 const hydratedLockedDraftId = ref('')
 const receiptLoadError = ref('')
+const attachmentPreviewVisible = ref(false)
 type AttentionKind = 'save' | 'workspace' | 'options' | 'submission'
-const attentionSuspended = computed(() => Boolean(historyVisible.value || pendingDepartmentApproval.value
+const attentionSuspended = computed(() => Boolean(historyVisible.value || attachmentPreviewVisible.value || pendingDepartmentApproval.value
   || confirmingDraftReload.value || recoveringReimbursement.value || submitFlowPending.value || expenseItemsCard.value?.hasOpenMaterialEditor))
 const pageAttention = computed(() => {
   const draft = drafts.currentDraft
@@ -859,19 +861,48 @@ async function saveGeneralApprovalSelection(ids: string[]): Promise<void> {
     if (scope === sessionScope()) verifyingRelatedApprovals.value = false
   }
 }
-const attachmentNames = computed(() => {
+const attachmentLabels = { bundle: '票据汇总.pdf', excel: '报销单.xlsx' }
+type ReviewAttachmentKind = keyof typeof attachmentLabels
+
+const attachmentKinds = computed<ReviewAttachmentKind[]>(() => {
   const draft = drafts.currentDraft
   if (draft?.status === 'LOCKED') {
-    return draft.attachmentMode === 'excel_only' ? ['报销单.xlsx'] : ['票据汇总.pdf', '报销单.xlsx']
+    return draft.attachmentMode === 'excel_only' ? ['excel'] : ['bundle', 'excel']
   }
   if (awaitingMaterialUpload.value || (!expense.items.length && !hasValidSubsidy.value)) return []
-  if (hasActiveMaterials.value) return ['票据汇总.pdf', '报销单.xlsx']
-  return excelOnlySubmission.value ? ['报销单.xlsx'] : []
+  if (hasActiveMaterials.value) return ['bundle', 'excel']
+  return excelOnlySubmission.value ? ['excel'] : []
 })
-const attachmentPendingHint = computed(() => awaitingMaterialUpload.value
-  ? '材料上传完成后会显示附件清单。'
-  : expense.items.length ? '请先上传报销材料。' : isGeneral.value
-    ? '填写费用明细后会显示附件清单。' : '填写费用明细或核对出差补助后会显示附件清单。')
+const attachmentNames = computed(() => attachmentKinds.value.map(kind => attachmentLabels[kind]))
+const attachmentPreview = ref<{ name: string; kind: ReviewAttachmentKind }>()
+let attachmentTrigger: HTMLElement | null = null
+
+function showAttachmentPreview(kind: ReviewAttachmentKind, trigger: HTMLElement | null): void {
+  if (attachmentPreview.value || !drafts.currentDraft) return
+  attachmentTrigger = trigger
+  attachmentPreview.value = { name: attachmentLabels[kind], kind }
+  attachmentPreviewVisible.value = true
+}
+
+function finishAttachmentPreview(): void {
+  const trigger = attachmentTrigger
+  attachmentTrigger = null
+  attachmentPreview.value = undefined
+  if (trigger?.isConnected) trigger.focus({ preventScroll: true })
+}
+
+watch([sessionScope, () => drafts.currentDraft?.id, () => drafts.currentDraft?.revision], () => {
+  attachmentTrigger = null
+  attachmentPreviewVisible.value = false
+  attachmentPreview.value = undefined
+}, { flush: 'sync' })
+const attachmentPendingHint = computed(() => {
+  if (awaitingMaterialUpload.value) {
+    return !formReadOnly.value && drafts.pendingUploads.length ? '' : '材料上传完成后会显示附件清单。'
+  }
+  if (expense.items.length) return '请先上传报销材料。'
+  return isGeneral.value ? '填写费用明细后会显示附件清单。' : '填写费用明细或核对出差补助后会显示附件清单。'
+})
 const outputAvailability = computed(() => reimbursementOutputAvailability(operationState.value, editingAvailability.value, {
   mobile: props.mobile, failedUploadReason: localUploadFailureReason.value,
   companyError: generalCompanyError.value, budgetError: generalBudgetError.value,
@@ -4171,9 +4202,11 @@ onBeforeUnmount(() => {
                 :preview-disabled-reason="previewDisabledReason"
                 :preview-disabled-description-id="materialPreviewNotice ? materialPreviewNoticeId : undefined"
                 :preview-pending="outputAvailability.previewPending"
+                :preview-active="!props.mobile || mobileStep === reviewStep"
                 :before-preview="props.mobile || formReadOnly ? undefined : prepareExcelPreview"
+                :open-document-preview="showAttachmentPreview"
               >
-                <template #submission>
+                <template #submission="{ openPreview, previewDisabled, previewBusy, previewDescription }">
                   <div
                     v-if="!formReadOnly && (localUploadFailureReason || drafts.pendingUploads.length || missingMaterialItems.length || materialSubmissionIssues.length)"
                     class="material-checklist"
@@ -4181,7 +4214,7 @@ onBeforeUnmount(() => {
                   >
                     <ActionableAlert
                       v-if="localUploadFailureReason"
-                      message="有文件上传失败，暂不能预览 Excel 或提交 OA。"
+                      message="有文件上传失败，暂不能预览报销单或提交 OA。"
                       :message-id="materialPreviewNotice === 'failed-upload' ? materialPreviewNoticeId : undefined"
                       type="warning"
                       role="status"
@@ -4199,7 +4232,7 @@ onBeforeUnmount(() => {
                     </ActionableAlert>
                     <ActionableAlert
                       v-if="drafts.pendingUploads.length"
-                      :message="`还有 ${drafts.pendingUploads.length} 份材料尚未完成上传，暂不能预览 Excel 或提交 OA。`"
+                      :message="`还有 ${drafts.pendingUploads.length} 份材料尚未完成上传，暂不能预览报销单或提交 OA。`"
                       :message-id="materialPreviewNotice === 'pending-upload' ? materialPreviewNoticeId : undefined"
                       type="warning"
                       role="status"
@@ -4237,7 +4270,7 @@ onBeforeUnmount(() => {
                     <ActionableAlert
                       v-for="(issue, index) in materialSubmissionIssues"
                       :key="issue.file.id"
-                      :message="index === 0 ? `还有 ${materialSubmissionIssues.length} 份材料待处理，处理后才能预览 Excel 或提交 OA。` : ''"
+                      :message="index === 0 ? `还有 ${materialSubmissionIssues.length} 份材料待处理，处理后才能预览报销单或提交 OA。` : ''"
                       :message-id="index === 0 && materialPreviewNotice === 'material-issue' ? materialPreviewNoticeId : undefined"
                       type="warning"
                       role="status"
@@ -4263,17 +4296,43 @@ onBeforeUnmount(() => {
                         data-testid="submission-attachments"
                       >
                         <strong>{{ drafts.currentDraft.status === 'LOCKED' ? 'OA 附件' : '预计 OA 附件' }}</strong>
-                        <ul v-if="attachmentNames.length">
+                        <ul v-if="attachmentKinds.length">
                           <li
-                            v-for="name in attachmentNames"
-                            :key="name"
+                            v-for="kind in attachmentKinds"
+                            :key="kind"
                           >
-                            {{ name }}
+                            <span v-if="kind === 'bundle' && !hasActiveMaterials">{{ attachmentLabels[kind] }}</span>
+                            <el-button
+                              v-else
+                              type="primary"
+                              link
+                              :disabled="previewDisabled"
+                              :aria-disabled="previewDisabled || previewBusy"
+                              :aria-busy="previewBusy && kind === 'excel'"
+                              :aria-describedby="previewDescription"
+                              :data-testid="kind === 'excel' ? (props.mobile ? 'mobile-excel-preview-button' : 'excel-preview-button') : 'bundle-preview-button'"
+                              @click="openPreview($event, kind)"
+                            >
+                              {{ attachmentLabels[kind] }}
+                            </el-button>
                           </li>
                         </ul>
-                        <p v-else>
+                        <p v-else-if="attachmentPendingHint">
                           {{ attachmentPendingHint }}
                         </p>
+                        <el-button
+                          v-if="!attachmentKinds.includes('excel')"
+                          type="primary"
+                          link
+                          :disabled="previewDisabled"
+                          :aria-disabled="previewDisabled || previewBusy"
+                          :aria-busy="previewBusy"
+                          :aria-describedby="previewDescription"
+                          :data-testid="props.mobile ? 'mobile-excel-preview-button' : 'excel-preview-button'"
+                          @click="openPreview($event)"
+                        >
+                          预览报销单
+                        </el-button>
                       </div>
                       <el-button
                         v-if="!props.mobile"
@@ -4372,6 +4431,13 @@ onBeforeUnmount(() => {
       class="visually-hidden"
       tabindex="-1"
     >报销内容</span>
+    <ReviewAttachmentPreview
+      v-if="attachmentPreview"
+      v-model="attachmentPreviewVisible"
+      :attachment="attachmentPreview"
+      :mobile="props.mobile"
+      @closed="finishAttachmentPreview"
+    />
     <ReimbursementAttentionNotice
       :notice="pageAttention"
       :mobile="props.mobile"

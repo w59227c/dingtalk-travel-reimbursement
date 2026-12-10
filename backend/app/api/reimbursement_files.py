@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from collections.abc import Awaitable
 from datetime import timedelta
-from typing import Annotated
+from typing import Annotated, Literal, TypeVar
 from urllib.parse import quote
 
+import anyio
 from fastapi import APIRouter, Depends, Header, Path, Query, Request, status
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -21,7 +23,8 @@ from app.schemas.common import binary_responses, json_responses, success
 from app.schemas.material_details import MaterialEdits
 from app.schemas.reimbursements import DraftRevisionRequest, ReimbursementDraftInput
 from app.schemas.responses import DraftFileListData, DraftFileMutationData
-from app.services.excel_generator import XLSX_MEDIA_TYPE, content_disposition
+from app.services.document_preview import generate_document_preview
+from app.services.excel_generator import XLSX_MEDIA_TYPE, WorkbookResult, content_disposition
 from app.services.excel_preview_tickets import (
     ExpiredExcelPreviewTicket,
     InvalidExcelPreviewTicket,
@@ -38,7 +41,7 @@ from app.services.general_reimbursement import refresh_general_catalog
 from app.services.multipart_uploads import parse_upload_files
 from app.services.oa_template_profiles import load_fresh_submission_catalog
 from app.services.ocr_service import OcrService
-from app.services.pdf_preview import render_pdf_preview_page_worker
+from app.services.pdf_preview import read_pdf_preview_layout_worker, render_pdf_preview_page_worker
 from app.services.process_jobs import (
     KillableProcessRunner,
     ProcessJobBusy,
@@ -62,12 +65,14 @@ from app.services.reimbursement_files import (
     begin_draft_files_clear,
     complete_draft_file_delete,
     complete_draft_files_clear,
+    generate_draft_bundle_preview,
     generate_draft_excel_preview,
     list_draft_files,
     map_reimbursement_storage_error,
     persist_draft_upload,
     read_draft_file_content,
     recognize_draft_file,
+    require_previewable_draft_file,
     serialize_draft_file,
     update_draft_file,
     validate_expense_source_conversion,
@@ -288,18 +293,42 @@ def preview_file(
     )
 
 
-@router.get(
-    "/reimbursements/drafts/{draft_id}/files/{file_id}/preview/pages/{page_number}",
-    response_class=Response, responses=binary_responses("image/png"),
-)
-async def preview_pdf_page(
+async def _cancel_preview_on_disconnect(request: Request, scope: anyio.CancelScope) -> None:
+    while (await request.receive())["type"] != "http.disconnect":
+        pass
+    scope.cancel()
+
+
+_PreviewResult = TypeVar("_PreviewResult")
+
+
+async def _render_until_disconnect(
+    request: Request, render: Awaitable[_PreviewResult], cancelled: ApiError,
+) -> _PreviewResult:
+    failure: Exception | None = None
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(_cancel_preview_on_disconnect, request, tasks.cancel_scope)
+        try:
+            return await render
+        except Exception as exc:
+            # Keep the render error available for the existing HTTP error mapping.
+            failure = exc
+        finally:
+            tasks.cancel_scope.cancel()
+    if failure is not None:
+        raise failure
+    raise cancelled
+
+
+async def _run_pdf_preview(
     draft_id: str,
     file_id: str,
-    page_number: Annotated[int, Path(ge=1, le=30)],
     request: Request,
-    database: Annotated[Session, Depends(get_db)],
-    current: Annotated[CurrentSession, Depends(get_reimbursement_session)],
-) -> Response:
+    database: Session,
+    current: CurrentSession,
+    page_number: int | None = None,
+) -> dict:
+    login = SessionIdentity.from_record(current.record)
     actor = draft_actor(current)
     try:
         file, content = read_draft_file_content(
@@ -317,13 +346,21 @@ async def preview_pdf_page(
     # Do not retain a SQLite read transaction while native rendering runs.
     database.rollback()
     settings: Settings = request.app.state.settings
-    try:
-        result = await request.app.state.file_validation_runner.run(
-            render_pdf_preview_page_worker,
-            content,
-            page_number,
-            settings.file_worker_limits,
+    runner = request.app.state.file_validation_runner
+    render = (
+        runner.run(
+            read_pdf_preview_layout_worker, content, settings.file_worker_limits,
             timeout_seconds=settings.image_validation_timeout_seconds,
+        )
+        if page_number is None
+        else runner.run(
+            render_pdf_preview_page_worker, content, page_number, settings.file_worker_limits,
+            timeout_seconds=settings.image_validation_timeout_seconds,
+        )
+    )
+    try:
+        result = await _render_until_disconnect(
+            request, render, ApiError("PDF_PREVIEW_CANCELLED", "已取消 PDF 预览", 499),
         )
     except ProcessJobBusy as exc:
         raise ApiError("PDF_PREVIEW_BUSY", "PDF 预览服务繁忙，请稍后重试", 429) from exc
@@ -335,7 +372,8 @@ async def preview_pdf_page(
             "PDF 兼容预览进程暂时失败，可返回快速预览或稍后再试",
             422,
         ) from exc
-    actor.require_current_delegation(database)
+    login.require_active(database)
+    require_previewable_draft_file(database, actor=actor, draft_id=draft_id, file_id=file_id)
 
     if not isinstance(result, dict) or not result.get("ok"):
         if isinstance(result, dict):
@@ -345,6 +383,36 @@ async def preview_pdf_page(
                 int(result.get("status", 422)),
             )
         raise ApiError("PDF_PREVIEW_FAILED", "PDF 页面暂时无法生成，请重试", 422)
+    return result
+
+
+@router.get("/reimbursements/drafts/{draft_id}/files/{file_id}/preview/layout")
+async def preview_pdf_layout(
+    draft_id: str,
+    file_id: str,
+    request: Request,
+    response: Response,
+    database: Annotated[Session, Depends(get_db)],
+    current: Annotated[CurrentSession, Depends(get_reimbursement_session)],
+):
+    result = await _run_pdf_preview(draft_id, file_id, request, database, current)
+    response.headers["Cache-Control"] = "no-store, private"
+    return success(result["pages"])
+
+
+@router.get(
+    "/reimbursements/drafts/{draft_id}/files/{file_id}/preview/pages/{page_number}",
+    response_class=Response, responses=binary_responses("image/png"),
+)
+async def preview_pdf_page(
+    draft_id: str,
+    file_id: str,
+    page_number: Annotated[int, Path(ge=1, le=30)],
+    request: Request,
+    database: Annotated[Session, Depends(get_db)],
+    current: Annotated[CurrentSession, Depends(get_reimbursement_session)],
+) -> Response:
+    result = await _run_pdf_preview(draft_id, file_id, request, database, current, page_number)
     rendered = result.get("content")
     page_count = result.get("pageCount")
     if (
@@ -577,6 +645,73 @@ async def open_excel_preview(
     )
 
 
+@router.post(
+    "/reimbursements/drafts/{draft_id}/attachment-preview/{kind}",
+    response_class=Response,
+    responses=binary_responses("application/pdf"),
+)
+async def preview_attachment(
+    draft_id: str,
+    kind: Literal["excel", "bundle"],
+    body: DraftRevisionRequest,
+    request: Request,
+    database: Annotated[Session, Depends(get_db)],
+    current: Annotated[CurrentSession, Depends(require_reimbursement_csrf)],
+) -> Response:
+    expected_revision = body.expected_revision
+    cancelled = ApiError("DOCUMENT_PREVIEW_CANCELLED", "已取消文档预览", 499)
+    if kind == "excel":
+        preview = await _render_until_disconnect(
+            request,
+            _generate_checked_excel(
+                draft_id=draft_id,
+                expected_revision=expected_revision,
+                request=request,
+                database=database,
+                current=current,
+                as_pdf=True,
+            ),
+            cancelled,
+        )
+        content, filename = preview.content, preview.filename
+    else:
+        actor = draft_actor(current)
+        login = SessionIdentity.from_record(current.record)
+        database.rollback()
+        content = await _render_until_disconnect(
+            request,
+            generate_document_preview(
+                lambda: generate_draft_bundle_preview(
+                    actor=actor,
+                    draft_id=draft_id,
+                    expected_revision=expected_revision,
+                    staging=request.app.state.reimbursement_staging,
+                    session_factory=request.app.state.database_session_factory,
+                    runner=request.app.state.bundle_preview_runner,
+                    worker_limits=request.app.state.settings.file_worker_limits,
+                ),
+            ),
+            cancelled,
+        )
+        filename = "票据汇总.pdf"
+        login.require_active(database)
+        require_previewable_draft(
+            database, actor=actor, draft_id=draft_id, expected_revision=expected_revision
+        )
+    return Response(
+        content=content,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": content_disposition(filename).replace(
+                "attachment;", "inline;", 1
+            ),
+            "Cache-Control": "no-store, private",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "sandbox",
+        },
+    )
+
+
 @router.post("/reimbursements/drafts/{draft_id}/excel-preview-ticket")
 async def create_excel_preview_ticket(
     draft_id: str,
@@ -731,6 +866,30 @@ async def _excel_preview_response(
     current: CurrentSession,
     history: bool = False,
 ) -> StreamingResponse:
+    result = await _generate_checked_excel(
+        draft_id=draft_id, expected_revision=expected_revision, request=request,
+        database=database, current=current, history=history,
+    )
+    return StreamingResponse(
+        iter((result.content,)),
+        media_type=XLSX_MEDIA_TYPE,
+        headers={
+            "Content-Disposition": content_disposition(result.filename),
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+async def _generate_checked_excel(
+    *,
+    draft_id: str,
+    expected_revision: int,
+    request: Request,
+    database: Session,
+    current: CurrentSession,
+    history: bool = False,
+    as_pdf: bool = False,
+) -> WorkbookResult:
     login = SessionIdentity.from_record(current.record)
     actor = history_draft_actor(database, current, draft_id) if history else draft_actor(current)
     employee_name = current.reimbursement_name
@@ -774,13 +933,7 @@ async def _excel_preview_response(
         expected_revision=expected_revision,
         settings=request.app.state.settings,
         session_factory=request.app.state.database_session_factory,
+        as_pdf=as_pdf,
     )
     login.require_active(database)
-    return StreamingResponse(
-        iter((result.content,)),
-        media_type=XLSX_MEDIA_TYPE,
-        headers={
-            "Content-Disposition": content_disposition(result.filename),
-            "Cache-Control": "no-store",
-        },
-    )
+    return result

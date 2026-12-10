@@ -37,9 +37,8 @@ const selectionRangeChanged = computed(() => {
   const visible = visibleRange.value
   return Boolean(applied && (applied.from !== visible.from || applied.to !== visible.to))
 })
-const defaultRangeChanged = computed(() => Boolean(activeRange.value?.defaultRangeEnd
+const rangeChanged = computed(() => selectionRangeChanged.value || Boolean(activeRange.value?.defaultRangeEnd
   && activeRange.value.defaultRangeEnd !== queryDay.value))
-const rangeChanged = computed(() => selectionRangeChanged.value || defaultRangeChanged.value)
 const querySequence = ref(0)
 const normalizedKeyword = computed(() => keyword.value.trim().toLowerCase())
 const resultScope = computed(() => JSON.stringify([
@@ -53,6 +52,7 @@ const complete = ref(false)
 const reusedResults = ref(false)
 const queryPolicy = ref<GeneralApprovalSearchResult['queryPolicy']>()
 const error = ref('')
+const queryComplete = computed(() => complete.value && !loading.value && !rangeChanged.value && !error.value)
 const errorCode = ref('')
 const templateInvalid = computed(() => [
   'GENERAL_APPROVAL_TEMPLATE_UNAVAILABLE', 'GENERAL_APPROVAL_TEMPLATE_EXCLUDED',
@@ -139,6 +139,11 @@ const items = ref<GeneralApproval[]>([])
 const queryItemIds = new Set<string>()
 const emptyDescription = computed(() => {
   if (props.readonly) return '未关联审批'
+  if (rangeChanged.value) {
+    return normalizedKeyword.value && items.value.length
+      ? '上次查询结果中没有匹配的审批'
+      : '上次查询未取得审批结果'
+  }
   if (quotaExceeded.value) return '钉钉 API 调用额度不足，暂时无法继续查询审批'
   if (errorCode.value === 'GENERAL_APPROVAL_TEMPLATE_DIRECTORY_LIMIT') return '请选择已加载的审批类别'
   if (error.value) return '审批查询未完成，请重试'
@@ -148,7 +153,6 @@ const emptyDescription = computed(() => {
     if (incomplete.value) return '审批类别加载未完成，请重新加载'
     return templatesLoaded.value && !templates.value.length ? '当前没有可查询的审批类别' : '请选择审批类别'
   }
-  if (rangeChanged.value) return '日期范围已修改，请查询审批'
   if (loading.value || nextCursor.value) return '已加载结果中暂无匹配审批，正在继续查询'
   if (incompleteReasons.value.includes('limit')) return '请缩小日期范围后再查询'
   if (directoryLimitOnly.value) return '当前类别暂无匹配审批，模板目录未读完'
@@ -485,7 +489,7 @@ onBeforeUnmount(() => { cancelSearch(); cancelTemplateLoad() })
     :rows="rows"
     :selected-ids="selectedIds"
     :result-scope="resultScope"
-    :search-label="!processCode || templateInvalid ? '刷新类别' : !activeRange || rangeChanged ? '查询审批' : '刷新审批'"
+    :search-label="processCode ? '查询审批' : '刷新类别'"
     :max-selections="limit"
     selection-help="可关联本人发起的各状态审批，选中或取消后自动保存。"
     @day-change="queryDay = $event"
@@ -528,47 +532,23 @@ onBeforeUnmount(() => { cancelSearch(); cancelTemplateLoad() })
         class="field-help"
         data-testid="general-approval-reused"
       >
-        已复用近 5 分钟内的审批目录或结果，点击「刷新审批」可获取最新信息。
+        已复用近 5 分钟内的审批目录或结果，点击「查询审批」可获取最新信息。
       </p>
       <p
-        v-if="loading || (activeRange && !rangeChanged)"
+        v-if="loading || activeRange"
         ref="queryStatus"
         class="field-help"
         role="status"
         tabindex="-1"
-        :data-testid="loading ? 'general-approval-query-progress' : complete && !error ? 'general-approval-query-complete' : 'general-approval-query-count'"
+        :data-testid="loading ? 'general-approval-query-progress' : queryComplete ? 'general-approval-query-complete' : 'general-approval-query-count'"
       >
         <template v-if="loading && !previousQueryFeedback">
           正在查询审批，已找到 {{ items.length }} 张，当前筛选 {{ filteredItems.length }} 张；结果仍在补充。
         </template>
         <template v-else>
-          {{ complete && !loading && !error ? '当前范围已查完，共查到' : '已查到' }} {{ items.length }} 张审批，当前筛选 {{ filteredItems.length }} 张。
+          {{ rangeChanged ? '上次查询找到' : queryComplete ? '当前范围已查完，共查到' : '已查到' }} {{ items.length }} 张审批，当前筛选 {{ filteredItems.length }} 张。
         </template>
       </p>
-      <ActionableAlert
-        v-if="defaultRangeChanged && !selectionRangeChanged"
-        message="默认日期范围已更新，当前仍展示上次查询结果。"
-        type="warning"
-        class="travel-query-alert"
-      >
-        <template #actions>
-          <el-button
-            link
-            type="primary"
-            :disabled="busy || readonly || loading"
-            @click="searchOrRefresh"
-          >
-            查询最新范围
-          </el-button>
-        </template>
-      </ActionableAlert>
-      <el-alert
-        v-else-if="rangeChanged"
-        title="日期范围已修改，请点击「查询审批」。当前仍展示上次查询结果。"
-        type="warning"
-        :closable="false"
-        class="travel-query-alert"
-      />
       <ActionableAlert
         v-if="displayedQueryFeedback"
         :message="displayedQueryFeedback.message"

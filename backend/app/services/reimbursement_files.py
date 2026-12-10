@@ -21,7 +21,7 @@ from starlette.datastructures import UploadFile
 from app.core.config import Settings
 from app.core.errors import ApiError
 from app.core.ocr_stages import measure_ocr_stage
-from app.domain.expenses import calculate_expense_totals
+from app.domain.expenses import calculate_expense_totals, expense_output_sort_key
 from app.domain.material_classification import (
     HOTEL_DATE_FIELDS,
     ITINERARY_DATE_FIELDS,
@@ -49,6 +49,7 @@ from app.models.reimbursement import (
 from app.models.session import UserSession
 from app.schemas.material_details import MaterialEdits
 from app.schemas.reimbursements import ReimbursementDraftInput
+from app.services.document_preview import generate_document_preview, render_workbook_pdf
 from app.services.excel_generator import (
     ResolvedProject,
     WorkbookResult,
@@ -58,6 +59,8 @@ from app.services.general_reimbursement import general_options, get_general_cata
 from app.services.multipart_uploads import prepare_spool_directory
 from app.services.oa_reimbursement_payload import (
     ExcelGenerationInput,
+    expense_attachment_ids,
+    general_detail_order,
     parse_locked_submission_snapshot,
     snapshot_excel_input,
     verify_excel_template,
@@ -68,7 +71,13 @@ from app.services.ocr_service import (
     OcrService,
     parsed_expense_payload,
 )
-from app.services.process_jobs import KillableProcessRunner
+from app.services.process_jobs import (
+    KillableProcessRunner,
+    ProcessJobBusy,
+    ProcessJobResourceLimit,
+    ProcessJobTimeout,
+)
+from app.services.receipt_bundle import render_receipt_bundle_preview
 from app.services.receipt_keywords import load_receipt_keyword_rules
 from app.services.reimbursement_drafts import (
     CatalogBinding,
@@ -1282,6 +1291,123 @@ async def recognize_draft_file(
         raise
 
 
+def _bundle_preview_manifest(
+    database: Session,
+    *,
+    actor: DraftActor,
+    draft_id: str,
+    expected_revision: int,
+) -> list[tuple[str, str, str, int, str]]:
+    # Only the workspace actor can read original material, including a locked draft.
+    require_owned_draft(database, draft_id=draft_id, actor=actor)
+    draft = require_previewable_draft(
+        database,
+        actor=actor,
+        draft_id=draft_id,
+        expected_revision=expected_revision,
+    )
+    _, files, _ = list_draft_files(database, draft_id=draft_id, actor=actor)
+    by_id = {file.id: file for file in files if file.file_status == "ACTIVE"}
+    if draft.status == ReimbursementDraftStatus.LOCKED.value:
+        submission = database.scalar(
+            select(ReimbursementSubmission).where(ReimbursementSubmission.draft_id == draft.id)
+        )
+        if submission is None:
+            raise ApiError(
+                "REIMBURSEMENT_DRAFT_CORRUPTED", "锁定报销缺少提交快照，请联系管理员", 500
+            )
+        locked = parse_locked_submission_snapshot(draft, submission)
+        originals = locked.original_files
+        if any(source.draft_file_id not in by_id for source in originals):
+            raise ApiError(
+                "REIMBURSEMENT_BUNDLE_UNAVAILABLE", "原件已清理，请在钉钉 OA 查看票据汇总", 409
+            )
+        manifest = [
+            (item.file_name, item.file_type, item.storage_key, item.size_bytes, item.sha256)
+            for item in originals
+        ]
+    else:
+        draft_input = ReimbursementDraftInput.model_validate_json(draft.input_json)
+        require_complete_draft_input(draft_input)
+        validate_draft_file_references(
+            database,
+            draft_id=draft.id,
+            draft_input=draft_input,
+            require_terminal_disposition=True,
+        )
+        if draft.kind == "general":
+            catalog = get_general_catalog(database)
+            require_draft_catalog_binding(draft, CatalogBinding.from_catalog(catalog))
+            subjects = general_options(catalog, "subjects")
+            values = {subject.value for subject in subjects}
+            if any(item.subject_value not in values for item in draft_input.items):
+                raise ApiError(
+                    "REIMBURSEMENT_SUBJECT_OPTION_INVALID",
+                    "费用科目已更新，请重新选择后再预览",
+                    409,
+                )
+            order = general_detail_order(draft_input.items, subjects)
+            ordered_items = [draft_input.items[index] for index in order]
+        else:
+            ordered_items = sorted(
+                draft_input.items,
+                key=lambda item: expense_output_sort_key(item.date, item.category),
+            )
+        ranks = {
+            file_id: index
+            for index, file_id in enumerate(expense_attachment_ids(ordered_items))
+        }
+        ordered_files = sorted(
+            by_id.values(), key=lambda file: (ranks.get(file.id, len(ranks)), file.sort_order)
+        )
+        manifest = [
+            (file.original_name, file.extension, file.storage_key, file.size_bytes, file.sha256)
+            for file in ordered_files
+        ]
+    return manifest
+
+
+async def generate_draft_bundle_preview(
+    *,
+    actor: DraftActor,
+    draft_id: str,
+    expected_revision: int,
+    staging: ReimbursementStaging,
+    session_factory: sessionmaker[Session],
+    runner: KillableProcessRunner,
+    worker_limits: dict[str, int],
+) -> bytes:
+    with session_factory() as database:
+        manifest = _bundle_preview_manifest(
+            database, actor=actor, draft_id=draft_id, expected_revision=expected_revision
+        )
+
+    try:
+        content = await runner.run(
+            render_receipt_bundle_preview, manifest, staging, worker_limits, timeout_seconds=25,
+        )
+    except ProcessJobBusy as exc:
+        raise ApiError("DOCUMENT_PREVIEW_BUSY", "文档预览正在生成，请稍后重试", 429) from exc
+    except ProcessJobTimeout as exc:
+        raise ApiError("DOCUMENT_PREVIEW_TIMEOUT", "票据汇总预览生成超时，请重试", 504) from exc
+    except ProcessJobResourceLimit as exc:
+        raise ApiError("DOCUMENT_PREVIEW_UNAVAILABLE", "票据汇总暂时无法预览，请重试", 503) from exc
+    if content is None:
+        raise _file_changed_error()
+    if not isinstance(content, bytes):
+        raise ApiError(*content)
+    # Ordinary expense templates can change independently of the draft revision.
+    with session_factory() as database:
+        current = _bundle_preview_manifest(
+            database, actor=actor, draft_id=draft_id, expected_revision=expected_revision
+        )
+        if current != manifest:
+            raise ApiError(
+                "REIMBURSEMENT_PREVIEW_CHANGED", "报销选项或材料已更新，请重新预览", 409
+            )
+    return content
+
+
 async def generate_draft_excel_preview(
     *,
     actor: DraftActor,
@@ -1290,6 +1416,7 @@ async def generate_draft_excel_preview(
     expected_revision: int,
     settings: Settings,
     session_factory: sessionmaker[Session],
+    as_pdf: bool = False,
 ) -> WorkbookResult:
     with session_factory() as database:
         snapshot = _workbook_preview_snapshot(
@@ -1320,9 +1447,14 @@ async def generate_draft_excel_preview(
         expense_labels=snapshot.excel.expense_labels,
         subject_labels=snapshot.excel.subject_labels,
     )
+    if as_pdf:
+        spool = prepare_spool_directory(settings)
+        pdf = await generate_document_preview(lambda: render_workbook_pdf(result.content, spool))
+        result = WorkbookResult(content=pdf, filename="报销单.pdf")
+    elif snapshot.filename:
+        result = replace(result, filename=snapshot.filename)
 
-    # Do not serve a workbook calculated from a draft that changed during the
-    # CPU-bound generation step.
+    # Check the saved content after the final rendering step, including PDF conversion.
     with session_factory() as database:
         current = require_previewable_draft(
             database,
@@ -1332,7 +1464,9 @@ async def generate_draft_excel_preview(
         )
         if current.input_json != snapshot.canonical_input_json:
             raise _revision_conflict_error()
-        if current.kind == "general" and current.status != ReimbursementDraftStatus.LOCKED.value:
+        if (as_pdf or current.kind == "general") and (
+            current.status != ReimbursementDraftStatus.LOCKED.value
+        ):
             latest = _workbook_preview_snapshot(
                 database,
                 actor=actor,
@@ -1345,7 +1479,7 @@ async def generate_draft_excel_preview(
                 raise ApiError(
                     "REIMBURSEMENT_PREVIEW_CHANGED", "报销选项或材料已更新，请重新预览", 409
                 )
-    return replace(result, filename=snapshot.filename) if snapshot.filename else result
+    return result
 
 
 def _workbook_preview_snapshot(
@@ -1448,19 +1582,9 @@ def _workbook_preview_snapshot(
     if catalog.is_general:
         subjects = general_options(catalog, "subjects")
         subject_labels = tuple(option.label for option in subjects)
-        by_value = {option.value: (index, option.label) for index, option in enumerate(subjects)}
-        order = tuple(
-            sorted(
-                range(len(draft_input.items)),
-                key=lambda index: (
-                    draft_input.items[index].date,
-                    by_value[draft_input.items[index].subject_value][0],
-                ),
-            )
-        )
-        expense_labels = tuple(
-            by_value[draft_input.items[index].subject_value][1] for index in order
-        )
+        order = general_detail_order(draft_input.items, subjects)
+        by_value = {option.value: option.label for option in subjects}
+        expense_labels = tuple(by_value[draft_input.items[index].subject_value] for index in order)
     return WorkbookPreviewSnapshot(
         canonical_input_json=draft.input_json,
         excel=ExcelGenerationInput(

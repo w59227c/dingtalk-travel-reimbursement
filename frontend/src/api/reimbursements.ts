@@ -419,6 +419,21 @@ export async function getReimbursementDraftExcelPreview(
   }
 }
 
+export async function getReimbursementAttachmentPreview(
+  draftId: string,
+  expectedRevision: number,
+  kind: 'excel' | 'bundle',
+  signal: AbortSignal,
+): Promise<Blob> {
+  const response = await http.post<Blob>(
+    `${draftUrl(draftId)}/attachment-preview/${kind}`,
+    { expectedRevision },
+    { responseType: 'blob', signal, timeout: EXCEL_PREVIEW_REQUEST_TIMEOUT_MS },
+  ).catch(normalizeBlobApiError)
+  if (response.data.type !== 'application/pdf') throw new Error('预览响应无效，请重试')
+  return response.data
+}
+
 export async function requestReimbursementDraftExcelPreviewTicket(
   draftId: string,
   expectedRevision: number,
@@ -486,6 +501,21 @@ export async function getReimbursementPdfPreviewPage(
     throw new Error('PDF 预览响应无效，请重试')
   }
   return { blob: response.data, pageNumber, pageCount }
+}
+
+export async function getReimbursementPdfPreviewLayout(
+  draftId: string,
+  fileId: string,
+  signal: AbortSignal,
+): Promise<{ width: number; height: number }[]> {
+  const response = await http.get<ApiEnvelope<{ width: number; height: number }[]>>(
+    `${fileUrl(draftId, fileId)}/preview/layout`, { signal, timeout: 60_000 },
+  )
+  const pages = response.data.data
+  if (!Array.isArray(pages) || !pages.length || pages.length > 30 || pages.some(page =>
+    !page || !Number.isFinite(page.width) || !Number.isFinite(page.height) || page.width <= 0 || page.height <= 0,
+  )) throw new Error('PDF 页面信息暂时无法读取')
+  return pages
 }
 
 export async function submitOaReimbursement(

@@ -9,6 +9,13 @@ from PIL import Image, ImageOps
 from pypdf import PdfReader, PdfWriter, Transformation
 
 from app.core.errors import ApiError
+from app.ocr.worker_limits import apply_worker_limits
+from app.services.reimbursement_staging import (
+    ReimbursementStaging,
+    StagingIntegrityError,
+    StagingLayoutError,
+    StagingObjectNotFound,
+)
 
 RECEIPT_BUNDLE_FILENAME = "票据汇总.pdf"
 _A4 = (595.2756, 841.8898)
@@ -21,6 +28,27 @@ class ReceiptBundleSource:
     file_name: str
     file_type: str
     content: bytes
+
+
+def render_receipt_bundle_preview(
+    manifest: list[tuple[str, str, str, int, str]],
+    staging: ReimbursementStaging,
+    worker_limits: dict[str, int],
+) -> bytes | tuple[str, str, int] | None:
+    """Render in a file worker. Missing or changed staged material returns None."""
+
+    def sources():
+        for name, file_type, key, size, digest in manifest:
+            content = staging.read_bytes(key, expected_size=size, expected_sha256=digest)
+            yield ReceiptBundleSource(name, file_type, content)
+
+    try:
+        apply_worker_limits(worker_limits)
+        return generate_receipt_bundle(sources(), max_bytes=staging.max_object_bytes)
+    except (StagingIntegrityError, StagingObjectNotFound, StagingLayoutError, OSError):
+        return None
+    except ApiError as exc:
+        return exc.code, exc.message, exc.status_code
 
 
 def generate_receipt_bundle(sources: Iterable[ReceiptBundleSource], *, max_bytes: int) -> bytes:
@@ -55,7 +83,7 @@ def generate_receipt_bundle(sources: Iterable[ReceiptBundleSource], *, max_bytes
                     _append_image(writer, source.content)
                 else:
                     raise ValueError("unsupported source format")
-            except ApiError:
+            except (ApiError, MemoryError):
                 raise
             except Exception as exc:
                 raise ApiError(
@@ -74,6 +102,12 @@ def generate_receipt_bundle(sources: Iterable[ReceiptBundleSource], *, max_bytes
                 413,
             )
         return output.getvalue()
+    except MemoryError as exc:
+        raise ApiError(
+            "REIMBURSEMENT_BUNDLE_RESOURCE_LIMIT",
+            "票据汇总超过处理资源限制，请压缩较大的材料后重试",
+            422,
+        ) from exc
     finally:
         writer.close()
 

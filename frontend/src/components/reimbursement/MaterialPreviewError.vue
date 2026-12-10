@@ -7,6 +7,7 @@ const props = defineProps<{
   message: string
   loading: boolean
   retry: () => Promise<void>
+  retryDisabled?: boolean
   focusPreview: () => void
 }>()
 
@@ -30,6 +31,7 @@ async function retryPreview(event: MouseEvent): Promise<void> {
         type="primary"
         link
         :busy="loading"
+        :disabled="retryDisabled"
         @click="retryPreview"
       >
         重试预览
@@ -40,5 +42,4 @@ async function retryPreview(event: MouseEvent): Promise<void> {
 
 <style scoped>
 .receipt-preview-error { flex: none; }
-.receipt-preview-error:not(:last-child) { margin-bottom: 8px; }
 </style>

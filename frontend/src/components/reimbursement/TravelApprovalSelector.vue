@@ -78,16 +78,14 @@ const hasLoadedRange = computed(() => {
   const range = from && to ? { from, to } : defaultApprovalQueryWindow(queryDay.value)
   return loaded?.from === range.from && loaded.to === range.to
 })
+const showingPreviousResults = computed(() => Boolean(drafts.travelApprovalQueryWindow) && !hasLoadedRange.value)
 const queryError = computed(() => localError.value || drafts.travelApprovalsError)
-const loadedRangeNotice = computed(() => {
-  const loaded = drafts.travelApprovalQueryWindow
-  if (!loaded || queryError.value) return ''
-  if (hasLoadedRange.value) return `当前结果的查询范围：${loaded.from} 至 ${loaded.to}`
-  return drafts.loadingTravelApprovals
-    ? '正在查询新范围，当前仍显示上次查询结果。'
-    : '日期范围已修改。当前仍显示上次查询结果，请查询新范围。'
-})
 const emptyDescription = computed(() => {
+  if (showingPreviousResults.value) {
+    return normalizedKeyword.value && drafts.travelApprovals.length
+      ? '上次查询结果中没有匹配的审批'
+      : '上次查询未取得审批结果'
+  }
   if (localError.value || drafts.travelApprovalsError) {
     return queryNeedsAdjustment.value ? '请调整查询日期后重新查询' : '审批查询未完成，请重试'
   }
@@ -317,7 +315,7 @@ function departmentLabelFor(row: ApprovalRow): string {
     :empty-description="emptyDescription"
     :rows="rows"
     :result-scope="resultScope"
-    :search-label="hasLoadedRange ? '刷新审批' : '查询审批'"
+    :previous-results="!readonly && showingPreviousResults && Boolean(drafts.travelApprovals.length && rows.length)"
     :selected-ids="selectedIds"
     :unavailable-reason="unavailableReason"
     :selection-help="departmentChoices ? '选择审批并确认后更换部门。找不到时可筛选日期或标题。' : undefined"
@@ -346,13 +344,6 @@ function departmentLabelFor(row: ApprovalRow): string {
       </p>
     </template>
     <template #notifications>
-      <el-alert
-        v-if="loadedRangeNotice"
-        :title="loadedRangeNotice"
-        :type="hasLoadedRange || drafts.loadingTravelApprovals ? 'primary' : 'warning'"
-        :closable="false"
-        class="travel-query-alert"
-      />
       <ActionableAlert
         v-if="!readonly && queryError"
         :message="queryError"

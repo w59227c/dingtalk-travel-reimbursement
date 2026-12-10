@@ -142,6 +142,7 @@ backend_options=(
   --tmpfs /app/data:uid=10001,gid=10001,mode=0700,size=268435456
   --tmpfs /app/staging:uid=10001,gid=10001,mode=0700,size=268435456
   --tmpfs /tmp/expense:uid=10001,gid=10001,mode=0700,size=1073741824
+  --tmpfs /var/tmp:uid=10001,gid=10001,mode=0700,size=4194304
   --env APP_ENV=production --env DATABASE_URL=sqlite:////app/data/app.db
   --env REIMBURSEMENT_STAGING_DIR=/app/staging
   --env DINGTALK_CLIENT_ID=ci-smoke-client --env DINGTALK_CLIENT_SECRET=ci-smoke-noncredential
@@ -151,6 +152,31 @@ backend_options=(
   --env OCR_ENABLED=true --env OCR_FAKE_ENABLED=false
   --env PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK=1
 )
+
+echo 'Checking workbook preview conversion with networking disabled'
+docker run --rm --network none "${backend_options[@]}" --env TMPDIR=/tmp/expense \
+  --entrypoint python "$backend_image" -c '
+import asyncio
+from io import BytesIO
+from pathlib import Path
+from pypdf import PdfReader
+from app.domain.expenses import calculate_expense_totals
+from app.services.document_preview import render_workbook_pdf
+from app.services.excel_generator import ResolvedProject, generate_expense_workbook
+
+workbook = generate_expense_workbook(
+    template_path=Path("app/templates/expense_template.xlsx"),
+    employee_name="合成员工",
+    department_name="合成部门",
+    project=ResolvedProject("合成报销预览", "合成预算"),
+    trip=None,
+    items=(),
+    subsidy=None,
+    totals=calculate_expense_totals((), None),
+)
+pdf = asyncio.run(render_workbook_pdf(workbook.content, Path("/tmp/expense")))
+assert "合成报销预览" in PdfReader(BytesIO(pdf)).pages[0].extract_text()
+'
 
 echo 'Checking real OCR initialization and inference with networking disabled'
 # Mount the checker as a real script so its OCR worker can spawn. Only the

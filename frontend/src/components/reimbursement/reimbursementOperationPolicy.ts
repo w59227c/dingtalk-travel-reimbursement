@@ -157,15 +157,15 @@ export function reimbursementOutputAvailability(
   }
 
   if (activity.processingFiles) {
-    return { previewReason: '请等待本批文件上传和识别完成后再预览 Excel', submitReason, previewPending: true }
+    return { previewReason: '请等待本批文件上传和识别完成后再预览报销单', submitReason, previewPending: true }
   }
   const unavailableReason = (draft?.unavailable ? '当前报销记录已不可用，请新开一笔重新填写' : '')
     || (draft?.recoveryPending && draft.expired ? '保留的材料已过期，请新开报销并重新上传材料' : '')
   if (unavailableReason) return { previewReason: unavailableReason, submitReason }
   if (draft?.recoveryPending || activity.recovering) {
-    return { previewReason: '请等待材料恢复完成后再预览 Excel', submitReason, previewPending: true }
+    return { previewReason: '请等待材料恢复完成后再预览报销单', submitReason, previewPending: true }
   }
-  const higherPriorityReason = (verification.workspaceUncertain ? '请先核对当前报销，确认新开结果后再预览 Excel' : '')
+  const higherPriorityReason = (verification.workspaceUncertain ? '请先核对当前报销，确认新开结果后再预览报销单' : '')
     || (draft?.retired && draft.status !== 'LOCKED' ? '请先打开当前报销' : '')
     || (state.mode.general && state.options.changed && draft?.status !== 'LOCKED' ? 'OA 表单已更新，请按新表单重新填写' : '')
     || input.companyError || input.budgetError || input.itemReadinessError
@@ -176,10 +176,10 @@ export function reimbursementOutputAvailability(
     || input.subsidyInputError || (editing.allowed ? input.subsidyCalculationReason : '')
   if (higherPriorityReason) return { previewReason: higherPriorityReason, submitReason }
   if (editing.allowed && input.pendingUploadCount) {
-    return { previewReason: '请等待材料上传完成后再预览 Excel', submitReason, materialPreviewNotice: 'pending-upload' }
+    return { previewReason: '请等待材料上传完成后再预览报销单', submitReason, materialPreviewNotice: 'pending-upload' }
   }
   if (editing.allowed && input.materialIssueCount) {
-    return { previewReason: '请先处理全部待确认或未完成的材料（含待关联材料），再预览 Excel', submitReason, materialPreviewNotice: 'material-issue' }
+    return { previewReason: '请先处理全部待确认或未完成的材料（含待关联材料），再预览报销单', submitReason, materialPreviewNotice: 'material-issue' }
   }
 
   const missingSelectionReason = (state.mode.general && !input.companySelected ? '请先选择报销主体' : '')
@@ -189,7 +189,7 @@ export function reimbursementOutputAvailability(
     return { previewReason: '正在核验关联审批，请稍候', submitReason, previewPending: true }
   }
   if (input.mobile && editing.allowed && input.saveError) {
-    return { previewReason: '保存失败，请重试保存后再打开 Excel', submitReason }
+    return { previewReason: '保存失败，请重试保存后再预览报销单', submitReason }
   }
   const previewReason = (input.mobile && editing.allowed && (activity.saving || input.formDirty) ? '正在保存当前内容，请稍候' : '')
     || (activity.submitting ? '正在提交，请稍候' : '')

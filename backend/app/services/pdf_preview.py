@@ -11,6 +11,28 @@ PDF_PREVIEW_MAX_DIMENSION = 2_200
 PDF_PREVIEW_MAX_SCALE = 2.0
 
 
+def read_pdf_preview_layout_worker(
+    content: bytes,
+    raw_worker_limits: dict[str, int],
+) -> dict[str, Any]:
+    apply_worker_limits(raw_worker_limits)
+    try:
+        import pypdfium2 as pdfium
+
+        document = pdfium.PdfDocument(content)
+        try:
+            if not 1 <= len(document) <= 30:
+                return {"ok": False}
+            sizes = [document.get_page_size(index) for index in range(len(document))]
+            if any(not math.isfinite(value) or value <= 0 for size in sizes for value in size):
+                return {"ok": False}
+            return {"ok": True, "pages": [{"width": w, "height": h} for w, h in sizes]}
+        finally:
+            document.close()
+    except (ImportError, OSError, RuntimeError, ValueError):
+        return {"ok": False}
+
+
 def render_pdf_preview_page_worker(
     content: bytes,
     page_number: int,

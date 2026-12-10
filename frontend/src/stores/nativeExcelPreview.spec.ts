@@ -90,4 +90,19 @@ describe('native preview session isolation', () => {
     expect(bridge.openDocument).not.toHaveBeenCalled()
     expect(store.currentDraft.id).toBe('replacement-session-draft')
   })
+
+  it('rejects an old preview when the revision changes while the ticket is pending', async () => {
+    const store = useReimbursementDraftStore()
+    store.currentDraft = draft()
+    type Ticket = Awaited<ReturnType<typeof requestReimbursementDraftExcelPreviewTicket>>
+    let receive!: (ticket: Ticket) => void
+    vi.mocked(requestReimbursementDraftExcelPreviewTicket).mockReturnValue(new Promise(resolve => { receive = resolve }))
+    bridge.downloadFile = vi.fn()
+    const opening = store.openExcelPreviewInDingTalk()
+    store.currentDraft = draft('draft-1', 2)
+    receive({ downloadUrl: '/api/native/synthetic', downloadToken: 'synthetic-ticket', fileType: 'xlsx' })
+    await expect(opening).rejects.toMatchObject({ name: 'AbortError' })
+    expect(bridge.downloadFile).not.toHaveBeenCalled()
+    expect(store.downloadingPreview).toBe(false)
+  })
 })

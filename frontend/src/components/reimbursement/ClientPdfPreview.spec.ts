@@ -1,6 +1,7 @@
 import ElementPlus from 'element-plus'
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { h, nextTick, ref, shallowRef } from 'vue'
 
 import ClientPdfPreview from './ClientPdfPreview.vue'
 
@@ -19,201 +20,223 @@ vi.mock('pdfjs-dist/legacy/build/pdf.worker.min.mjs?url', () => ({
 }))
 
 describe('ClientPdfPreview', () => {
-  const render = vi.fn(() => ({ promise: Promise.resolve(), cancel: vi.fn() }))
-  const getPage = vi.fn(async () => ({
-    getViewport: ({ scale }: { scale: number }) => ({ width: 100 * scale, height: 200 * scale }),
-    render,
-  }))
+  const render = vi.fn()
+  const getPage = vi.fn()
   const destroyDocument = vi.fn(async () => undefined)
   const destroyLoadingTask = vi.fn(async () => undefined)
+  const source = new Blob(['pdf'], { type: 'application/pdf' })
+  const bitmapImage = new Blob(['png'], { type: 'image/png' })
+  const promiseRuntime = Promise as PromiseConstructor & { withResolvers?: unknown }
+  let width: number
+  let updateWidth: () => void
+  let showPages: (pages: number[]) => void
   let originalWithResolvers: unknown
 
   beforeEach(() => {
-    vi.clearAllMocks()
-    pdfMocks.workerOptions.workerSrc = ''
+    vi.resetAllMocks()
+    vi.stubGlobal('AbortController', class extends AbortController {
+      constructor() {
+        super()
+        Object.defineProperty(this.signal, 'throwIfAborted', { value: undefined })
+      }
+    })
+    width = 342
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockImplementation(() => width)
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({} as CanvasRenderingContext2D)
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(notify: () => void) { updateWidth = notify }
+      observe() {}
+      disconnect() {}
+    })
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(notify: (entries: { target: HTMLElement; isIntersecting: boolean }[]) => void) {
+        showPages = pages => notify(this.elements.map(target => ({
+          target, isIntersecting: pages.includes(Number(target.dataset.previewPage)),
+        })))
+      }
+      elements: HTMLElement[] = []
+      observe(element: HTMLElement) { this.elements.push(element) }
+      disconnect() { this.elements = [] }
+    })
+    render.mockImplementation(() => ({ promise: Promise.resolve(), cancel: vi.fn() }))
+    getPage.mockResolvedValue({
+      getViewport: ({ scale }: { scale: number }) => ({ width: 595 * scale, height: 842 * scale }),
+      render,
+    })
     pdfMocks.getDocument.mockReturnValue({
       promise: Promise.resolve({ numPages: 2, getPage, destroy: destroyDocument }),
       destroy: destroyLoadingTask,
     })
-    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage: vi.fn() } as unknown as CanvasRenderingContext2D)
-    const promiseConstructor = Promise as PromiseConstructor & { withResolvers?: unknown }
-    originalWithResolvers = promiseConstructor.withResolvers
+    originalWithResolvers = promiseRuntime.withResolvers
   })
 
   afterEach(() => {
     Object.defineProperty(Promise, 'withResolvers', {
-      configurable: true,
-      writable: true,
-      value: originalWithResolvers,
+      configurable: true, writable: true, value: originalWithResolvers,
     })
+    vi.unstubAllGlobals()
     vi.restoreAllMocks()
   })
 
-  it('renders an authenticated PDF blob on canvas and supports paging in an older WebView runtime', async () => {
-    Object.defineProperty(Promise, 'withResolvers', {
-      configurable: true,
-      writable: true,
-      value: undefined,
-    })
-    const wrapper = mount(ClientPdfPreview, {
-      props: { source: new Blob(['pdf'], { type: 'application/pdf' }) },
-      global: { plugins: [ElementPlus] },
-    })
-    await flushPromises()
+  const mountPdf = () => mount(ClientPdfPreview, { props: { source }, global: { plugins: [ElementPlus] } })
 
-    await vi.waitFor(() => expect(getPage).toHaveBeenCalledWith(1))
-    expect(typeof (Promise as PromiseConstructor & { withResolvers?: unknown }).withResolvers).toBe('function')
-    expect(pdfMocks.getDocument).toHaveBeenCalledWith({
-      data: expect.any(Uint8Array),
-      isEvalSupported: false,
-      useWorkerFetch: false,
-      CMapReaderFactory: expect.any(Function),
-    })
+  it('reserves every page but renders only pages near the viewport in an older WebView', async () => {
+    Object.defineProperty(Promise, 'withResolvers', { configurable: true, writable: true, value: undefined })
+    const wrapper = mountPdf()
+    await vi.waitFor(() => expect(wrapper.findAll('[data-preview-page]')).toHaveLength(2))
+    expect(typeof promiseRuntime.withResolvers).toBe('function')
+    expect(pdfMocks.getDocument).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.any(Uint8Array), isEvalSupported: false, useWorkerFetch: false,
+    }))
     expect(pdfMocks.workerOptions.workerSrc).toBe('/assets/pdf.worker.mjs')
-    expect(wrapper.vm.pageNumber).toBe(1)
-    expect(wrapper.emitted('page-count')).toEqual([[2]])
+    expect(render).not.toHaveBeenCalled()
+    showPages([1])
+    await vi.waitFor(() => expect(wrapper.findAll('canvas')).toHaveLength(1))
     expect(render).toHaveBeenCalledOnce()
+    showPages([2])
+    await vi.waitFor(() => expect(wrapper.find('[data-preview-page="2"] canvas').exists()).toBe(true))
+    expect(wrapper.find('[data-preview-page="1"] canvas').exists()).toBe(false)
     expect(wrapper.emitted('failed')).toBeUndefined()
-
-    wrapper.vm.$.exposed?.changePage(2)
-    await flushPromises()
-    await vi.waitFor(() => expect(getPage).toHaveBeenCalledWith(2))
-    expect(wrapper.vm.pageNumber).toBe(2)
     wrapper.unmount()
+    expect(destroyDocument).toHaveBeenCalledOnce()
   })
 
-  it('renders at the real mobile pixel ratio so fitted PDF text stays sharp', async () => {
+  it('renders fitted text at the mobile device pixel ratio', async () => {
     vi.spyOn(window, 'devicePixelRatio', 'get').mockReturnValue(3)
-    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(342)
-    getPage.mockResolvedValueOnce({
-      getViewport: ({ scale }: { scale: number }) => ({
-        width: 595 * scale,
-        height: 842 * scale,
-      }),
-      render,
-    })
-    const wrapper = mount(ClientPdfPreview, {
-      props: { source: new Blob(['pdf'], { type: 'application/pdf' }) },
-      global: { plugins: [ElementPlus] },
-    })
-
-    await vi.waitFor(() => expect(render).toHaveBeenCalledOnce())
-
+    const wrapper = mountPdf()
+    await vi.waitFor(() => expect(wrapper.vm.toolbarBusy).toBe(false))
+    showPages([1])
+    await vi.waitFor(() => expect(wrapper.find('canvas').exists()).toBe(true))
     const canvas = wrapper.get('canvas').element as HTMLCanvasElement
-    expect(canvas.style.width).toBe('318px')
     expect(canvas.width).toBe(954)
     expect(canvas.height).toBe(1351)
+    expect(wrapper.get('[data-preview-page="1"]').attributes('style')).toContain('width: 318px')
     wrapper.unmount()
   })
 
-  it('keeps the rendered page after a page turn fails and retries the requested page', async () => {
-    const wrapper = mount(ClientPdfPreview, {
-      props: { source: new Blob(['pdf'], { type: 'application/pdf' }) },
-      global: { plugins: [ElementPlus] },
+  it('retries only the failed bitmap page and keeps the neighboring page', async () => {
+    const createObjectURL = vi.fn().mockReturnValue('blob:synthetic')
+    const revokeObjectURL = vi.fn()
+    vi.stubGlobal('URL', class extends URL {
+      static createObjectURL = createObjectURL
+      static revokeObjectURL = revokeObjectURL
     })
-    try {
-      await flushPromises()
-      await vi.waitFor(() => expect(wrapper.vm.toolbarBusy).toBe(false))
-      const canvas = wrapper.get('canvas').element
-      const dimensions = [canvas.width, canvas.height]
-      getPage.mockRejectedValueOnce(new Error('page unavailable'))
-      wrapper.vm.$.exposed?.changePage(2)
-      await flushPromises()
-      expect(wrapper.text()).toContain('当前页面已保留')
-      expect(wrapper.vm.pageNumber).toBe(1)
-      expect([canvas.width, canvas.height]).toEqual(dimensions)
-      expect(wrapper.emitted('failed')).toBeUndefined()
-      await wrapper.get('.actionable-alert button').trigger('click')
-      await flushPromises()
-      expect(getPage).toHaveBeenLastCalledWith(2)
-      expect(wrapper.vm.pageNumber).toBe(2)
-    } finally { wrapper.unmount() }
+    const readPageSizes = vi.fn().mockResolvedValue([{ width: 300, height: 500 }, { width: 500, height: 300 }])
+    const readPageImage = vi.fn().mockResolvedValueOnce(bitmapImage)
+      .mockRejectedValueOnce(new Error('page unavailable')).mockResolvedValue(bitmapImage)
+    const wrapper = mount(ClientPdfPreview, {
+      props: { source: null, bitmap: true, readPageSizes, readPageImage }, global: { plugins: [ElementPlus] },
+    })
+    await vi.waitFor(() => expect(wrapper.findAll('[data-preview-page]')).toHaveLength(2))
+    showPages([1, 2])
+    await vi.waitFor(() => expect(wrapper.text()).toContain('重试第 2 页'))
+    const first = wrapper.get('[data-preview-page="1"] img').element
+    await wrapper.get('[data-preview-page="2"] button').trigger('click')
+    await vi.waitFor(() => expect(wrapper.findAll('img')).toHaveLength(2))
+    expect(readPageImage.mock.calls.map(([page]) => page)).toEqual([1, 2, 2])
+    expect(wrapper.get('[data-preview-page="1"] img').element).toBe(first)
+    wrapper.unmount()
+    expect(revokeObjectURL).toHaveBeenCalledTimes(2)
   })
 
-  it('uses the new width when the target page is still rendering', async () => {
-    let width = 342
-    let resize!: (nextWidth: number) => void
-    let finish!: () => void
-    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockImplementation(() => width)
-    vi.stubGlobal('ResizeObserver', class {
-      constructor(notify: (entries: { contentRect: { width: number } }[]) => void) {
-        resize = nextWidth => notify([{ contentRect: { width: nextWidth } }])
-      }
-      observe() {}
-      unobserve() {}
-      disconnect() {}
-    })
-    const wrapper = mount(ClientPdfPreview, {
-      props: { source: new Blob(['pdf'], { type: 'application/pdf' }) },
-      global: { plugins: [ElementPlus] },
-    })
-    try {
-      await vi.waitFor(() => expect(wrapper.vm.toolbarBusy).toBe(false))
-      render.mockReturnValueOnce({
-        promise: new Promise<void>(resolve => { finish = resolve }),
-        cancel: vi.fn(),
-      })
-      wrapper.vm.$.exposed?.changePage(2)
-      await vi.waitFor(() => expect(render).toHaveBeenCalledTimes(2))
-      width = 262
-      resize(width)
-      finish()
-      await flushPromises()
-      expect(wrapper.get('canvas').element.style.width).toBe('238px')
-      expect(wrapper.vm.pageNumber).toBe(2)
-      expect(getPage).toHaveBeenLastCalledWith(2)
-    } finally {
-      wrapper.unmount()
-      vi.unstubAllGlobals()
-    }
+  it('retries a failed PDF page without reloading the document', async () => {
+    const wrapper = mountPdf()
+    await vi.waitFor(() => expect(wrapper.vm.toolbarBusy).toBe(false))
+    showPages([1])
+    await vi.waitFor(() => expect(wrapper.find('[data-preview-page="1"] canvas').exists()).toBe(true))
+    const first = wrapper.get('canvas').element
+    render.mockImplementationOnce(() => ({ promise: Promise.reject(new Error('page unavailable')), cancel: vi.fn() }))
+    showPages([1, 2])
+    const target = wrapper.get('[data-preview-page="2"]')
+    await vi.waitFor(() => expect(target.text()).toContain('重试第 2 页'))
+    expect(wrapper.emitted('pageFailed')).toHaveLength(1)
+    expect(wrapper.emitted('failed')).toBeUndefined()
+    await target.get('button').trigger('click')
+    await vi.waitFor(() => expect(target.find('canvas').exists()).toBe(true))
+    expect(wrapper.get('[data-preview-page="1"] canvas').element).toBe(first)
+    expect(pdfMocks.getDocument).toHaveBeenCalledOnce()
+    wrapper.unmount()
   })
 
-  it('waits for the receipt tab to have a usable width before enabling the preview controls', async () => {
-    let width = 0
-    let resize!: (nextWidth: number) => void
-    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockImplementation(() => width)
-    vi.stubGlobal('ResizeObserver', class {
-      constructor(notify: (entries: { contentRect: { width: number } }[]) => void) {
-        resize = nextWidth => notify([{ contentRect: { width: nextWidth } }])
-      }
-      observe() {}
-      unobserve() {}
-      disconnect() {}
+  it('keeps an unreadable page out of the initial load and retries its metadata locally', async () => {
+    const page = await getPage(1)
+    getPage.mockImplementation(async (number: number) => {
+      if (number === 2) throw new Error('unreadable page metadata')
+      return page
     })
-    const wrapper = mount(ClientPdfPreview, {
-      props: { source: new Blob(['pdf'], { type: 'application/pdf' }) },
-      global: { plugins: [ElementPlus] },
-    })
-    try {
-      await flushPromises()
-      expect(pdfMocks.getDocument).toHaveBeenCalledOnce()
-      expect(render).not.toHaveBeenCalled()
-      expect(wrapper.vm.toolbarBusy).toBe(true)
-      width = 280
-      resize(width)
-      await flushPromises()
-      expect(wrapper.get('canvas').element.style.width).toBe('256px')
-      expect(wrapper.vm.toolbarBusy).toBe(false)
-      expect(wrapper.vm.zoom).toBe(100)
-    } finally {
-      wrapper.unmount()
-      vi.unstubAllGlobals()
-    }
-  })
-
-  it('hands unsupported client rendering to the compatible preview exactly once', async () => {
-    pdfMocks.getDocument.mockReturnValue({
-      promise: Promise.reject(new Error('unsupported runtime')),
+    const retryPage = vi.fn().mockResolvedValue(page)
+    pdfMocks.getDocument.mockReturnValueOnce({
+      promise: Promise.resolve({ numPages: 2, getPage, destroy: destroyDocument }),
+      destroy: destroyLoadingTask,
+    }).mockReturnValueOnce({
+      promise: Promise.resolve({ numPages: 2, getPage: retryPage }),
       destroy: destroyLoadingTask,
     })
-    const wrapper = mount(ClientPdfPreview, {
-      props: { source: new Blob(['pdf'], { type: 'application/pdf' }) },
-      global: { plugins: [ElementPlus] },
-    })
-    await flushPromises()
+    const wrapper = mountPdf()
+    await vi.waitFor(() => expect(wrapper.findAll('[data-preview-page]')).toHaveLength(2))
+    expect(getPage).not.toHaveBeenCalledWith(2)
+    showPages([1])
+    await vi.waitFor(() => expect(wrapper.find('canvas').exists()).toBe(true))
+    const first = wrapper.get('canvas').element
+    showPages([1, 2])
+    const second = wrapper.get('[data-preview-page="2"]')
+    await vi.waitFor(() => expect(second.text()).toContain('重试第 2 页'))
+    await second.get('button').trigger('click')
+    await vi.waitFor(() => expect(second.find('canvas').exists()).toBe(true))
+    expect(retryPage).toHaveBeenCalledExactlyOnceWith(2)
+    expect(wrapper.get('[data-preview-page="1"] canvas').element).toBe(first)
+    expect(wrapper.emitted('failed')).toBeUndefined()
+    wrapper.unmount()
+  })
 
-    await vi.waitFor(() => expect(wrapper.emitted('failed')).toHaveLength(1))
-    expect(wrapper.emitted('failed')?.[0]).toEqual(['PDF 加载失败'])
+  it('retains a rendered image while switching to a PDF that is still being read', async () => {
+    const document = shallowRef<Blob | null>(null)
+    const bitmap = ref(true)
+    const wrapper = mount({
+      setup: () => () => h(ClientPdfPreview, {
+        source: document.value, bitmap: bitmap.value,
+        readPageSizes: async () => [{ width: 595, height: 842 }, { width: 595, height: 842 }],
+        readPageImage: async () => bitmapImage,
+      }),
+    })
+    await vi.waitFor(() => expect(wrapper.findAll('[data-preview-page]')).toHaveLength(2))
+    showPages([1])
+    await vi.waitFor(() => expect(wrapper.find('img').exists()).toBe(true))
+    const image = wrapper.get('img').element
+    bitmap.value = false
+    await nextTick()
+    expect(wrapper.get('img').element).toBe(image)
+    document.value = source
+    await vi.waitFor(() => expect(wrapper.find('canvas').exists()).toBe(true))
+    expect(wrapper.find('img').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('waits for the receipt tab width and redraws when it narrows', async () => {
+    width = 0
+    const wrapper = mountPdf()
+    await vi.waitFor(() => expect(wrapper.findAll('[data-preview-page]')).toHaveLength(2))
+    showPages([1])
+    await flushPromises()
+    expect(render).not.toHaveBeenCalled()
+    expect(wrapper.vm.toolbarBusy).toBe(true)
+    width = 280
+    updateWidth()
+    await vi.waitFor(() => expect(wrapper.vm.toolbarBusy).toBe(false))
+    await vi.waitFor(() => expect(wrapper.find('canvas').exists()).toBe(true))
+    width = 262
+    updateWidth()
+    await vi.waitFor(() => expect(wrapper.get('[data-preview-page="1"]').attributes('style')).toContain('width: 238px'))
+    await vi.waitFor(() => expect(render).toHaveBeenCalledTimes(2))
+    wrapper.unmount()
+  })
+
+  it('hands an unsupported client renderer to the compatible preview once', async () => {
+    pdfMocks.getDocument.mockReturnValue({
+      promise: Promise.reject(new Error('unsupported runtime')), destroy: destroyLoadingTask,
+    })
+    const wrapper = mountPdf()
+    await vi.waitFor(() => expect(wrapper.emitted('failed')).toEqual([['PDF 加载失败']]))
     wrapper.unmount()
   })
 })

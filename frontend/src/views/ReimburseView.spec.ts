@@ -702,7 +702,8 @@ describe('ReimburseView single-form OA flow', () => {
       const picker = section.getComponent({ name: 'ElDatePicker' })
       picker.vm.$emit('update:modelValue', ['2026-08-01', '2026-08-30'])
       await flushPromises()
-      expect(section.text()).toContain('日期范围已修改')
+      expect(section.text()).not.toContain('日期范围已修改')
+      expect(listGeneralApprovals).toHaveBeenCalledTimes(2)
       expect(vi.mocked(listGeneralApprovals).mock.calls[1]![1].aborted).toBe(true)
       await visibleButton(wrapper, '查询审批').trigger('click')
       await flushPromises()
@@ -1466,10 +1467,10 @@ describe('ReimburseView single-form OA flow', () => {
       expect(wrapper.findAll('.totals-grid > div')[2]!.get('strong').text()).toBe('2 张')
       if (mobile) expect(wrapper.get('.mobile-footer-total strong').text()).toBe('¥244.89')
       expect(wrapper.findAll('button').some((button) => button.text().trim() === '重新计算')).toBe(false)
-      const preview = vi.spyOn(drafts, mobile ? 'openExcelPreviewInDingTalk' : 'downloadExcelPreview').mockResolvedValue()
-      await visibleButton(wrapper, mobile ? '打开 Excel' : '预览 Excel').trigger('click')
+      const preview = vi.spyOn(drafts, 'readAttachmentPreview').mockResolvedValue(undefined)
+      await wrapper.get<HTMLButtonElement>(`[data-testid="${mobile ? 'mobile-excel-preview-button' : 'excel-preview-button'}"]`).trigger('click')
       await flushPromises()
-      expect(preview).toHaveBeenCalledOnce()
+      expect(preview).toHaveBeenCalledExactlyOnceWith('excel', expect.any(AbortSignal))
       expect(calculateTotals).not.toHaveBeenCalled()
       expect(updateReimbursementDraft).not.toHaveBeenCalled()
     } finally { wrapper.unmount() }
@@ -1529,7 +1530,7 @@ describe('ReimburseView single-form OA flow', () => {
       expect(wrapper.get('.grand-total strong').text()).toBe('待计算')
       if (mobile) expect(wrapper.get('.mobile-footer-total strong').text()).toBe('待计算')
       expect(visibleButton(wrapper, '提交 OA').element.disabled).toBe(true)
-      expect(visibleButton(wrapper, mobile ? '打开 Excel' : '预览 Excel').element.disabled).toBe(true)
+      expect(wrapper.get<HTMLButtonElement>(`[data-testid="${mobile ? 'mobile-excel-preview-button' : 'excel-preview-button'}"]`).element.disabled).toBe(true)
       expect(confirm).not.toHaveBeenCalled()
       expect(submitOaReimbursement).not.toHaveBeenCalled()
 
@@ -2672,7 +2673,7 @@ describe('ReimburseView single-form OA flow', () => {
     drafts.files.push({ ...activeFile, id: 'unknown-1', role: 'ATTACHMENT_ONLY', attachmentKind: 'other',
       materialClassification: { status: 'needs_confirmation', kind: 'unknown', reason: '请确认用途', pageCount: 1 } })
     await nextTick()
-    expect(wrapper.get('[data-testid="material-checklist"]').text()).toContain('1 份材料待处理，处理后才能预览 Excel 或提交 OA。')
+    expect(wrapper.get('[data-testid="material-checklist"]').text()).toContain('1 份材料待处理，处理后才能预览报销单或提交 OA。')
     expect(wrapper.get('[data-testid="material-checklist"]').text()).toContain('材料用途待确认')
     expect(wrapper.get('[data-testid="material-checklist"]').text()).not.toContain('请先处理上面列出的材料，再提交 OA。')
     expect(visibleButton(wrapper, '提交 OA').attributes('disabled')).toBeDefined()
@@ -2700,7 +2701,7 @@ describe('ReimburseView single-form OA flow', () => {
     await nextTick()
 
     const checklist = wrapper.get('[data-testid="material-checklist"]')
-    expect(checklist.text()).toContain('1 份材料待处理，处理后才能预览 Excel 或提交 OA。')
+    expect(checklist.text()).toContain('1 份材料待处理，处理后才能预览报销单或提交 OA。')
     expect(checklist.text()).toContain('待处理票据.pdf')
     expect(checklist.text()).toContain('票据尚未加入费用明细')
     expect(visibleButton(wrapper, '提交 OA').attributes('disabled')).toBeDefined()
@@ -2719,11 +2720,11 @@ describe('ReimburseView single-form OA flow', () => {
     await nextTick()
     const checklist = wrapper.get('[data-testid="material-checklist"]')
     expect(checklist.get('.el-alert--warning').text()).toContain('尚未关联费用')
-    const excel = visibleButton(wrapper, mobile ? '打开 Excel' : '预览 Excel')
+    const excel = wrapper.get<HTMLButtonElement>(`[data-testid="${mobile ? 'mobile-excel-preview-button' : 'excel-preview-button'}"]`)
     expect(excel.attributes('disabled')).toBeDefined()
     const descriptionId = excel.attributes('aria-describedby')
     expect(descriptionId).toBeTruthy()
-    expect(checklist.get(`[id="${descriptionId}"]`).text()).toContain('处理后才能预览 Excel')
+    expect(checklist.get(`[id="${descriptionId}"]`).text()).toContain('处理后才能预览报销单')
     expect(wrapper.find('.excel-download-action .field-error').exists()).toBe(false)
     expect(visibleButton(wrapper, '提交 OA').attributes('disabled')).toBeDefined()
     Object.assign(expense.items[0]!, { [field!]: ['unlinked-proof'] })
@@ -3870,17 +3871,18 @@ describe('ReimburseView single-form OA flow', () => {
       totals: { ...makeDraft().totals, subsidyTotal: '200.00', totalAmount: '244.89' },
     })
     const { wrapper, expense, drafts } = await mountView(undefined, false, mobile, true)
-    const preview = vi.spyOn(drafts, mobile ? 'openExcelPreviewInDingTalk' : 'downloadExcelPreview')
-      .mockResolvedValue()
+    const preview = vi.spyOn(drafts, 'readAttachmentPreview')
+      .mockResolvedValue(undefined)
+    await openReviewStep(wrapper, mobile)
     await vi.advanceTimersByTimeAsync(650)
     expect(expense.tripPayloads()).toEqual([])
     expect(wrapper.get('.grand-total strong').text()).toBe('¥244.89')
     if (mobile) expect(wrapper.get('.mobile-footer-total strong').text()).toBe('¥244.89')
     expect(wrapper.findComponent({ name: 'ExpenseSummaryCard' }).props('previewDisabledReason')).toBe('')
     expect(wrapper.findComponent({ name: 'ExpenseSummaryCard' }).props('beforePreview')).toBeUndefined()
-    await visibleButton(wrapper, mobile ? '打开 Excel' : '预览 Excel').trigger('click')
+    await wrapper.get<HTMLButtonElement>(`[data-testid="${mobile ? 'mobile-excel-preview-button' : 'excel-preview-button'}"]`).trigger('click')
     await flushPromises()
-    expect(preview).toHaveBeenCalledOnce()
+    expect(preview).toHaveBeenCalledExactlyOnceWith('excel', expect.any(AbortSignal))
     expect(updateReimbursementDraft).not.toHaveBeenCalled()
     expect(calculateTotals).not.toHaveBeenCalled()
     expect(expense.displaySubsidyTotal).toBe('200.00')
@@ -3901,14 +3903,15 @@ describe('ReimburseView single-form OA flow', () => {
       totals: { ...makeDraft().totals, subsidyTotal: '100.00', totalAmount: '144.89' },
     })
     const { wrapper, expense, drafts } = await mountView(undefined, false, mobile, true)
-    const preview = vi.spyOn(drafts, mobile ? 'openExcelPreviewInDingTalk' : 'downloadExcelPreview').mockResolvedValue()
+    const preview = vi.spyOn(drafts, 'readAttachmentPreview').mockResolvedValue(undefined)
+    await openReviewStep(wrapper, mobile)
     await vi.advanceTimersByTimeAsync(650)
     expect(expense.subsidyTrips[0]!.attendanceDates).toEqual(trip.attendanceDates)
     expect(wrapper.findComponent({ name: 'ExpenseSummaryCard' }).props('previewDisabledReason')).toBe('')
     expect(wrapper.findComponent({ name: 'ExpenseSummaryCard' }).props('beforePreview')).toBeUndefined()
-    await visibleButton(wrapper, mobile ? '打开 Excel' : '预览 Excel').trigger('click')
+    await wrapper.get<HTMLButtonElement>(`[data-testid="${mobile ? 'mobile-excel-preview-button' : 'excel-preview-button'}"]`).trigger('click')
     await flushPromises()
-    expect(preview).toHaveBeenCalledOnce()
+    expect(preview).toHaveBeenCalledExactlyOnceWith('excel', expect.any(AbortSignal))
     expect(updateReimbursementDraft).not.toHaveBeenCalled()
     expect(calculateTotals).not.toHaveBeenCalled()
     expect(expense.displaySubsidyTotal).toBe('100.00')
@@ -4291,9 +4294,17 @@ describe('ReimburseView single-form OA flow', () => {
         .toEqual(withMaterials ? ['票据汇总.pdf', '报销单.xlsx'] : ['报销单.xlsx'])
       drafts.pendingUploads = [{ id: 'uploading', name: '演示材料.pdf', status: 'WRITING' }]
       await nextTick()
-      expect(attachments.text()).toContain('材料上传完成后会显示附件清单。')
+      expect(wrapper.get('[data-testid="material-checklist"]').text()).toContain('还有 1 份材料尚未完成上传，暂不能预览报销单或提交 OA。')
+      expect(visibleButton(wrapper, '去查看上传进度').exists()).toBe(true)
+      expect(attachments.text()).not.toContain('材料上传完成后会显示附件清单。')
       expect(attachments.findAll('li')).toHaveLength(0)
       drafts.pendingUploads = []
+      const savedFiles = drafts.files
+      drafts.files = [...savedFiles, { ...activeFile, id: 'server-upload', status: 'WRITING' }]
+      await nextTick()
+      expect(attachments.text()).toContain('材料上传完成后会显示附件清单。')
+      expect(attachments.findAll('li')).toHaveLength(0)
+      drafts.files = savedFiles
       await nextTick()
       expense.categoryLoadError = '费用类别暂不可用'
       expense.categories = []
@@ -7394,18 +7405,19 @@ describe('ReimburseView single-form OA flow', () => {
     const auth = useAuthStore()
     const pendingSave = deferred<ReimbursementDraft>()
     vi.mocked(updateReimbursementDraft).mockReturnValueOnce(pendingSave.promise)
-    const downloaded: string[] = []
-    const download = vi.spyOn(drafts, 'downloadExcelPreview').mockImplementation(async () => {
-      downloaded.push(drafts.currentDraft!.id)
+    const opened: string[] = []
+    const readPreview = vi.spyOn(drafts, 'readAttachmentPreview').mockImplementation(async () => {
+      opened.push(drafts.currentDraft!.id)
+      return undefined
     })
     expense.items[0]!.amount = '45.00'
     await nextTick()
-    const preview = wrapper.findAll('button').find((candidate) => candidate.text().trim() === '预览 Excel')!
+    const preview = wrapper.get('[data-testid="excel-preview-button"]')
     expect(preview.attributes('disabled')).toBeUndefined()
     await preview.trigger('click')
     await flushPromises()
     expect(updateReimbursementDraft).toHaveBeenCalledOnce()
-    expect(download).not.toHaveBeenCalled()
+    expect(readPreview).not.toHaveBeenCalled()
     const oldInput = structuredClone(vi.mocked(updateReimbursementDraft).mock.calls[0]![2])
     drafts.reset()
     expense.reset()
@@ -7417,7 +7429,7 @@ describe('ReimburseView single-form OA flow', () => {
     expect(drafts.currentDraft?.id).toBe('replacement-user-draft')
     pendingSave.resolve(makeDraft({ revision: 2, input: oldInput }))
     await flushPromises()
-    expect(downloaded).toEqual([])
+    expect(opened).toEqual([])
     wrapper.unmount()
   })
 

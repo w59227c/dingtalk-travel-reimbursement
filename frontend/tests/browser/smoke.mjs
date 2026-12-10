@@ -432,7 +432,7 @@ async function reviewSourceReceipt(page, mobile) {
     if (mobile) await materialDialog.getByRole('tab', { name: '原件', exact: true }).click()
     await page.setViewportSize({ width: 320, height: viewport.height })
     await materialDialog.getByRole('tab', { name: '原件', exact: true }).click()
-    const loading = materialDialog.getByText('正在读取票据…', { exact: true })
+    const loading = materialDialog.getByText('正在加载预览…', { exact: true })
     await loading.waitFor()
     const narrowTop = await elementTop(save)
     original.resolve()
@@ -537,7 +537,7 @@ async function reviewSourceReceipt(page, mobile) {
     await openReceipt.click()
     const preview = page.getByRole('dialog', { name: '票据预览：合成凭据.png', exact: true })
     await preview.getByTestId('receipt-preview-page').waitFor()
-    await preview.getByRole('button', { name: '关闭', exact: true }).click()
+    await preview.locator('.el-dialog__headerbtn').click()
     await preview.waitFor({ state: 'hidden' })
     assert.equal(await materialPicker.getAttribute('aria-expanded'), 'true')
     assert.equal(await search.inputValue(), '合成凭据')
@@ -893,6 +893,27 @@ async function resizeItineraryEditor(page, context, mobile, draft, csrfToken, pn
   console.log(`PASS ${currentCase}`)
 }
 
+async function assertPreviewToolbar(dialog, right) {
+  const toolbar = dialog.locator('.material-preview-toolbar')
+  const status = toolbar.getByTestId('pdf-preview-page-status')
+  const shrink = toolbar.getByRole('button', { name: '缩小预览', exact: true })
+  const zoom = toolbar.getByRole('button', { name: '放大预览', exact: true })
+  assert.equal(await toolbar.getByRole('button', { name: /恢复\s*100%/ }).count(), 0)
+  const [bar, first, left, page, action] = await Promise.all([toolbar, shrink, zoom, status, right].map(element => element.boundingBox()))
+  assert(first && left && bar && action)
+  assert.equal(left.height, action.height)
+  assertStablePosition(left.y, action.y, 'Preview toolbar button row')
+  assertStablePosition(first.y, action.y, 'Preview toolbar shrink button row')
+  assert(first.x >= bar.x && first.x + first.width <= left.x)
+  assert(action.x + action.width <= bar.x + bar.width)
+  if (page && bar.width >= 536) {
+    assertStablePosition(page.x + page.width / 2, bar.x + bar.width / 2, 'Centered page counter')
+  }
+  if (page) {
+    assert(page.x >= left.x + left.width && page.x + page.width <= action.x)
+  }
+}
+
 async function previewMaterials(page, mobile, kind, png) {
   currentCase = `${mobile ? 'mobile' : 'desktop'}-${kind}-preview`
   await openKind(page, kind, mobile)
@@ -905,10 +926,7 @@ async function previewMaterials(page, mobile, kind, png) {
     URL.createObjectURL = blob => { const url = create(blob); active.add(url); return url }
     URL.revokeObjectURL = url => { active.delete(url); revoke(url) }
   })
-  let pageRequests = 0
-  let failSecondPage = true
   const retryPage = Promise.withResolvers()
-  const firstCompatiblePage = Promise.withResolvers()
   const routePattern = '**/files/*/preview/pages/*'
   const contents = '**/files/*/content'
   const content = Promise.withResolvers()
@@ -916,176 +934,192 @@ async function previewMaterials(page, mobile, kind, png) {
     await content.promise
     await route.continue()
   })
+  const pageRequests = []
+  let targetAttempts = 0
+  const targetFailures = mobile && kind === 'general' ? 2 : 1
   await page.route(contents, holdContent, { times: 1 })
   await page.route(routePattern, localRoute(new URL(page.url()).origin, async route => {
     const pageNumber = Number(new URL(route.request().url()).pathname.split('/').at(-1))
-    pageRequests++
-    if (pageRequests === 1) await firstCompatiblePage.promise
-    // Inject bounded failures and synthetic pages; this smoke needs no OCR renderer/model.
-    if (pageRequests === 1 || (pageNumber === 2 && failSecondPage)) {
-      if (pageNumber === 2) failSecondPage = false
-      return route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({
-        error: { code: pageRequests === 1 ? 'PDF_PREVIEW_RESOURCE_LIMIT' : 'SYNTHETIC_PAGE_UNAVAILABLE',
-          message: '合成页面暂时无法读取' },
-      }) })
+    pageRequests.push(pageNumber)
+    if (pageNumber === 12 && ++targetAttempts <= targetFailures) {
+      return route.fulfill(failure(503, 'SYNTHETIC_PAGE_UNAVAILABLE', '合成页面暂时无法读取',
+        `synthetic-page-${targetAttempts}`))
     }
-    if (pageNumber === 2) await retryPage.promise
+    if (pageNumber === 12) await retryPage.promise
     await route.fulfill({ status: 200, contentType: 'image/png', body: png,
-      headers: { 'x-pdf-page-number': String(pageNumber), 'x-pdf-page-count': '2' } })
+      headers: { 'x-pdf-page-number': String(pageNumber), 'x-pdf-page-count': '18' } })
   }))
   try {
-    if (mobile && kind === 'general') await page.setViewportSize({ ...viewport, width: 320 })
+    if (mobile && kind === 'general') await page.setViewportSize({ width: 320, height: 568 })
     const source = page.locator('.material-preview:visible').filter({ hasText: '合成票据.pdf' }).first()
     await source.click()
     const dialog = page.getByRole('dialog', { name: '票据预览：合成票据.pdf' })
-    await dialog.getByText('正在读取票据…', { exact: true }).waitFor()
-    const close = dialog.getByRole('button', { name: '关闭', exact: true })
-    const frame = dialog.locator('.receipt-preview-surface')
-    const zoomControl = dialog.getByRole('button', { name: '放大票据', exact: true })
+    await dialog.getByText('正在加载预览…', { exact: true }).waitFor()
+    const frame = dialog.locator('.document-preview-surface')
+    const mode = dialog.locator('.receipt-preview-mode')
     await waitForDialogAnimation(dialog)
-    const loadingTop = await elementTop(close)
-    const frameBeforeLoad = await frame.boundingBox()
-    const zoomBeforeLoad = await zoomControl.boundingBox()
+    const initialFrame = await frame.boundingBox()
+    const initialButton = await mode.boundingBox()
     content.resolve()
     const client = dialog.getByTestId('client-pdf-preview')
-    await dialog.getByText('第 1 / 2 页').waitFor()
-    assertStablePosition(await elementTop(close), loadingTop, 'Close button during PDF preview')
-    const frameLoaded = await frame.boundingBox()
-    assertStablePosition(frameLoaded.y, frameBeforeLoad.y, 'PDF surface top when pagination becomes available')
-    assertStablePosition(frameLoaded.height, frameBeforeLoad.height, 'PDF surface height when pagination becomes available')
-    const zoomLoaded = await zoomControl.boundingBox()
-    assertStablePosition(zoomLoaded.x, zoomBeforeLoad.x, 'Horizontal position of zoom control when pagination becomes available')
-    assertStablePosition(zoomLoaded.y, zoomBeforeLoad.y, 'Vertical position of zoom control when pagination becomes available')
-    for (const width of mobile ? [viewport.width, 320] : [viewport.width]) {
-      await page.setViewportSize({ width, height: viewport.height })
-      const canvas = client.locator('canvas')
-      const surface = client.locator('.client-pdf-preview__surface[aria-busy="false"]')
-      await surface.waitFor()
-      await page.waitForFunction(() => {
-        const el = document.querySelector('.client-pdf-preview__surface canvas')
-        return el?.parentElement && Math.abs(parseFloat(el.style.width) - (el.parentElement.clientWidth - 24)) <= 1
-      })
-      const initial = await canvas.evaluate(el => {
-        const rect = el.getBoundingClientRect()
-        assertCanvasRatio(rect, el)
-        return rect.width
-        function assertCanvasRatio(box, bitmap) {
-          if (Math.abs(box.height - box.width * bitmap.height / bitmap.width) > 2) throw new Error('PDF aspect ratio is distorted')
-        }
-      })
-      await dialog.getByRole('button', { name: '放大票据' }).click()
-      await dialog.getByText('125%', { exact: true }).waitFor()
-      await surface.waitFor()
-      assert(Math.abs((await canvas.boundingBox()).width - initial * 1.25) < 2)
-      await dialog.getByRole('button', { name: '恢复 100%', exact: true }).click()
-      await surface.waitFor()
-    }
-    await page.setViewportSize(viewport)
-    if (mobile && kind === 'travel') await page.setViewportSize({ width: 320, height: 568 })
-    if (kind === 'travel') {
-      await client.locator('.client-pdf-preview__surface[aria-busy="false"]').waitFor()
-      const directToolbar = dialog.getByTestId('pdf-preview-page-status')
-      const directToolbarTop = await elementTop(directToolbar)
-      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
-      await page.evaluate(() => {
-        const getContext = HTMLCanvasElement.prototype.getContext
-        HTMLCanvasElement.prototype.getContext = function (...args) {
-          if (args[0] === '2d' && !this.isConnected) {
-            HTMLCanvasElement.prototype.getContext = getContext
-            return null
-          }
-          return getContext.apply(this, args)
-        }
-      })
-      await dialog.getByRole('button', { name: '下一页', exact: true }).click()
-      await client.getByText('无法显示请求的 PDF 页面，当前页面已保留', { exact: true }).waitFor()
-      await directToolbar.getByText('第 1 / 2 页', { exact: true }).waitFor()
-      assertStablePosition(await elementTop(directToolbar), directToolbarTop, 'PDF toolbar after a direct render failure')
-      const directSurface = await client.locator('.client-pdf-preview__surface').boundingBox()
-      assert(directSurface.y + directSurface.height <= await elementTop(client.locator('.receipt-preview-error')) + 1)
-      const directRetry = client.getByRole('button', { name: '重试预览', exact: true })
-      assert(await directRetry.evaluate(button => {
-        const { left, width, top, bottom } = button.getBoundingClientRect()
-        return [top + 2, bottom - 2].every(y => button.contains(document.elementFromPoint(left + width / 2, y)))
-      }), 'PDF render retry is reachable without scrolling')
-      if (!mobile) {
-        await page.setViewportSize({ width: 320, height: 568 })
-        assert(await client.locator('canvas').evaluate(canvas => {
-          const { width, height } = canvas.getBoundingClientRect()
-          return Math.abs(height - width * canvas.height / canvas.width) <= 2
-        }), 'The retained PDF page keeps its aspect ratio when a failed preview narrows')
-        await page.setViewportSize(viewport)
-      }
-      await directRetry.focus()
-      await directRetry.press('Enter')
-      await client.locator('.client-pdf-preview__surface:focus').waitFor()
-    } else {
-      await dialog.getByRole('button', { name: '下一页', exact: true }).click()
-    }
-    await dialog.getByText('第 2 / 2 页').waitFor()
-    assert.equal(await dialog.locator('iframe').count(), 0)
-    const mode = dialog.locator('.receipt-preview-mode')
-    const originalMode = await mode.boundingBox()
-    const originalFrame = await frame.boundingBox()
+    const first = client.locator('[data-preview-page="1"]')
+    const target = client.locator('[data-preview-page="12"]')
+    const status = dialog.getByTestId('pdf-preview-page-status')
+    await first.locator('canvas').waitFor()
+    assert.equal(await target.locator('canvas').count(), 0)
+    assert.equal(await client.locator('[data-preview-page]').count(), 18)
+    assert.equal(await dialog.getByRole('button', { name: '下一页', exact: true }).count(), 0)
+    assert.equal((await mode.innerText()).trim(), mobile ? '图片预览' : '切换为图片预览')
+    await assertPreviewToolbar(dialog, mode)
+    assertStablePosition(await elementTop(frame), initialFrame.y, 'PDF surface after loading')
+    assertStablePosition((await mode.boundingBox()).x, initialButton.x, 'PDF mode control after loading')
+    await client.evaluate(element => {
+      element.scrollTop = element.querySelector('[data-preview-page="12"]').offsetTop + 8
+    })
+    await target.locator('canvas').waitFor()
+    assert.match(await status.textContent(), /12 \/ 18/)
+    const initialPdfWidth = (await target.boundingBox()).width
+    await dialog.getByRole('button', { name: '放大预览', exact: true }).press('Enter')
+    await dialog.getByText('125%', { exact: true }).waitFor()
+    await target.locator('canvas').waitFor()
+    assert(Math.abs((await target.boundingBox()).width - initialPdfWidth * 1.25) < 2)
+    assert.match(await status.textContent(), /12 \/ 18/)
+    const readingPosition = () => client.evaluate(element => ({ top: element.scrollTop, height: element.scrollHeight }))
+    const beforeSwitch = await readingPosition()
     await mode.press('Enter')
-    await dialog.getByText('正在读取票据…', { exact: true }).waitFor()
-    for (const [locator, before] of [[mode, originalMode], [frame, originalFrame]]) {
-      const loadingBox = await locator.boundingBox()
-      for (const key of ['x', 'y', 'height']) {
-        assertStablePosition(loadingBox[key], before[key], 'PDF preview mode switch')
+    const retry = target.getByRole('button', { name: '重试第 12 页', exact: true })
+    await retry.waitFor()
+    assert.equal((await mode.innerText()).trim(), mobile ? 'PDF 预览' : '切换为 PDF 预览')
+    assert.deepEqual(await readingPosition(), beforeSwitch)
+    assert(!pageRequests.includes(1) && !pageRequests.includes(18))
+    assert(await mode.evaluate(element => element === document.activeElement))
+    await assertPreviewToolbar(dialog, mode)
+    const pageError = target.locator('.preview-page-error')
+    await pageError.getByText('合成页面暂时无法读取', { exact: true }).waitFor()
+    await pageError.getByRole('button', { name: '复制请求编号' }).waitFor()
+    if (page.viewportSize().width === 320) {
+      await retry.focus()
+      const newTop = await client.evaluate(element => {
+        element.scrollTop = element.querySelector('[data-preview-page="16"]').offsetTop + 8
+        return element.scrollTop
+      })
+      await retry.waitFor({ state: 'detached' })
+      await client.and(dialog.locator(':focus')).waitFor()
+      assertStablePosition((await readingPosition()).top, newTop, 'Focus when the retry page scrolls out')
+      await client.evaluate((element, top) => { element.scrollTop = top }, beforeSwitch.top)
+      await retry.waitFor()
+      assert.match(await pageError.innerText(), /synthetic-page-2/)
+      assert.deepEqual(await readingPosition(), beforeSwitch)
+    }
+    const retryTop = await elementTop(retry)
+    await retry.press('Enter')
+    await retry.and(client.locator('[aria-busy="true"]')).waitFor()
+    assertStablePosition(await elementTop(retry), retryTop, 'Page retry while loading')
+    retryPage.resolve()
+    await target.locator('img').waitFor()
+    await client.and(dialog.locator(':focus')).waitFor()
+    assert.deepEqual(await readingPosition(), beforeSwitch)
+    await mode.press('Enter')
+    await target.locator('canvas').waitFor()
+    assert.deepEqual(await readingPosition(), beforeSwitch)
+    await dialog.getByRole('button', { name: '缩小预览', exact: true }).press('Enter')
+    await dialog.getByText('100%', { exact: true }).waitFor()
+    await target.locator('canvas').waitFor()
+    assert.match(await status.textContent(), /12 \/ 18/)
+    assert.equal(await dialog.locator('iframe').count(), 0)
+    await dialog.locator('.el-dialog__headerbtn').click()
+    await dialog.waitFor({ state: 'hidden' })
+    if (page.viewportSize().width === 320) {
+      const layout = '**/files/*/preview/layout'
+      const releaseLayoutRetry = Promise.withResolvers()
+      let layoutCalls = 0
+      await page.route(layout, localRoute(new URL(page.url()).origin, async route => {
+        layoutCalls += 1
+        if (layoutCalls === 2) await releaseLayoutRetry.promise
+        if (layoutCalls > 2) return route.continue()
+        return route.fulfill(failure(503, 'SYNTHETIC_LAYOUT_UNAVAILABLE', '暂时无法读取票据页尺寸'))
+      }))
+      try {
+        await page.route(contents, localRoute(new URL(page.url()).origin, route => route.fulfill(
+          failure(503, 'SYNTHETIC_PDF_UNAVAILABLE', '暂时无法读取 PDF 原件'),
+        )), { times: 1 })
+        await source.click()
+        await dialog.getByText('暂时无法读取 PDF 原件', { exact: true }).waitFor()
+        await mode.press('Enter')
+        const retryLayout = dialog.getByRole('button', { name: '重试预览', exact: true })
+        await retryLayout.waitFor()
+        await waitForDialogAnimation(dialog)
+        const retryTop = await elementTop(retryLayout)
+        const surfaceTop = await elementTop(frame)
+        await retryLayout.press('Enter')
+        await retryLayout.and(dialog.locator('[aria-busy="true"]:focus')).waitFor()
+        assertStablePosition(await elementTop(retryLayout), retryTop, 'PDF layout retry while loading')
+        releaseLayoutRetry.resolve()
+        await retryLayout.and(dialog.locator(':focus:not([aria-busy="true"])')).waitFor()
+        assertStablePosition(await elementTop(retryLayout), retryTop, 'PDF layout retry failed again')
+        await retryLayout.press('Enter')
+        await dialog.locator('[data-preview-page="1"] img').waitFor()
+        await client.and(dialog.locator(':focus')).waitFor()
+        await assertPreviewToolbar(dialog, mode)
+        assertStablePosition(await elementTop(frame), surfaceTop, 'PDF layout retry recovered')
+        await dialog.locator('.el-dialog__headerbtn').click()
+        await dialog.waitFor({ state: 'hidden' })
+      } finally {
+        releaseLayoutRetry.resolve()
+        await page.unroute(layout)
+      }
+
+      const firstRead = Promise.withResolvers()
+      const firstReadStarted = Promise.withResolvers()
+      const failedRead = Promise.withResolvers()
+      let switchReads = 0
+      const slowOriginal = localRoute(new URL(page.url()).origin, async route => {
+        switchReads += 1
+        if (switchReads === 1) {
+          firstReadStarted.resolve()
+          await firstRead.promise
+          return route.abort().catch(() => {})
+        }
+        if (switchReads === 2) {
+          await failedRead.promise
+          return route.fulfill(failure(503, 'SYNTHETIC_PDF_UNAVAILABLE', '切换时暂时无法读取 PDF'))
+        }
+        return route.continue()
+      })
+      await page.route(contents, slowOriginal)
+      try {
+        await source.click()
+        await dialog.getByText('正在加载预览…', { exact: true }).waitFor()
+        await firstReadStarted.promise
+        await mode.press('Enter')
+        await target.waitFor({ state: 'attached' })
+        await client.evaluate(element => {
+          element.scrollTop = element.querySelector('[data-preview-page="12"]').offsetTop + 8
+        })
+        await target.locator('img').evaluate(image => image.decode())
+        const scroll = (await readingPosition()).top
+        const readerTop = await elementTop(client)
+        await mode.press('Enter')
+        await mode.and(dialog.locator('[aria-busy="true"]')).waitFor()
+        await target.locator('img').waitFor()
+        assertStablePosition(await elementTop(client), readerTop, 'Reading position while switching to a slow PDF')
+        failedRead.resolve()
+        await dialog.getByText('切换时暂时无法读取 PDF', { exact: true }).waitFor()
+        await target.locator('img').waitFor()
+        assertStablePosition(await elementTop(client), readerTop, 'Reading position after switch failure')
+        const retrySwitch = dialog.getByRole('button', { name: '重试预览', exact: true })
+        await retrySwitch.press('Enter')
+        await target.locator('canvas').waitFor()
+        assertStablePosition((await readingPosition()).top, scroll, 'Reading scroll after retrying the mode switch')
+        await client.and(dialog.locator(':focus')).waitFor()
+        await dialog.locator('.el-dialog__headerbtn').click()
+        await dialog.waitFor({ state: 'hidden' })
+      } finally {
+        firstRead.resolve()
+        failedRead.resolve()
+        await page.unroute(contents, slowOriginal)
       }
     }
-    firstCompatiblePage.resolve()
-    await dialog.getByTestId('pdf-preview-page-status').getByText('第 1 / 2 页').waitFor()
-    assert(await dialog.getByRole('button', { name: '用 PDF 预览' }).evaluate(button => button === document.activeElement))
-    await dialog.getByRole('button', { name: '放大票据', exact: true }).click()
-    await dialog.getByText('125%', { exact: true }).waitFor()
-    const toolbar = dialog.getByTestId('pdf-preview-page-status')
-    const previewSurface = dialog.locator('.receipt-preview-surface')
-    const previousPage = dialog.getByTestId('receipt-preview-page')
-    await dialog.locator('[data-testid="receipt-preview-page"].receipt-preview-image--fitted').waitFor()
-    const readingPosition = () => previousPage.evaluate(image => ({
-      width: image.getBoundingClientRect().width,
-      top: image.parentElement.scrollTop,
-      left: image.parentElement.scrollLeft,
-    }))
-    await previewSurface.evaluate(surface => { surface.scrollTop = 40; surface.scrollLeft = 12 })
-    const readingBeforeFailure = await readingPosition()
-    const toolbarTop = await elementTop(toolbar)
-    const surfaceTop = await elementTop(previewSurface)
-    await dialog.getByRole('button', { name: '下一页', exact: true }).click()
-    await dialog.getByRole('button', { name: '重试预览' }).waitFor()
-    await previousPage.waitFor()
-    await dialog.getByTestId('pdf-preview-page-status').getByText('第 1 / 2 页').waitFor()
-    await dialog.getByText('125%', { exact: true }).waitFor()
-    assertStablePosition(await elementTop(toolbar), toolbarTop, 'PDF toolbar after a failed page load')
-    assertStablePosition(await elementTop(previewSurface), surfaceTop, 'PDF surface after a failed page load')
-    assert.deepEqual(await readingPosition(), readingBeforeFailure)
-    const failedSurface = await previewSurface.boundingBox()
-    const retryPreview = dialog.getByRole('button', { name: '重试预览' })
-    const previewRetryTop = await elementTop(retryPreview)
-    assert(failedSurface.y + failedSurface.height <= await elementTop(dialog.locator('.receipt-preview-error')) + 1)
-    await retryPreview.focus()
-    await retryPreview.press('Enter')
-    await dialog.locator('.receipt-preview-error button[aria-busy="true"]:focus').waitFor()
-    assertStablePosition(await elementTop(toolbar), toolbarTop, 'PDF toolbar while retrying a page')
-    assertStablePosition(await elementTop(previewSurface), surfaceTop, 'PDF surface while retrying a page')
-    assertStablePosition(await elementTop(retryPreview), previewRetryTop, 'PDF retry while loading')
-    retryPage.resolve()
-    await dialog.getByTestId('pdf-preview-page-status').getByText('第 2 / 2 页').waitFor()
-    await dialog.locator('.receipt-preview-surface:focus').waitFor()
-    await dialog.getByText('125%', { exact: true }).waitFor()
-    assert.equal(pageRequests, 4)
-    await dialog.getByRole('button', { name: '用 PDF 预览' }).press('Enter')
-    await client.locator('.client-pdf-preview__surface[aria-busy="false"] canvas').waitFor()
-    assert(await dialog.getByRole('button', { name: '用图片预览' }).evaluate(button => button === document.activeElement))
-    await dialog.locator('.el-dialog__headerbtn').click()
-    await source.dispatchEvent('click')
-    await dialog.waitFor()
-    await delay(400)
-    assert(await dialog.isVisible())
-    await dialog.getByRole('button', { name: '关闭', exact: true }).click()
-    await dialog.waitFor({ state: 'hidden' })
     const portrait = await page.evaluate(() => {
       const canvas = document.createElement('canvas')
       canvas.width = 400
@@ -1100,37 +1134,246 @@ async function previewMaterials(page, mobile, kind, png) {
     await page.route(contents, localRoute(new URL(page.url()).origin, route => route.fulfill({
       status: 503, json: { requestId: 'synthetic-preview-smoke', error: { message: '票据读取超时，请重试' } },
     })), { times: 1 })
-    await page.locator('.material-preview:visible').filter({ hasText: '合成凭据.png' }).first().click()
+    const imageTrigger = page.locator('.material-preview:visible').filter({ hasText: '合成凭据.png' }).first()
+    await imageTrigger.scrollIntoViewIfNeeded()
+    const readingTop = await elementTop(imageTrigger)
+    await imageTrigger.press('Enter')
     const imageDialog = page.getByRole('dialog', { name: '票据预览：合成凭据.png' })
     const previewError = imageDialog.locator('.receipt-preview-error')
     await previewError.getByText('票据读取超时', { exact: true }).waitFor()
     await previewError.getByRole('button', { name: '复制请求编号' }).waitFor()
     assert.match(await previewError.locator('.request-reference').innerText(), /synthetic-preview-smoke/)
-    assert.equal(await imageDialog.locator('.receipt-preview-surface').count(), 0)
-    await previewError.getByRole('button', { name: '重试预览' }).click()
+    await waitForDialogAnimation(imageDialog)
+    const imageSurface = imageDialog.locator('.document-preview-surface')
+    const zoomIn = imageDialog.getByRole('button', { name: '放大预览', exact: true })
+    const surfaceTop = await elementTop(imageSurface)
+    const zoomTop = await elementTop(zoomIn)
+    assert(await zoomIn.isDisabled())
+    await previewError.getByRole('button', { name: '重试预览' }).press('Enter')
     const image = imageDialog.getByTestId('receipt-preview-page')
     await image.waitFor()
+    await imageDialog.getByRole('region', { name: '票面预览', exact: true }).and(imageDialog.locator(':focus')).waitFor()
+    assertStablePosition(await elementTop(imageSurface), surfaceTop, 'Image surface after recovery')
+    assertStablePosition(await elementTop(zoomIn), zoomTop, 'Image zoom after recovery')
     assert.equal(await previewError.count(), 0)
     await image.evaluate(element => element.decode())
     const initialWidth = (await image.boundingBox()).width
-    for (const [action, percentage] of [['缩小票据', 75], ['放大票据', 100], ['放大票据', 125]]) {
+    for (const [action, percentage] of [['缩小预览', 75], ['放大预览', 100], ['放大预览', 125]]) {
       await imageDialog.getByRole('button', { name: action, exact: true }).click()
       await imageDialog.getByText(`${percentage}%`, { exact: true }).waitFor()
       const width = (await image.boundingBox()).width
       assert(Math.abs(width - initialWidth * percentage / 100) < 2, `${percentage}% rendered at ${width}px from ${initialWidth}px`)
     }
-    await imageDialog.getByRole('button', { name: '关闭', exact: true }).click()
+    await imageDialog.locator('.el-dialog__headerbtn').click()
     await imageDialog.waitFor({ state: 'hidden' })
+    await imageTrigger.and(page.locator(':focus')).waitFor()
+    assertStablePosition(await elementTop(imageTrigger), readingTop, 'Material list after closing the image preview')
     await page.waitForFunction(() => window.smokePreviewUrls.size === 0)
   } finally {
     content.resolve()
-    firstCompatiblePage.resolve()
     retryPage.resolve()
     await page.unroute(contents, holdContent)
     await page.unroute(routePattern)
     await page.setViewportSize(viewport)
   }
   console.log(`PASS ${currentCase}`)
+}
+
+async function previewWorkbookInDingTalk(page, width) {
+  currentCase = `dingtalk-workbook-${width}`
+  const origin = new URL(page.url()).origin
+  const workbookDownloads = '**/api/reimbursements/drafts/*/excel-preview{,-ticket}'
+  const originalDownload = '**/api/reimbursements/drafts/*/excel-preview'
+  const printPreview = '**/api/reimbursements/drafts/*/attachment-preview/excel'
+  let downloadRequests = 0
+  await page.route(workbookDownloads, localRoute(origin, route => {
+    downloadRequests++
+    return route.abort()
+  }))
+  const retryResponse = Promise.withResolvers()
+  const releaseDownload = Promise.withResolvers()
+  if (width === 320) {
+    let requests = 0
+    await page.route(printPreview, localRoute(origin, async route => {
+      if (++requests === 1) {
+        return route.fulfill(failure(503, 'SYNTHETIC_WORKBOOK_UNAVAILABLE', '合成报销单预览暂不可用'))
+      }
+      await retryResponse.promise
+      return route.continue()
+    }))
+  }
+  const workbook = page.getByTestId('submission-attachments').getByRole('button', { name: '报销单.xlsx', exact: true })
+  const dialog = page.getByRole('dialog', { name: '报销单.xlsx', exact: true })
+  const reader = dialog.getByTestId('client-pdf-preview')
+  const readingPosition = () => workbook.evaluate(element => ({
+    top: element.getBoundingClientRect().top, scroll: window.scrollY,
+  }))
+  try {
+    await page.evaluate(mobile => Object.defineProperty(navigator, 'userAgent', {
+      configurable: true, value: `${navigator.userAgent} ${mobile ? 'Android' : 'Macintosh'} DingTalk/9.0.10`,
+    }), width < 500)
+    await workbook.scrollIntoViewIfNeeded()
+    const before = await readingPosition()
+    await workbook.press('Enter')
+    const download = dialog.getByRole('button', { name: '下载', exact: true })
+    if (width === 320) {
+      await dialog.getByText('合成报销单预览暂不可用', { exact: true }).waitFor()
+      await waitForDialogAnimation(dialog)
+      const retry = dialog.getByRole('button', { name: '重试预览', exact: true })
+      const retryTop = await elementTop(retry)
+      const downloadTop = await elementTop(download)
+      const downloadStarted = Promise.withResolvers()
+      await page.route(originalDownload, localRoute(origin, async route => {
+        downloadStarted.resolve()
+        await releaseDownload.promise
+        return route.continue()
+      }), { times: 1 })
+      const downloadComplete = page.waitForEvent('download')
+      await download.press('Enter')
+      await downloadStarted.promise
+      assert(await retry.isDisabled())
+      assertStablePosition(await elementTop(retry), retryTop, 'Workbook retry during original download')
+      releaseDownload.resolve()
+      const downloaded = await downloadComplete
+      assert(downloaded.suggestedFilename().endsWith('.xlsx'))
+      await retry.and(dialog.locator(':enabled')).waitFor()
+      await retry.press('Enter')
+      await retry.and(dialog.locator(':focus[aria-busy="true"]')).waitFor()
+      assertStablePosition(await elementTop(retry), retryTop, 'Workbook retry while loading')
+      assertStablePosition(await elementTop(download), downloadTop, 'Workbook download during retry')
+      retryResponse.resolve()
+      await reader.and(dialog.locator(':focus')).waitFor()
+      assertStablePosition(await elementTop(download), downloadTop, 'Workbook download after recovery')
+    }
+    await reader.locator('[data-preview-page="1"] canvas').waitFor()
+    await assertPreviewToolbar(dialog, download)
+    assert.equal(downloadRequests, 0)
+    await dialog.locator('.el-dialog__headerbtn').click()
+    await dialog.waitFor({ state: 'hidden' })
+    await workbook.and(page.locator(':focus')).waitFor()
+    const after = await readingPosition()
+    assertStablePosition(after.top, before.top, 'Workbook entrance after closing the preview')
+    assertStablePosition(after.scroll, before.scroll, 'Review scroll after closing the workbook preview')
+    console.log(`PASS ${currentCase}`)
+  } finally {
+    retryResponse.resolve()
+    releaseDownload.resolve()
+    await page.unroute(originalDownload)
+    await page.unroute(workbookDownloads)
+    await page.unroute(printPreview)
+    await page.evaluate(() => { delete navigator.userAgent })
+  }
+}
+
+async function previewGeneratedAttachments(context, fixture, csrfToken) {
+  const headers = { 'X-CSRF-Token': csrfToken }
+  const viewports = mobile ? [[390, 844, 'general'], [320, 568, 'travel']] : [[1440, 1100, 'travel']]
+  for (const kind of new Set(viewports.map(([, , kind]) => kind))) {
+    const { path, proofId } = fixture.drafts[kind]
+    const saved = await data(await context.request.get(path))
+    const files = await data(await context.request.get(`${path}/files`))
+    const input = structuredClone(saved.input)
+    let revision = saved.revision
+    const sourceId = input.items.find(item => item.sourceFileId)?.sourceFileId
+    if (files.items.find(file => file.id === sourceId)?.ocrStatus === 'NOT_REQUESTED') {
+      const recognized = await data(await context.request.post(`${path}/files/${sourceId}/ocr`, {
+        headers, data: { expectedRevision: revision },
+      }))
+      revision = recognized.revision
+    }
+    input.items[0].paymentProofFileIds = [proofId]
+    const { category, date, subjectValue } = input.items[0]
+    input.items.push(...Array.from({ length: 66 }, (_, index) => ({
+      category, date, displayDate: date, description: `合成费用明细 ${index + 1}`, amount: '1.00', receiptCount: 1,
+      ...(subjectValue ? { subjectValue } : {}),
+    })))
+    await data(await context.request.put(path, { headers, data: { expectedRevision: revision, input } }))
+  }
+
+  const page = await context.newPage()
+  try {
+    for (const [width, height, kind] of viewports) {
+      currentCase = `generated-attachments-${width}`
+      await page.setViewportSize({ width, height })
+      await page.goto(mobile ? '/m' : '/')
+      await openKind(page, kind, mobile)
+      if (mobile) await page.locator('.mobile-step-nav').getByRole('button', { name: /核对提交/ }).click()
+      const attachments = page.getByTestId('submission-attachments')
+      for (const [name, targetPage] of [['票据汇总.pdf', 12], ['报销单.xlsx', 2]]) {
+        const failPageInfo = width === 320 && targetPage === 12
+        if (failPageInfo) {
+          await page.evaluate(number => {
+            const postMessage = Worker.prototype.postMessage
+            Worker.prototype.postMessage = function (message, ...args) {
+              if (message?.action === 'GetPage' && message.data.pageIndex === number - 1) {
+                Worker.prototype.postMessage = postMessage
+                message = { ...message, data: { ...message.data, pageIndex: -1 } }
+              }
+              return postMessage.call(this, message, ...args)
+            }
+          }, targetPage)
+        }
+        const trigger = attachments.getByRole('button', { name, exact: true })
+        await trigger.click()
+        const dialog = page.getByRole('dialog', { name, exact: true })
+        const reader = dialog.getByTestId('client-pdf-preview')
+        await reader.locator('[data-preview-page="1"] canvas').waitFor()
+        const target = reader.locator(`[data-preview-page="${targetPage}"]`)
+        await target.waitFor({ state: 'attached' })
+        if (targetPage === 12) assert.equal(await target.locator('canvas').count(), 0)
+        const download = dialog.getByRole('button', { name: '下载', exact: true })
+        await assertPreviewToolbar(dialog, download)
+        const before = await reader.evaluate((element, number) => {
+          element.scrollTop = element.querySelector(`[data-preview-page="${number}"]`).offsetTop + 8
+          return element.scrollTop
+        }, targetPage)
+        if (failPageInfo) {
+          const retry = target.getByRole('button', { name: `重试第 ${targetPage} 页`, exact: true })
+          await retry.press('Enter')
+          await retry.waitFor({ state: 'detached' })
+          await reader.and(dialog.locator(':focus')).waitFor()
+        }
+        await target.locator('canvas').waitFor()
+        assert(before > 0)
+        assertStablePosition(await reader.evaluate(element => element.scrollTop), before, 'Document scroll during rendering')
+        if (width === 320) {
+          await page.evaluate(number => {
+            const getContext = HTMLCanvasElement.prototype.getContext
+            HTMLCanvasElement.prototype.getContext = function (...args) {
+              if (this.getAttribute('aria-label') === `PDF 第 ${number} 页`) {
+                HTMLCanvasElement.prototype.getContext = getContext
+                return null
+              }
+              return getContext.apply(this, args)
+            }
+          }, targetPage)
+          await dialog.getByRole('button', { name: '放大预览', exact: true }).press('Enter')
+          const retry = target.getByRole('button', { name: `重试第 ${targetPage} 页`, exact: true })
+          await retry.waitFor()
+          const cursor = await reader.evaluate(element => element.scrollTop)
+          await assertPreviewToolbar(dialog, download)
+          await retry.press('Enter')
+          await retry.waitFor({ state: 'detached' })
+          await reader.and(dialog.locator(':focus')).waitFor()
+          assert.equal(await dialog.getByText('125%', { exact: true }).count(), 1)
+          assertStablePosition(await reader.evaluate(element => element.scrollTop), cursor, 'Document scroll after retry')
+        }
+        const [file] = await Promise.all([page.waitForEvent('download'), download.click()])
+        const workbook = name.endsWith('.xlsx')
+        assert(file.suggestedFilename().endsWith(workbook ? '.xlsx' : '.pdf'))
+        const downloaded = await readFile(await file.path())
+        assert.equal(downloaded.subarray(0, workbook ? 2 : 5).toString(), workbook ? 'PK' : '%PDF-')
+        await dialog.locator('.el-dialog__headerbtn').click()
+        await dialog.waitFor({ state: 'hidden' })
+        await trigger.and(page.locator(':focus')).waitFor()
+      }
+      console.log(`PASS ${currentCase}`)
+      await previewWorkbookInDingTalk(page, width)
+    }
+  } catch (error) {
+    await page.screenshot({ path: join(root, `${currentCase}.private.png`) }).catch(() => {})
+    throw error
+  } finally { await page.close() }
 }
 
 async function focusUploadIssue(page, mobile, png) {
@@ -1239,7 +1482,7 @@ async function focusUploadIssue(page, mobile, png) {
     for (const [action, target] of [['去处理失败文件', batch], ['去查看上传进度', waiting]]) {
       if (mobile) await page.locator('.mobile-step-nav').getByRole('button', { name: /核对提交/ }).click()
       await assertColor(failureNotice, 'background-color', 'rgb(253, 246, 236)')
-      const preview = page.locator('.excel-download-action:visible button')
+      const preview = page.getByTestId(mobile ? 'mobile-excel-preview-button' : 'excel-preview-button')
       assert(await preview.isDisabled())
       const explanationId = await preview.getAttribute('aria-describedby')
       assert(explanationId)
@@ -1289,7 +1532,7 @@ async function focusUploadIssue(page, mobile, png) {
   console.log(`PASS ${currentCase}`)
 }
 
-async function focusAfterLastUploadRetry(page, png) {
+async function focusAfterLastUploadRetry(page, png, draft, csrfToken) {
   currentCase = 'mobile-last-upload-retry-focus-320'
   await page.goto('/m')
   const files = '**/api/reimbursements/drafts/*/files*'
@@ -1382,6 +1625,11 @@ async function focusAfterLastUploadRetry(page, png) {
       assert(await destination.evaluate(row => row === document.activeElement),
         'Removing a failed upload keeps keyboard focus on the nearby batch row')
     }
+    const fileId = await material.getAttribute('data-material-file-id')
+    const saved = await data(await page.request.get(draft.path))
+    await data(await page.request.delete(`${draft.path}/files/${fileId}`, {
+      headers: { 'X-CSRF-Token': csrfToken }, params: { expectedRevision: saved.revision },
+    }))
   } finally {
     repeatFailure.resolve()
     recovery.resolve()
@@ -1490,7 +1738,7 @@ async function approvalSelection(page, mobile) {
     const viewport = page.viewportSize()
     if (mobile) await page.setViewportSize({ width: 320, height: 568 })
     refreshFailure = { reasons: ['detail', 'timeout'], requestId: 'synthetic-refresh-timeout' }
-    await section.getByRole('button', { name: '刷新审批', exact: true }).click()
+    await section.getByRole('button', { name: '查询审批', exact: true }).click()
     await section.getByText(/请求编号 synthetic-refresh-timeout/).waitFor()
     assert(await section.getByText(firstTitle, { exact: true }).isVisible())
     assert.equal(reads[beforeRefresh].refresh, 'true')
@@ -1546,7 +1794,7 @@ async function approvalSelection(page, mobile) {
     }
     const beforeDetailFailure = await approvalReads()
     failApprovalDetail = true
-    await section.getByRole('button', { name: '刷新审批', exact: true }).click()
+    await section.getByRole('button', { name: '查询审批', exact: true }).click()
     await section.getByText(/请求编号 synthetic-browser-detail-timeout/).waitFor()
     assert(await section.getByText(firstTitle, { exact: true }).isVisible())
     const afterDetailFailure = await approvalReads()
@@ -1566,7 +1814,7 @@ async function approvalSelection(page, mobile) {
 
     const beforeLimit = reads.length
     refreshFailure = { reasons: ['limit'], requestId: 'synthetic-approval-limit' }
-    await section.getByRole('button', { name: '刷新审批', exact: true }).click()
+    await section.getByRole('button', { name: '查询审批', exact: true }).click()
     await section.getByText(/请求编号 synthetic-approval-limit/).waitFor()
     assert(await section.getByText(/请缩小日期范围后再查询/).isVisible())
     assert(await section.getByText(firstTitle, { exact: true }).isVisible())
@@ -1577,7 +1825,7 @@ async function approvalSelection(page, mobile) {
     await save(first)
     const beforeExpiry = reads.length
     expireNextContinuation = true
-    await section.getByRole('button', { name: '刷新审批', exact: true }).click()
+    await section.getByRole('button', { name: '查询审批', exact: true }).click()
     await section.getByTestId('general-approval-query-complete').waitFor()
     const expiryReads = reads.slice(beforeExpiry)
     assert.equal(expiryReads[0].refresh, 'true')
@@ -1599,6 +1847,41 @@ async function approvalSelection(page, mobile) {
     await choose('合成采购申请')
     const restored = section.locator('.travel-approval-row').filter({ has: page.getByText(title, { exact: true }) })
     assert(await restored.getByRole('checkbox').isChecked())
+    if (mobile) {
+      await page.setViewportSize({ width: 320, height: 568 })
+      await section.getByRole('button', { name: '筛选审批', exact: true }).click()
+    }
+    const dates = section.locator('.approval-query-range input')
+    const popper = page.locator('.approval-query-picker:visible')
+    const isApprovalQuery = request => new URL(request.url()).pathname === '/api/oa/general-approvals'
+    const dateQueries = []
+    const onRequest = request => { if (isApprovalQuery(request)) dateQueries.push(new URL(request.url())) }
+    page.on('request', onRequest)
+    try {
+      await dates.first().click()
+      const day = popper.locator('.el-date-range-picker__content:visible').first()
+        .locator('td.available:not(.disabled):not(.prev-month):not(.next-month)').first()
+      await day.click()
+      await day.click()
+      await popper.waitFor({ state: 'hidden' })
+      const [from, to] = await dates.evaluateAll(inputs => inputs.map(input => input.value))
+      assert(from && from === to)
+      assert.equal(dateQueries.length, 0)
+      assert.match(await section.getByTestId('general-approval-query-count').innerText(), /^上次查询找到/)
+      assert.equal(await section.locator('.travel-query-alert').count(), 0)
+      assert(await restored.getByRole('checkbox').isChecked())
+
+      const response = page.waitForResponse(result => isApprovalQuery(result.request()))
+      await section.getByRole('button', { name: '查询审批', exact: true }).click()
+      assert((await response).ok())
+      await section.getByTestId('general-approval-query-complete').waitFor()
+      assert.equal(dateQueries[0].searchParams.get('from'), from)
+      assert.equal(dateQueries[0].searchParams.get('to'), to)
+      assert(await restored.getByRole('checkbox').isChecked())
+    } finally {
+      page.off('request', onRequest)
+      if (mobile) await page.setViewportSize(viewport)
+    }
     await save(restored)
   } finally {
     page.off('response', onResponse)
@@ -1645,14 +1928,15 @@ async function travelApprovalFiltering(page, mobile) {
   const section = page.getByTestId('travel-approval-section')
   if (mobile) await section.getByRole('button', { name: '筛选审批', exact: true }).click()
   await section.getByText(/默认最近 30 天，单次最多 30 天/).waitFor()
-  const refresh = section.getByRole('button', { name: '刷新审批', exact: true })
-  await refresh.waitFor()
+  const query = section.getByRole('button', { name: '查询审批', exact: true })
+  await query.waitFor()
   const feedback = section.locator('.approval-query-feedback')
-  await feedback.locator('.travel-query-alert').waitFor()
-  assert(await feedback.evaluate(element => {
-    const lastNotice = element.lastElementChild?.getBoundingClientRect()
-    return lastNotice && Math.abs(element.getBoundingClientRect().bottom - lastNotice.bottom) <= 1
-  }), 'Approval feedback should have the height of its contents')
+  const assertNoRangeNotice = async () => {
+    assert.equal(await feedback.locator('.travel-query-alert').count(), 0)
+    assert.equal(await feedback.evaluate(element => element.getBoundingClientRect().height), 0)
+  }
+  await assertNoRangeNotice()
+  const viewport = page.viewportSize()
   const calls = []
   const isTravelQuery = request => new URL(request.url()).pathname === '/api/oa/travel-approvals'
   const onRequest = request => { if (isTravelQuery(request)) calls.push(new URL(request.url())) }
@@ -1681,7 +1965,7 @@ async function travelApprovalFiltering(page, mobile) {
     )
     assert.equal(calls.length, 0)
     const response = page.waitForResponse(result => isTravelQuery(result.request()))
-    await refresh.click()
+    await query.click()
     const queryResult = await response
     assert.equal(queryResult.ok(), true)
     const { data: { queryWindow } } = await queryResult.json()
@@ -1692,8 +1976,9 @@ async function travelApprovalFiltering(page, mobile) {
     await keyword.fill('')
     await assertColor(section.locator('.approval-unavailable-reason')
       .filter({ hasText: '所属公司与已选审批不同' }).first(), 'color', secondaryTextColor)
-    await assertColor(feedback.locator('.el-alert--primary'), 'background-color', 'rgb(240, 247, 255)')
+    await assertNoRangeNotice()
 
+    if (mobile) await page.setViewportSize({ width: 320, height: viewport.height })
     const picker = section.locator('.approval-query-range')
     const dates = picker.locator('input')
     assert.deepEqual(await dates.evaluateAll(inputs => inputs.map(input => input.readOnly)), [true, true])
@@ -1729,6 +2014,7 @@ async function travelApprovalFiltering(page, mobile) {
     assert.deepEqual(await dates.evaluateAll(inputs => inputs.map(input => input.value)), [queryWindow.from, queryWindow.to])
     assert.equal(calls.length, 1)
 
+    const titleHeight = await section.locator('.travel-approval-heading-row').evaluate(element => element.getBoundingClientRect().height)
     await openCalendar()
     await dayCell(calendars.last(), lastAllowed).click()
     await popper.waitFor({ state: 'hidden' })
@@ -1739,12 +2025,19 @@ async function travelApprovalFiltering(page, mobile) {
     await keyword.click()
     await popper.waitFor({ state: 'hidden' })
     assert.equal(calls.length, 1)
-    await assertColor(feedback.locator('.el-alert--warning'), 'background-color', 'rgb(253, 246, 236)')
+    await assertNoRangeNotice()
+    const previousResults = section.getByText(/上次查询结果/)
+    await previousResults.waitFor()
+    const bounds = await previousResults.boundingBox()
+    assert(bounds && bounds.x >= 0 && bounds.x + bounds.width <= page.viewportSize().width)
+    const currentTitleHeight = await section.locator('.travel-approval-heading-row').evaluate(element => element.getBoundingClientRect().height)
+    assertStablePosition(currentTitleHeight, titleHeight, 'Approval heading after editing dates')
     const customResponse = page.waitForResponse(result => isTravelQuery(result.request()))
-    await section.getByRole('button', { name: '查询审批', exact: true }).click()
+    await query.click()
     assert((await customResponse).ok())
     assert.equal(calls[1].searchParams.get('from'), first.toISOString().slice(0, 10))
     assert.equal(calls[1].searchParams.get('to'), lastAllowed.toISOString().slice(0, 10))
+    await assertNoRangeNotice()
 
     await picker.hover()
     await picker.locator('.el-range__close-icon').click()
@@ -1753,6 +2046,7 @@ async function travelApprovalFiltering(page, mobile) {
   } finally {
     page.off('request', onRequest)
     await page.unroute(browse, routeUnavailable)
+    if (mobile) await page.setViewportSize(viewport)
   }
   console.log(`PASS ${currentCase}`)
 }
@@ -4668,7 +4962,7 @@ async function run(signal) {
       await longApprovalSummary(narrow, true)
       await paymentProofCap(narrow, context, true, fixture.drafts.travel)
       await narrow.setViewportSize({ width: 320, height: 568 })
-      await focusAfterLastUploadRetry(narrow, fixture.png)
+      await focusAfterLastUploadRetry(narrow, fixture.png, fixture.drafts.travel, session.csrfToken)
       await associatePendingWaybill(narrow, context, true, fixture.drafts.travel, session.csrfToken)
       await narrow.setViewportSize({ width: 320, height: 844 })
       await submissionNotices(narrow, true, fixture.drafts.travel)
@@ -4682,6 +4976,17 @@ async function run(signal) {
     await screenshotPage.screenshot({ path: join(root, `${currentCase}.private.png`), animations: 'disabled' }).catch(() => {})
     throw error
   } finally { await context.close() }
+  const attachmentContext = await browser.newContext({ baseURL: origin, serviceWorkers: 'block' })
+  await attachmentContext.route('**/*', route => {
+    const url = new URL(route.request().url())
+    if (!['http:', 'https:'].includes(url.protocol) || url.origin === origin) return route.continue()
+    unexpectedNetwork.push(url.hostname)
+    return route.abort('blockedbyclient')
+  })
+  try {
+    const session = await data(await attachmentContext.request.post('/api/auth/mock'))
+    await previewGeneratedAttachments(attachmentContext, fixture, session.csrfToken)
+  } finally { await attachmentContext.close() }
   assert.deepEqual(unexpectedNetwork, [])
 }
 

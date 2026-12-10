@@ -1,25 +1,24 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import MaterialPreviewError from './MaterialPreviewError.vue'
-import MaterialPreviewToolbar from './MaterialPreviewToolbar.vue'
+import DocumentPreviewPane from './DocumentPreviewPane.vue'
 import ClientPdfPreview from './ClientPdfPreview.vue'
 import type { useMaterialPreview } from './useMaterialPreview'
 
 const props = defineProps<{ controller: ReturnType<typeof useMaterialPreview> }>()
 const materialPreview = props.controller
 const preview = materialPreview.state
-const previewLoading = computed(() => preview.loading)
-const surface = ref<HTMLElement>()
+const imageViewport = ref<HTMLElement>()
 const directPdf = ref<InstanceType<typeof ClientPdfPreview>>()
 const surfaceSize = ref({ width: 0, height: 0 })
 const imageSize = ref({ width: 0, height: 0 })
 const zoom = ref(100)
-const hasContent = computed(() => Boolean(preview.url || preview.blob))
+const pdfError = ref('')
+const hasPdfPages = computed(() => Boolean(directPdf.value?.pageCount))
+const hasContent = computed(() => Boolean(preview.url || preview.blob || pdfImage.value || hasPdfPages.value))
 const isPdf = computed(() => preview.kind === 'pdf')
 const pdfImage = computed(() => isPdf.value && preview.mode === 'compatible')
-const hasPageImage = computed(() => Boolean(preview.url && (preview.kind === 'image' || pdfImage.value)))
-const hasSurface = computed(() => isPdf.value || hasContent.value)
-const busy = computed(() => previewLoading.value || Boolean(directPdf.value?.toolbarBusy))
+const hasPageImage = computed(() => Boolean(preview.url && preview.kind === 'image'))
+const busy = computed(() => preview.loading || Boolean(directPdf.value?.toolbarBusy))
 const fittedWidth = computed(() => {
   const { width, height } = imageSize.value
   const available = surfaceSize.value
@@ -27,19 +26,14 @@ const fittedWidth = computed(() => {
   return Math.min(width, available.width, available.height * (width / height))
 })
 const zoomed = computed(() => hasPageImage.value && zoom.value !== 100 && fittedWidth.value > 0)
-watch([() => preview.name, () => preview.mode], () => { zoom.value = 100 })
+watch(() => preview.generation, () => { zoom.value = 100; pdfError.value = '' })
+watch(() => preview.mode, () => { pdfError.value = '' })
 watch(() => preview.url, () => { imageSize.value = { width: 0, height: 0 } })
-watch([surface, () => Boolean(preview.url && preview.error)], ([element, keepScale], _, onCleanup) => {
+watch(imageViewport, (element, _, onCleanup) => {
   if (!element) return
   const measure = () => {
-    const css = getComputedStyle(element)
     // A zoomed receipt can introduce scrollbars. Keep the fit baseline stable.
-    surfaceSize.value = {
-      width: Math.max(0, element.offsetWidth - parseFloat(css.borderLeftWidth) - parseFloat(css.borderRightWidth)),
-      // Ignore height taken by the error, but continue to fit the available width.
-      height: keepScale ? surfaceSize.value.height
-        : Math.max(0, element.offsetHeight - parseFloat(css.borderTopWidth) - parseFloat(css.borderBottomWidth)),
-    }
+    surfaceSize.value = { width: element.offsetWidth, height: element.offsetHeight }
   }
   measure()
   if (typeof ResizeObserver === 'undefined') {
@@ -58,8 +52,8 @@ function measureImage(event: Event) {
 }
 
 function focusPreview(): void {
-  if (directPdf.value?.focusPreview) directPdf.value.focusPreview()
-  else surface.value?.focus({ preventScroll: true })
+  if ((!pdfError.value || hasPdfPages.value) && directPdf.value?.focusPreview) directPdf.value.focusPreview()
+  else imageViewport.value?.focus({ preventScroll: true })
 }
 
 function changeZoom(value: number): void {
@@ -68,47 +62,63 @@ function changeZoom(value: number): void {
   else zoom.value = value
 }
 
-function changePage(page: number): void {
-  if (busy.value || !hasContent.value) return
-  if (directPdf.value) directPdf.value.changePage(page)
-  else void materialPreview.goToPage(page)
+function handlePdfFailure(message: string): void {
+  if (!pdfImage.value && !hasPdfPages.value) materialPreview.setMode('compatible')
+  else pdfError.value = message
+}
+
+async function retry(): Promise<void> {
+  if (!pdfError.value) {
+    await materialPreview.retry()
+    return
+  }
+  const reader = directPdf.value
+  if (reader && await reader.retry() && directPdf.value === reader) pdfError.value = ''
 }
 </script>
 
 <template>
-  <MaterialPreviewError
-    v-if="preview.error && !hasSurface"
-    :message="preview.error"
-    :loading="previewLoading"
-    :retry="materialPreview.retry"
-    :focus-preview="focusPreview"
-  />
-  <MaterialPreviewToolbar
-    v-if="hasSurface"
+  <DocumentPreviewPane
+    class="receipt-preview"
     :zoom="directPdf?.zoom ?? zoom"
-    :page="isPdf && preview.pageCount > 1 ? directPdf?.pageNumber ?? preview.page : undefined"
-    :page-count="preview.pageCount"
-    :busy="busy"
-    :disabled="!hasContent"
+    :page="directPdf?.pageNumber"
+    :page-count="directPdf?.pageCount"
+    :zoom-busy="busy"
+    :zoom-disabled="!hasContent || Boolean(pdfError)"
+    :loading="pdfError ? Boolean(directPdf?.loading) : preview.loading && !hasContent"
+    :error="pdfError || preview.error"
+    :retry="retry"
     @focus-preview="focusPreview"
     @zoom="changeZoom"
-    @page="changePage"
-  />
-  <div
-    v-if="hasSurface"
-    class="receipt-preview-page"
   >
+    <template
+      v-if="isPdf"
+      #actions
+    >
+      <el-button
+        :data-testid="pdfImage ? undefined : 'use-compatible-pdf-preview'"
+        class="receipt-preview-mode"
+        :aria-label="pdfImage ? '切换为 PDF 预览' : '切换为图片预览'"
+        :aria-busy="hasPdfPages && busy"
+        type="primary"
+        plain
+        size="small"
+        @click="materialPreview.setMode(pdfImage ? 'direct' : 'compatible')"
+      >
+        <span><span class="receipt-preview-mode-prefix">切换为</span>{{ pdfImage ? ' PDF 预览' : '图片预览' }}</span>
+      </el-button>
+    </template>
     <div
-      ref="surface"
-      v-loading="previewLoading && hasPageImage"
-      class="receipt-preview-surface"
-      :class="{ 'receipt-preview-surface--zoomed': zoomed }"
-      :tabindex="hasPageImage ? 0 : -1"
+      v-if="hasPageImage"
+      ref="imageViewport"
+      v-loading="preview.loading"
+      class="receipt-preview-image-viewport"
+      :class="{ 'receipt-preview-image-viewport--zoomed': zoomed }"
+      tabindex="0"
       role="region"
       aria-label="票面预览"
     >
       <img
-        v-if="hasPageImage"
         data-testid="receipt-preview-page"
         :src="preview.url"
         :class="{ 'receipt-preview-image--fitted': fittedWidth }"
@@ -116,80 +126,55 @@ function changePage(page: number): void {
         :alt="`${preview.name} 预览`"
         @load="measureImage"
       >
-      <ClientPdfPreview
-        v-else-if="isPdf && preview.mode === 'direct' && preview.blob"
-        ref="directPdf"
-        :source="preview.blob"
-        @failed="materialPreview.setMode('compatible')"
-        @page-count="materialPreview.setPdfPageCount"
-      />
-      <MaterialPreviewError
-        v-else-if="preview.error"
-        class="receipt-preview-initial-error"
-        :message="preview.error"
-        :loading="previewLoading"
-        :retry="materialPreview.retry"
-        :focus-preview="focusPreview"
-      />
-      <p
-        v-else-if="previewLoading"
-        class="field-help"
-        role="status"
-      >
-        正在读取票据…
-      </p>
     </div>
-    <MaterialPreviewError
-      v-if="preview.error && hasPageImage"
-      class="receipt-preview-page-error"
-      :message="preview.error"
-      :loading="previewLoading"
-      :retry="materialPreview.retry"
-      :focus-preview="focusPreview"
+    <ClientPdfPreview
+      v-else-if="isPdf && (preview.blob || pdfImage || directPdf)"
+      v-show="!pdfError || hasPdfPages"
+      ref="directPdf"
+      :key="preview.generation"
+      :source="preview.blob"
+      :bitmap="pdfImage"
+      :read-page-sizes="materialPreview.readPageSizes"
+      :read-page-image="materialPreview.readPageImage"
+      @failed="handlePdfFailure"
+      @page-failed="materialPreview.setMode('compatible')"
     />
-  </div>
-  <p
-    v-else-if="previewLoading && !preview.error"
-    class="field-help receipt-preview-loading"
-    role="status"
-  >
-    正在读取票据…
-  </p>
-  <p
-    v-if="hasSurface"
-    class="field-help receipt-preview-help"
-  >
-    <span>预览本次报销的原始材料，请核对金额、日期和票面内容。</span>
-    <el-button
-      v-if="isPdf"
-      :data-testid="pdfImage ? undefined : 'use-compatible-pdf-preview'"
-      class="receipt-preview-mode"
-      type="primary"
-      plain
-      size="small"
-      @click="materialPreview.setMode(pdfImage ? 'direct' : 'compatible')"
-    >
-      {{ pdfImage ? '用 PDF 预览' : '用图片预览' }}
-    </el-button>
-  </p>
+  </DocumentPreviewPane>
 </template>
 
 <style scoped>
-.receipt-preview-page { display: flex; flex-direction: column; min-inline-size: 0; }
-.receipt-preview-page-error { margin-block-start: 8px; }
-.receipt-preview-mode { flex: none; min-inline-size: 96px; margin-inline-start: auto; }
-.receipt-preview-initial-error { margin: 12px; width: max-content; max-width: calc(100% - 24px); }
-.receipt-preview-surface {
+.receipt-preview {
+  --document-preview-surface-height: min(70dvh, 760px);
+  --document-preview-surface-min-height: 360px;
+}
+@media (max-width: 600px) {
+  .receipt-preview {
+    --document-preview-surface-height: 68dvh;
+    --document-preview-surface-min-height: 280px;
+  }
+}
+.receipt-preview--standalone {
+  flex: 1 0 0;
+  min-block-size: min(280px, 40dvh);
+  --document-preview-surface-height: auto;
+  --document-preview-surface-min-height: 0px;
+}
+.receipt-preview-mode { min-inline-size: 120px; white-space: nowrap; }
+.receipt-preview-image-viewport {
+  display: flex;
+  flex: 1 1 0;
+  min-block-size: 0;
   isolation: isolate;
   justify-content: safe center;
   align-items: safe center;
-}
-.receipt-preview-surface--zoomed {
   overflow: auto;
+}
+.receipt-preview-image-viewport--zoomed {
   justify-content: flex-start;
   align-items: flex-start;
 }
-.receipt-preview-surface img.receipt-preview-image--fitted {
+.receipt-preview-image-viewport img { max-width: 100%; max-height: 100%; object-fit: contain; }
+.receipt-preview-image-viewport img.receipt-preview-image--fitted {
   flex: none;
   max-width: none;
   max-height: none;

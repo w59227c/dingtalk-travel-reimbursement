@@ -57,7 +57,7 @@ describe('ExpenseSummaryCard', () => {
 
   it.each([false, true])('uses a progress message while preview is waiting for materials (mobile=%s)', async mobile => {
     useReimbursementDraftStore().currentDraft = draft()
-    const waiting = '请等待本批文件上传和识别完成后再预览 Excel'
+    const waiting = '请等待本批文件上传和识别完成后再预览报销单'
     const previewState = reactive({ mobile, previewDisabledReason: waiting, previewPending: true })
     const wrapper = mount({ setup: () => () => h(ExpenseSummaryCard, previewState) }, {
       global: { plugins: [ElementPlus] },
@@ -217,6 +217,48 @@ describe('ExpenseSummaryCard', () => {
     wrapper.unmount()
   })
 
+  it.each([
+    { mobile: false, platform: 'Macintosh' },
+    { mobile: true, platform: 'Android' },
+  ])('opens the saved workbook in the page viewer on $platform DingTalk', async ({ mobile, platform }) => {
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(`${platform} DingTalk/9.0.10`)
+    const drafts = useReimbursementDraftStore()
+    drafts.currentDraft = draft()
+    const native = vi.spyOn(drafts, 'openExcelPreviewInDingTalk')
+    const download = vi.spyOn(drafts, 'downloadExcelPreview')
+    const beforePreview = vi.fn(async () => undefined)
+    const openDocumentPreview = vi.fn()
+    const wrapper = mount(ExpenseSummaryCard, {
+      props: { mobile, beforePreview, openDocumentPreview }, global: { plugins: [ElementPlus] },
+      slots: { submission: ({ openPreview }) => h('button', { onClick: openPreview }, '报销单.xlsx') },
+    })
+    await wrapper.get('button').trigger('click')
+    await flushPromises()
+    expect(beforePreview).toHaveBeenCalledBefore(openDocumentPreview)
+    expect(openDocumentPreview).toHaveBeenCalledWith('excel', wrapper.get('button').element)
+    expect(native).not.toHaveBeenCalled()
+    expect(download).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('cancels a historical native workbook request when the history closes', async () => {
+    const drafts = useReimbursementDraftStore()
+    drafts.currentDraft = draft()
+    const native = vi.spyOn(drafts, 'openExcelPreviewInDingTalk')
+      .mockImplementation((_history, signal) => new Promise((_, reject) => {
+        signal?.addEventListener('abort', () => reject(new DOMException('已取消', 'AbortError')), { once: true })
+      }))
+    const wrapper = mount(ExpenseSummaryCard, {
+      props: { mobile: true, history: true }, global: { plugins: [ElementPlus] },
+    })
+    await wrapper.get('button').trigger('click')
+    const signal = native.mock.calls[0]?.[1]
+    expect(native).toHaveBeenCalledWith(true, signal)
+    expect(signal?.aborted).toBe(false)
+    wrapper.unmount()
+    expect(signal?.aborted).toBe(true)
+  })
+
   it('blocks a preview while the form differs from the saved draft', () => {
     const drafts = useReimbursementDraftStore()
     drafts.currentDraft = draft()
@@ -292,7 +334,7 @@ describe('ExpenseSummaryCard', () => {
     await nextTick()
     expect(wrapper.find('.el-alert').exists()).toBe(false)
     expect(wrapper.find('.field-error').exists()).toBe(false)
-    expect(wrapper.find('.excel-preview-help').exists()).toBe(mobile)
+    expect(wrapper.find('.excel-preview-help').exists()).toBe(false)
     expect(button.attributes('aria-describedby')).toBeUndefined()
     expect(button.attributes('disabled')).toBeUndefined()
     await button.trigger('click')

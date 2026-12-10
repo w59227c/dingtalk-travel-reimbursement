@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 from datetime import timedelta
@@ -17,7 +18,7 @@ from app.excel.template_contract import EXCEL_TEMPLATE
 from app.models.reimbursement import ReimbursementDraft, ReimbursementDraftFile, utc_now
 from app.schemas.reimbursements import ReimbursementDraftInput
 from app.services import reimbursement_files
-from app.services.process_jobs import ProcessJobResourceLimit
+from app.services.process_jobs import KillableProcessRunner, ProcessJobResourceLimit
 from app.services.reimbursement_drafts import (
     apply_ocr_evidence,
     require_complete_draft_input,
@@ -497,6 +498,11 @@ def test_pdf_preview_renders_requested_pages_as_bounded_pngs(client_factory):
     uploaded = uploaded_response.json()["data"]["file"]
     base_url = f"/api/reimbursements/drafts/{draft_id}/files/{uploaded['id']}/preview/pages"
 
+    layout = client.get(base_url.removesuffix("/pages") + "/layout")
+    assert layout.status_code == 200, layout.text
+    assert layout.headers["cache-control"] == "no-store, private"
+    assert layout.json()["data"] == [{"width": 595, "height": 842}, {"width": 842, "height": 595}]
+
     first = client.get(f"{base_url}/1")
     assert first.status_code == 200, first.text
     assert first.headers["content-type"].startswith("image/png")
@@ -518,6 +524,75 @@ def test_pdf_preview_renders_requested_pages_as_bounded_pngs(client_factory):
     out_of_range = client.get(f"{base_url}/3")
     assert out_of_range.status_code == 416
     assert out_of_range.json()["error"]["code"] == "PDF_PREVIEW_PAGE_OUT_OF_RANGE"
+
+
+@pytest.mark.parametrize("endpoint", ["layout", "pages/1"])
+def test_disconnected_pdf_preview_releases_validation_slot(client_factory, endpoint):
+    output = io.BytesIO()
+    writer = PdfWriter()
+    writer.add_blank_page(width=595, height=842)
+    writer.write(output)
+    client = client_factory(auth_mock_enabled=True)
+    csrf = mock_login(client)["csrfToken"]
+    draft_id = _insert_draft(client)
+    uploaded = _upload(
+        client, csrf, draft_id, revision=1, name="合成材料.pdf", content=output.getvalue(),
+        role="ATTACHMENT_ONLY",
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    file_id = uploaded.json()["data"]["file"]["id"]
+    request = client.build_request(
+        "GET", f"/api/reimbursements/drafts/{draft_id}/files/{file_id}/preview/{endpoint}",
+    )
+
+    async def verify_disconnect():
+        started = asyncio.Event()
+        released = asyncio.Event()
+        request_received = False
+
+        async def run_worker(_function, *_args, **_kwargs):
+            if released.is_set():
+                return {"ok": True}
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                released.set()
+
+        async def receive():
+            nonlocal request_received
+            if not request_received:
+                request_received = True
+                return {"type": "http.request", "body": b""}
+            await started.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(_message):
+            pass
+
+        runner = KillableProcessRunner(run_sync=run_worker)
+        original_runner = client.app.state.file_validation_runner
+        client.app.state.file_validation_runner = runner
+        try:
+            await client.app({
+                "type": "http",
+                "asgi": {"version": "3.0", "spec_version": "2.4"},
+                "http_version": "1.1",
+                "method": "GET",
+                "scheme": request.url.scheme,
+                "path": request.url.path,
+                "root_path": "",
+                "query_string": b"",
+                "headers": [(name.lower(), value) for name, value in request.headers.raw],
+                "client": ("127.0.0.1", 12345),
+                "server": (request.url.host, 80),
+            }, receive, send)
+            assert released.is_set()
+            assert await runner.run(lambda: None, timeout_seconds=1) == {"ok": True}
+        finally:
+            client.app.state.file_validation_runner = original_runner
+
+    asyncio.run(asyncio.wait_for(verify_disconnect(), timeout=5))
 
 
 def test_pdf_preview_does_not_misreport_a_transient_worker_exit_as_a_large_page(

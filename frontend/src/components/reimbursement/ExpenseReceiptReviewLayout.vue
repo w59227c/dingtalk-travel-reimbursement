@@ -93,5 +93,8 @@ watch(layout, (element, _, onCleanup) => {
 .expense-review-splitter { height: var(--expense-review-splitter-height, min(65dvh, 680px)); }
 .expense-review-pane { height: 100%; overflow: auto; padding-inline: 8px; }
 .expense-review-pane h3 { margin: 0 0 10px; }
-.expense-review-pane :deep(.receipt-preview-surface) { height: 44dvh; min-height: 240px; }
+.expense-review-pane :deep(.receipt-preview) {
+  --document-preview-surface-height: 44dvh;
+  --document-preview-surface-min-height: 240px;
+}
 </style>

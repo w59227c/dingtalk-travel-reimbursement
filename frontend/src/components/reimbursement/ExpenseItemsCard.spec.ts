@@ -10,6 +10,7 @@ import {
   clearReimbursementDraftFiles,
   getReimbursementDraft,
   getReimbursementFileContent,
+  getReimbursementPdfPreviewLayout,
   getReimbursementPdfPreviewPage,
   listReimbursementDraftFiles,
   recognizeReimbursementDraftFile,
@@ -46,6 +47,7 @@ vi.mock('@/api/reimbursements', async (importOriginal) => {
     clearReimbursementDraftFiles: vi.fn(),
     getReimbursementDraft: vi.fn(),
     getReimbursementFileContent: vi.fn(),
+    getReimbursementPdfPreviewLayout: vi.fn(),
     getReimbursementPdfPreviewPage: vi.fn(),
     listReimbursementDraftFiles: vi.fn(),
     recognizeReimbursementDraftFile: vi.fn(),
@@ -3382,7 +3384,8 @@ describe('ExpenseItemsCard durable files', () => {
       upload.reject(new ReportedApiError('MULTI_PAGE_PDF_UNSUPPORTED', '请把每份材料单独上传', 'synthetic-multipage'))
       await flushPromises()
       expect(error).not.toHaveBeenCalled()
-      await preview.findAll('button').find(entry => entry.text() === '关闭')!.trigger('click')
+      await preview.get('.el-dialog__headerbtn').trigger('click')
+      preview.vm.$emit('close')
       preview.vm.$emit('closed')
       await flushPromises()
       expect(error).toHaveBeenCalledExactlyOnceWith('多页行程单.pdf · PDF 页数超限，请拆分后再上传')
@@ -6264,19 +6267,8 @@ describe('ExpenseItemsCard durable files', () => {
     const directPdf = new Blob(['pdf'], { type: 'application/pdf' })
     const directPdfRequest = deferred<Blob>()
     vi.mocked(getReimbursementFileContent).mockReturnValue(directPdfRequest.promise)
-    const firstPage = new Blob(['page-1'], { type: 'image/png' })
-    const secondPage = new Blob(['page-2'], { type: 'image/png' })
-    vi.mocked(getReimbursementPdfPreviewPage)
-      .mockResolvedValueOnce({ blob: firstPage, pageNumber: 1, pageCount: 2 })
-      .mockResolvedValueOnce({ blob: secondPage, pageNumber: 2, pageCount: 2 })
-    const createUrl = vi.fn()
-      .mockReturnValueOnce('blob:server-preview-page-1')
-      .mockReturnValueOnce('blob:server-preview-page-2')
-    const revokeUrl = vi.fn()
-    vi.stubGlobal('URL', class extends URL {
-      static createObjectURL = createUrl
-      static revokeObjectURL = revokeUrl
-    })
+    const pages = [{ width: 420, height: 300 }, { width: 300, height: 500 }]
+    vi.mocked(getReimbursementPdfPreviewLayout).mockResolvedValue(pages)
     const wrapper = mount(ExpenseItemsCard, { global: { plugins: [pinia, ElementPlus], stubs: { ClientPdfPreview: true } } })
     await flushPromises()
 
@@ -6296,45 +6288,25 @@ describe('ExpenseItemsCard durable files', () => {
     )
     directPdfRequest.resolve(directPdf)
     await flushPromises()
-    expect(createUrl).not.toHaveBeenCalled()
-    expect(wrapper.getComponent({ name: 'ClientPdfPreview' }).props('source')).toBe(directPdf)
-    expect(wrapper.text()).toContain('用图片预览')
+    const renderer = wrapper.getComponent({ name: 'ClientPdfPreview' })
+    expect(renderer.props('source')).toBe(directPdf)
+    expect(wrapper.text()).toContain('切换为图片预览')
     expect(getReimbursementPdfPreviewPage).not.toHaveBeenCalled()
 
+    const surface = wrapper.get('.document-preview-surface').element
     await wrapper.get('[data-testid="use-compatible-pdf-preview"]').trigger('click')
-    await flushPromises()
-    expect(getReimbursementPdfPreviewPage).toHaveBeenCalledWith(
-      'draft-1',
-      'file-1',
-      1,
-      { signal: expect.any(AbortSignal) },
-    )
-    expect(createUrl).toHaveBeenCalledWith(firstPage)
-    expect(wrapper.get('[data-testid="receipt-preview-page"]').attributes('src')).toBe('blob:server-preview-page-1')
-    expect(wrapper.get('[data-testid="pdf-preview-page-status"]').text()).toContain('第 1 / 2 页')
+    expect(renderer.props('bitmap')).toBe(true)
+    expect(renderer.props('source')).toBe(directPdf)
+    const readLayout = renderer.props('readPageSizes') as (signal: AbortSignal) => Promise<typeof pages>
+    const signal = new AbortController().signal
+    await expect(readLayout(signal)).resolves.toEqual(pages)
+    expect(getReimbursementPdfPreviewLayout).toHaveBeenCalledWith('draft-1', 'file-1', signal)
+    expect(wrapper.find('[aria-label="下一页"]').exists()).toBe(false)
     expect(wrapper.find('iframe').exists()).toBe(false)
-    expect(wrapper.text()).not.toContain('在新标签页打开 PDF')
-    const toolbar = wrapper.get('.material-preview-toolbar')
-    await toolbar.get('[aria-label="放大票据"]').trigger('click')
-    expect(toolbar.text()).toContain('125%')
-    expect(getReimbursementPdfPreviewPage).toHaveBeenCalledOnce()
-    const resetZoom = toolbar.findAll('button').find(button => button.text() === '恢复 100%')!
-    await resetZoom.trigger('click')
-    expect(toolbar.text()).toContain('100%')
-    expect(resetZoom.attributes()).toHaveProperty('disabled')
-    await wrapper.get('[aria-label="下一页"]').trigger('click')
-    await flushPromises()
-    expect(getReimbursementPdfPreviewPage).toHaveBeenLastCalledWith(
-      'draft-1',
-      'file-1',
-      2,
-      { signal: expect.any(AbortSignal) },
-    )
-    expect(wrapper.get('[data-testid="receipt-preview-page"]').attributes('src')).toBe('blob:server-preview-page-2')
-    expect(wrapper.get('[data-testid="pdf-preview-page-status"]').text()).toContain('第 2 / 2 页')
-    expect(revokeUrl).toHaveBeenCalledWith('blob:server-preview-page-1')
+    await wrapper.get('[aria-label="切换为 PDF 预览"]').trigger('click')
+    expect(renderer.props('bitmap')).toBe(false)
+    expect(wrapper.get('.document-preview-surface').element).toBe(surface)
     wrapper.unmount()
-    expect(revokeUrl).toHaveBeenCalledWith('blob:server-preview-page-2')
   })
 
   it('renders mobile PDFs with the in-page client renderer without opening a PDF iframe', async () => {
@@ -6382,7 +6354,7 @@ describe('ExpenseItemsCard durable files', () => {
     expect(wrapper.find('iframe').exists()).toBe(false)
     expect(getReimbursementPdfPreviewPage).not.toHaveBeenCalled()
     expect(createUrl).not.toHaveBeenCalled()
-    expect(wrapper.text()).toContain('用图片预览')
+    expect(wrapper.text()).toContain('切换为图片预览')
     expect(wrapper.text()).not.toContain('在新标签页打开 PDF')
     wrapper.unmount()
     expect(revokeUrl).not.toHaveBeenCalled()
@@ -6399,23 +6371,13 @@ describe('ExpenseItemsCard durable files', () => {
     vi.mocked(getReimbursementFileContent).mockResolvedValue(
       new Blob(['pdf'], { type: 'application/pdf' }),
     )
-    const compatiblePage = new Blob(['page'], { type: 'image/png' })
-    vi.mocked(getReimbursementPdfPreviewPage).mockResolvedValue({
-      blob: compatiblePage,
-      pageNumber: 1,
-      pageCount: 1,
-    })
-    const createUrl = vi.fn().mockReturnValue('blob:compatible-mobile-page')
-    vi.stubGlobal('URL', class extends URL {
-      static createObjectURL = createUrl
-      static revokeObjectURL = vi.fn()
-    })
     const wrapper = mount(ExpenseItemsCard, {
       props: { mobile },
       global: {
         plugins: [pinia, ElementPlus],
         stubs: {
           ClientPdfPreview: {
+            props: ['bitmap'],
             emits: ['failed'],
             template: '<button data-testid="client-pdf-preview" @click="$emit(\'failed\', \'unsupported\')" />',
           },
@@ -6430,15 +6392,7 @@ describe('ExpenseItemsCard durable files', () => {
     await wrapper.get('[data-testid="client-pdf-preview"]').trigger('click')
     await flushPromises()
 
-    expect(getReimbursementPdfPreviewPage).toHaveBeenCalledWith(
-      'draft-1',
-      'file-1',
-      1,
-      { signal: expect.any(AbortSignal) },
-    )
-    expect(wrapper.get('[data-testid="receipt-preview-page"]').attributes('src')).toBe(
-      'blob:compatible-mobile-page',
-    )
+    expect(wrapper.find('[aria-label="切换为 PDF 预览"]').exists()).toBe(true)
     expect(wrapper.find('iframe').exists()).toBe(false)
     wrapper.unmount()
   })
@@ -6626,7 +6580,7 @@ describe('ExpenseItemsCard durable files', () => {
     await flushPromises()
     expect(wrapper.get('[data-testid="receipt-preview-page"]').attributes('src')).toBe('blob:reopened')
     expect(createUrl).toHaveBeenCalledOnce()
-    expect(wrapper.get('.receipt-preview-surface').text()).not.toContain('旧预览失败')
+    expect(wrapper.get('.document-preview-surface').text()).not.toContain('旧预览失败')
     wrapper.unmount()
   })
 
@@ -6654,11 +6608,12 @@ describe('ExpenseItemsCard durable files', () => {
     const drafts = useReimbursementDraftStore()
     drafts.currentDraft = draft(8)
     drafts.files = [serverFile('file-1', '发票.png', 'ATTACHMENT_ONLY', { mediaType: 'image/png' })]
+    const retry = deferred<Blob>()
     vi.mocked(getReimbursementFileContent)
       .mockRejectedValueOnce({ isAxiosError: true, response: { data: {
         error: { message: '材料暂时无法读取，请重试' }, requestId: 'synthetic-preview-id',
       } } })
-      .mockResolvedValueOnce(new Blob(['fixture'], { type: 'image/png' }))
+      .mockReturnValueOnce(retry.promise)
     vi.stubGlobal('URL', class extends URL {
       static createObjectURL = vi.fn().mockReturnValue('blob:retry-preview')
       static revokeObjectURL = vi.fn()
@@ -6671,13 +6626,20 @@ describe('ExpenseItemsCard durable files', () => {
     expect(alert.text()).not.toContain('请重试')
     expect(alert.get('.request-reference').text()).toContain('synthetic-preview-id')
     expect(alert.find('button[aria-label="复制请求编号"]').exists()).toBe(true)
-    expect(wrapper.find('.receipt-preview-surface').exists()).toBe(false)
+    const surface = wrapper.get('.document-preview-surface').element
+    const zoom = wrapper.get('button[aria-label="放大预览"]')
+    expect(zoom.attributes('disabled')).toBeDefined()
     expect(wrapper.find('.receipt-preview-help').exists()).toBe(false)
-    await alert.get('.el-alert__description button').trigger('click')
+    const retryButton = alert.get('.el-alert__description button')
+    await retryButton.trigger('click')
+    expect(retryButton.attributes('aria-busy')).toBe('true')
+    expect(wrapper.get('.document-preview-surface').element).toBe(surface)
+    retry.resolve(new Blob(['fixture'], { type: 'image/png' }))
     await flushPromises()
     expect(wrapper.get('[data-testid="receipt-preview-page"]').attributes('src')).toBe('blob:retry-preview')
     expect(wrapper.find('.receipt-preview-error').exists()).toBe(false)
-    expect(wrapper.find('.receipt-preview-help').exists()).toBe(true)
+    expect(wrapper.get('.document-preview-surface').element).toBe(surface)
+    expect(zoom.attributes('disabled')).toBeUndefined()
     expect(getReimbursementFileContent).toHaveBeenCalledTimes(2)
     wrapper.unmount()
   })
@@ -6695,62 +6657,6 @@ describe('ExpenseItemsCard durable files', () => {
     expect(wrapper.find('.receipt-row').exists()).toBe(false)
     await progress.get('button').trigger('click')
     expect(wrapper.emitted('refresh-material-status')).toHaveLength(1)
-    wrapper.unmount()
-  })
-
-  it('retries one transient compatible PDF render failure without leaving a blank preview', async () => {
-    const expense = useExpenseStore()
-    expense.categories = [{ id: 'rail_fare', name: '火车票', order: 1, manualSelectable: true }]
-    const drafts = useReimbursementDraftStore()
-    drafts.currentDraft = draft(8)
-    const source = recognizedFile('file-1', '发票.pdf', '10.00')
-    drafts.files = [source]
-    expense.upsertDraftOcrItem(source)
-    const directPdfRequest = deferred<Blob>()
-    vi.mocked(getReimbursementFileContent).mockReturnValue(directPdfRequest.promise)
-    const resourceFailure = Object.assign(new Error('preview worker exited'), {
-      isAxiosError: true,
-      response: {
-        status: 422,
-        data: {
-          error: {
-            code: 'PDF_PREVIEW_RESOURCE_LIMIT',
-            message: 'PDF 预览进程暂时失败',
-          },
-        },
-      },
-    })
-    const page = new Blob(['page-1'], { type: 'image/png' })
-    vi.mocked(getReimbursementPdfPreviewPage)
-      .mockRejectedValueOnce(resourceFailure)
-      .mockResolvedValueOnce({ blob: page, pageNumber: 1, pageCount: 1 })
-    const createUrl = vi.fn().mockReturnValue('blob:compatible-preview')
-    vi.stubGlobal('URL', class extends URL {
-      static createObjectURL = createUrl
-      static revokeObjectURL = vi.fn()
-    })
-    const wrapper = mount(ExpenseItemsCard, {
-      props: { mobile: true },
-      global: { plugins: [pinia, ElementPlus] },
-    })
-    await flushPromises()
-
-    const preview = wrapper.findAll('.expense-mobile-card button').find((button) =>
-      button.text() === '发票.pdf',
-    )!
-    await preview.trigger('click')
-    const directSignal = vi.mocked(getReimbursementFileContent).mock.calls[0]![2]!.signal!
-    const surface = wrapper.get('.receipt-preview-surface').element
-    await wrapper.get('[data-testid="use-compatible-pdf-preview"]').trigger('click')
-    await flushPromises()
-
-    expect(directSignal.aborted).toBe(true)
-    expect(getReimbursementPdfPreviewPage).toHaveBeenCalledTimes(2)
-    expect(wrapper.get('[data-testid="receipt-preview-page"]').attributes('src')).toBe(
-      'blob:compatible-preview',
-    )
-    expect(wrapper.get('.receipt-preview-surface').element).toBe(surface)
-    expect(wrapper.find('[data-testid="pdf-preview-page-status"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -7068,7 +6974,7 @@ describe('ExpenseItemsCard durable files', () => {
     expect(operationColumn?.props('fixed')).toBe('right')
     expect(operationColumn?.props('width')).toBe(145)
     const columns = wrapper.findAllComponents({ name: 'ElTableColumn' })
-    expect(columns.find((column) => column.props('label') === '类型')?.props('width')).toBe(180)
+    expect(columns.find((column) => column.props('label') === '类型')?.props('width')).toBe(144)
     expect(columns.find((column) => column.props('label') === '日期')?.props('width')).toBe(120)
     expect(columns.find((column) => column.props('label') === '说明')?.props('minWidth')).toBe(200)
     expect(columns.find((column) => column.props('label') === '金额 / 张数')?.props('width')).toBe(120)

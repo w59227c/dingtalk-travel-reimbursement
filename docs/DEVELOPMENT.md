@@ -59,7 +59,7 @@ make ocr-models-check
 
 ### 组合浏览器回归
 
-首次运行先用 `make browser-smoke-install` 安装 Chromium。之后在仓库根目录运行：
+首次运行先用 `make browser-smoke-install` 安装 Chromium。报销单打印预览需要可从 `PATH` 执行的 `soffice` 和中文字体。生产镜像内置 LibreOffice Calc 与 Noto CJK。之后在仓库根目录运行：
 
 ```bash
 make browser-smoke
@@ -84,7 +84,7 @@ OA worker 和审批创建。合成后端仍需加载行程单 PDF 解析，因�
 检查结束后自动关闭浏览器和临时服务，超时强停覆盖服务子进程；成功时删除临时目录。
 失败时打印保留目录，内含 `server.private.log`；页面可用时另存失败场景的 `*.private.png`。
 每组场景的超时为 360 秒，随后执行有界退出清理，任一组失败时命令返回非零退出码。
-此命令不验证真实 OCR 模型、服务端 PDF 渲染或真实钉钉／OA；这些能力仍使用对应专题检查。
+此命令验证附件预览生成和原件预览交互。原件单页渲染的失败模拟使用替代响应；真实 OCR 模型与钉钉／OA 使用对应专题检查。
 
 ### macOS arm64 本地 OCR 联调
 

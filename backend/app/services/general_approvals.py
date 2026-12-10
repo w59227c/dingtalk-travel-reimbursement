@@ -346,7 +346,7 @@ async def _find_general_approval_page(
     if process_code and process_code in excluded_codes:
         raise ApiError(
             "GENERAL_APPROVAL_TEMPLATE_EXCLUDED",
-            "所选审批类型已被管理员排除，请刷新审批后重新选择",
+            "所选审批类型已被管理员排除，请点击「查询审批」更新类别后重新选择",
             422,
         )
     names = {item.process_code: item.name for item in visible if item.name}

@@ -202,7 +202,7 @@ describe('reimbursement operation policy', () => {
       const expected = mobile ? '正在保存当前内容，请稍候' : ''
       expect(availability(observation, output({ mobile, formDirty: true })).previewReason).toBe(expected)
       expect(availability(observation, output({ mobile, saveError: '合成保存失败' })).previewReason)
-        .toBe(mobile ? '保存失败，请重试保存后再打开 Excel' : '')
+        .toBe(mobile ? '保存失败，请重试保存后再预览报销单' : '')
       expect(availability(observation, output({ mobile, formDirty: true })).submitReason).toBe('')
     },
   )
@@ -244,7 +244,7 @@ describe('reimbursement operation policy', () => {
     const observation = state()
     observation.activity.processingFiles = true
     expect(availability(observation, output({ materialIssueCount: 1 }))).toMatchObject({
-      previewReason: '请等待本批文件上传和识别完成后再预览 Excel', previewPending: true,
+      previewReason: '请等待本批文件上传和识别完成后再预览报销单', previewPending: true,
     })
     expect(availability(observation, output({ failedUploadReason: '上传失败' })).previewPending).toBeUndefined()
   })
@@ -252,9 +252,9 @@ describe('reimbursement operation policy', () => {
   it('retains unresolved material counts and their different next actions', () => {
     const observation = state()
     let result = availability(observation, output({ pendingUploadCount: 2, materialIssueCount: 3, missingMaterialExpenseCount: 4 }))
-    expect(result).toEqual({ previewReason: '请等待材料上传完成后再预览 Excel', submitReason: '有材料尚未完成上传，请查看上传进度', materialPreviewNotice: 'pending-upload' })
+    expect(result).toEqual({ previewReason: '请等待材料上传完成后再预览报销单', submitReason: '有材料尚未完成上传，请查看上传进度', materialPreviewNotice: 'pending-upload' })
     result = availability(observation, output({ materialIssueCount: 3, missingMaterialExpenseCount: 4 }))
-    expect(result).toEqual({ previewReason: '请先处理全部待确认或未完成的材料（含待关联材料），再预览 Excel', submitReason: '还有 3 份材料需处理后才能提交 OA', materialPreviewNotice: 'material-issue' })
+    expect(result).toEqual({ previewReason: '请先处理全部待确认或未完成的材料（含待关联材料），再预览报销单', submitReason: '还有 3 份材料需处理后才能提交 OA', materialPreviewNotice: 'material-issue' })
     expect(availability(observation, output({ missingMaterialExpenseCount: 4 })).submitReason).toBe('还有 4 笔费用需补材料')
   })
 

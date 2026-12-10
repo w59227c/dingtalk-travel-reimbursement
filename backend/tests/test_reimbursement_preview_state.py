@@ -1,9 +1,15 @@
+import asyncio
+import io
 import json
 from datetime import timedelta
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
 from conftest import mock_login
+from openpyxl import load_workbook
+from pypdf import PdfReader
 from test_oa_reimbursement_integration import LocalWorkflowBoundary, _persist_ready_draft, _schemas
 
 from app.models.reimbursement import (
@@ -40,6 +46,150 @@ def change_preview_state(client, identifier, state):
         elif state == "expired":
             draft.expires_at = utc_now() - timedelta(seconds=1)
         database.commit()
+
+
+def test_attachment_previews_use_saved_revision_without_submitting(
+    enabled_manual_worker_client, monkeypatch,
+):
+    from test_receipt_bundle import pdf_bytes
+
+    from app.services import document_preview
+
+    rendered_workbook = pdf_bytes("Reimbursement preview")
+
+    async def convert(command, **_kwargs):
+        source = Path(command[-1])
+        with_book = load_workbook(source, data_only=True)
+        try:
+            sheet = with_book.active
+            assert sheet.max_row > 20
+            assert sheet.sheet_properties.pageSetUpPr.fitToPage is True
+            assert sheet.page_setup.fitToWidth == 1
+            assert sheet.page_setup.fitToHeight == 0
+            assert sheet.page_setup.orientation == "portrait"
+            assert sheet.print_area.endswith("$B$1:$I$55")
+        finally:
+            with_book.close()
+        source.with_suffix(".pdf").write_bytes(rendered_workbook)
+        process = MagicMock()
+        process.wait = AsyncMock(return_value=0)
+        process.aclose = AsyncMock()
+        return process
+
+    client = enabled_manual_worker_client
+    identifier, headers = ready_form(client)
+    base = f"/api/reimbursements/drafts/{identifier}"
+    with monkeypatch.context() as patch:
+        patch.setattr(document_preview.anyio, "open_process", convert)
+        for kind in ("excel", "bundle"):
+            url = f"{base}/attachment-preview/{kind}"
+            assert client.post(url, json={"expectedRevision": 4}).status_code == 403
+            stale = client.post(url, headers=headers, json={"expectedRevision": 3})
+            assert stale.status_code == 409
+            assert stale.json()["error"]["code"] == "REIMBURSEMENT_DRAFT_REVISION_CONFLICT"
+            response = client.post(url, headers=headers, json={"expectedRevision": 4})
+            assert response.status_code == 200, response.text
+            assert response.headers["cache-control"] == "no-store, private"
+            assert response.headers["content-type"] == "application/pdf"
+            assert len(PdfReader(io.BytesIO(response.content)).pages) >= 1
+            if kind == "excel":
+                assert response.content == rendered_workbook
+    original = client.post(f"{base}/excel-preview", headers=headers, json={"expectedRevision": 4})
+    assert original.status_code == 200, original.text
+    with_book = load_workbook(io.BytesIO(original.content), data_only=True)
+    try:
+        assert with_book.active.page_setup.fitToWidth is None
+        assert with_book.active.page_setup.fitToHeight is None
+    finally:
+        with_book.close()
+    with client.app.state.database_session_factory() as database:
+        assert database.query(ReimbursementSubmission).count() == 0
+        assert database.get(ReimbursementDraft, identifier).revision == 4
+    submitted = client.post(
+        f"/api/oa/reimbursements/{identifier}/submit",
+        json={"expectedRevision": 4},
+        headers={**headers, "Idempotency-Key": str(uuid4())},
+    )
+    assert submitted.status_code == 202, submitted.text
+
+
+@pytest.mark.parametrize("kind", ["bundle", "excel"])
+def test_closing_attachment_preview_releases_the_shared_slot(
+    enabled_manual_worker_client, monkeypatch, kind,
+):
+    from app.services import document_preview
+
+    client = enabled_manual_worker_client
+    identifier, headers = ready_form(client)
+    request = client.build_request(
+        "POST", f"/api/reimbursements/drafts/{identifier}/attachment-preview/{kind}",
+        headers=headers, json={"expectedRevision": 4},
+    )
+
+    async def verify_disconnect():
+        started = asyncio.Event()
+        released = asyncio.Event()
+        messages = []
+        request_received = False
+
+        async def blocked():
+            started.set()
+            await asyncio.Future()
+
+        if kind == "bundle":
+            async def run_worker(_function, *_args, **_kwargs):
+                try:
+                    await blocked()
+                finally:
+                    released.set()
+
+            monkeypatch.setattr(client.app.state.bundle_preview_runner, "_run_sync", run_worker)
+        else:
+            process = MagicMock(pid=12345)
+            process.wait = blocked
+            process.aclose = AsyncMock(side_effect=released.set)
+            monkeypatch.setattr(
+                document_preview.anyio, "open_process", AsyncMock(return_value=process),
+            )
+            kill = MagicMock()
+            monkeypatch.setattr(document_preview.os, "killpg", kill)
+
+        async def receive():
+            nonlocal request_received
+            if not request_received:
+                request_received = True
+                return {"type": "http.request", "body": request.content}
+            await started.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            messages.append(message)
+
+        await client.app({
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.4"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": request.url.scheme,
+            "path": request.url.path,
+            "root_path": "",
+            "query_string": b"",
+            "headers": [(name.lower(), value) for name, value in request.headers.raw],
+            "client": ("127.0.0.1", 12345),
+            "server": (request.url.host, 80),
+        }, receive, send)
+        assert released.is_set()
+        assert messages[0]["status"] == 499
+        if kind == "excel":
+            kill.assert_called_once_with(process.pid, document_preview.signal.SIGKILL)
+
+        async def next_preview():
+            return b"synthetic second preview"
+
+        result = await document_preview.generate_document_preview(next_preview)
+        assert result == b"synthetic second preview"
+
+    asyncio.run(asyncio.wait_for(verify_disconnect(), timeout=5))
 
 
 @pytest.mark.parametrize(

@@ -812,7 +812,7 @@ def build_snapshot(source: SnapshotSource) -> ReimbursementSnapshot:
         totals = _snapshot_totals(source.totals_data)
         related = tuple(_snapshot_related(item) for item in source.related_approvals)
         attachment_order = {
-            file_id: index for index, file_id in enumerate(_expense_attachment_ids(ordered_items))
+            file_id: index for index, file_id in enumerate(expense_attachment_ids(ordered_items))
         }
         ordered_originals = sorted(
             source.original_files,
@@ -893,7 +893,7 @@ def build_snapshot(source: SnapshotSource) -> ReimbursementSnapshot:
         raise _snapshot_error("报销提交快照无法生成，请刷新后重试") from None
 
 
-def _general_detail_order(
+def general_detail_order(
     items: Sequence[ReimbursementDraftExpenseItemInput | SnapshotExpenseItem],
     subjects: Sequence[FormOption],
 ) -> tuple[int, ...]:
@@ -942,9 +942,9 @@ def _build_general_snapshot(source: SnapshotSource) -> ReimbursementSnapshot:
     budget = _mapped_option(source.catalog, "budgetCode", request.budget_code_value)
     subjects = general_options(source.catalog, "subjects")
     items = tuple(_snapshot_expense_item(item) for item in request.items)
-    order = _general_detail_order(items, subjects)
+    order = general_detail_order(items, subjects)
     ordered = tuple(items[i] for i in order)
-    ranks = {file_id: index for index, file_id in enumerate(_expense_attachment_ids(ordered))}
+    ranks = {file_id: index for index, file_id in enumerate(expense_attachment_ids(ordered))}
     originals = sorted(
         source.original_files,
         key=lambda item: (
@@ -1742,7 +1742,9 @@ def _description_v1(
     return "\n".join(lines)
 
 
-def _expense_attachment_ids(items: tuple[SnapshotExpenseItem, ...]) -> tuple[str, ...]:
+def expense_attachment_ids(
+    items: Sequence[ReimbursementDraftExpenseItemInput | SnapshotExpenseItem],
+) -> tuple[str, ...]:
     return tuple(
         dict.fromkeys(
             file_id
@@ -1947,7 +1949,7 @@ def _validate_snapshot_semantics(snapshot: ReimbursementSnapshot) -> None:
     _validate_template_snapshot(snapshot)
     _validate_business_snapshot(snapshot)
     if snapshot.detail_order is not None:
-        attachment_ids = _expense_attachment_ids(snapshot.ordered_items)
+        attachment_ids = expense_attachment_ids(snapshot.ordered_items)
         if (
             tuple(file.draft_file_id for file in snapshot.original_files[: len(attachment_ids)])
             != attachment_ids
@@ -2143,7 +2145,7 @@ def _validate_business_snapshot(snapshot: ReimbursementSnapshot) -> None:
             not request.items
             or snapshot.input.company_value != snapshot.selections.company.value
             or snapshot.input.budget_code_value != snapshot.selections.budget_code.value
-            or snapshot.detail_order != _general_detail_order(snapshot.input.items, subjects)
+            or snapshot.detail_order != general_detail_order(snapshot.input.items, subjects)
             or any(
                 item.subject_value not in by_value
                 or item.welfare_type is not None

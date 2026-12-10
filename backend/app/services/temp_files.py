@@ -29,6 +29,7 @@ _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _PDF_MAGIC = b"%PDF-"
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+WORKBOOK_PREVIEW_PREFIX = "workbook-preview-"
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,7 +212,7 @@ async def validate_new_file(
     return int(result.get("pageCount", 1))
 
 
-def _directory_usage(directory: Path) -> RetainedUsage:
+def _directory_usage(directory: Path, *, recursive: bool = False) -> RetainedUsage:
     files = 0
     retained_bytes = 0
     try:
@@ -226,6 +227,10 @@ def _directory_usage(directory: Path) -> RetainedUsage:
         if stat.S_ISREG(entry_stat.st_mode):
             files += 1
             retained_bytes += entry_stat.st_size
+        elif recursive and stat.S_ISDIR(entry_stat.st_mode):
+            nested = _directory_usage(Path(entry.path), recursive=True)
+            files += nested.files
+            retained_bytes += nested.bytes
     return RetainedUsage(files=files, bytes=retained_bytes)
 
 
@@ -235,6 +240,7 @@ def retained_usage(settings: Settings, session_id_hash: str) -> tuple[RetainedUs
     root = settings.temp_dir
     session = _directory_usage(session_directory(settings, session_id_hash))
     global_bytes = 0
+    spool = spool_directory(settings)
     try:
         root_entries = list(os.scandir(root))
     except FileNotFoundError:
@@ -247,7 +253,8 @@ def retained_usage(settings: Settings, session_id_hash: str) -> tuple[RetainedUs
         if stat.S_ISREG(root_stat.st_mode):
             global_bytes += root_stat.st_size
         elif stat.S_ISDIR(root_stat.st_mode):
-            global_bytes += _directory_usage(Path(root_entry.path)).bytes
+            directory = Path(root_entry.path)
+            global_bytes += _directory_usage(directory, recursive=directory == spool).bytes
     return session, global_bytes
 
 
@@ -447,6 +454,13 @@ def cleanup_expired_temp_files(
                             and datetime.fromtimestamp(child_stat.st_mtime, UTC) <= cutoff
                         ):
                             child.unlink(missing_ok=True)
+                            removed += 1
+                        elif (
+                            child.name.startswith(WORKBOOK_PREVIEW_PREFIX)
+                            and stat.S_ISDIR(child_stat.st_mode)
+                            and datetime.fromtimestamp(child_stat.st_mtime, UTC) <= cutoff
+                        ):
+                            shutil.rmtree(child)
                             removed += 1
                 continue
             if len(entry.name) != 64 or any(char not in "0123456789abcdef" for char in entry.name):

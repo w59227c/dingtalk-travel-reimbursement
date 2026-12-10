@@ -77,13 +77,12 @@ describe('material preview lifecycle', () => {
     expect(preview.state.blob).toBe(pdf)
     expect(preview.state.url).toBe('')
     expect(getReimbursementPdfPreviewPage).not.toHaveBeenCalled()
-    await preview.setMode('compatible')
-    expect(preview.state).toMatchObject({ mode: 'compatible', blob: null, page: 1, pageCount: 2 })
-    const compatibleUrl = preview.state.url
-    await preview.setMode('direct')
-    expect(revokeUrl).toHaveBeenCalledWith(compatibleUrl)
-    expect(preview.state.mode).toBe('direct')
-    expect(getReimbursementFileContent).toHaveBeenCalledTimes(2)
+    preview.setMode('compatible')
+    expect(preview.state).toMatchObject({ mode: 'compatible', blob: pdf })
+    expect(getReimbursementPdfPreviewPage).not.toHaveBeenCalled()
+    preview.setMode('direct')
+    expect(preview.state).toMatchObject({ mode: 'direct', blob: pdf })
+    expect(getReimbursementFileContent).toHaveBeenCalledTimes(1)
   })
 
   it('retries a failed original without reopening a closed dialog', async () => {
@@ -109,37 +108,13 @@ describe('material preview lifecycle', () => {
     })
     vi.mocked(getReimbursementPdfPreviewPage).mockRejectedValue(resourceError)
     await preview.open(context.files[1])
-    await preview.setMode('compatible')
+    preview.setMode('compatible')
+    const signal = new AbortController().signal
+    await expect(preview.readPageImage(2, signal)).rejects.toThrow('renderer unavailable')
     expect(getReimbursementPdfPreviewPage).toHaveBeenCalledTimes(2)
-    expect(preview.state).toMatchObject({ loading: false, error: '兼容预览暂时繁忙' })
-    vi.mocked(getReimbursementPdfPreviewPage).mockResolvedValueOnce({ blob: image, pageNumber: 1, pageCount: 2 })
-    await preview.retry()
-    expect(preview.state).toMatchObject({ error: '', page: 1, pageCount: 2 })
-    expect(preview.state.url).not.toBe('')
-  })
-
-  it('keeps the current page after a page failure and retries the failed page', async () => {
-    await preview.open(context.files[1])
-    await preview.setMode('compatible')
-    const firstUrl = preview.state.url
-    vi.mocked(getReimbursementPdfPreviewPage).mockRejectedValueOnce(new Error('第二页加载失败'))
-    await preview.goToPage(2)
-    expect(preview.state).toMatchObject({ page: 1, url: firstUrl, error: '第二页加载失败' })
-    expect(revokeUrl).not.toHaveBeenCalledWith(firstUrl)
-    const pending = deferred<Awaited<ReturnType<typeof getReimbursementPdfPreviewPage>>>()
-    vi.mocked(getReimbursementPdfPreviewPage).mockReturnValueOnce(pending.promise)
-    const retry = preview.retry()
-    expect(preview.state).toMatchObject({ page: 1, url: firstUrl, loading: true, error: '第二页加载失败' })
-    pending.resolve({ blob: image, pageNumber: 2, pageCount: 2 })
-    await retry
-    expect(getReimbursementPdfPreviewPage).toHaveBeenLastCalledWith('draft-1', 'pdf', 2, { signal: expect.any(AbortSignal) })
-    expect(preview.state).toMatchObject({ page: 2, error: '' })
-    expect(revokeUrl).toHaveBeenCalledWith(firstUrl)
-    await preview.goToPage(2)
-    await preview.goToPage(0)
-    await preview.goToPage(3)
-    await preview.goToPage(1.5)
-    expect(getReimbursementPdfPreviewPage).toHaveBeenCalledTimes(3)
+    vi.mocked(getReimbursementPdfPreviewPage).mockResolvedValueOnce({ blob: image, pageNumber: 2, pageCount: 2 })
+    await expect(preview.readPageImage(2, signal)).resolves.toBe(image)
+    expect(getReimbursementPdfPreviewPage).toHaveBeenLastCalledWith('draft-1', 'pdf', 2, { signal })
   })
 
   it.each(['resolve', 'reject'] as const)('ignores a late original %s after switching mode', async (settlement) => {
@@ -154,25 +129,6 @@ describe('material preview lifecycle', () => {
     else pending.reject(new Error('迟到的原件错误'))
     await opening
     expect(preview.state).toMatchObject({ mode: 'compatible', url: compatibleUrl, error: '', loading: false })
-  })
-
-  it('does not let an old compatible request clear a newer original loading state', async () => {
-    await preview.open(context.files[1])
-    const oldPage = deferred<Awaited<ReturnType<typeof getReimbursementPdfPreviewPage>>>()
-    vi.mocked(getReimbursementPdfPreviewPage).mockReturnValueOnce(oldPage.promise)
-    const switching = preview.setMode('compatible')
-    const oldSignal = vi.mocked(getReimbursementPdfPreviewPage).mock.calls[0]![3]!.signal!
-    const newOriginal = deferred<Blob>()
-    vi.mocked(getReimbursementFileContent).mockReturnValueOnce(newOriginal.promise)
-    const opening = preview.open(context.files[0])
-    expect(oldSignal.aborted).toBe(true)
-    oldPage.resolve({ blob: image, pageNumber: 1, pageCount: 2 })
-    await switching
-    expect(preview.state).toMatchObject({ name: 'image.png', mode: 'direct', loading: true, url: '', error: '' })
-    newOriginal.resolve(image)
-    await opening
-    expect(preview.state.loading).toBe(false)
-    expect(preview.state.url).not.toBe('')
   })
 
   it.each(['close', 'draft', 'removed', 'purged', 'submitted', 'dispose'] as const)(
@@ -194,20 +150,6 @@ describe('material preview lifecycle', () => {
       expect(createUrl).not.toHaveBeenCalled()
     },
   )
-
-  it('ignores duplicate retry and page clicks while a request is running', async () => {
-    await preview.open(context.files[1])
-    const pending = deferred<Awaited<ReturnType<typeof getReimbursementPdfPreviewPage>>>()
-    vi.mocked(getReimbursementPdfPreviewPage).mockReturnValueOnce(pending.promise)
-    const switching = preview.setMode('compatible')
-    await preview.setMode('compatible')
-    await preview.goToPage(1)
-    await preview.retry()
-    expect(getReimbursementPdfPreviewPage).toHaveBeenCalledOnce()
-    pending.resolve({ blob: image, pageNumber: 1, pageCount: 2 })
-    await switching
-    expect(preview.state.loading).toBe(false)
-  })
 
   it('does not open missing, inactive, foreign or submitted files', async () => {
     await preview.open(undefined)

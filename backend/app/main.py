@@ -134,6 +134,7 @@ def create_app(
     file_validation_runner = KillableProcessRunner(
         admission_timeout_seconds=runtime_settings.process_job_admission_wait_seconds
     )
+    bundle_preview_runner = KillableProcessRunner(max_waiters=0)
     ocr_service = OcrService(runtime_settings, ocr_engine, process_runner)
     oa_worker_id = f"{socket.gethostname()[:48]}:{os.getpid()}:{uuid4().hex}"
     oa_materializer = SnapshotSubmissionMaterializer(
@@ -307,6 +308,7 @@ def create_app(
             resources.push_async_callback(warm_ocr_process.close)
             resources.push_async_callback(process_runner.close)
             resources.push_async_callback(file_validation_runner.close)
+            resources.push_async_callback(bundle_preview_runner.close)
             resources.push_async_callback(ocr_service.close)
 
             Path(runtime_settings.temp_dir).mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -393,6 +395,7 @@ def create_app(
     application.state.ocr_service = ocr_service
     application.state.process_runner = process_runner
     application.state.file_validation_runner = file_validation_runner
+    application.state.bundle_preview_runner = bundle_preview_runner
     application.state.file_coordinator = file_coordinator
     application.state.oa_reimbursement_materializer = oa_materializer
     application.state.oa_reimbursement_state = oa_submission_state

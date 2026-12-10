@@ -50,6 +50,7 @@ from app.services.process_jobs import (
 from app.services.temp_files import (
     StoredFile,
     cleanup_expired_temp_files,
+    retained_usage,
     session_directory,
     store_upload,
     validate_new_file,
@@ -460,6 +461,37 @@ def test_cleanup_uses_file_age_and_skips_an_active_session(
     assert not old_file.exists()
     assert fresh_file.exists()
     assert directory.exists(), "fresh file must survive an old directory mtime"
+
+
+def test_cleanup_removes_only_expired_workbook_preview_directories(settings_factory, tmp_path):
+    settings = settings_factory(temp_dir=tmp_path / "temp", upload_ttl_minutes=4)
+    spool = settings.temp_dir / ".spool"
+    old_preview = spool / "workbook-preview-expired"
+    fresh_preview = spool / "workbook-preview-active"
+    other = spool / "unrelated-directory"
+    for directory in (old_preview, fresh_preview, other):
+        directory.mkdir(parents=True)
+        (directory / "reimbursement.xlsx").write_bytes(b"workbook")
+    profile = fresh_preview / "profile"
+    profile.mkdir()
+    (profile / "settings").write_bytes(b"config")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "ignored").write_bytes(b"outside")
+    (profile / "symlink").symlink_to(outside, target_is_directory=True)
+    old = (datetime.now(UTC) - timedelta(minutes=10)).timestamp()
+    for directory in (old_preview, other):
+        os.utime(directory, (old, old))
+
+    namespace = "a" * 64
+    session, global_bytes = retained_usage(settings, namespace)
+    assert session.bytes == 0
+    assert global_bytes == 3 * len(b"workbook") + len(b"config")
+    assert cleanup_expired_temp_files(settings) == 1
+    assert retained_usage(settings, namespace)[1] == global_bytes - len(b"workbook")
+    assert not old_preview.exists()
+    assert fresh_preview.exists()
+    assert other.exists()
 
 
 @pytest.mark.asyncio

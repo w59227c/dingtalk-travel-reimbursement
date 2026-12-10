@@ -1,7 +1,10 @@
 <script setup lang="ts" generic="Row extends { processInstanceId: string; title: string; businessId: string; linkedOnly: boolean; linkedOnlyLabel?: string }">
 import { computed, ref, watch } from 'vue'
 import ApprovalQueryRangePicker from '@/components/ApprovalQueryRangePicker.vue'
-import { APPROVAL_QUERY_HINT, GENERAL_APPROVAL_QUERY_HINT, type ApprovalQueryRange } from '@/utils/approvalQueryDates'
+import {
+  APPROVAL_QUERY_HINT, GENERAL_APPROVAL_QUERY_HINT, TRAVEL_APPROVAL_PREVIOUS_QUERY_HINT,
+  type ApprovalQueryRange,
+} from '@/utils/approvalQueryDates'
 
 const props = defineProps<{
   kind: 'travel' | 'general'
@@ -19,6 +22,7 @@ const props = defineProps<{
   unavailableReason?: (row: Row) => string
   selectionHelp?: string
   searchLabel?: string
+  previousResults?: boolean
 }>()
 const dateRange = defineModel<ApprovalQueryRange>('dateRange', { required: true })
 const keyword = defineModel<string>('keyword', { required: true })
@@ -27,6 +31,10 @@ const emit = defineEmits<{ search: []; toggle: [row: Row, checked: boolean]; day
 const pageSize = 10
 const page = ref(1)
 const general = computed(() => props.kind === 'general')
+const queryHint = computed(() => {
+  if (general.value) return GENERAL_APPROVAL_QUERY_HINT
+  return props.previousResults && !props.mobile ? TRAVEL_APPROVAL_PREVIOUS_QUERY_HINT : APPROVAL_QUERY_HINT
+})
 const orderedRows = computed<Row[]>((previous) => {
   if (!general.value || page.value === 1 || !previous) return props.rows
   // Keep pages stable while browsing; append discoveries and refresh existing rows.
@@ -100,7 +108,7 @@ watch(pageCount, (count) => { page.value = Math.min(page.value, count) })
         >
           <slot name="category-filter" />
         </div>
-        <span v-else>{{ general ? '近期审批' : '近期已通过的审批' }}</span>
+        <span v-else>{{ previousResults ? '上次查询结果' : general ? '近期审批' : '近期已通过的审批' }}</span>
         <el-button
           link
           type="primary"
@@ -156,7 +164,7 @@ watch(pageCount, (count) => { page.value = Math.min(page.value, count) })
           </el-button>
         </div>
         <p class="travel-query-help">
-          {{ general ? GENERAL_APPROVAL_QUERY_HINT : APPROVAL_QUERY_HINT }}
+          {{ queryHint }}
         </p>
       </fieldset>
 

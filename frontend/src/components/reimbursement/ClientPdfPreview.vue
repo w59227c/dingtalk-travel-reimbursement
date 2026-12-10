@@ -1,31 +1,33 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 
 import gbkEncodingUrl from 'pdfjs-dist/cmaps/GBK-EUC-H.bcmap?url'
 import gbkUnicodeUrl from 'pdfjs-dist/cmaps/Adobe-GB1-UCS2.bcmap?url'
 import pdfWorkerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url'
 import { ensurePromiseWithResolvers } from '@/utils/pdfRuntime'
-import MaterialPreviewError from './MaterialPreviewError.vue'
+import { apiErrorMessage } from '@/api/errors'
+import ContinuousPreviewPage from './ContinuousPreviewPage.vue'
+import { checkPreviewCancelled, PreviewPageReadError, type PreviewPageSize, type PreviewPageRenderer } from './continuousPreview'
 
 const props = defineProps<{
-  source: Blob
+  source: Blob | null
+  bitmap?: boolean
+  readPageSizes?: (signal: AbortSignal) => Promise<PreviewPageSize[]>
+  readPageImage?: (page: number, signal: AbortSignal) => Promise<Blob>
 }>()
+const emit = defineEmits<{ failed: [message: string]; pageFailed: [] }>()
 
-const emit = defineEmits<{
-  failed: [message: string]
-  'page-count': [count: number]
-}>()
-
-const surface = ref<HTMLElement | null>(null)
-const canvas = ref<HTMLCanvasElement | null>(null)
-const pageNumber = ref(1)
-const pageCount = ref(0)
+const viewport = ref<HTMLElement>()
+const pages = shallowRef<PreviewPageSize[]>([])
+const viewWidth = ref(0)
 const zoom = ref(100)
-const loading = ref(false)
-const rendering = ref(false)
-const hasRenderedPage = ref(false)
-const failedRender = ref<{ page: number; zoom: number } | null>(null)
-const toolbarBusy = computed(() => loading.value || rendering.value || !hasRenderedPage.value)
+const visible = shallowRef(new Set<number>())
+const pageNumber = ref(1)
+const loading = ref(true)
+const pdfReady = ref(false)
+const displayBitmap = ref(false)
+const toolbarBusy = computed(() => viewWidth.value <= 24 || loading.value || pages.value.length === 0)
+const pageWidth = computed(() => Math.max(1, viewWidth.value - 24) * zoom.value / 100)
 
 // Railway invoices can reference these character maps without embedding them.
 const railwayCharacterMaps = new Map([
@@ -42,7 +44,6 @@ class PreviewCMapReaderFactory {
   }
 }
 
-type LoadingTask = { promise: Promise<PdfDocument>; destroy: () => Promise<void> }
 type RenderTask = { promise: Promise<void>; cancel: () => void }
 type PdfViewport = { width: number; height: number }
 type PdfPage = {
@@ -58,270 +59,372 @@ type PdfDocument = {
   getPage: (number: number) => Promise<PdfPage>
   destroy: () => Promise<void>
 }
+type LoadingTask = { promise: Promise<PdfDocument>; destroy: () => Promise<void> }
 
-let loadingTask: LoadingTask | null = null
-let pdfDocument: PdfDocument | null = null
-let renderTask: RenderTask | null = null
-let resizeObserver: ResizeObserver | null = null
-let loadGeneration = 0
-let renderGeneration = 0
-let failedGeneration = -1
+let pdf: PdfDocument | undefined
+let pdfSource: Blob | undefined
+let pdfLoading: LoadingTask | undefined
+let bitmapLayoutKnown = false
+const recoveredPages = new Set<number>()
+let geometryRequest: AbortController | undefined
+let pageObserver: IntersectionObserver | undefined
+let pageElements: HTMLElement[] = []
+let resizeObserver: ResizeObserver | undefined
+let onResize: (() => void) | undefined
+let imageQueue: Promise<unknown> = Promise.resolve()
+let disposed = false
 
-function isCancelledRender(error: unknown): boolean {
-  return error instanceof Error && error.name === 'RenderingCancelledException'
+async function openPdf(source: Blob, signal: AbortSignal): Promise<LoadingTask> {
+  ensurePromiseWithResolvers()
+  const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs')
+  checkPreviewCancelled(signal)
+  pdfjs.GlobalWorkerOptions.workerSrc = pdfWorkerUrl
+  const data = new Uint8Array(await source.arrayBuffer())
+  checkPreviewCancelled(signal)
+  return pdfjs.getDocument({
+    data,
+    isEvalSupported: false,
+    useWorkerFetch: false,
+    CMapReaderFactory: PreviewCMapReaderFactory,
+  }) as unknown as LoadingTask
 }
 
-function fail(generation: number, message: string): void {
-  if (generation !== loadGeneration || failedGeneration === generation) return
-  failedGeneration = generation
-  emit('failed', message)
-}
-
-async function releaseDocument(): Promise<void> {
-  renderGeneration += 1
-  renderTask?.cancel()
-  renderTask = null
-  const activeLoadingTask = loadingTask
-  const activeDocument = pdfDocument
-  loadingTask = null
-  pdfDocument = null
-  if (activeLoadingTask) await activeLoadingTask.destroy().catch(() => undefined)
-  else if (activeDocument) await activeDocument.destroy().catch(() => undefined)
-}
-
-function boundedScale(viewport: PdfViewport, cssScale: number): number {
-  const devicePixelRatio = window.devicePixelRatio
-  const pixelRatio = Number.isFinite(devicePixelRatio) && devicePixelRatio > 0
-    ? Math.max(devicePixelRatio, 1)
-    : 1
-  const requested = cssScale * pixelRatio
-  const maxEdgeScale = Math.min(2200 / viewport.width, 2200 / viewport.height)
-  const maxPixelScale = Math.sqrt(2_500_000 / (viewport.width * viewport.height))
-  return Math.max(0.1, Math.min(requested, maxEdgeScale, maxPixelScale))
-}
-
-async function renderPage(nextPage = pageNumber.value, nextZoom = zoom.value): Promise<void> {
-  const pdf = pdfDocument
-  const currentCanvas = canvas.value
-  const currentSurface = surface.value
-  if (!pdf || !currentCanvas || !currentSurface) return
-  const surfaceWidth = currentSurface.clientWidth
-  // A hidden receipt tab can be mounted before it has a usable drawing width.
-  if (!surfaceWidth && typeof ResizeObserver !== 'undefined') return
-
-  const generation = ++renderGeneration
-  const currentLoadGeneration = loadGeneration
-  renderTask?.cancel()
-  renderTask = null
-  rendering.value = true
+async function loadGeometry(): Promise<boolean> {
+  geometryRequest?.abort()
+  const request = new AbortController()
+  geometryRequest = request
+  loading.value = props.bitmap ? !bitmapLayoutKnown : pdfSource !== props.source || !pdf
   try {
-    const page = await pdf.getPage(nextPage)
-    if (generation !== renderGeneration) return
-    const baseViewport = page.getViewport({ scale: 1 })
-    const availableWidth = Math.max(surfaceWidth - 24, 1)
-    const cssScale = availableWidth * nextZoom / (100 * baseViewport.width)
-    const renderScale = boundedScale(baseViewport, cssScale)
-    const viewport = page.getViewport({ scale: renderScale })
-    const nextCanvas = document.createElement('canvas')
-    const context = nextCanvas.getContext('2d')
-    const visibleContext = currentCanvas.getContext('2d')
-    if (!context || !visibleContext) throw new Error('canvas unavailable')
-
-    nextCanvas.width = Math.ceil(viewport.width)
-    nextCanvas.height = Math.ceil(viewport.height)
-    const task = page.render({ canvas: nextCanvas, canvasContext: context, viewport })
-    renderTask = task
-    await task.promise
-    if (generation !== renderGeneration) return
-    const latestWidth = currentSurface.clientWidth
-    if (latestWidth > 0 && latestWidth !== surfaceWidth) {
-      renderTask = null
-      await renderPage(nextPage, nextZoom)
-      return
+    if (props.bitmap) {
+      if (!bitmapLayoutKnown && props.readPageSizes) {
+        const sizes = await props.readPageSizes(request.signal)
+        checkPreviewCancelled(request.signal)
+        await updateGeometry(sizes)
+        bitmapLayoutKnown = true
+      }
+      checkPreviewCancelled(request.signal)
+      displayBitmap.value = true
+      return pages.value.length > 0
     }
-    currentCanvas.width = nextCanvas.width
-    currentCanvas.height = nextCanvas.height
-    currentCanvas.style.width = `${Math.ceil(baseViewport.width * cssScale)}px`
-    visibleContext.drawImage(nextCanvas, 0, 0)
-    pageNumber.value = nextPage
-    zoom.value = nextZoom
-    hasRenderedPage.value = true
-    failedRender.value = null
-  } catch (error) {
-    if (generation === renderGeneration && !isCancelledRender(error)) {
-      if (hasRenderedPage.value) failedRender.value = { page: nextPage, zoom: nextZoom }
-      else fail(currentLoadGeneration, 'PDF 页面渲染失败')
+    const source = props.source
+    if (!source) return false
+    if (pdf && source === pdfSource) {
+      displayBitmap.value = false
+      return true
     }
-  } finally {
-    if (generation === renderGeneration) {
-      renderTask = null
-      rendering.value = false
+    const pending = pdfLoading
+    const previous = pdf
+    pdfLoading = undefined
+    pdf = undefined
+    pdfSource = undefined
+    pdfReady.value = false
+    if (pending) await pending.destroy().catch(() => undefined)
+    if (previous) await previous.destroy().catch(() => undefined)
+    if (request.signal.aborted) return false
+    const task = await openPdf(source, request.signal)
+    if (request.signal.aborted) {
+      await task.destroy().catch(() => undefined)
+      return false
     }
-  }
-}
-
-async function loadDocument(): Promise<void> {
-  const generation = ++loadGeneration
-  failedGeneration = -1
-  hasRenderedPage.value = false
-  failedRender.value = null
-  loading.value = true
-  pageNumber.value = 1
-  pageCount.value = 0
-  zoom.value = 100
-  await releaseDocument()
-  try {
-    ensurePromiseWithResolvers()
-    const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs')
-    if (generation !== loadGeneration) return
-    pdfjs.GlobalWorkerOptions.workerSrc = pdfWorkerUrl
-    const data = new Uint8Array(await props.source.arrayBuffer())
-    if (generation !== loadGeneration) return
-    const task = pdfjs.getDocument({
-      data,
-      isEvalSupported: false,
-      useWorkerFetch: false,
-      CMapReaderFactory: PreviewCMapReaderFactory,
-    }) as unknown as LoadingTask
-    loadingTask = task
+    pdfLoading = task
     const document = await task.promise
-    if (generation !== loadGeneration) return
-    loadingTask = null
-    pdfDocument = document
-    pageCount.value = document.numPages
-    emit('page-count', document.numPages)
-    await nextTick()
-    await renderPage()
-  } catch {
-    fail(generation, 'PDF 加载失败')
+    if (request.signal.aborted) return false
+
+    if (pages.value.length !== document.numPages) {
+      // Use the first page only as an estimate. Later pages measure themselves as they enter view.
+      const estimate = await document.getPage(1).then(page => page.getViewport({ scale: 1 }))
+        .catch(() => ({ width: 595, height: 842 }))
+      checkPreviewCancelled(request.signal)
+      await updateGeometry(Array.from({ length: document.numPages }, () => estimate))
+    }
+    checkPreviewCancelled(request.signal)
+    pdf = document
+    pdfSource = source
+    pdfLoading = undefined
+    recoveredPages.clear()
+    pdfReady.value = true
+    displayBitmap.value = false
+    return true
+  } catch (error) {
+    if (!request.signal.aborted) emit('failed', props.bitmap
+      ? apiErrorMessage(error, 'PDF 页面信息加载失败') : 'PDF 加载失败')
+    return false
   } finally {
-    if (generation === loadGeneration) loading.value = false
+    if (!request.signal.aborted) loading.value = false
   }
 }
 
-function changePage(nextPage: number): void {
-  if (nextPage < 1 || nextPage > pageCount.value || nextPage === pageNumber.value || rendering.value) return
-  void renderPage(nextPage)
+function sameRatio(first: PreviewPageSize, second: PreviewPageSize): boolean {
+  return Math.abs(first.width / first.height - second.width / second.height) < 0.001
 }
 
-watch(() => props.source, () => {
-  void loadDocument()
-}, { immediate: true })
+async function updateGeometry(sizes: PreviewPageSize[]): Promise<void> {
+  if (pages.value.length !== sizes.length || pages.value.some((page, index) => !sameRatio(page, sizes[index]!))) {
+    await preservePosition(() => { pages.value = sizes })
+  }
+}
+
+const renderPage: PreviewPageRenderer = async (number, cssWidth, signal, retry) => {
+  if (displayBitmap.value) {
+    // The server image renderer uses a bounded worker pool. Queue only pages
+    // still near the viewport when their turn arrives.
+    const request = imageQueue.then(() => {
+      checkPreviewCancelled(signal)
+      if (!props.readPageImage) throw new Error('Image preview unavailable')
+      return props.readPageImage(number, signal)
+    })
+    imageQueue = request.catch(() => undefined)
+    return request
+  }
+
+  if (!pdf || !pdfSource) throw new Error('PDF document unavailable')
+  const original = pdf
+  const source = pdfSource
+  // PDF.js caches rejected getPage promises. Retry this page in a fresh local reader.
+  if (recoveredPages.has(number)) return renderPageAgain(source, number, cssWidth, signal)
+  let page: PdfPage
+  try {
+    page = await original.getPage(number)
+  } catch {
+    checkPreviewCancelled(signal)
+    if (retry) {
+      const canvas = await renderPageAgain(source, number, cssWidth, signal)
+      if (!signal.aborted && pdf === original) recoveredPages.add(number)
+      return canvas
+    }
+    throw new PreviewPageReadError('PDF page metadata unavailable')
+  }
+  return drawPage(page, number, cssWidth, signal)
+}
+
+async function renderPageAgain(source: Blob, number: number, cssWidth: number, signal: AbortSignal) {
+  const task = await openPdf(source, signal)
+  const destroy = () => task.destroy().catch(() => undefined)
+  let cancelled: Promise<void> | undefined
+  const cancel = () => { cancelled ??= destroy() }
+  signal.addEventListener('abort', cancel, { once: true })
+  try {
+    checkPreviewCancelled(signal)
+    const document = await task.promise
+    const page = await document.getPage(number).catch(() => {
+      throw new PreviewPageReadError('PDF page metadata unavailable')
+    })
+    return await drawPage(page, number, cssWidth, signal)
+  } finally {
+    signal.removeEventListener('abort', cancel)
+    await (cancelled ?? destroy())
+  }
+}
+
+async function drawPage(page: PdfPage, number: number, cssWidth: number, signal: AbortSignal) {
+  checkPreviewCancelled(signal)
+  const base = page.getViewport({ scale: 1 })
+  const layout = pages.value[number - 1]
+  if (layout && !bitmapLayoutKnown && !sameRatio(layout, base)) {
+    await preservePosition(() => {
+      const sizes = [...pages.value]
+      sizes[number - 1] = base
+      pages.value = sizes
+    })
+    checkPreviewCancelled(signal)
+  }
+  const requested = cssWidth / base.width * Math.max(1, window.devicePixelRatio || 1)
+  const scale = Math.max(0.1, Math.min(
+    requested, 2200 / Math.max(base.width, base.height),
+    Math.sqrt(2_500_000 / (base.width * base.height)),
+  ))
+  const size = page.getViewport({ scale })
+  const canvas = document.createElement('canvas')
+  canvas.setAttribute('aria-label', `PDF 第 ${number} 页`)
+  canvas.width = Math.ceil(size.width)
+  canvas.height = Math.ceil(size.height)
+  const context = canvas.getContext('2d')
+  if (!context) throw new Error('Canvas unavailable')
+  const task = page.render({ canvas, canvasContext: context, viewport: size })
+  const cancel = () => task.cancel()
+  signal.addEventListener('abort', cancel, { once: true })
+  try {
+    await task.promise
+    checkPreviewCancelled(signal)
+    return canvas
+  } finally {
+    signal.removeEventListener('abort', cancel)
+  }
+}
+
+function pageAtViewportTop(scroller: HTMLElement): HTMLElement | undefined {
+  const top = scroller.scrollTop + 12
+  let first = 0
+  let last = pageElements.length
+  while (first < last) {
+    const middle = Math.floor((first + last) / 2)
+    const page = pageElements[middle]!
+    if (page.offsetTop + page.offsetHeight <= top) first = middle + 1
+    else last = middle
+  }
+  return pageElements[first]
+}
+
+async function preservePosition(change: () => void): Promise<void> {
+  const scroller = viewport.value
+  const page = scroller && pageAtViewportTop(scroller)
+  const number = page?.dataset.previewPage
+  const ratio = page && scroller ? (scroller.scrollTop - page.offsetTop) / page.offsetHeight : 0
+  change()
+  await nextTick()
+  const updated = number && scroller?.querySelector<HTMLElement>(`[data-preview-page="${number}"]`)
+  if (scroller && updated && !disposed) scroller.scrollTop = updated.offsetTop + updated.offsetHeight * ratio
+  trackPage()
+}
+
+function trackPage(): void {
+  const scroller = viewport.value
+  const page = scroller && pageAtViewportTop(scroller)
+  if (page) pageNumber.value = Number(page.dataset.previewPage)
+  if (scroller && !pageObserver) {
+    const top = scroller.scrollTop - 320
+    const bottom = scroller.scrollTop + scroller.clientHeight + 320
+    visible.value = new Set(pageElements.filter(element =>
+      element.offsetTop < bottom && element.offsetTop + element.offsetHeight > top,
+    ).map(element => Number(element.dataset.previewPage)))
+  }
+}
+
+function observePages(): void {
+  pageObserver?.disconnect()
+  visible.value = new Set()
+  const scroller = viewport.value
+  if (!scroller) return
+  pageElements = [...scroller.querySelectorAll<HTMLElement>('[data-preview-page]')]
+  if (!pageElements.length) return
+  if (typeof IntersectionObserver === 'undefined') { trackPage(); return }
+  pageObserver = new IntersectionObserver(entries => {
+    const near = new Set(visible.value)
+    for (const entry of entries) {
+      const page = Number((entry.target as HTMLElement).dataset.previewPage)
+      if (entry.isIntersecting) near.add(page)
+      else near.delete(page)
+    }
+    visible.value = near
+  }, { root: scroller, rootMargin: '320px 0px' })
+  pageElements.forEach(element => pageObserver?.observe(element))
+  trackPage()
+}
 
 function changeZoom(value: number): void {
-  if (value === zoom.value || loading.value || rendering.value) return
-  void renderPage(pageNumber.value, value)
-}
-
-async function retryRender(): Promise<void> {
-  if (failedRender.value) await renderPage(failedRender.value.page, failedRender.value.zoom)
+  if (toolbarBusy.value || zoom.value === value) return
+  void preservePosition(() => { zoom.value = value })
 }
 
 function focusPreview(): void {
-  surface.value?.focus({ preventScroll: true })
+  if (!disposed) viewport.value?.focus({ preventScroll: true })
 }
 
-defineExpose({ pageNumber, zoom, toolbarBusy, changePage, changeZoom, focusPreview })
-
+watch([() => props.source, () => props.bitmap], () => { void loadGeometry() }, { immediate: true })
+watch(() => pages.value.length, observePages, { flush: 'post' })
 onMounted(() => {
-  if (typeof ResizeObserver === 'undefined' || !surface.value) return
-  let previousWidth = surface.value.clientWidth
-  resizeObserver = new ResizeObserver((entries) => {
-    const width = entries[0]?.contentRect.width ?? 0
-    if (!width || Math.abs(width - previousWidth) < 1) return
-    previousWidth = width
-    if (!rendering.value && !failedRender.value) void renderPage()
-  })
-  resizeObserver.observe(surface.value)
+  const scroller = viewport.value
+  if (!scroller) return
+  viewWidth.value = scroller.clientWidth
+  onResize = () => {
+    const width = scroller.clientWidth
+    if (width && viewWidth.value !== width) void preservePosition(() => { viewWidth.value = width })
+  }
+  if (typeof ResizeObserver === 'undefined') window.addEventListener('resize', onResize)
+  else {
+    resizeObserver = new ResizeObserver(onResize)
+    resizeObserver.observe(scroller)
+  }
+  observePages()
+})
+onBeforeUnmount(() => {
+  disposed = true
+  geometryRequest?.abort()
+  pageObserver?.disconnect()
+  resizeObserver?.disconnect()
+  if (onResize) window.removeEventListener('resize', onResize)
+  void pdfLoading?.destroy().catch(() => undefined)
+  void pdf?.destroy().catch(() => undefined)
 })
 
-onBeforeUnmount(() => {
-  loadGeneration += 1
-  resizeObserver?.disconnect()
-  resizeObserver = null
-  void releaseDocument()
-})
+defineExpose({ pageNumber, pageCount: computed(() => pages.value.length), zoom, toolbarBusy, loading, changeZoom, focusPreview, retry: loadGeometry })
 </script>
 
 <template>
   <div
-    class="client-pdf-preview"
+    ref="viewport"
+    class="continuous-preview"
     data-testid="client-pdf-preview"
+    role="region"
+    aria-label="文档预览"
+    tabindex="0"
+    @scroll.passive="trackPage"
   >
-    <div class="client-pdf-preview__frame">
+    <div
+      v-if="!pages.length"
+      class="continuous-preview-loading"
+      role="status"
+    >
+      正在加载预览…
+    </div>
+    <div
+      v-else
+      class="continuous-preview-stack"
+    >
       <div
-        ref="surface"
-        class="client-pdf-preview__surface"
-        :class="{ 'client-pdf-preview__surface--zoomed': zoom > 100 }"
-        :aria-busy="!hasRenderedPage || loading || rendering"
-        tabindex="0"
-        role="region"
-        aria-label="PDF 票面"
+        v-for="(page, index) in pages"
+        :key="index"
+        class="continuous-preview-sheet"
+        :data-preview-page="index + 1"
+        :style="{ width: pageWidth + 'px', aspectRatio: page.width + '/' + page.height }"
       >
-        <div
-          v-if="!hasRenderedPage"
-          class="client-pdf-preview__state"
-        >
-          正在加载 PDF…
-        </div>
-        <canvas
-          ref="canvas"
-          class="client-pdf-preview__canvas"
-          :class="{ 'client-pdf-preview__canvas--hidden': !hasRenderedPage }"
-          aria-label="PDF 页面"
+        <ContinuousPreviewPage
+          v-if="viewWidth > 24 && visible.has(index + 1) && (displayBitmap || pdfReady)"
+          :page="index + 1"
+          :width="pageWidth"
+          :bitmap="displayBitmap"
+          :render-page="renderPage"
+          @pdf-render-failed="emit('pageFailed')"
+          @focus-preview="focusPreview"
         />
       </div>
-      <MaterialPreviewError
-        v-if="failedRender"
-        class="client-pdf-preview__error"
-        message="无法显示请求的 PDF 页面，当前页面已保留"
-        :loading="rendering"
-        :retry="retryRender"
-        :focus-preview="focusPreview"
-      />
     </div>
   </div>
 </template>
 
 <style scoped>
-.client-pdf-preview {
-  display: flex;
+.continuous-preview {
+  position: relative;
   width: 100%;
   height: 100%;
+  min-width: 0;
   min-height: 0;
-  flex-direction: column;
-  overflow: hidden;
+  overflow: auto;
+  overflow-anchor: none;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
   background: var(--el-fill-color-light);
 }
-.client-pdf-preview__frame { display: flex; flex: 1; flex-direction: column; min-block-size: 0; }
-.client-pdf-preview__error { margin: 8px; }
-.client-pdf-preview__surface {
-  position: relative;
+.continuous-preview-stack {
   display: flex;
-  min-height: 0;
-  flex: 1;
-  align-items: flex-start;
-  justify-content: center;
-  overflow: auto;
-  scrollbar-gutter: stable;
+  flex-direction: column;
+  align-items: center;
+  width: max-content;
+  min-width: 100%;
   padding: 12px;
+  gap: 12px;
+  box-sizing: border-box;
 }
-.client-pdf-preview__canvas {
-  display: block;
-  max-width: 100%;
-  height: auto;
+.continuous-preview-sheet {
+  position: relative;
+  flex: none;
   background: var(--el-color-white);
   box-shadow: 0 2px 10px rgba(var(--expense-ink-rgb), 0.12);
 }
-.client-pdf-preview__surface--zoomed { justify-content: flex-start; }
-.client-pdf-preview__surface--zoomed .client-pdf-preview__canvas { flex: none; max-width: none; }
-.client-pdf-preview__canvas--hidden { visibility: hidden; }
-.client-pdf-preview__state {
-  position: absolute;
-  inset: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
+.continuous-preview-loading {
+  display: grid;
+  height: 100%;
+  place-content: center;
   color: var(--el-text-color-secondary);
 }
 </style>

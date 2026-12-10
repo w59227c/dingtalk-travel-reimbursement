@@ -11,6 +11,7 @@ import {
   clearReimbursementDraftFiles,
   getReimbursementDraft,
   getReimbursementDraftExcelPreview,
+  getReimbursementAttachmentPreview,
   getNativeExcelPreviewFailure,
   getOaReimbursementOptions,
   listOaTravelApprovals,
@@ -1451,7 +1452,10 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     }
   }
 
-  async function downloadExcelPreview(history = false): Promise<void> {
+  async function runSavedPreview<T>(
+    read: (draftId: string, revision: number, signal: AbortSignal) => Promise<T>,
+    options: { signal?: AbortSignal; accept?: (result: T) => void } = {},
+  ): Promise<T | undefined> {
     const target = requireCurrentDraft()
     const draftId = target.id
     const revision = target.revision
@@ -1460,6 +1464,9 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     const requestVersion = ++previewRequestVersion
     activePreviewController?.abort()
     const context = requestContext()
+    const cancel = () => context.controller.abort()
+    if (options.signal?.aborted) cancel()
+    else options.signal?.addEventListener('abort', cancel, { once: true })
     activePreviewController = context.controller
     downloadingPreview.value = true
     mutationError.value = ''
@@ -1468,13 +1475,11 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
       && requestVersion === previewRequestVersion && currentDraft.value?.id === draftId
       && currentDraft.value.revision === revision
     try {
-      const preview = await getReimbursementDraftExcelPreview(draftId, revision, {
-        signal: context.controller.signal,
-        ...(history ? { history } : {}),
-      })
+      const preview = await read(draftId, revision, context.controller.signal)
       if (isCurrent()) {
-        downloadBlob(preview.blob, preview.filename)
+        options.accept?.(preview)
         syncOptionsAfterPreview(target)
+        return preview
       }
     } catch (error) {
       if (observeReadOnlyFailure(error, context, refreshGuard)) throw error
@@ -1509,6 +1514,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
       }
       throw error
     } finally {
+      options.signal?.removeEventListener('abort', cancel)
       releaseRequest(context)
       if (
         context.epoch === lifecycleEpoch
@@ -1520,7 +1526,23 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     }
   }
 
-  async function openExcelPreviewInDingTalk(history = false): Promise<void> {
+  async function downloadExcelPreview(history = false): Promise<void> {
+    await runSavedPreview(
+      (draftId, revision, signal) => getReimbursementDraftExcelPreview(draftId, revision, {
+        signal, ...(history ? { history } : {}),
+      }),
+      { accept: preview => downloadBlob(preview.blob, preview.filename) },
+    )
+  }
+
+  function readAttachmentPreview(kind: 'excel' | 'bundle', signal: AbortSignal): Promise<Blob | undefined> {
+    return runSavedPreview(
+      (draftId, revision, active) => getReimbursementAttachmentPreview(draftId, revision, kind, active),
+      { signal },
+    )
+  }
+
+  async function openExcelPreviewInDingTalk(history = false, signal?: AbortSignal): Promise<void> {
     const target = requireCurrentDraft()
     const draftId = target.id
     const revision = target.revision
@@ -1529,6 +1551,9 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     const requestVersion = ++previewRequestVersion
     activePreviewController?.abort()
     const context = requestContext()
+    const cancel = () => context.controller.abort()
+    if (signal?.aborted) cancel()
+    else signal?.addEventListener('abort', cancel, { once: true })
     activePreviewController = context.controller
     downloadingPreview.value = true
     mutationError.value = ''
@@ -1536,13 +1561,14 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     const isCurrent = () => accepts(context) && intentVersion === currentIntentVersion
       && requestVersion === previewRequestVersion && currentDraft.value?.id === draftId
       && currentDraft.value.revision === revision
+    const cancelled = () => new DOMException('已取消原报销文件预览', 'AbortError')
     let nativeTicket: ReimbursementExcelPreviewTicket | undefined
     try {
       const ticket = await requestReimbursementDraftExcelPreviewTicket(draftId, revision, {
         signal: context.controller.signal,
         ...(history ? { history } : {}),
       })
-      if (!isCurrent()) return
+      if (!isCurrent()) throw cancelled()
       nativeTicket = ticket
       await downloadAndOpenDingTalkDocument({
         url: new URL(ticket.downloadUrl, window.location.origin).href,
@@ -1551,12 +1577,15 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
         signal: context.controller.signal,
         isCurrent,
       })
-      if (isCurrent()) syncOptionsAfterPreview(target)
+      if (!isCurrent()) throw cancelled()
+      syncOptionsAfterPreview(target)
     } catch (nativeError) {
-      const reported = nativeTicket && isCurrent() && !isCancellation(nativeError)
+      if (!isCurrent() || isCancellation(nativeError)) throw cancelled()
+      const reported = nativeTicket
         ? await getNativeExcelPreviewFailure(draftId, nativeTicket.downloadToken, context.controller.signal)
           .catch(() => null)
         : null
+      if (!isCurrent()) throw cancelled()
       const error = reported ?? nativeError
       if (observeReadOnlyFailure(error, context, refreshGuard)) throw error
       if (
@@ -1587,6 +1616,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
       }
       throw error
     } finally {
+      signal?.removeEventListener('abort', cancel)
       releaseRequest(context)
       if (
         context.epoch === lifecycleEpoch
@@ -1700,6 +1730,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     clearFiles,
     recognizeFile,
     downloadExcelPreview,
+    readAttachmentPreview,
     openExcelPreviewInDingTalk,
     reset,
   }
