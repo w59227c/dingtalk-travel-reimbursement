@@ -206,6 +206,8 @@ jobs:
           import subprocess
           from pathlib import Path
 
+          from scripts.push_tested_image import push_tested_image
+
           def inspect_remote(reference):
               raw = subprocess.check_output([
                   "docker", "buildx", "imagetools", "inspect", "--raw", reference
@@ -263,7 +265,7 @@ jobs:
               repository = os.environ[f"{service.upper()}_REPOSITORY"]
               reference = f"{repository}:{release_tag}"
               subprocess.run(["docker", "tag", image["id"], reference], check=True)
-              subprocess.run(["docker", "push", reference], check=True)
+              push_tested_image(reference)
               digest, config_digest = inspect_remote(reference)
               if config_digest != image["config_digest"]:
                   raise SystemExit(f"Pushed {reference} differs from the tested image")
