@@ -36,7 +36,8 @@ function fetchYearOutsideRange(date: Date): boolean {
   return year < 1 || year > 9999
 }
 const syncJobs = computed(() => sync.value?.items.filter((job) => job.year >= exampleYear || job.status !== 'completed') ?? [])
-const syncReadFailed = ref(false)
+const syncReadError = ref('')
+const yearsReadError = ref('')
 const standalone = ref(false), manualBaseline = ref('')
 type CalendarOperation = 'load' | 'fetch' | 'action'
 const operation = ref<CalendarOperation>()
@@ -44,14 +45,14 @@ const lastOperation = ref<CalendarOperation>()
 const busy = computed(() => operation.value !== undefined)
 const syncIndicator = computed<{ label: string; type: 'primary' | 'info' | 'success' | 'warning' | 'danger' }>(() => {
   if (operation.value === 'load') return { label: sync.value ? '正在刷新' : '正在读取', type: 'primary' }
-  if (syncReadFailed.value) return sync.value ? { label: '显示上次状态', type: 'warning' } : { label: '读取失败', type: 'danger' }
+  if (syncReadError.value) return sync.value ? { label: '显示上次状态', type: 'warning' } : { label: '读取失败', type: 'danger' }
   if (!sync.value) return { label: '尚未读取', type: 'info' }
   return sync.value.enabled ? { label: '已开启', type: 'success' } : { label: '后台已暂停', type: 'info' }
 })
 const loaded = ref(false), error = ref(''), message = ref(''), open = ref(false)
-const syncLoadError = computed(() => lastOperation.value === 'load' && !open.value
-  ? error.value.replace(/^(?:节假日获取状态读取超时|等待服务响应超时)(?=[，。]|（请求编号 |$)/u, '查询超时')
-  : '')
+const syncLoadError = computed(() =>
+  open.value ? '' : syncReadError.value.replace(/^(?:节假日获取状态读取超时|等待服务响应超时)(?=[，。]|（请求编号 |$)/u, '查询超时'),
+)
 const mode = ref<'paste' | 'correct' | 'review' | 'view'>('paste'), text = ref('')
 const preview = ref<AttendanceNoticePreview | null>(null), viewed = ref<AttendanceCalendarYear | null>(null)
 const correction = ref<AttendanceCalendarCorrection | null>(null)
@@ -107,7 +108,8 @@ function invalidate(): void {
   editing.value = null; editConflict.value = false
 }
 watch([() => auth.session?.user.userId, () => auth.isAdmin], () => {
-  invalidate(); years.value = []; loaded.value = false; sync.value = null; syncReadFailed.value = false; lastOperation.value = undefined
+  invalidate(); years.value = []; loaded.value = false; sync.value = null
+  syncReadError.value = ''; yearsReadError.value = ''; lastOperation.value = undefined
 }, { flush: 'sync' })
 watch(text, () => { preview.value = null; correction.value = null; error.value = ''; if (mode.value === 'review' || mode.value === 'correct') mode.value = 'paste' }, { flush: 'sync' })
 function beforeUnload(event: BeforeUnloadEvent): void { if (unsaved.value) event.preventDefault() }
@@ -122,9 +124,8 @@ async function run(action: (signal: AbortSignal) => Promise<void>, kind: Calenda
   try { await action(active.signal) }
   catch (failure) {
     if (version === generation && !active.signal.aborted) {
-      if (kind === 'load') syncReadFailed.value = true
-      error.value = apiErrorMessage(failure, kind === 'load' ? '暂时无法读取日历和获取状态'
-        : kind === 'fetch' ? '暂时无法获取该年度安排，请重试或手动录入' : '日历操作失败，请重试')
+      error.value = apiErrorMessage(failure,
+        kind === 'fetch' ? '暂时无法获取该年度安排，请重试或手动录入' : '日历操作失败，请重试')
       if (apiErrorCode(failure) === 'ATTENDANCE_CALENDAR_CONFLICT') { preview.value = null; mode.value = correction.value ? 'correct' : 'paste'; editConflict.value = !!editing.value }
     }
   }
@@ -166,13 +167,18 @@ function jobStatusLabel(status: AttendanceSyncStatus['items'][number]['status'])
   return statusLabels[status]
 }
 function timeLabel(value: string | null): string { return value ? new Date(value).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) : '—' }
+function setCalendarYears(items: AttendanceCalendarYear[]): void {
+  years.value = items
+  loaded.value = true
+  yearsReadError.value = ''
+}
 async function fetchOnline(): Promise<void> {
   const year = fetchYear.value
   if (!year) return
   await run(async (signal) => {
     const state = await checkAttendanceYear(year, signal)
     if (signal.aborted) return
-    sync.value = state; syncReadFailed.value = false
+    sync.value = state; syncReadError.value = ''
     if (state.attempt?.outcome === 'failed') {
       error.value = withRequestId(state.attempt.message, state.attempt.requestId)
       return
@@ -183,7 +189,7 @@ async function fetchOnline(): Promise<void> {
     }
     const items = await listAttendanceCalendars(signal)
     if (signal.aborted) return
-    years.value = items; loaded.value = true
+    setCalendarYears(items)
     const job = state.items.find((item) => item.year === year)
     if (job?.status === 'completed') message.value = `${year} 年安排已维护`
     else if (job?.message) error.value = withRequestId(job.message, job.requestId)
@@ -195,24 +201,36 @@ async function close(done?: () => void): Promise<void> {
 }
 async function load(): Promise<void> {
   await run(async (signal) => {
-    const [items, status] = await Promise.all([listAttendanceCalendars(signal), attendanceSyncStatus(signal)])
-    if (!signal.aborted) {
-      if (!loaded.value && items.some((item) => item.year === exampleYear && item.complete)) fetchYear.value = Math.min(9999, exampleYear + 1)
-      years.value = items; sync.value = status; loaded.value = true; syncReadFailed.value = false
-    }
+    await Promise.all([readCalendarYears(signal), refreshSyncStatus(signal)])
   }, 'load')
 }
+async function readCalendarYears(signal: AbortSignal): Promise<void> {
+  try {
+    const items = await listAttendanceCalendars(signal)
+    if (signal.aborted) return
+    if (!loaded.value && items.some((item) => item.year === exampleYear && item.complete)) {
+      fetchYear.value = Math.min(9999, exampleYear + 1)
+    }
+    setCalendarYears(items)
+  } catch (failure) {
+    if (!signal.aborted) yearsReadError.value = apiErrorMessage(failure, '暂时无法读取已维护的年度安排')
+  }
+}
 async function refreshSyncStatus(signal: AbortSignal): Promise<void> {
-  const status = await attendanceSyncStatus(signal)
-  if (signal.aborted) return
-  sync.value = status; syncReadFailed.value = false
+  try {
+    const status = await attendanceSyncStatus(signal)
+    if (signal.aborted) return
+    sync.value = status; syncReadError.value = ''
+  } catch (failure) {
+    if (!signal.aborted) syncReadError.value = apiErrorMessage(failure, '暂时无法读取自动获取状态')
+  }
 }
 onMounted(() => { window.addEventListener('beforeunload', beforeUnload); void load() })
 async function view(item: AttendanceCalendarYear): Promise<void> {
   await run(async (signal) => {
     const items = await listAttendanceCalendars(signal)
     if (signal.aborted) return
-    years.value = items
+    setCalendarYears(items)
     const current = items.find((value) => value.year === item.year)
     if (!current) throw new Error('该年日历已被删除，请核对最新列表')
     viewed.value = current; viewMonth.value = firstMonth(current.days); mode.value = 'view'; open.value = true
@@ -267,7 +285,8 @@ async function save(): Promise<void> {
   await run(async (signal) => {
     const result = editing.value && correction.value ? await applyAttendanceNotice(text.value, plan, signal, correction.value, editing.value) : correction.value ? await applyAttendanceNotice(text.value, plan, signal, correction.value) : await applyAttendanceNotice(text.value, plan, signal)
     if (signal.aborted) return
-    years.value = result.items; loaded.value = true; open.value = false; text.value = ''; preview.value = null
+    setCalendarYears(result.items)
+    open.value = false; text.value = ''; preview.value = null
     message.value = result.unchanged ? `${result.year} 年安排与已保存内容一致，无需更新` : `${result.year} 年安排已保存，相关年度安排已同步更新`
     await refreshSyncStatus(signal)
   })
@@ -276,13 +295,15 @@ async function remove(item: AttendanceCalendarYear): Promise<void> {
   await run(async (signal) => {
     const latest = await listAttendanceCalendars(signal)
     if (signal.aborted) return
-    years.value = latest
+    setCalendarYears(latest)
     if (!latest.some((value) => value.year === item.year && value.revision === item.revision)) throw new Error('该年日历已变更，请核对最新列表后再删除')
     try { await ElMessageBox.confirm(`删除 ${item.year} 年年度安排及其跨年日期，并暂停该年自动获取。涉及缺失年份的市内补助将暂不能确认；已有填写内容保留。可通过立即获取或手动录入恢复。`, '删除年度安排', { type: 'warning', confirmButtonText: '确认删除', cancelButtonText: '取消' }) }
     catch { return }
     if (signal.aborted) return
     const items = await deleteAttendanceCalendar(item.year, item.revision, signal)
-    if (!signal.aborted) { years.value = items; open.value = false; viewed.value = null; message.value = `${item.year} 年年度安排已删除` }
+    if (signal.aborted) return
+    setCalendarYears(items)
+    open.value = false; viewed.value = null; message.value = `${item.year} 年年度安排已删除`
     await refreshSyncStatus(signal)
   })
 }
@@ -440,6 +461,12 @@ async function remove(item: AttendanceCalendarYear): Promise<void> {
     <h3 class="calendar-years-heading">
       已维护的年度安排
     </h3>
+    <RequestErrorMessage
+      v-if="yearsReadError"
+      :message="yearsReadError"
+      role="alert"
+      class="calendar-error"
+    />
     <p
       v-if="!years.length && loaded"
       class="calendar-muted"
@@ -718,15 +745,21 @@ async function remove(item: AttendanceCalendarYear): Promise<void> {
           >
             请核对以下日期。确认后会更新本年度安排；跨年日期单独补充，其他年度通知的安排会保留。
           </p>
-          <div
-            v-for="(issue, index) in preview.warnings"
-            :key="index"
+          <ul
+            v-if="preview.warnings.length"
             class="notice-warning"
+            role="list"
+            aria-label="日期核对提示"
           >
-            {{ issue.message }}<details v-if="issue.source">
-              <summary>对应原文</summary><p>{{ issue.source }}</p>
-            </details>
-          </div>
+            <li
+              v-for="(issue, index) in preview.warnings"
+              :key="index"
+            >
+              {{ issue.message }}<details v-if="issue.source">
+                <summary>对应原文</summary><p>{{ issue.source }}</p>
+              </details>
+            </li>
+          </ul>
           <div
             class="notice-review-grid"
             :class="{ 'is-mobile': props.mobile }"
@@ -1030,7 +1063,7 @@ async function remove(item: AttendanceCalendarYear): Promise<void> {
 .notice-correction-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 16px; }.notice-correction-heading p { margin: 0; color: var(--el-text-color-secondary); }
 .notice-callout, .notice-warning, .notice-issues { padding: 12px 16px; border-radius: 4px; line-height: 1.7; margin: 12px 0 20px; }
 .notice-callout { background: var(--el-fill-color-light); }
-.notice-warning { background: var(--el-color-warning-light-9); color: var(--expense-warning-text-color); }
+.notice-warning { display: grid; gap: 8px; list-style: none; overflow-wrap: anywhere; background: var(--el-color-warning-light-9); color: var(--expense-warning-text-color); }
 .notice-issues { background: var(--el-color-danger-light-9); color: var(--el-color-danger); }
 .notice-issues ul { padding-left: 18px; }.notice-issues li { margin: 8px 0; }
 .notice-review-grid { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); gap: 28px; }.notice-review-grid.is-mobile { grid-template-columns: minmax(0,1fr); gap: 20px; }

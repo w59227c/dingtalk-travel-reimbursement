@@ -485,15 +485,7 @@ class SnapshotSubmissionMaterializer:
         )
         fields = await self._validate_reimbursement_template(snapshot, heartbeat=heartbeat)
         if snapshot.kind == "general":
-            for instance_id in snapshot.input.general_approval_ids:
-                await _call_with_heartbeat(
-                    heartbeat,
-                    lambda instance_id=instance_id: verify_general_approvals(
-                        self._workflow,
-                        user_id=snapshot.identity.user_id,
-                        instance_ids=[instance_id],
-                    ),
-                )
+            await self._validate_general_approvals(snapshot, heartbeat=heartbeat)
             _validate_original_manifest(snapshot, job.uploads)
             return
 
@@ -852,6 +844,20 @@ class SnapshotSubmissionMaterializer:
         snapshot = self._snapshot(job)
         if snapshot.kind == "general":
             await self._validate_reimbursement_template(snapshot, heartbeat=heartbeat)
+            await self._validate_general_approvals(snapshot, heartbeat=heartbeat)
+
+    async def _validate_general_approvals(
+        self, snapshot: ReimbursementSnapshot, *, heartbeat: WorkHeartbeat
+    ) -> None:
+        for instance_id in snapshot.input.general_approval_ids:
+            await _call_with_heartbeat(
+                heartbeat,
+                lambda instance_id=instance_id: verify_general_approvals(
+                    self._workflow,
+                    user_id=snapshot.identity.user_id,
+                    instance_ids=[instance_id],
+                ),
+            )
 
     async def _validate_reimbursement_template(
         self, snapshot: ReimbursementSnapshot, *, heartbeat: WorkHeartbeat
@@ -2012,6 +2018,14 @@ class OAReimbursementProcessor:
             request_json = self._materializer.serialize_create_command(command)
             request_hash = self._materializer.create_command_hash(command)
             await self._materializer.validate_before_create(job, heartbeat=heartbeat)
+            deadline = self._clock() + timedelta(seconds=self._reconciliation_seconds)
+            lease = await self._state_call(
+                self._state.checkpoint_oa_create,
+                lease,
+                request_json=request_json,
+                request_hash=request_hash,
+                reconciliation_deadline_at=deadline,
+            )
         except ApiError as exc:
             await self._handle_pre_create_failure(
                 lease,
@@ -2020,14 +2034,6 @@ class OAReimbursementProcessor:
                 attempt_count=job.attempt_count,
             )
             return
-        deadline = self._clock() + timedelta(seconds=self._reconciliation_seconds)
-        lease = await self._state_call(
-            self._state.checkpoint_oa_create,
-            lease,
-            request_json=request_json,
-            request_hash=request_hash,
-            reconciliation_deadline_at=deadline,
-        )
         await self._create_once(lease, command)
 
     async def _upload_one(

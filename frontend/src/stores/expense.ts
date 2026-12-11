@@ -892,11 +892,6 @@ export const useExpenseStore = defineStore('expense', () => {
     }
   }
 
-  async function removeExpenseItem(id: string): Promise<boolean> {
-    removeItem(id)
-    return true
-  }
-
   function reset(): void {
     hydratedDraftId = null
     snapshotLocked.value = false
@@ -975,7 +970,6 @@ export const useExpenseStore = defineStore('expense', () => {
     dismissDraftOcrFile,
     reconcileDraftProofs,
     matchDraftItineraries,
-    removeExpenseItem,
     refreshCalculations,
     buildDraftExpenseItems,
     setTripType,

@@ -1,6 +1,6 @@
 FROM ghcr.io/astral-sh/uv:0.12.9@sha256:8b940d3a9d65bed080436972241af2e21c84b5e8c9193f7014ed71479ee795ff AS uv
 
-FROM python:3.13.15-slim-trixie@sha256:9d2e5553305c7c7b0097999bb17187c69b921ccd6bc9d40e4bb5ebe652c00285 AS models
+FROM python:3.13.18-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS models
 
 # Keep model downloads independent of application/dependency changes. This stage
 # needs only the Python standard library and the committed artifact manifest.
@@ -9,7 +9,7 @@ COPY app/ocr/model_artifacts.py app/ocr/model_manifest.json ./app/ocr/
 COPY scripts/download-ocr-models.py ./scripts/download-ocr-models.py
 RUN python scripts/download-ocr-models.py --output /opt/expense/models
 
-FROM python:3.13.15-slim-trixie@sha256:9d2e5553305c7c7b0097999bb17187c69b921ccd6bc9d40e4bb5ebe652c00285 AS runtime
+FROM python:3.13.18-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -41,9 +41,9 @@ RUN export TMPDIR=/tmp \
     && if [ "$INSTALL_OCR" = "true" ]; then \
         test "$TARGETARCH" = "amd64" \
             || { echo "Linux OCR images require --platform linux/amd64" >&2; exit 1; }; \
-        uv sync --no-cache --frozen --no-dev --no-install-project --extra ocr; \
+        uv sync --no-cache --locked --no-dev --no-install-project --extra ocr; \
     else \
-        uv sync --no-cache --frozen --no-dev --no-install-project; \
+        uv sync --no-cache --locked --no-dev --no-install-project; \
     fi
 
 COPY app ./app

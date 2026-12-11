@@ -941,10 +941,6 @@ def extract_passenger_fields_from_layout(layout_text: str) -> tuple[date | None,
     return None, None
 
 
-def extract_passenger_route_from_layout(layout_text: str) -> str | None:
-    return extract_passenger_fields_from_layout(layout_text)[1]
-
-
 def extract_passenger_transport_from_layout(layout_text: str) -> str | None:
     """Read an explicit vehicle cell after the dated route, never company names."""
     if not all(header in layout_text for header in _PASSENGER_ROW_HEADERS):
@@ -964,10 +960,6 @@ def extract_passenger_transport_from_layout(layout_text: str) -> str | None:
                 if compact in _PASSENGER_TRANSPORT_VALUES:
                     candidates.add(compact)
     return candidates.pop() if len(candidates) == 1 else None
-
-
-def extract_passenger_occurrence_date_from_layout(layout_text: str) -> date | None:
-    return extract_passenger_fields_from_layout(layout_text)[0]
 
 
 def _passenger_route_from_flattened_lines(lines: list[OcrLine]) -> str | None:

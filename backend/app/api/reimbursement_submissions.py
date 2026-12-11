@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Annotated, Literal
@@ -17,7 +19,10 @@ from app.models.reimbursement import ReimbursementSubmission, ReimbursementSubmi
 from app.schemas.common import json_responses, success
 from app.schemas.reimbursement_submissions import SubmitReimbursementRequest
 from app.schemas.responses import SubmissionData
-from app.services.general_approvals import verify_general_approvals
+from app.services.general_approvals import (
+    general_submission_prewrite_deadline,
+    verify_general_submission_approvals,
+)
 from app.services.general_reimbursement import refresh_general_catalog
 from app.services.oa_reimbursement import matches_checkpointed_instance
 from app.services.oa_reimbursement_payload import (
@@ -56,6 +61,8 @@ from app.services.sessions import (
     require_admin_csrf,
     selectable_departments,
 )
+
+_GENERAL_SUBMISSION_PREFLIGHT_TIMEOUT_SECONDS = 195
 
 router = APIRouter(tags=["reimbursement-submissions"])
 
@@ -109,7 +116,7 @@ class AdminSubmissionRecoveryRequest(BaseModel):
     "/oa/reimbursements/{draft_id}/submit",
     status_code=status.HTTP_202_ACCEPTED,
     response_model=None,
-    responses=json_responses(202, SubmissionData, 401, 403, 404, 409, 422),
+    responses=json_responses(202, SubmissionData, 401, 403, 404, 409, 422, 502, 503, 504),
 )
 async def submit_reimbursement(
     draft_id: str,
@@ -159,12 +166,17 @@ async def submit_reimbursement(
     # locking the draft. The helper persists DRIFTED so every session stops
     # using an outdated catalog until an administrator reconfirms it.
     database.rollback()
-    refresh_catalog = (
-        refresh_general_catalog if draft_kind == "general" else load_fresh_submission_catalog
-    )
-    await refresh_catalog(
-        request.app.state.database_session_factory, request.app.state.dingtalk_workflow
-    )
+    factory = request.app.state.database_session_factory
+    workflow = request.app.state.dingtalk_workflow
+    finish_before = None
+    if draft_kind == "general":
+        finish_before = (
+            asyncio.get_running_loop().time() + _GENERAL_SUBMISSION_PREFLIGHT_TIMEOUT_SECONDS
+        )
+        async with general_submission_prewrite_deadline(finish_before):
+            await refresh_general_catalog(factory, workflow)
+    else:
+        await load_fresh_submission_catalog(factory, workflow)
     oa_initiator = None
     if actor.operator_user_id is not None:
         database.rollback()
@@ -224,13 +236,17 @@ async def submit_reimbursement(
             "报销金额已更新，请重新计算并核对最新金额后提交",
             409,
         )
-    if snapshot.input.general_approval_ids:
-        database.rollback()
-        await verify_general_approvals(
-            request.app.state.dingtalk_workflow,
-            user_id=actor.user_id,
-            instance_ids=list(snapshot.input.general_approval_ids),
-        )
+    async with (
+        general_submission_prewrite_deadline(finish_before)
+        if finish_before is not None else nullcontext()
+    ):
+        if snapshot.input.general_approval_ids:
+            database.rollback()
+            await verify_general_submission_approvals(
+                workflow,
+                user_id=actor.user_id,
+                instance_ids=list(snapshot.input.general_approval_ids),
+            )
     snapshot_json = serialize_snapshot(snapshot)
     result = create_or_get_submission(
         database,

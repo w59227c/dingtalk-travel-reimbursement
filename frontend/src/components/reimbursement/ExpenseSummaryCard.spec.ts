@@ -97,25 +97,6 @@ describe('ExpenseSummaryCard', () => {
     wrapper.unmount()
   })
 
-  it('downloads the persisted draft preview', async () => {
-    const drafts = useReimbursementDraftStore()
-    drafts.currentDraft = draft()
-    const preview = vi.spyOn(drafts, 'downloadExcelPreview').mockResolvedValue(undefined)
-    const expense = useExpenseStore()
-    expense.totals = draft().totals
-    const wrapper = mount(ExpenseSummaryCard, {
-      global: { plugins: [ElementPlus] },
-    })
-
-    const button = wrapper.find('button')
-    expect(button.text()).toContain('预览 Excel')
-    await button.trigger('click')
-
-    expect(preview).toHaveBeenCalledOnce()
-    expect(wrapper.text()).not.toContain('生成并下载 Excel')
-    wrapper.unmount()
-  })
-
   it.each([false, true])('reuses the Excel button for retry and clears the failure after success, mobile=%s', async (mobile) => {
     const drafts = useReimbursementDraftStore()
     drafts.currentDraft = draft()
@@ -127,8 +108,11 @@ describe('ExpenseSummaryCard', () => {
     const action = wrapper.get('.excel-download-action button')
     const defaultLabel = mobile ? '打开 Excel' : '预览 Excel'
     expect(action.text()).toBe(defaultLabel)
+    if (mobile) expect(action.attributes('data-testid')).toBe('mobile-excel-preview-button')
+    else expect(wrapper.text()).not.toContain('生成并下载 Excel')
     await action.trigger('click')
     await flushPromises()
+    expect(preview).toHaveBeenCalledOnce()
 
     const alert = wrapper.get('.excel-preview-failure')
     expect(action.element.compareDocumentPosition(alert.element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
@@ -200,23 +184,6 @@ describe('ExpenseSummaryCard', () => {
     wrapper.unmount()
   })
 
-  it('uses the DingTalk native document flow on mobile instead of a browser link', async () => {
-    const drafts = useReimbursementDraftStore()
-    drafts.currentDraft = draft()
-    const preview = vi.spyOn(drafts, 'openExcelPreviewInDingTalk').mockResolvedValue(undefined)
-    const wrapper = mount(ExpenseSummaryCard, {
-      props: { mobile: true },
-      global: { plugins: [ElementPlus] },
-    })
-
-    const button = wrapper.get('[data-testid="mobile-excel-preview-button"]')
-    expect(button.element.tagName).toBe('BUTTON')
-    await button.trigger('click')
-
-    expect(preview).toHaveBeenCalledOnce()
-    wrapper.unmount()
-  })
-
   it.each([
     { mobile: false, platform: 'Macintosh' },
     { mobile: true, platform: 'Android' },
@@ -257,19 +224,6 @@ describe('ExpenseSummaryCard', () => {
     expect(signal?.aborted).toBe(false)
     wrapper.unmount()
     expect(signal?.aborted).toBe(true)
-  })
-
-  it('blocks a preview while the form differs from the saved draft', () => {
-    const drafts = useReimbursementDraftStore()
-    drafts.currentDraft = draft()
-    const wrapper = mount(ExpenseSummaryCard, {
-      props: { previewDisabledReason: '表单有未保存修改，请先保存草稿再预览' },
-      global: { plugins: [ElementPlus] },
-    })
-
-    expect(wrapper.find('button').attributes()).toHaveProperty('disabled')
-    expect(wrapper.text()).toContain('表单有未保存修改')
-    wrapper.unmount()
   })
 
   it.each([false, true])('shows the subsidy error and blocks both preview paths, mobile=%s', async (mobile) => {
@@ -446,20 +400,6 @@ describe('ExpenseSummaryCard', () => {
     await alert.get('.el-alert__description button').trigger('click')
     expect(recalculate).toHaveBeenCalledOnce()
     expect(wrapper.get('.excel-download-action button').attributes()).toHaveProperty('disabled')
-    wrapper.unmount()
-  })
-
-  it('offers recalculation at the final totals when subsidy calculation fails', () => {
-    const expense = useExpenseStore()
-    expense.includeSubsidy = true
-    expense.calculationError = '出差补助金额计算失败，请重试'
-    const wrapper = mount(ExpenseSummaryCard, {
-      global: { plugins: [ElementPlus] },
-    })
-
-    expect(wrapper.text()).toContain('出差补助金额计算失败')
-    expect(wrapper.get('.grand-total strong').text()).toBe('待计算')
-    expect(wrapper.findAll('button').some((button) => button.text().trim() === '重新计算')).toBe(true)
     wrapper.unmount()
   })
 })

@@ -86,10 +86,6 @@ watch(layout, (element, _, onCleanup) => {
 
 <style scoped>
 .expense-review-layout { min-width: 0; }
-/* Make room inside the tabs for the radio buttons' outlines and focus rings. */
-.expense-review-layout :deep(.el-tabs__content .welfare-type-options) {
-  padding-inline: 3px;
-}
 .expense-review-splitter { height: var(--expense-review-splitter-height, min(65dvh, 680px)); }
 .expense-review-pane { height: 100%; overflow: auto; padding-inline: 8px; }
 .expense-review-pane h3 { margin: 0 0 10px; }

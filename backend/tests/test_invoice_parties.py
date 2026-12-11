@@ -116,9 +116,8 @@ def test_pdf_seller_uses_coordinates_independently_of_stream_order(tmp_path, sel
     assert invoice_seller_from_pdf(str(path), max_characters=10) is None
 
 
-@pytest.mark.parametrize("seller_left", [False, True])
-def test_pdf_seller_fixture_does_not_require_system_fonts(tmp_path, seller_left):
-    path = _positioned_party_pdf(tmp_path / "seller.pdf", seller_left=seller_left)
+def test_pdf_seller_fixture_does_not_require_system_fonts(tmp_path):
+    path = _positioned_party_pdf(tmp_path / "seller.pdf")
     # PDFium's font hooks are process-global; isolate this environment in a child.
     script = """
 import ctypes

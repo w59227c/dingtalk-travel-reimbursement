@@ -16,6 +16,10 @@ for required in \
     "client_body_temp_path /var/cache/nginx/client_temp" \
     "proxy_temp_path /var/cache/nginx/proxy_temp" \
     "proxy_request_buffering off" \
+    "upstream expense_backend {" \
+    "zone expense_backend 64k;" \
+    "resolver 127.0.0.11 valid=5s ipv6=off;" \
+    "server backend:8000 resolve;" \
     "client_max_body_size 25m"
 do
     grep -F "$required" "$config" >/dev/null
@@ -44,7 +48,7 @@ do
 done
 
 for required in \
-    "proxy_pass http://backend:8000" \
+    "proxy_pass http://expense_backend;" \
     "proxy_set_header X-Forwarded-Proto" \
     "proxy_set_header X-Request-ID" \
     "proxy_hide_header Cache-Control" \
@@ -79,9 +83,10 @@ do
         field == "security_opt" && $0 == "      - no-new-privileges:true" { no_privileges = 1 }
         field == "tmpfs" && $0 == "      - /var/cache/nginx:uid=101,gid=101,mode=0700,size=33554432" { cache = 1 }
         field == "tmpfs" && $0 == "      - /var/run:uid=101,gid=101,mode=0700,size=1048576" { run = 1 }
-        END { if (!readonly_web || !no_privileges || !cache || !run) exit 1 }
+        field == "healthcheck" && /http:\/\/127\.0\.0\.1:8080\/ && wget .*http:\/\/127\.0\.0\.1:8080\/api\/ready"/ { health = 1 }
+        END { if (!readonly_web || !no_privileges || !cache || !run || !health) exit 1 }
     ' "$compose"; then
-        echo "Web service must declare its read-only filesystem, security options and Nginx tmpfs mounts: $compose" >&2
+        echo "Web service must declare its security settings, Nginx tmpfs mounts and proxied readiness check: $compose" >&2
         exit 1
     fi
 done

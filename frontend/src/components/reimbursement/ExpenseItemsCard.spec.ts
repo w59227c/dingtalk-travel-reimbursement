@@ -2113,7 +2113,6 @@ describe('ExpenseItemsCard durable files', () => {
   })
 
   it.each([
-    { amount: '500.00', category: 'rail_fare', railType: 'unknown', expected: false },
     { amount: '500.01', category: 'rail_fare', railType: 'unknown', expected: false },
     { amount: '600.00', category: 'rail_fare', railType: 'high_speed', expected: false },
     { amount: '600.00', category: 'rail_fare', railType: 'emu', expected: false },

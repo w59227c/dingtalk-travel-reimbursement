@@ -547,9 +547,9 @@ async def update_general_approvals(
 
 @router.post(
     "/reimbursements/drafts/{draft_id}/review", response_model=None,
-    responses=json_responses(200, DraftData, 401, 403, 404, 409, 422),
+    responses=json_responses(200, DraftData, 401, 403, 404, 409, 422, 502, 503, 504),
 )
-def review_draft(
+async def review_draft(
     draft_id: str,
     body: DraftRevisionRequest,
     request: Request,
@@ -557,9 +557,10 @@ def review_draft(
     current: Annotated[CurrentSession, Depends(require_reimbursement_csrf)],
 ) -> dict[str, object]:
     return success(
-        mark_reimbursement_draft_review_ready(
+        await mark_reimbursement_draft_review_ready(
             database,
-            actor=draft_actor(current),
+            request.app.state.dingtalk_workflow,
+            current=current,
             draft_id=draft_id,
             expected_revision=body.expected_revision,
             max_items=request.app.state.settings.expense_max_items,

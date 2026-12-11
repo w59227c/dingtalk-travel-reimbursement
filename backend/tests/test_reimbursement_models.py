@@ -607,20 +607,6 @@ def test_upload_size_cannot_exceed_reserved_bytes(database: Session) -> None:
         database.commit()
 
 
-def test_submission_verification_and_terminal_states_require_result_fields(
-    database: Session,
-) -> None:
-    draft = new_draft()
-    database.add(draft)
-    database.flush()
-    submission = new_submission(draft)
-    submission.status = ReimbursementSubmissionStatus.SUBMITTED.value
-    database.add(submission)
-
-    with pytest.raises(IntegrityError):
-        database.commit()
-
-
 @pytest.mark.parametrize(
     "resume_status",
     [
@@ -777,7 +763,9 @@ def test_submitted_submission_requires_the_current_generated_manifest(
     submission.approval_url = "dingtalk://approval/instance-no-excel"
     submission.submitted_at = now
 
-    with pytest.raises(IntegrityError):
+    with pytest.raises(
+        IntegrityError, match="submitted reimbursement uploads must match its snapshot"
+    ):
         database.commit()
 
 

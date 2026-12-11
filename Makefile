@@ -10,7 +10,7 @@
 	deploy up logs down images-build images-check
 
 backend-install:
-	cd backend && uv sync --frozen --extra dev --extra ocr
+	cd backend && uv sync --locked --extra dev --extra ocr
 
 BACKEND_TEST_WORKERS ?= 4
 

@@ -104,10 +104,3 @@ def model_directory_ready(directory: Path | None, model_kind: ModelKind) -> bool
     if fingerprint is None:
         return False
     return _validate_fingerprint(model_kind, str(directory), fingerprint)
-
-
-def clear_model_validation_cache() -> None:
-    """Clear bounded caches after a deployment replaces model artifacts."""
-
-    _load_manifest.cache_clear()
-    _validate_fingerprint.cache_clear()

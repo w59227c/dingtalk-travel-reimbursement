@@ -21,10 +21,10 @@
 
 - 前端提交 npm v3 `package-lock.json`，本地安装与容器构建统一使用 `npm ci`，构建阶段禁止改写锁文件。
 - 前端使用 TypeScript 官方的 7/6 并行过渡方案：`@typescript/native` 提供 TypeScript 7 原生 `tsc`，`typescript` 别名指向 TypeScript 6 API，供尚未兼容原生编译器 API 的 `vue-tsc` 和 `typescript-eslint` 使用。`npm run typecheck` 会同时运行两条检查链，不能删除其中任一依赖后只验证另一条。
-- 容器运行时版本以[前端 Dockerfile](../frontend/Dockerfile)和[后端 Dockerfile](../backend/Dockerfile)为准。本地 Python 按 [.python-version](../backend/.python-version) 由 uv 安装和管理。
+- 本地开发和 CI 按 [.node-version](../.node-version) 选择 Node.js。Python 版本见 [.python-version](../backend/.python-version)，本地由 uv 管理，CI 读取同一文件。前端和后端的容器基础镜像见对应的 Dockerfile，两种语言的版本与开发和 CI 对齐。[前端 Dockerfile](../frontend/Dockerfile) · [后端 Dockerfile](../backend/Dockerfile)
 - 后端业务请求使用 `httpx`，Starlette `TestClient` 使用测试依赖 `httpx2`。锁定版本见 [uv.lock](../backend/uv.lock)。
 - 当前 npm 11 标准生成结果并未为全部依赖条目写入 `resolved`/`integrity`。这里不手工拼接 URL 或哈希，也不宣称具备完整的锁文件校验和覆盖；若上线环境把完整哈希作为供应链硬性要求，应在干净 npm 环境中重新生成并单独复核后再发布。
-- 后端已使用 uv 生成并提交 `uv.lock`；本地安装、检查与容器构建统一使用 `--frozen`，确保声明与锁文件不一致时立即失败。
+- 后端提交 `uv.lock`。本地安装、CI 安装和容器构建用 `--locked` 检查依赖声明和锁文件是否一致。测试和运行命令用 `--frozen` 读取已核对的锁文件。
 - OCR 锁定 PaddleOCR 3.7.0、PaddleX 3.7.2 和 `opencv-contrib-python==4.10.0.84`。ONNX Runtime 不取消这条依赖链的版本约束，依据见 [PaddleOCR 打包配置](https://github.com/PaddlePaddle/PaddleOCR/blob/v3.7.0/pyproject.toml)和 [PaddleX 打包配置](https://github.com/PaddlePaddle/PaddleX/blob/v3.7.2/setup.py)。不要单独升级 OpenCV 或绕过约束；升级须成套更新兼容依赖和锁文件，并重跑二维码测试、支持平台的 OCR 运行时检查及镜像离线冒烟。
 
 ## 选择本地运行模式
@@ -112,7 +112,7 @@ Apple Silicon 可用锁定的 macOS arm64 CPU 依赖做本地测试。按普通�
 
 ### 从钉钉测试真实 dev 免登
 
-普通 `make dev-backend` 始终使用合成身份，不会调用钉钉。需要联调真实免登时，可以创建
+普通 `make dev-backend` 使用合成身份。Mock 模式在进程内拒绝钉钉 OpenAPI 和钉钉签名上传请求。需要联调真实免登时，可以创建
 本机私密配置并填写真实组织应用信息：
 
 ```bash

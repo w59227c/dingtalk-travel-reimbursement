@@ -586,44 +586,83 @@ describe('ReimburseView single-form OA flow', () => {
     } finally { wrapper.unmount() }
   })
 
-  it('shows a per-expense material checklist and keeps preview/editing available until proofs are attached', async () => {
-    const { wrapper, expense, drafts } = await mountView()
-    expense.items[0]!.amount = '600.00'
-    await nextTick()
-    expect(wrapper.get('[data-testid="material-checklist"]').text()).toContain('还有 1 笔费用需补材料')
-    expect(wrapper.get('[data-testid="material-checklist"]').text()).toContain('付款凭证')
-    expect(visibleButton(wrapper, '去补齐').exists()).toBe(true)
-    expect(visibleButton(wrapper, '提交 OA').attributes('disabled')).toBeDefined()
-    expect(wrapper.findComponent(ExpenseItemsCardStub).props('readonly')).toBe(false)
-    expect(wrapper.findComponent(ExpenseSummaryCardStub).props('previewDisabledReason')).toBe('')
-    drafts.files.push({ ...activeFile, id: 'payment-1', role: 'ATTACHMENT_ONLY', attachmentKind: 'payment_proof', status: 'WRITING' })
-    expense.items[0]!.paymentProofFileIds = ['payment-1']
-    await nextTick()
-    expect(visibleButton(wrapper, '提交 OA').attributes('disabled')).toBeDefined()
-    drafts.files[1]!.status = 'ACTIVE'
-    await nextTick()
-    expect(wrapper.find('[data-testid="material-checklist"]').exists()).toBe(false)
-    expect(visibleButton(wrapper, '提交 OA').attributes('disabled')).toBeUndefined()
-    expect(submitOaReimbursement).not.toHaveBeenCalled()
-    wrapper.unmount()
+  it.each([false, true])('groups missing proofs with individual actions and keeps preview/editing available, mobile=%s', async (mobile) => {
+    const input = canonicalNoSubsidyInput()
+    const expenseWithReceipt = input.items[0]!
+    expenseWithReceipt.amount = '600.00'
+    input.items.push({
+      category: 'lodging', date: expenseWithReceipt.date, displayDate: expenseWithReceipt.displayDate,
+      description: '住宿费', amount: '480.00', receiptCount: 1,
+    })
+    server.draft = makeDraft({ input })
+    const { wrapper, expense, drafts } = await mountView(undefined, false, mobile)
+    try {
+      await openReviewStep(wrapper, mobile)
+      const checklist = wrapper.get('[data-testid="material-checklist"]')
+      expect(checklist.findAll('.el-alert--warning')).toHaveLength(1)
+      expect(checklist.text()).toContain('还有 2 笔费用需补材料')
+      const rows = checklist.findAll('[role="listitem"]')
+      expect(rows.map(row => row.text())).toEqual([
+        expect.stringContaining('缺付款凭证'),
+        expect.stringContaining('住宿费 · ¥480.00 · 缺住宿明细'),
+      ])
+      expect(rows.map(row => row.get('button').text())).toEqual(['去补齐', '去补齐'])
+      expect(visibleButton(wrapper, '提交 OA').attributes('disabled')).toBeDefined()
+      expect(wrapper.findComponent(ExpenseItemsCardStub).props('readonly')).toBe(false)
+      expect(wrapper.findComponent(ExpenseSummaryCardStub).props('previewDisabledReason')).toBe('')
+      expense.items.pop()
+      drafts.files.push({ ...activeFile, id: 'payment-1', role: 'ATTACHMENT_ONLY', attachmentKind: 'payment_proof', status: 'WRITING' })
+      expense.items[0]!.paymentProofFileIds = ['payment-1']
+      await nextTick()
+      expect(checklist.text()).toContain('还有 1 笔费用需补材料')
+      expect(visibleButton(wrapper, '提交 OA').attributes('disabled')).toBeDefined()
+      drafts.files[1]!.status = 'ACTIVE'
+      await nextTick()
+      expect(wrapper.find('[data-testid="material-checklist"]').exists()).toBe(false)
+      expect(visibleButton(wrapper, '提交 OA').attributes('disabled')).toBeUndefined()
+      expect(submitOaReimbursement).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+    }
   })
 
-  it.each([false, true])('blocks preview and submission for unconfirmed material purposes, mobile=%s', async (mobile) => {
+  it.each([false, true])('groups unconfirmed materials and keeps blocking until all are resolved, mobile=%s', async (mobile) => {
     vi.useFakeTimers()
     const { wrapper, expense, drafts } = await mountView(undefined, false, mobile)
     await openReviewStep(wrapper, mobile)
-    drafts.files.push({ ...activeFile, id: 'unknown-1', role: 'ATTACHMENT_ONLY', attachmentKind: 'other',
-      materialClassification: { status: 'needs_confirmation', kind: 'unknown', reason: '请确认用途', pageCount: 1 } })
+    drafts.files.push(
+      { ...activeFile, id: 'unknown-1', name: '待确认文件.pdf', role: 'ATTACHMENT_ONLY', attachmentKind: 'other',
+        materialClassification: { status: 'needs_confirmation', kind: 'unknown', reason: '请确认用途', pageCount: 1 } },
+      { ...activeFile, id: 'unknown-2', name: '多页票据.pdf', role: 'ATTACHMENT_ONLY', attachmentKind: 'other',
+        materialClassification: { status: 'needs_confirmation', kind: 'unknown', reason: '需上传单页发票', reasonCode: 'single_page_required', pageCount: 2 } },
+    )
     await nextTick()
-    expect(wrapper.get('[data-testid="material-checklist"]').text()).toContain('1 份材料待处理，处理后才能预览报销单或提交 OA。')
-    expect(wrapper.get('[data-testid="material-checklist"]').text()).toContain('材料用途待确认')
-    expect(wrapper.get('[data-testid="material-checklist"]').text()).not.toContain('请先处理上面列出的材料，再提交 OA。')
+    const checklist = wrapper.get('[data-testid="material-checklist"]')
+    expect(checklist.findAll('.el-alert--warning')).toHaveLength(1)
+    expect(checklist.text()).toContain('2 份材料待处理，处理后才能预览报销单或提交 OA。')
+    const rows = checklist.findAll('[role="listitem"]')
+    expect(rows.map(row => row.get('.material-checklist-detail').text().replace(/\s+/g, ' '))).toEqual([
+      '待确认文件.pdf · 材料用途待确认',
+      '多页票据.pdf · 需上传单页发票',
+    ])
+    expect(rows.map(row => row.get('button').text())).toEqual(['去处理', '去处理'])
+    expect(rows.map(row => row.get('button').attributes('aria-label'))).toEqual([
+      '去处理 待确认文件.pdf', '去处理 多页票据.pdf',
+    ])
+    expect(checklist.text()).not.toContain('请先处理上面列出的材料，再提交 OA。')
     expect(visibleButton(wrapper, '提交 OA').attributes('disabled')).toBeDefined()
     expect(wrapper.findComponent(ExpenseItemsCardStub).props('readonly')).toBe(false)
     expect(wrapper.findComponent(ExpenseSummaryCardStub).props('previewDisabledReason')).toContain('请先处理全部待确认或未完成的材料')
     expect(expense.items).toHaveLength(1)
+    rows[0]!.get('button').element.focus()
     drafts.files[1]!.materialClassification!.status = 'confirmed'
-    await nextTick()
+    await flushPromises()
+    expect(checklist.text()).toContain('1 份材料待处理，处理后才能预览报销单或提交 OA。')
+    expect(visibleButton(wrapper, '提交 OA').attributes('disabled')).toBeDefined()
+    expect(document.activeElement).toBe(rows[1]!.get('button').element)
+    drafts.files[2]!.materialClassification!.status = 'confirmed'
+    await flushPromises()
+    expect(document.activeElement).toBe(wrapper.get('[data-testid="bundle-preview-button"]').element)
     expect(visibleButton(wrapper, '提交 OA').attributes('disabled')).toBeUndefined()
     await vi.advanceTimersByTimeAsync(1000)
     await flushPromises()

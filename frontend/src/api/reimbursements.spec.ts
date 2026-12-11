@@ -276,7 +276,7 @@ describe('persistent reimbursement API', () => {
     expect(http.post).toHaveBeenCalledWith(
       '/reimbursements/drafts/draft-1/review',
       { expectedRevision: 7 },
-      { signal: undefined },
+      { signal: undefined, timeout: 210_000 },
     )
   })
 
@@ -298,11 +298,9 @@ describe('persistent reimbursement API', () => {
       data: { data: { draftId: 'draft-1', revision: 2, file: { id: 'server-file-1' } } },
     })
     const file = new File(['image'], '票据.jpg', { type: 'image/jpeg' })
-    const onProgress = vi.fn()
 
     await uploadReimbursementDraftFile('draft-1', 1, file, {
       role: 'ATTACHMENT_ONLY',
-      onProgress,
     })
 
     const call = vi.mocked(http.post).mock.calls[0]!
@@ -314,8 +312,6 @@ describe('persistent reimbursement API', () => {
       timeout: 120_000,
     })
     expect(call[2]).not.toHaveProperty('headers.Content-Type')
-    call[2]!.onUploadProgress!({ loaded: 1, total: 2 } as never)
-    expect(onProgress).toHaveBeenCalledWith(50)
   })
 
   it('normalizes file list, patch, delete and OCR endpoints', async () => {
@@ -453,6 +449,7 @@ describe('persistent reimbursement API', () => {
       {
         headers: { 'Idempotency-Key': '123e4567-e89b-42d3-a456-426614174000' },
         signal,
+        timeout: 210_000,
       },
     )
     expect(http.get).toHaveBeenCalledWith(

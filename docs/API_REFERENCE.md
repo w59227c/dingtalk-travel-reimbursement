@@ -69,7 +69,7 @@
 | `PUT /api/reimbursements/drafts/{draftId}` | 按 `expectedRevision` 自动保存完整或未完成的输入 |
 | `DELETE /api/reimbursements/drafts/{draftId}?expectedRevision=` | 删除未锁定草稿及其本地文件 |
 | `PUT /api/reimbursements/drafts/{draftId}/related-approvals` | 远端复核并原子替换关联审批 |
-| `POST /api/reimbursements/drafts/{draftId}/review` | 检查完整性并标记 `REVIEW_READY` |
+| `POST /api/reimbursements/drafts/{draftId}/review` | 检查完整性，实时复核普通费用关联审批的归属和可读取性，通过后标记 `REVIEW_READY` |
 | `GET /api/reimbursements/drafts/{draftId}/files` | 读取持久附件清单 |
 | `GET /api/reimbursements/drafts/{draftId}/files/{fileId}/content` | 返回图片或 PDF 原件 |
 | `GET /api/reimbursements/drafts/{draftId}/files/{fileId}/preview/layout` | PDF 兼容预览，按页序返回 `[{width,height}]`，单位为 PDF 点 |
@@ -151,6 +151,8 @@ OCR 请求体可传严格布尔值 `allowUploadOverlap: true`，仅供本批新�
 | `GET /api/oa/reimbursements/drafts/{draftId}/submission` | 按草稿只读查找已有任务，用于另一设备或浏览器存储丢失后的恢复 |
 | `POST /api/oa/reimbursements/submissions/{submissionId}/recheck` | 当前办理人凭 CSRF 请求重新核对已知 OA 实例。无需额外参数 |
 | `POST /api/admin/oa/reimbursements/submissions/{submissionId}/recover` | 管理员凭 CSRF 补录核实的实例，或确认未创建，继续处理原任务 |
+
+普通费用核对时读取关联审批，正式提交锁定前刷新模板并复核关联审批。这些检查中的单次钉钉请求或整轮检查超时均返回 `504 / OA_GENERAL_APPROVAL_CHECK_TIMEOUT`。收到此响应后，草稿仍可编辑，revision 和提交任务保持原状。其他提交超时仍按结果待确认处理。
 
 提交请求：
 

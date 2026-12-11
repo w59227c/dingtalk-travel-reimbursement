@@ -248,13 +248,6 @@ class DingTalkOpenAPIClient:
     async def close(self) -> None:
         await self._http.aclose()
 
-    def usage_snapshot(self) -> list[dict[str, object]]:
-        """Process-lifetime attempt counts; never enterprise billing/quota data."""
-        return [
-            {"operation": operation, "trigger": trigger, "attempts": count}
-            for (operation, trigger), count in sorted(self._usage.items())
-        ]
-
     def evict_token(self) -> None:
         self._access_token = None
         self._access_token_expires_at = 0.0

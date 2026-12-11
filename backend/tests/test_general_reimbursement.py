@@ -27,7 +27,7 @@ from test_oa_reimbursement_integration import (
 from test_receipt_bundle import pdf_bytes
 from test_reimbursement_files import _upload
 
-from app.api import oa_reimbursements
+from app.api import oa_reimbursements, reimbursement_submissions
 from app.core.errors import ApiError
 from app.integrations.dingtalk.approval_summary import ApprovalSummaryField
 from app.integrations.dingtalk.client import DingTalkOpenAPIError
@@ -55,6 +55,7 @@ from app.services.general_reimbursement import (
 )
 from app.services.oa_reimbursement_payload import parse_snapshot, serialize_snapshot
 from app.services.oa_template_profiles import TravelProfileConfirmation, confirm_template_catalog
+from app.services.sessions import SessionIdentity
 
 GENERAL_CODE = "PROC-SYNTHETIC-EXPENSE"
 PURCHASE_CODE = "PROC-SYNTHETIC-PURCHASE"
@@ -1036,19 +1037,28 @@ def test_general_approval_selection_accepts_all_owned_states(client_factory, sta
     [("RUNNING", None), ("TERMINATED", "agree"), ("COMPLETED", "refuse"), ("COMPLETED", None)],
 )
 def test_general_rechecks_association_ownership_before_preview_and_submit(
-    client_factory, status, result
+    client_factory, monkeypatch, status, result
 ):
     class ChangedWorkflow(GeneralWorkflow):
         revoked = False
+        hold_details = False
+        hold_schema = False
+        timeout_details = False
         preview_schema_reads = 0
         preview_details = 0
 
         async def get_form_schema(self, process_code):
             self.preview_schema_reads += 1
+            if self.hold_schema:
+                await asyncio.Event().wait()
             return await super().get_form_schema(process_code)
 
         async def get_process_instance_summary(self, instance_id):
             self.preview_details += 1
+            if self.hold_details:
+                await asyncio.Event().wait()
+            if self.timeout_details:
+                raise DingTalkOpenAPIError(http_status=None, failure_kind="timeout")
             return await super().get_process_instance_summary(instance_id)
 
         async def get_process_instance(self, instance_id):
@@ -1120,6 +1130,14 @@ def test_general_rechecks_association_ownership_before_preview_and_submit(
     revision = {"expectedRevision": draft["revision"]}
     initial_preview = client.post(f"{path}/excel-preview", headers=headers, json=revision)
     assert initial_preview.status_code == 200, initial_preview.text
+    persist_review = reimbursement_drafts._persist_review_ready
+
+    def persist_off_loop(*args, **kwargs):
+        with pytest.raises(RuntimeError, match="no running event loop"):
+            asyncio.get_running_loop()
+        return persist_review(*args, **kwargs)
+
+    monkeypatch.setattr(reimbursement_drafts, "_persist_review_ready", persist_off_loop)
     reviewed = client.post(f"{path}/review", headers=headers, json=revision)
     assert reviewed.status_code == 200, reviewed.text
     draft = reviewed.json()["data"]
@@ -1135,9 +1153,50 @@ def test_general_rechecks_association_ownership_before_preview_and_submit(
     assert (workflow.preview_schema_reads, workflow.preview_details) == (
         counts[0] + 1, counts[1] + 1,
     )
-    workflow.revoked = True
     submit_path = f"/api/oa/reimbursements/{draft['id']}/submit"
     submit_headers = {**headers, "Idempotency-Key": "44000000-0000-4000-8000-000000000000"}
+    with monkeypatch.context() as stalled:
+        stalled.setattr(workflow, "hold_details", True)
+        stalled.setattr(general_approvals, "_SUBMISSION_APPROVAL_READ_TIMEOUT_SECONDS", 0.01)
+        for endpoint, request_headers in (
+            (f"{path}/review", headers),
+            (submit_path, submit_headers),
+        ):
+            timed_out = client.post(endpoint, headers=request_headers, json=revision)
+            assert timed_out.status_code == 504, timed_out.text
+            assert timed_out.json()["error"]["code"] == "OA_GENERAL_APPROVAL_CHECK_TIMEOUT"
+    with monkeypatch.context() as stalled:
+        stalled.setattr(workflow, "hold_schema", True)
+        stalled.setattr(
+            reimbursement_submissions, "_GENERAL_SUBMISSION_PREFLIGHT_TIMEOUT_SECONDS", 0.01
+        )
+        timed_out = client.post(submit_path, headers=submit_headers, json=revision)
+        assert timed_out.status_code == 504, timed_out.text
+        assert timed_out.json()["error"]["code"] == "OA_GENERAL_APPROVAL_CHECK_TIMEOUT"
+    with monkeypatch.context() as stalled:
+        stalled.setattr(workflow, "timeout_details", True)
+        for endpoint, request_headers in (
+            (f"{path}/review", headers),
+            (submit_path, submit_headers),
+        ):
+            timed_out = client.post(endpoint, headers=request_headers, json=revision)
+            assert timed_out.status_code == 504, timed_out.text
+            assert timed_out.json()["error"]["code"] == "OA_GENERAL_APPROVAL_CHECK_TIMEOUT"
+    assert client.get(path).json()["data"]["revision"] == draft["revision"]
+    with client.app.state.database_session_factory() as database:
+        assert database.query(ReimbursementSubmission).count() == 0
+
+    workflow.revoked = True
+    before_review = workflow.preview_details
+    stale_review = client.post(
+        f"{path}/review", headers=headers, json={"expectedRevision": draft["revision"] - 1},
+    )
+    assert stale_review.status_code == 409, stale_review.text
+    assert workflow.preview_details == before_review
+    rejected_review = client.post(f"{path}/review", headers=headers, json=revision)
+    assert rejected_review.status_code == 422, rejected_review.text
+    assert rejected_review.json()["error"]["code"] == "OA_GENERAL_APPROVAL_NOT_OWNED"
+    assert client.get(path).json()["data"]["revision"] == draft["revision"]
     counts = workflow.preview_schema_reads, workflow.preview_details
     stale = client.post(
         submit_path,
@@ -1191,6 +1250,25 @@ def test_general_rechecks_association_ownership_before_preview_and_submit(
     current = client.get(path).json()["data"]
     assert current["revision"] == draft["revision"]
     assert current["status"] == "REVIEW_READY"
+    require_active = SessionIdentity.require_active
+
+    def revoke_after_initial_check(identity, database):
+        require_active(identity, database)
+        with client.app.state.database_session_factory() as other_database:
+            record = other_database.get(UserSession, identity.session_id_hash)
+            assert record is not None
+            other_database.delete(record)
+            other_database.commit()
+
+    with TestClient(client.app) as review_client, monkeypatch.context() as during_review:
+        other_login = mock_login(review_client)
+        during_review.setattr(workflow, "revoked", False)
+        during_review.setattr(SessionIdentity, "require_active", revoke_after_initial_check)
+        rejected = review_client.post(
+            f"{path}/review", headers={"X-CSRF-Token": other_login["csrfToken"]}, json=revision
+        )
+        assert rejected.status_code == 401, rejected.text
+    assert client.get(path).json()["data"]["revision"] == draft["revision"]
     removed = client.put(
         f"{path}/general-approvals", headers=headers, json={**revision, "instanceIds": []}
     )
@@ -1570,6 +1648,7 @@ def test_uploaded_waybill_requires_a_courier_expense_with_an_invoice(client_fact
         "subject-reclassified-at-lock",
         "subject-reclassified-in-queue",
         "subject-reclassified-after-upload",
+        "related-approval-revoked-after-upload",
         "no-related-approval",
         "empty-related-field",
         "unexpected-approval",
@@ -1939,8 +2018,30 @@ def test_general_reimbursement_separates_workspaces_and_submits_exact_frozen_sub
             return attachment
 
         monkeypatch.setattr(storage, "commit_prepared_upload", commit_and_reclassify)
+    elif scenario == "related-approval-revoked-after-upload":
+        commit_upload = storage.commit_prepared_upload
+        get_instance = workflow.get_process_instance
+
+        async def read_with_revoked_owner(instance_id):
+            instance = await get_instance(instance_id)
+            if instance_id == PURCHASE_INSTANCE:
+                return replace(instance, originator_user_id="synthetic-other-owner")
+            return instance
+
+        async def commit_and_revoke(*, prepared):
+            attachment = await commit_upload(prepared=prepared)
+            monkeypatch.setattr(workflow, "get_process_instance", read_with_revoked_owner)
+            return attachment
+
+        monkeypatch.setattr(storage, "commit_prepared_upload", commit_and_revoke)
     assert asyncio.run(_worker(client, workflow, storage).run_once())
     polled = data(client.get(f"/api/oa/reimbursements/submissions/{submitted['submissionId']}"))
+    if scenario == "related-approval-revoked-after-upload":
+        assert polled["status"] == "FAILED_FINAL", polled
+        assert polled["error"]["code"] == "OA_GENERAL_APPROVAL_NOT_OWNED"
+        assert workflow.create_calls == 0
+        assert len(storage.recycled) == len(storage.committed) == 2
+        return
     if scenario in {"subject-reclassified-in-queue", "subject-reclassified-after-upload"}:
         assert polled["status"] == "FAILED_FINAL", polled
         assert polled["error"]["code"] == "REIMBURSEMENT_SUBJECT_CATEGORY_CHANGED"

@@ -340,17 +340,15 @@ describe('reimbursement submission store', () => {
     store.abort()
   })
 
-  it('releases a rejected submission identity after a definite validation response', async () => {
+  it.each([
+    [409, 'REIMBURSEMENT_SNAPSHOT_INVALID', '报销提交快照无法生成，请刷新后重试'],
+    [504, 'OA_GENERAL_APPROVAL_CHECK_TIMEOUT', '核对关联审批超时，请稍后重试'],
+  ])('releases the submission identity on definite rejection %s / %s', async (status, code, message) => {
     vi.mocked(submitOaReimbursement).mockRejectedValueOnce({
       isAxiosError: true,
       response: {
-        status: 409,
-        data: {
-          error: {
-            code: 'REIMBURSEMENT_SNAPSHOT_INVALID',
-            message: '报销提交快照无法生成，请刷新后重试',
-          },
-        },
+        status,
+        data: { error: { code, message } },
       },
     })
     const store = useReimbursementSubmissionStore()
@@ -361,7 +359,7 @@ describe('reimbursement submission store', () => {
     expect(store.submission).toBeNull()
     expect(store.idempotencyKey).toBeNull()
     expect(store.requestAction).toBeNull()
-    expect(store.errorMessage).toContain('快照无法生成')
+    expect(store.errorMessage).toContain(message)
 
     vi.mocked(submitOaReimbursement).mockResolvedValueOnce(task())
     await store.submit('draft-1', 8)

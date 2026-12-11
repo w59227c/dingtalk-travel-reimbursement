@@ -11,9 +11,8 @@ from app.ocr.extractors import (
     PASSENGER_ROUTE_PREFIX,
     extract_amount,
     extract_date,
+    extract_passenger_fields_from_layout,
     extract_passenger_occurrence_date,
-    extract_passenger_occurrence_date_from_layout,
-    extract_passenger_route_from_layout,
     extract_route,
 )
 from app.ocr.keyword_defaults import DEFAULT_RECEIPT_KEYWORD_RULES
@@ -94,8 +93,7 @@ def test_passenger_route_is_extracted_from_pdf_layout(
     expected_date: date,
     expected_route: str,
 ) -> None:
-    assert extract_passenger_occurrence_date_from_layout(layout_text) == expected_date
-    assert extract_passenger_route_from_layout(layout_text) == expected_route
+    assert extract_passenger_fields_from_layout(layout_text) == (expected_date, expected_route)
     assert extract_route(lines(f"{PASSENGER_ROUTE_PREFIX}{expected_route}")) == expected_route
     assert (
         extract_passenger_occurrence_date(

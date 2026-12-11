@@ -5,7 +5,7 @@ import { ArrowLeft, Close, InfoFilled, User } from '@element-plus/icons-vue'
 import { ElDialog, ElDrawer, ElMessageBox } from 'element-plus'
 import 'element-plus/theme-chalk/el-drawer.css'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
-import { onBeforeRouteLeave, useRouter } from 'vue-router'
+import { onBeforeRouteLeave, useRouter, type RouteLocationNormalized } from 'vue-router'
 
 import ActionableAlert from '@/components/ActionableAlert.vue'
 import CopyableReference from '@/components/CopyableReference.vue'
@@ -287,6 +287,7 @@ let initializedScope = ''
 let disposed = false
 let mobileFooterResizeObserver: ResizeObserver | undefined
 const saveBlockedByMaterials = computed(() => drafts.busy || drafts.runningOcrFiles.length > 0)
+const localMaterialWorkPending = computed(() => drafts.processingFiles || drafts.uploading)
 const saveCoordinator = useReimbursementSaveCoordinator({
   target: () => ({ scope: sessionScope(), draftId: drafts.currentDraft?.id }),
   canAutosave: () => Boolean(sessionScope()) && !changingDepartment.value
@@ -924,6 +925,35 @@ const missingMaterialItems = computed(() => expense.sortedItems.map((item) => ({
 const previewDisabledReason = computed(() => outputAvailability.value.previewReason)
 const materialPreviewNoticeId = useId()
 const materialPreviewNotice = computed(() => formReadOnly.value ? undefined : outputAvailability.value.materialPreviewNotice)
+const materialChecklistActionSelector = '[data-material-checklist-action]'
+const materialChecklistGroups = computed(() => [
+  {
+    key: 'missing-proofs',
+    message: `还有 ${missingMaterialItems.value.length} 笔费用需补材料，补齐后才能提交 OA。`,
+    messageId: undefined,
+    action: '去补齐',
+    rows: missingMaterialItems.value.map(({ item, missing }) => ({
+      key: item.id,
+      label: item.description || '费用明细',
+      amount: item.amount,
+      reason: `缺${missing.join('、')}`,
+      target: { itemId: item.id },
+    })),
+  },
+  {
+    key: 'pending-materials',
+    message: `还有 ${materialSubmissionIssues.value.length} 份材料待处理，处理后才能预览报销单或提交 OA。`,
+    messageId: materialPreviewNotice.value === 'material-issue' ? materialPreviewNoticeId : undefined,
+    action: '去处理',
+    rows: materialSubmissionIssues.value.map(({ file, reason, itemId }) => ({
+      key: file.id,
+      label: file.name,
+      amount: undefined,
+      reason,
+      target: itemId ? { itemId } : { fileId: file.id },
+    })),
+  },
+].filter(group => group.rows.length > 0))
 const compactSubmissionNotice = computed(() => {
   if (!drafts.currentDraft || submission.activeDraftId !== drafts.currentDraft.id) return null
 
@@ -1671,17 +1701,25 @@ async function flushAutosave(options: { includeRelated?: boolean } = {}): Promis
     } finally { if (scope === sessionScope() && drafts.currentDraft?.id === draftId) saving.value = false }
   })
 }
-onBeforeRouteLeave(async (to) => {
-  const enteringTemplateSettings = auth.isAdmin && templateNeedsAdmin.value
-    && to.path === (props.mobile ? '/m/settings' : '/admin/settings')
-  const hasFailedUploads = Boolean(localUploadFailureReason.value)
-  if (hasFailedUploads && !enteringTemplateSettings) {
-    shortNotice.warning(localUploadFailureReason.value)
-    return false
-  }
+function navigationWorkBlock(allowFailedUploads: boolean): string {
+  if (localMaterialWorkPending.value) return '请等待材料处理完成后重试'
+  if (expenseItemsCard.value?.hasOpenMaterialEditor) return '请先保存或关闭当前编辑窗口'
+  if (!allowFailedUploads && localUploadFailureReason.value) return localUploadFailureReason.value
   if (switchingReimbursement.value || recoveringReimbursement.value || submitFlowPending.value || bindingApprovalDepartment.value || replacingTemplate.value
     || initializingWorkspace.value || verifyingRelatedApprovals.value || pendingDepartmentApproval.value) {
-    shortNotice.warning('请等待当前操作完成，或先完成部门选择')
+    return '请等待当前操作完成，或先完成部门选择'
+  }
+  return ''
+}
+let confirmedTemplateLeave: RouteLocationNormalized | undefined
+onBeforeRouteLeave(async (to) => {
+  confirmedTemplateLeave = undefined
+  const enteringTemplateSettings = auth.isAdmin && templateNeedsAdmin.value
+    && to.matched.at(-1)?.path === (props.mobile ? '/m/settings' : '/admin/settings')
+  const hasFailedUploads = Boolean(localUploadFailureReason.value)
+  const operationBlock = navigationWorkBlock(enteringTemplateSettings)
+  if (operationBlock) {
+    shortNotice.warning(operationBlock)
     return false
   }
   // Before a workspace can open, default values have no saved draft baseline.
@@ -1706,8 +1744,10 @@ onBeforeRouteLeave(async (to) => {
         '前往系统设置处理表单',
         { confirmButtonText: '舍弃本页修改并前往设置', cancelButtonText: '保留本页', type: 'warning' },
       )
-      return !disposed && scope === sessionScope() && draftId === drafts.currentDraft?.id
+      const confirmed = !disposed && scope === sessionScope() && draftId === drafts.currentDraft?.id
         && !drafts.busy && !saving.value
+      if (confirmed) confirmedTemplateLeave = to
+      return confirmed
     } catch { return false }
   }
   if (formReadOnly.value && !saveRequiresReload.value) {
@@ -1721,6 +1761,10 @@ onBeforeRouteLeave(async (to) => {
     if (sessionScope() !== scope || drafts.currentDraft?.id !== draftId || formDirty.value) {
       throw new Error('报销内容已变化，请确认保存状态后重试')
     }
+    if (localMaterialWorkPending.value) {
+      shortNotice.warning('请等待材料处理完成后重试')
+      return false
+    }
     return true
   } catch (error) {
     if (error === fileOperationPause) {
@@ -1732,6 +1776,18 @@ onBeforeRouteLeave(async (to) => {
     void revealAttention('save')
     return false
   }
+})
+// Router permission checks and lazy page loading can yield after the leave guard.
+const stopCheckingNavigation = router.beforeResolve((to, from) => {
+  const source = from.matched.at(-1)
+  if (source?.path !== (props.mobile ? '/m' : '/') || source === to.matched.at(-1)) return true
+  const allowDiscard = to === confirmedTemplateLeave && formReadOnly.value && templateNeedsAdmin.value
+  const reason = navigationWorkBlock(allowDiscard)
+    || (!allowDiscard && drafts.currentDraft && hasUnsavedUserChanges.value
+      ? '本页还有未保存的修改，请先处理后再离开。' : '')
+  if (!reason) return true
+  shortNotice.warning(reason)
+  return false
 })
 interface SubmissionValidationIssue extends ExpenseMaterialFocus { message: string; step: number }
 function validateSubmission(): SubmissionValidationIssue | null {
@@ -2541,6 +2597,55 @@ async function focusMobileMaterial(target: ExpenseMaterialFocus): Promise<void> 
   }
   expenseItemsCard.value?.focusMaterial(target)
 }
+function revealFocusedMaterialAction({ target }: FocusEvent): void {
+  if (!props.mobile || !(target instanceof HTMLButtonElement) || !target.matches(':focus-visible')) return
+  revealMaterialReviewFocus(target)
+}
+function revealMaterialReviewFocus(target: HTMLElement): void {
+  if (!props.mobile) return
+  // Measure after the browser's own keyboard focus scroll.
+  window.requestAnimationFrame(() => {
+    if (document.activeElement !== target) return
+    const { top, bottom } = workspaceViewport(target)
+    const box = target.getBoundingClientRect()
+    if (!box.height || bottom - top < box.height) return
+    const label = target.closest('.material-checklist-row')?.querySelector<HTMLElement>('.material-checklist-detail')
+    const labelTop = label?.getBoundingClientRect().top ?? box.top
+    const lineHeight = label ? parseFloat(getComputedStyle(label).lineHeight) || box.height : box.height
+    const start = Math.min(box.top, labelTop)
+    const end = Math.max(box.bottom, labelTop + lineHeight)
+    const fits = end - start <= bottom - top
+    const revealTop = fits ? start : box.top
+    const revealBottom = fits ? end : box.bottom
+    if (revealTop < top) window.scrollBy({ top: Math.floor(revealTop - top), behavior: 'instant' })
+    else if (revealBottom > bottom) window.scrollBy({ top: Math.ceil(revealBottom - bottom), behavior: 'instant' })
+  })
+}
+watch([materialChecklistGroups, sessionScope, () => drafts.currentDraft?.id], async (
+  [, scope, draftId], [, previousScope, previousDraftId],
+) => {
+  if (scope !== previousScope || draftId !== previousDraftId) return
+  const trigger = document.activeElement
+  if (!(trigger instanceof HTMLButtonElement) || !trigger.matches(materialChecklistActionSelector)) return
+  const review = trigger.closest<HTMLElement>('.mobile-step-panel')
+  if (!review) return
+  const actions = Array.from(review.querySelectorAll<HTMLButtonElement>(materialChecklistActionSelector))
+  const index = actions.indexOf(trigger)
+  await nextTick()
+  if (trigger.isConnected || document.activeElement !== document.body || !review.isConnected
+    || scope !== sessionScope() || draftId !== drafts.currentDraft?.id
+    || (props.mobile && mobileStep.value !== reviewStep.value)) return
+
+  const adjacent = [...actions.slice(index + 1), ...actions.slice(0, index).reverse()]
+  const target = adjacent.find(action => action.isConnected && !action.disabled)
+    ?? review.querySelector<HTMLElement>(
+      `${materialChecklistActionSelector}:not(:disabled), .review-submission-controls button:not(:disabled, [aria-disabled="true"])`,
+    )
+    ?? firstVisibleWorkspaceAction(review)
+    ?? review
+  target.focus({ preventScroll: true })
+  if (target !== review) revealMaterialReviewFocus(target)
+})
 async function retrySameSubmission(): Promise<void> {
   const draft = drafts.currentDraft
   if (!draft) return
@@ -2725,7 +2830,8 @@ watch(() => [
   }, 250)
 }, { deep: true })
 function warnBeforeUnload(event: BeforeUnloadEvent): void {
-  if (drafts.currentDraft && (hasUnsavedUserChanges.value || localUploadFailureReason.value)) {
+  if (drafts.currentDraft && (hasUnsavedUserChanges.value || localUploadFailureReason.value
+    || localMaterialWorkPending.value || expenseItemsCard.value?.hasOpenMaterialEditor)) {
     event.preventDefault()
     event.returnValue = ''
   }
@@ -2770,6 +2876,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   if (recoveryRefreshTimer) clearTimeout(recoveryRefreshTimer)
   disposed = true
+  stopCheckingNavigation()
   workspaceReader.invalidate()
   reimbursementSwitchRequest?.abort()
   historyRequest?.abort()
@@ -4208,9 +4315,10 @@ onBeforeUnmount(() => {
               >
                 <template #submission="{ openPreview, previewDisabled, previewBusy, previewDescription }">
                   <div
-                    v-if="!formReadOnly && (localUploadFailureReason || drafts.pendingUploads.length || missingMaterialItems.length || materialSubmissionIssues.length)"
+                    v-if="!formReadOnly && (localUploadFailureReason || drafts.pendingUploads.length || materialChecklistGroups.length)"
                     class="material-checklist"
                     data-testid="material-checklist"
+                    @focusin="revealFocusedMaterialAction"
                   >
                     <ActionableAlert
                       v-if="localUploadFailureReason"
@@ -4248,45 +4356,41 @@ onBeforeUnmount(() => {
                       </template>
                     </ActionableAlert>
                     <ActionableAlert
-                      v-for="(entry, index) in missingMaterialItems"
-                      :key="entry.item.id"
-                      :message="index === 0 ? `还有 ${missingMaterialItems.length} 笔费用需补材料，补齐后才能提交 OA。` : ''"
+                      v-for="group in materialChecklistGroups"
+                      :key="group.key"
+                      class="material-checklist-group"
+                      :message="group.message"
+                      :message-id="group.messageId"
                       type="warning"
                       role="status"
                     >
-                      <span :class="{ 'material-checklist-detail': index === 0 }">
-                        {{ entry.item.description || '费用明细' }} · ¥{{ entry.item.amount }} · 缺{{ entry.missing.join('、') }}
-                      </span>
-                      <template #actions>
-                        <el-button
-                          link
-                          type="primary"
-                          @click="focusMobileMaterial({ itemId: entry.item.id })"
+                      <span
+                        class="material-checklist-list"
+                        role="list"
+                      >
+                        <span
+                          v-for="row in group.rows"
+                          :key="row.key"
+                          class="material-checklist-row"
+                          role="listitem"
                         >
-                          去补齐
-                        </el-button>
-                      </template>
-                    </ActionableAlert>
-                    <ActionableAlert
-                      v-for="(issue, index) in materialSubmissionIssues"
-                      :key="issue.file.id"
-                      :message="index === 0 ? `还有 ${materialSubmissionIssues.length} 份材料待处理，处理后才能预览报销单或提交 OA。` : ''"
-                      :message-id="index === 0 && materialPreviewNotice === 'material-issue' ? materialPreviewNoticeId : undefined"
-                      type="warning"
-                      role="status"
-                    >
-                      <span :class="{ 'material-checklist-detail': index === 0 }">
-                        {{ issue.file.name }} · {{ issue.reason }}
+                          <span class="material-checklist-detail">
+                            {{ row.label }} <span
+                              v-if="row.amount"
+                              class="material-checklist-detail-part"
+                            >· ¥{{ row.amount }}</span> <span class="material-checklist-detail-part">· {{ row.reason }}</span>
+                          </span>
+                          <el-button
+                            link
+                            type="primary"
+                            data-material-checklist-action
+                            :aria-label="`${group.action} ${row.label}`"
+                            @click="focusMobileMaterial(row.target)"
+                          >
+                            {{ group.action }}
+                          </el-button>
+                        </span>
                       </span>
-                      <template #actions>
-                        <el-button
-                          link
-                          type="primary"
-                          @click="focusMobileMaterial(issue.itemId ? { itemId: issue.itemId } : { fileId: issue.file.id })"
-                        >
-                          去处理
-                        </el-button>
-                      </template>
                     </ActionableAlert>
                   </div>
                   <div class="review-submission-controls">
@@ -4894,7 +4998,6 @@ p.reimbursement-switch-note {
 .department-gate-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .department-switch-help { margin: 0 0 12px; }
 .department-identity { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
-.travel-department-confirm { margin-top: 12px; }
 .content-card .department-gate-approvals { margin-top: 0; padding-top: 0; border-top: 0; }
 .identity-grid { margin-bottom: 0; }
 .plain-fieldset, .editor-fieldset { min-width: 0; padding: 0; margin: 0; border: 0; }
@@ -5034,7 +5137,15 @@ p.reimbursement-switch-note {
 }
 .submission-feedback-actions .el-button { min-height: 36px; margin: 0; }
 .material-checklist { display: grid; gap: 8px; margin-top: 16px; }
-.material-checklist-detail { display: block; margin-top: 4px; color: var(--expense-warning-text-color); }
+.material-checklist-group :deep(.el-alert__title) { font-weight: 600; }
+.material-checklist-detail { display: block; color: var(--expense-warning-text-color); font-weight: 400; }
+.material-checklist-group :deep(.el-alert__icon) { align-self: start; margin-block-start: 3px; }
+.material-checklist-list { display: grid; gap: 4px; margin-block-start: 4px; }
+.material-checklist-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; }
+.material-checklist-detail-part { display: inline-block; max-inline-size: 100%; }
+@container actionable-alert (width < 360px) {
+  .material-checklist-row .el-button { min-height: 36px; align-self: start; }
+}
 .page-shell--mobile {
   --workspace-gap: 14px;
   --workspace-card-padding: 16px;

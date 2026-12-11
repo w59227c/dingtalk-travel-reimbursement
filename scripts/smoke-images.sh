@@ -16,7 +16,9 @@ backend_container="$smoke_id-backend"
 web_container="$smoke_id-web"
 offline_container="$smoke_id-offline"
 migration_container="$smoke_id-migration"
+replacement_container="$smoke_id-replacement"
 network="$smoke_id-network"
+replacement_network="$smoke_id-replacement-network"
 
 cleanup() {
   status=$?
@@ -27,8 +29,8 @@ cleanup() {
     docker logs --tail 100 "$web_container" >&2 2>/dev/null || true
     docker logs --tail 100 "$migration_container" >&2 2>/dev/null || true
   fi
-  docker rm -f "$offline_container" "$web_container" "$backend_container" "$migration_container" >/dev/null 2>&1 || true
-  docker network rm "$network" >/dev/null 2>&1 || true
+  docker rm -f "$offline_container" "$web_container" "$backend_container" "$migration_container" "$replacement_container" >/dev/null 2>&1 || true
+  docker network rm "$network" "$replacement_network" >/dev/null 2>&1 || true
   exit "$status"
 }
 trap cleanup EXIT
@@ -268,6 +270,36 @@ if docker logs "$web_container" 2>&1 | grep -F "$privacy_marker" >/dev/null; the
   exit 1
 fi
 echo 'Nginx proxy failures preserve HTTP errors without logging request query values'
+
+# A separate internal subnet guarantees the new backend gets a different IP.
+# Keep the same Web container running throughout the failure and recovery.
+docker network create --internal "$replacement_network" >/dev/null
+docker network connect "$replacement_network" "$web_container"
+docker run --detach --name "$replacement_container" --network "$replacement_network" --network-alias backend \
+  "${backend_options[@]}" --entrypoint python "$backend_image" -c '
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+class Ready(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path != "/api/ready":
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"synthetic-replacement-ready")
+
+HTTPServer(("0.0.0.0", 8000), Ready).serve_forever()
+' >/dev/null
+replacement_ready=false
+for _ in {1..20}; do
+  if [[ $(docker exec "$web_container" wget -q -T 2 -O - http://127.0.0.1:8080/api/ready) == synthetic-replacement-ready ]]; then
+    replacement_ready=true
+    break
+  fi
+  sleep 1
+done
+[[ "$replacement_ready" == true ]] || { echo 'Nginx did not recover after the backend address changed' >&2; exit 1; }
+echo 'Nginx resumed proxying to the replacement backend without restarting'
 
 # A populated file table spills SQLite statement journals to disk during a
 # rebuild. Empty-schema checks cannot detect a missing writable temp directory.

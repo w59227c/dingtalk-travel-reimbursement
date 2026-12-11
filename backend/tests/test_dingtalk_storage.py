@@ -171,6 +171,41 @@ def test_application_owns_separate_openapi_and_signed_upload_clients(
 
 
 @pytest.mark.asyncio
+async def test_mock_development_disables_real_openapi_and_signed_upload(
+    client_factory, monkeypatch,
+) -> None:
+    async def reject_network(_transport, request):
+        raise AssertionError(f"unexpected network request to {request.url.host}")
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", reject_network)
+    mock = client_factory(app_env="development", auth_mock_enabled=True)
+    with pytest.raises(DingTalkOpenAPIError) as denied_api:
+        await mock.app.state.dingtalk_client.request_openapi_json("GET", "/synthetic")
+    assert denied_api.value.http_status == 403
+
+    def synthetic_ticket(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/token"):
+            return token_response()
+        assert request.url.path.endswith("/files/uploadInfos/query")
+        return httpx.Response(200, json=upload_info_payload())
+
+    mock_with_ticket = client_factory(
+        app_env="development",
+        auth_mock_enabled=True,
+        transport=httpx.MockTransport(synthetic_ticket),
+    )
+    storage = mock_with_ticket.app.state.dingtalk_storage
+    prepared = await storage.prepare_upload(
+        space=ApprovalSpace("synthetic-space"),
+        union_id="synthetic-employee",
+        file=ApprovalFile("合成票据.pdf", "pdf", b"synthetic-file"),
+    )
+    with pytest.raises(DingTalkStorageUploadError) as denied_upload:
+        await storage.put_prepared_upload(prepared=prepared)
+    assert denied_upload.value.http_status == 403
+
+
+@pytest.mark.asyncio
 async def test_uploads_file_to_approval_space_and_returns_verified_oa_metadata(
     settings_factory,
 ) -> None:

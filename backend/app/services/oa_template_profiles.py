@@ -211,7 +211,6 @@ TRAVEL_LOGICAL_FIELD_SPECS: Final[tuple[LogicalFieldSpec, ...]] = (
         "travelType", "出差类别来源（按选项对应时使用）", frozenset({"DDSelectField"})
     ),
 )
-LOGICAL_FIELD_SPECS = REIMBURSEMENT_LOGICAL_FIELD_SPECS
 
 
 async def inspect_template_catalog(

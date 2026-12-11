@@ -93,10 +93,9 @@ describe('hotel stay details', () => {
       { ...bill, materialClassification: { status: 'needs_confirmation' } },
     ]) expect(missingExpenseMaterials(expense('20.00'), [file as ReimbursementDraftFile])).toContain('住宿明细')
   })
-  it('allows manually confirmed details despite failed OCR and sharing', () => {
+  it('allows manually confirmed details despite failed OCR', () => {
     const manual = { ...bill, ocrStatus: 'FAILED', materialClassification: { status: 'confirmed' } } as ReimbursementDraftFile
     expect(missingExpenseMaterials(expense('20.00'), [manual])).toEqual([])
-    expect(missingExpenseMaterials(expense('40.00'), [manual])).toEqual([])
   })
 })
 

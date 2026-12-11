@@ -17,7 +17,6 @@ from app.services.reimbursement_staging import (
     StagingObjectNotFound,
 )
 
-RECEIPT_BUNDLE_FILENAME = "票据汇总.pdf"
 _A4 = (595.2756, 841.8898)
 _MARGIN = 18.0
 _MAX_BUNDLE_PAGES = 500

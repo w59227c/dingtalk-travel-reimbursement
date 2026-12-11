@@ -12,6 +12,7 @@ from hashlib import sha256
 
 from sqlalchemy import Select, and_, case, delete, func, or_, select, update
 from sqlalchemy.orm import Session, undefer
+from starlette.concurrency import run_in_threadpool
 
 from app.core.config import Settings
 from app.core.errors import ApiError
@@ -49,7 +50,11 @@ from app.schemas.reimbursements import (
     RelatedApprovalSelectionInput,
 )
 from app.services.dingtalk import DepartmentIdentity
-from app.services.general_approvals import approval_summary, verify_general_approvals
+from app.services.general_approvals import (
+    approval_summary,
+    verify_general_approvals,
+    verify_general_submission_approvals,
+)
 from app.services.general_reimbursement import (
     general_options,
     get_general_catalog,
@@ -61,7 +66,7 @@ from app.services.oa_template_profiles import (
 )
 from app.services.reimbursement_delegation_policy import require_delegation_permission_for_session
 from app.services.reimbursement_ocr_state import recover_stale_running_ocr
-from app.services.sessions import CurrentSession
+from app.services.sessions import CurrentSession, SessionIdentity
 from app.services.subsidy_calculation import (
     calculate_trip_subsidies,
     request_trips,
@@ -182,6 +187,7 @@ def require_owned_draft(
     mutable: bool = False,
     allow_submitted_beneficiary: bool = False,
     now: datetime | None = None,
+    expected_revision: int | None = None,
 ) -> ReimbursementDraft:
     actor.require_current_delegation(database)
     operator = ReimbursementDraft.operator_user_id == actor.operator_user_id
@@ -214,6 +220,8 @@ def require_owned_draft(
     if mutable:
         require_resolved_workspace(database, actor, kind=draft.kind)
         _require_mutable(draft, now=now or utc_now())
+    if expected_revision is not None and draft.revision != expected_revision:
+        raise _revision_conflict_error()
     return draft
 
 
@@ -767,18 +775,66 @@ def update_reimbursement_draft(
     return draft_data(database, updated, calculation=calculation, now=changed_at)
 
 
-def mark_reimbursement_draft_review_ready(
+async def mark_reimbursement_draft_review_ready(
     database: Session,
+    workflow: DingTalkWorkflowClient,
     *,
-    actor: DraftActor,
+    current: CurrentSession,
     draft_id: str,
     expected_revision: int,
     max_items: int,
     settings: Settings,
     now: datetime | None = None,
 ) -> dict[str, object]:
-    """Validate a complete local snapshot and atomically mark it review-ready."""
+    """Validate the saved draft and atomically mark its checked revision review-ready."""
 
+    def prepare_review() -> tuple[DraftActor, list[str], SessionIdentity | None]:
+        actor = draft_actor(current)
+        draft = require_owned_draft(
+            database,
+            draft_id=draft_id,
+            actor=actor,
+            mutable=True,
+            now=now,
+            expected_revision=expected_revision,
+        )
+        general_ids = _stored_input(draft).general_approval_ids if draft.kind == "general" else []
+        login = SessionIdentity.from_record(current.record) if general_ids else None
+        if login is not None:
+            database.rollback()
+        return actor, general_ids, login
+
+    actor, general_ids, login = await run_in_threadpool(prepare_review)
+    if general_ids:
+        await verify_general_submission_approvals(
+            workflow, user_id=actor.user_id, instance_ids=general_ids
+        )
+    return await run_in_threadpool(
+        _persist_review_ready,
+        database,
+        actor=actor,
+        login=login,
+        draft_id=draft_id,
+        expected_revision=expected_revision,
+        max_items=max_items,
+        settings=settings,
+        now=now,
+    )
+
+
+def _persist_review_ready(
+    database: Session,
+    *,
+    actor: DraftActor,
+    login: SessionIdentity | None,
+    draft_id: str,
+    expected_revision: int,
+    max_items: int,
+    settings: Settings,
+    now: datetime | None,
+) -> dict[str, object]:
+    if login is not None:
+        login.require_active(database)
     changed_at = now or utc_now()
     draft = require_owned_draft(
         database,
@@ -786,9 +842,8 @@ def mark_reimbursement_draft_review_ready(
         actor=actor,
         mutable=True,
         now=changed_at,
+        expected_revision=expected_revision,
     )
-    if draft.revision != expected_revision:
-        raise _revision_conflict_error()
     recover_stale_running_ocr(
         database,
         draft_id=draft.id,
@@ -864,6 +919,9 @@ def mark_reimbursement_draft_review_ready(
                 now=changed_at,
             )
             raise _revision_conflict_error()
+        # The CAS now holds the SQLite write lock, so logout cannot race this check and commit.
+        if login is not None:
+            login.require_active(database)
         database.commit()
         database.expire_all()
     except Exception:

@@ -7,10 +7,9 @@ import io
 import os
 import re
 import stat
-from collections.abc import Collection, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import BinaryIO
@@ -567,76 +566,6 @@ class ReimbursementStaging:
             return removed
         finally:
             os.close(owner_fd)
-
-    def cleanup_unowned_parts(
-        self,
-        *,
-        owned_part_keys: Collection[str],
-        older_than: datetime,
-    ) -> int:
-        """Remove only old regular ``.part`` files absent from ownership data."""
-
-        normalized_owned = {
-            f"{parsed.area.value}/{parsed.owner_id}/{parsed.part_name}"
-            for parsed in (_parse_part_key(key) for key in owned_part_keys)
-        }
-        cutoff = older_than.replace(tzinfo=UTC) if older_than.tzinfo is None else older_than
-        cutoff_timestamp = cutoff.timestamp()
-        try:
-            root_fd = self._open_root(create=False)
-        except StagingObjectNotFound:
-            return 0
-        removed = 0
-        try:
-            for area in StagingArea:
-                try:
-                    area_fd = self._open_child_directory(root_fd, area.value, create=False)
-                except StagingObjectNotFound:
-                    continue
-                try:
-                    with os.scandir(area_fd) as owners:
-                        owner_names = [entry.name for entry in owners]
-                    for owner_name in owner_names:
-                        try:
-                            _canonical_uuid(owner_name)
-                            owner_fd = self._open_child_directory(
-                                area_fd,
-                                owner_name,
-                                create=False,
-                            )
-                        except (InvalidStorageKey, StagingLayoutError, StagingObjectNotFound):
-                            continue
-                        try:
-                            with os.scandir(owner_fd) as entries:
-                                candidates = [
-                                    (entry.name, entry.stat(follow_symlinks=False))
-                                    for entry in entries
-                                    if _PART_NAME_PATTERN.fullmatch(entry.name) is not None
-                                    and entry.is_file(follow_symlinks=False)
-                                ]
-                            directory_changed = False
-                            for name, entry_stat in candidates:
-                                part_key = f"{area.value}/{owner_name}/{name}"
-                                if (
-                                    part_key in normalized_owned
-                                    or entry_stat.st_mtime > cutoff_timestamp
-                                ):
-                                    continue
-                                try:
-                                    os.unlink(name, dir_fd=owner_fd)
-                                except FileNotFoundError:
-                                    continue
-                                directory_changed = True
-                                removed += 1
-                            if directory_changed:
-                                os.fsync(owner_fd)
-                        finally:
-                            os.close(owner_fd)
-                finally:
-                    os.close(area_fd)
-        finally:
-            os.close(root_fd)
-        return removed
 
     def _validate_reserved_bytes(self, reserved_bytes: int) -> None:
         if reserved_bytes < 1:

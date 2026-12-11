@@ -1,4 +1,4 @@
-import axios, { type AxiosProgressEvent } from 'axios'
+import axios from 'axios'
 
 import { ReportedApiError } from './errors'
 import { filenameFromContentDisposition } from './excel'
@@ -33,6 +33,7 @@ import type {
 
 const DRAFT_EXCEL_PREVIEW_FILENAME = '差旅费报销单预览.xlsx'
 const EXCEL_PREVIEW_REQUEST_TIMEOUT_MS = 60_000
+const OA_CONFIRMATION_REQUEST_TIMEOUT_MS = 210_000
 // Keep the client attached through the OCR worker ceiling and its settlement window.
 // Covers the bounded server queue, one OCR run, and process cleanup headroom.
 const OCR_REQUEST_TIMEOUT_MS = 360_000
@@ -58,7 +59,6 @@ export interface UploadReimbursementDraftFileOptions extends ReimbursementReques
   autoClassify?: boolean
   manualItineraryAssociation?: boolean
   uploadOperationId?: string
-  onProgress?: (percent: number) => void
 }
 
 export interface ReimbursementPdfPreviewPage {
@@ -80,11 +80,6 @@ function draftUrl(draftId: string): string {
 
 function fileUrl(draftId: string, fileId: string): string {
   return `${draftUrl(draftId)}/files/${encodeURIComponent(fileId)}`
-}
-
-function uploadPercent(event: AxiosProgressEvent): number {
-  if (!event.total || event.total <= 0) return 0
-  return Math.min(100, Math.max(0, Math.round((event.loaded / event.total) * 100)))
 }
 
 export async function getOaReimbursementOptions(
@@ -294,7 +289,7 @@ export async function markReimbursementDraftReviewReady(
   const response = await http.post<ApiEnvelope<ReimbursementDraft>>(
     `${draftUrl(draftId)}/review`,
     { expectedRevision },
-    { signal: options.signal },
+    { signal: options.signal, timeout: OA_CONFIRMATION_REQUEST_TIMEOUT_MS },
   )
   return response.data.data
 }
@@ -332,7 +327,6 @@ export async function uploadReimbursementDraftFile(
       },
       signal: options.signal,
       timeout: 120_000,
-      onUploadProgress: (event) => options.onProgress?.(uploadPercent(event)),
     },
   )
   return response.data.data
@@ -532,6 +526,7 @@ export async function submitOaReimbursement(
     {
       headers: { 'Idempotency-Key': idempotencyKey },
       signal: options.signal,
+      timeout: OA_CONFIRMATION_REQUEST_TIMEOUT_MS,
     },
   )
   return response.data.data

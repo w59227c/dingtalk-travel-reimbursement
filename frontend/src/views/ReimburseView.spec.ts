@@ -2659,6 +2659,44 @@ describe('ReimburseView single-form OA flow', () => {
     wrapper.unmount()
   })
 
+  it.each([false, true])('keeps the saved draft open while a local material batch is running, mobile=%s', async (mobile) => {
+    vi.useFakeTimers()
+    const warning = vi.spyOn(shortNotice, 'warning')
+    const { wrapper, drafts, router } = await mountView(undefined, false, mobile)
+    try {
+      const home = mobile ? '/m' : '/'
+      const settings = mobile ? '/m/settings' : '/admin/settings'
+      await vi.advanceTimersByTimeAsync(650)
+      expect(wrapper.get('[data-testid="autosave-status"]').text()).toBe('已保存')
+      drafts.processingFiles = true
+      const unload = new Event('beforeunload', { cancelable: true })
+      window.dispatchEvent(unload)
+      expect(unload.defaultPrevented).toBe(true)
+      await router.push(settings)
+      expect(router.currentRoute.value.path).toBe(home)
+      expect(warning).toHaveBeenCalledWith('请等待材料处理完成后重试')
+      drafts.processingFiles = false
+      const settingsCheck = deferred<void>()
+      const settingsAllowed = deferred<void>()
+      const removeSettingsCheck = router.beforeEach(async (to) => {
+        if (to.path !== settings) return
+        settingsCheck.resolve()
+        await settingsAllowed.promise
+      })
+      const pendingNavigation = router.push(settings)
+      await settingsCheck.promise
+      drafts.processingFiles = true
+      settingsAllowed.resolve()
+      await pendingNavigation
+      removeSettingsCheck()
+      expect(router.currentRoute.value.path).toBe(home)
+      expect(warning).toHaveBeenCalledTimes(2)
+      drafts.processingFiles = false
+      await router.push(settings)
+      expect(router.currentRoute.value.path).toBe(settings)
+    } finally { wrapper.unmount() }
+  })
+
   it.each([false, true])('retains edits on the form when saving before navigation fails or materials are busy, mobile=%s', async (mobile) => {
     vi.useFakeTimers()
     const warning = vi.spyOn(shortNotice, 'warning')

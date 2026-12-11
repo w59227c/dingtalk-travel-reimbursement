@@ -38,13 +38,14 @@ async def test_attempt_counts_include_token_and_retries_without_logging_request_
             await client.request_openapi_json("GET", "/v1.0/workflow/processInstances", params={
                 "processInstanceId": "synthetic-private-approval",
             })
-        assert client.usage_snapshot() == [
-            {"operation": "organization_token", "trigger": "approval_browse", "attempts": 1},
-            {"operation": "workflow_instance_read", "trigger": "approval_browse", "attempts": 2},
-        ]
         records = [
             record for record in caplog.records if record.name == "app.integrations.dingtalk.usage"
         ]
+        assert [record.upstream_operation for record in records] == [
+            "organization_token", "workflow_instance_read", "workflow_instance_read",
+        ]
+        assert [record.api_trigger for record in records] == ["approval_browse"] * 3
+        assert [record.api_attempt_count for record in records] == [1, 1, 2]
         assert [record.transport_status for record in records] == [200, 503, 200]
         assert [record.upstream_api for record in records] == ["openapi"] * 3
         assert all(record.duration_ms >= 0 for record in records)

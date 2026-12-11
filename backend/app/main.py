@@ -77,6 +77,10 @@ from app.services.warm_ocr_process import WarmOcrProcess
 logger = logging.getLogger(__name__)
 
 
+def _reject_mock_dingtalk_request(_request: httpx.Request) -> httpx.Response:
+    return httpx.Response(403, json={"code": "DINGTALK_MOCK_OFFLINE"})
+
+
 def create_app(
     settings: Settings | None = None,
     *,
@@ -107,6 +111,11 @@ def create_app(
         reimbursement_staging,
         max_bytes=runtime_settings.reimbursement_staging_max_bytes,
     )
+    if runtime_settings.app_env == "development" and runtime_settings.auth_mock_enabled:
+        if dingtalk_transport is None:
+            dingtalk_transport = httpx.MockTransport(_reject_mock_dingtalk_request)
+        if dingtalk_upload_transport is None:
+            dingtalk_upload_transport = httpx.MockTransport(_reject_mock_dingtalk_request)
     dingtalk_client = DingTalkOpenAPIClient(runtime_settings, transport=dingtalk_transport)
     dingtalk_service = DingTalkService(dingtalk_client)
     department_directory = DepartmentDirectory(database_session_factory, dingtalk_service)
@@ -277,18 +286,7 @@ def create_app(
                     perf_counter() + runtime_settings.temp_cleanup_interval_seconds
                 )
 
-    async def stop_periodic_temp_cleanup(
-        stop: asyncio.Event,
-        task: asyncio.Task[None],
-    ) -> None:
-        stop.set()
-        try:
-            await asyncio.wait_for(task, timeout=5)
-        except TimeoutError:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-
-    async def stop_oa_submission_worker(
+    async def stop_background_task(
         stop: asyncio.Event,
         task: asyncio.Task[None],
     ) -> None:
@@ -340,19 +338,19 @@ def create_app(
             diagnostics_task = asyncio.create_task(request_diagnostics.run(diagnostics_stop))
             resources.callback(request_diagnostics.close)
             resources.push_async_callback(
-                stop_periodic_temp_cleanup, diagnostics_stop, diagnostics_task
+                stop_background_task, diagnostics_stop, diagnostics_task
             )
             resources.push_async_callback(department_directory.close)
             if runtime_settings.attendance_calendar_sync_enabled:
                 calendar_stop = asyncio.Event()
                 calendar_task = asyncio.create_task(calendar_sync.run(calendar_stop))
                 resources.push_async_callback(
-                    stop_periodic_temp_cleanup, calendar_stop, calendar_task
+                    stop_background_task, calendar_stop, calendar_task
                 )
             cleanup_stop = asyncio.Event()
             cleanup_task = asyncio.create_task(periodic_temp_cleanup(cleanup_stop))
             resources.push_async_callback(
-                stop_periodic_temp_cleanup,
+                stop_background_task,
                 cleanup_stop,
                 cleanup_task,
             )
@@ -360,7 +358,7 @@ def create_app(
                 oa_worker_stop = asyncio.Event()
                 oa_worker_task = asyncio.create_task(oa_worker.run(oa_worker_stop))
                 resources.push_async_callback(
-                    stop_oa_submission_worker,
+                    stop_background_task,
                     oa_worker_stop,
                     oa_worker_task,
                 )

@@ -15,8 +15,8 @@
 - OCR 默认启用并纳入就绪检查；模型、固定 SHA 或锁定的 OCR 运行依赖不完整时返回 503，
   不会把缺少识别能力的实例标记为就绪。仅诊断或聚焦测试可显式设置 `OCR_ENABLED=false`。
 - 生产启动会在独立受限子进程中完成一次真实模型初始化和空白图片推理；自检失败时 FastAPI 不接受流量。
-- Compose 后端 healthcheck 使用 readiness，Web 容器等到后端可接单才启动。Dockerfile 仍以
-  固定非 root 用户运行，后端没有宿主端口，只能从 Compose 网络中的 Nginx 访问。
+- Compose 后端 healthcheck 使用 readiness，Web 容器等到后端可接单才启动，并同时检查首页和经代理访问的 `/api/ready`。
+  Nginx 通过 Compose 网络的 Docker DNS 更新后端地址，单独重建后端后无需重启 Web。镜像以固定非 root 用户运行，后端没有宿主端口。
 
 ### 入口与运行配置
 

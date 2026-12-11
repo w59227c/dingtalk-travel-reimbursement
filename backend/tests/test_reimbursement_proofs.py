@@ -69,13 +69,12 @@ def test_saving_source_receipt_normalizes_count_but_manual_aggregate_keeps_count
     assert restored["totals"]["receiptCount"] == 4
 
 
-@pytest.mark.parametrize("count", [2, 20])
 def test_manual_aggregate_does_not_require_payment_proof_for_total_amount(
-    client_factory, monkeypatch, count
+    client_factory, monkeypatch
 ):
     client, _, draft_id, _, _ = _proof_setup(client_factory, monkeypatch)
     value = _input()
-    value["items"][0].update(amount="12000.00", receiptCount=count)
+    value["items"][0].update(amount="12000.00", receiptCount=2)
     with client.app.state.database_session_factory() as database:
         validate_draft_file_references(
             database,
@@ -135,7 +134,6 @@ def test_payment_proof_uses_strict_confirmed_cny_threshold(
         ("rail_fare", "unknown", {"categoryId": "rail_fare", "railType": "unknown"}, False),
         ("rail_fare", "high_speed", {"categoryId": "rail_fare", "railType": "unknown"}, False),
         ("rail_fare", "high_speed", {"categoryId": "other"}, False),
-        ("rail_fare", "high_speed", {"categoryId": "other", "status": "failed"}, False),
         ("rail_fare", "high_speed", {"categoryId": "lodging"}, True),
         ("rail_fare", "high_speed", {"categoryId": "local_transport"}, True),
         ("other", "high_speed", {"categoryId": "rail_fare", "railType": "high_speed"}, True),

@@ -178,7 +178,6 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
   const uploading = ref(false)
   const processingFiles = ref(false)
   const filePipelineActive = ref(false)
-  const uploadProgress = ref<number | null>(null)
   const loadError = ref('')
   const reimbursementOptionsError = ref('')
   const reimbursementOptionsErrorCode = ref('')
@@ -220,7 +219,6 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     || filePipelineActive.value
     || downloadingPreview.value,
   )
-  const currentRevision = computed(() => currentDraft.value?.revision ?? null)
 
   function applyFileRead(items: ReimbursementDraftFile[], pending: ReimbursementPendingUpload[]): void {
     if (fileReadError && fileReadError.draftId === currentDraft.value?.id && fileReadError.message === mutationError.value
@@ -262,7 +260,6 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     filePipelineActive.value = false
     uploadRequestVersion += 1
     uploading.value = false
-    uploadProgress.value = null
   }
 
   function requireFilePipeline(id: number): FilePipeline {
@@ -407,7 +404,6 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
       loadingCurrentDraft.value = false
       downloadingPreview.value = false
       uploading.value = false
-      uploadProgress.value = null
       loadError.value = ''
     }
   }
@@ -1231,7 +1227,6 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     if (pipeline) pipeline.uploading = true
     const requestVersion = ++uploadRequestVersion
     uploading.value = true
-    uploadProgress.value = 0
     const benignErrorCodes = ['REIMBURSEMENT_FILE_DUPLICATE']
     if (attachmentKind !== 'other') benignErrorCodes.push('FILE_TOO_LARGE')
     try {
@@ -1247,12 +1242,6 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
             ...(manualItineraryAssociation ? { manualItineraryAssociation: true } : {}),
             ...(uploadOperationId ? { uploadOperationId } : {}),
             signal,
-            onProgress: (percent) => {
-              if (
-                requestVersion === uploadRequestVersion
-                && !signal.aborted
-              ) uploadProgress.value = percent
-            },
           },
         ),
         pipeline ? (result, draftId, context) => applyPipelineFileMutation(result, draftId, context, pipeline) : applyFileMutation,
@@ -1295,7 +1284,6 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
       if (pipeline) pipeline.uploading = false
       if (requestVersion === uploadRequestVersion) {
         uploading.value = false
-        uploadProgress.value = null
       }
     }
   }
@@ -1659,7 +1647,6 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     downloadingPreview.value = false
     uploading.value = false
     processingFiles.value = false
-    uploadProgress.value = null
     loadError.value = ''
     reimbursementOptionsError.value = ''
     reimbursementOptionsErrorCode.value = ''
@@ -1697,7 +1684,6 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     downloadingPreview,
     uploading,
     processingFiles,
-    uploadProgress,
     loadError,
     reimbursementOptionsError,
     reimbursementOptionsErrorCode,
@@ -1706,7 +1692,6 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     mutationError,
     revisionConflict,
     busy,
-    currentRevision,
     loadReimbursementOptions,
     loadTravelApprovals,
     loadDraft,

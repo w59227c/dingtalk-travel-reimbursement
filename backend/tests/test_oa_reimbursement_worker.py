@@ -574,6 +574,25 @@ async def test_upload_checkpoints_precede_remote_mutations_and_oa_is_verified() 
     assert storage.events == ["space", "prepare", "put", "commit"]
 
 
+async def test_checkpoint_validation_failure_finishes_without_creating_oa() -> None:
+    class InvalidManifestState(FakeState):
+        def checkpoint_oa_create(self, lease, **kwargs):
+            raise ApiError("REIMBURSEMENT_ATTACHMENT_MANIFEST_CHANGED", "合成附件清单不一致", 409)
+
+    state = InvalidManifestState(_job(ReimbursementSubmissionStatus.UPLOADING))
+    storage = FakeStorage()
+    workflow = FakeWorkflow()
+
+    await _processor(state, workflow, storage).process(
+        _lease(ReimbursementSubmissionStatus.UPLOADING)
+    )
+
+    assert workflow.created == 0
+    assert state.job.oa_create_started_at is None
+    assert state.job.status is ReimbursementSubmissionStatus.FAILED_FINAL
+    assert storage.events == ["space", "prepare", "put", "commit", "recycle"]
+
+
 @pytest.mark.parametrize("probe", list(AttachmentProbe))
 async def test_resumed_committed_upload_probes_the_file_without_requesting_space(
     probe: AttachmentProbe,

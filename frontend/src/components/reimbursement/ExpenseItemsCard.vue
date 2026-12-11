@@ -4756,7 +4756,6 @@ async function retryItemRecognition(id: string, event: MouseEvent): Promise<void
 .reimbursement-card--mobile :is(.batch-progress-row, .batch-progress-skipped) { padding-inline-end: 15px; }
 .reimbursement-card--mobile .batch-progress-actions :deep(.el-button) { min-height: 36px; }
 
-.linked-itinerary { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-top: 6px; color: var(--expense-supporting-text-color); font-size: var(--expense-font-size-meta); }
 @media (max-width: 640px) {
   .receipt-header-actions > .el-button + .el-button { margin-left: 0; }
 }

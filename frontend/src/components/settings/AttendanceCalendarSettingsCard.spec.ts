@@ -194,6 +194,8 @@ describe.each([false, true])('paste-only annual notice flow, mobile=%s', (mobile
     const wrapper = card(mobile); await flushPromises()
     expect(wrapper.get('.calendar-sync-toolbar [role="status"]').text()).toBe('读取失败')
     expect(wrapper.get('.calendar-sync [role="alert"]').text()).toBe('合成读取失败')
+    expect(wrapper.get('.calendar-years').text()).toContain('2042 年')
+    expect(wrapper.get('[aria-label="查看 2042 年日历"]').attributes('disabled')).toBeUndefined()
     await button(wrapper, '刷新状态').trigger('click'); await flushPromises()
     expect(wrapper.get('.calendar-sync-toolbar [role="status"]').text()).toBe('后台已暂停')
     expect(wrapper.get('.calendar-sync-jobs').text()).toContain('尚未获取')
@@ -205,6 +207,18 @@ describe.each([false, true])('paste-only annual notice flow, mobile=%s', (mobile
     expect(wrapper.get('.calendar-sync-jobs').text()).toContain('2042 年')
     expect(wrapper.get('.calendar-years').text()).toContain('2042 年')
     expect(checkAttendanceYear).not.toHaveBeenCalled()
+  })
+  it('keeps automation status available when the saved year list fails and recovers on refresh', async () => {
+    vi.mocked(attendanceSyncStatus).mockResolvedValue({
+      enabled: true, startMonth: 11, intervalDays: 5, source: 'holiday_cn', items: [],
+    })
+    vi.mocked(listAttendanceCalendars).mockRejectedValueOnce(new Error('合成年度列表超时'))
+    const wrapper = card(mobile); await flushPromises()
+    expect(wrapper.get('.calendar-sync-toolbar [role="status"]').text()).toBe('已开启')
+    expect(wrapper.get('.calendar-error[role="alert"]').text()).toBe('合成年度列表超时')
+    await button(wrapper, '刷新状态').trigger('click'); await flushPromises()
+    expect(wrapper.get('.calendar-years').text()).toContain('2042 年')
+    expect(wrapper.find('.calendar-error[role="alert"]').exists()).toBe(false)
   })
   it('shows the manual save failure and treats a held lease as deferred', async () => {
     const year = new Date().getFullYear()
@@ -236,7 +250,15 @@ describe.each([false, true])('paste-only annual notice flow, mobile=%s', (mobile
     expect(wrapper.find('.calendar-fetch [role="alert"]').exists()).toBe(false)
     expect(listAttendanceCalendars).toHaveBeenCalledTimes(calendarReads)
   })
-  it('parses without saving, shows source and diff, and explicitly confirms the exact preview', async () => {
+  it('parses without saving, groups warnings, and explicitly confirms the exact preview', async () => {
+    const preview = {
+      ...plan,
+      warnings: [
+        { message: '请核对跨年日期', source: '合成跨年原文' },
+        { message: '请核对补班日期', source: '合成补班原文' },
+      ],
+    }
+    vi.mocked(parseAttendanceNotice).mockResolvedValueOnce(preview)
     const wrapper = card(mobile); await paste(wrapper)
     expect(wrapper.find('input[type=file]').exists()).toBe(false)
     expect(wrapper.findAllComponents({ name: 'ElDatePicker' }).map(picker => picker.props('type'))).toEqual(['year'])
@@ -252,8 +274,15 @@ describe.each([false, true])('paste-only annual notice flow, mobile=%s', (mobile
     expect(applyAttendanceNotice).not.toHaveBeenCalled()
     expect(wrapper.text()).toContain('合成元旦原文')
     expect(wrapper.text()).toContain('新增 1 天')
+    const warnings = wrapper.get('[aria-label="日期核对提示"]')
+    expect(wrapper.findAll('.notice-warning')).toHaveLength(1)
+    expect(warnings.findAll('li').map(item => item.text())).toEqual([
+      expect.stringContaining('请核对跨年日期'),
+      expect.stringContaining('请核对补班日期'),
+    ])
+    expect(warnings.findAll('details p').map(source => source.text())).toEqual(['合成跨年原文', '合成补班原文'])
     await button(wrapper, '确认保存').trigger('click'); await flushPromises()
-    expect(applyAttendanceNotice).toHaveBeenCalledWith('合成完整通知', plan, expect.any(AbortSignal))
+    expect(applyAttendanceNotice).toHaveBeenCalledWith('合成完整通知', preview, expect.any(AbortSignal))
     expect(wrapper.text()).toContain('2042 年安排已保存')
   })
   it('invalidates a preview on return to edit and blocks incomplete parsing', async () => {

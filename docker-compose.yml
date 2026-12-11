@@ -145,7 +145,7 @@ services:
       - /var/cache/nginx:uid=101,gid=101,mode=0700,size=33554432
       - /var/run:uid=101,gid=101,mode=0700,size=1048576
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/"]
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/ && wget -q -O /dev/null http://127.0.0.1:8080/api/ready"]
       interval: 10s
       timeout: 3s
       retries: 3

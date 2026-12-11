@@ -8,7 +8,6 @@ import stat
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Barrier
 from uuid import uuid4
@@ -386,48 +385,6 @@ def test_delete_rejects_tampering(tmp_path: Path) -> None:
             expected_size=stored.size_bytes,
             expected_sha256=stored.sha256,
         )
-    assert object_path(root, reservation.storage_key).exists()
-
-
-def test_cleanup_only_removes_old_unowned_regular_partial_files(tmp_path: Path) -> None:
-    root = (tmp_path / "staging").resolve()
-    staging = ReimbursementStaging(root, max_object_bytes=_MAX_BYTES)
-    owner_id = str(uuid4())
-    reservation = staging.new_reservation(
-        StagingArea.DRAFTS,
-        owner_id,
-        "pdf",
-        reserved_bytes=10,
-    )
-    staging.write_bytes(reservation, b"keep-final")
-    owner_path = object_path(root, reservation.storage_key).parent
-    old_unowned = owner_path / f".{uuid4()}.{uuid4()}.part"
-    old_owned = owner_path / f".{uuid4()}.{uuid4()}.part"
-    recent = owner_path / f".{uuid4()}.{uuid4()}.part"
-    unrelated = owner_path / "ordinary.tmp"
-    symlink_part = owner_path / f".{uuid4()}.{uuid4()}.part"
-    outside = tmp_path / "outside-part"
-    outside.write_bytes(b"outside")
-    for path in (old_unowned, old_owned, recent, unrelated):
-        path.write_bytes(path.name.encode())
-    symlink_part.symlink_to(outside)
-    old_time = datetime.now(UTC) - timedelta(hours=2)
-    for path in (old_unowned, old_owned, unrelated, symlink_part):
-        os.utime(path, (old_time.timestamp(), old_time.timestamp()), follow_symlinks=False)
-    owned_key = f"drafts/{owner_id}/{old_owned.name}"
-
-    removed = staging.cleanup_unowned_parts(
-        owned_part_keys={owned_key},
-        older_than=datetime.now(UTC) - timedelta(hours=1),
-    )
-
-    assert removed == 1
-    assert not old_unowned.exists()
-    assert old_owned.exists()
-    assert recent.exists()
-    assert unrelated.exists()
-    assert symlink_part.is_symlink()
-    assert outside.read_bytes() == b"outside"
     assert object_path(root, reservation.storage_key).exists()
 
 

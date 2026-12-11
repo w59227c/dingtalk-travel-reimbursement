@@ -202,6 +202,7 @@ function isCancellation(error: unknown): boolean {
 function isDefiniteClientRejection(error: unknown): boolean {
   if (!axios.isAxiosError(error)) return false
   const status = error.response?.status
+  if (status === 504 && apiErrorCode(error) === 'OA_GENERAL_APPROVAL_CHECK_TIMEOUT') return true
   return status !== undefined && status >= 400 && status < 500
 }
 
@@ -663,10 +664,6 @@ export const useReimbursementSubmissionStore = defineStore(
       }
     }
 
-    function startPolling(): void {
-      if (submission.value !== null) schedulePoll(submission.value)
-    }
-
     function abort(): void {
       invalidateRequests()
       requestError.value = ''
@@ -703,7 +700,6 @@ export const useReimbursementSubmissionStore = defineStore(
       restoreForDraft,
       pollNow,
       recheck,
-      startPolling,
       abort,
       reset,
     }

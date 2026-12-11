@@ -1179,8 +1179,24 @@ async function previewMaterials(page, mobile, kind, png) {
   console.log(`PASS ${currentCase}`)
 }
 
-async function previewWorkbookInDingTalk(page, width) {
-  currentCase = `dingtalk-workbook-${width}`
+function workbookReadingPosition(trigger) {
+  return trigger.evaluate(element => ({
+    top: element.getBoundingClientRect().top, scroll: window.scrollY,
+  }))
+}
+
+function emulateDingTalk(page, isMobile) {
+  return page.evaluate(isMobile => Object.defineProperty(navigator, 'userAgent', {
+    configurable: true, value: `${navigator.userAgent} ${isMobile ? 'Android' : 'Macintosh'} DingTalk/9.0.10`,
+  }), isMobile)
+}
+
+function isWorkbookDownload(request) {
+  return /\/api\/reimbursements\/drafts\/[^/]+\/excel-preview(?:-ticket)?$/.test(new URL(request.url()).pathname)
+}
+
+async function retryWorkbookPreviewInDingTalk(page) {
+  currentCase = 'dingtalk-workbook-retry-320'
   const origin = new URL(page.url()).origin
   const workbookDownloads = '**/api/reimbursements/drafts/*/excel-preview{,-ticket}'
   const originalDownload = '**/api/reimbursements/drafts/*/excel-preview'
@@ -1192,66 +1208,57 @@ async function previewWorkbookInDingTalk(page, width) {
   }))
   const retryResponse = Promise.withResolvers()
   const releaseDownload = Promise.withResolvers()
-  if (width === 320) {
-    let requests = 0
-    await page.route(printPreview, localRoute(origin, async route => {
-      if (++requests === 1) {
-        return route.fulfill(failure(503, 'SYNTHETIC_WORKBOOK_UNAVAILABLE', '合成报销单预览暂不可用'))
-      }
-      await retryResponse.promise
-      return route.continue()
-    }))
-  }
+  let requests = 0
+  await page.route(printPreview, localRoute(origin, async route => {
+    if (++requests === 1) {
+      return route.fulfill(failure(503, 'SYNTHETIC_WORKBOOK_UNAVAILABLE', '合成报销单预览暂不可用'))
+    }
+    await retryResponse.promise
+    return route.continue()
+  }))
   const workbook = page.getByTestId('submission-attachments').getByRole('button', { name: '报销单.xlsx', exact: true })
   const dialog = page.getByRole('dialog', { name: '报销单.xlsx', exact: true })
   const reader = dialog.getByTestId('client-pdf-preview')
-  const readingPosition = () => workbook.evaluate(element => ({
-    top: element.getBoundingClientRect().top, scroll: window.scrollY,
-  }))
   try {
-    await page.evaluate(mobile => Object.defineProperty(navigator, 'userAgent', {
-      configurable: true, value: `${navigator.userAgent} ${mobile ? 'Android' : 'Macintosh'} DingTalk/9.0.10`,
-    }), width < 500)
+    await emulateDingTalk(page, true)
     await workbook.scrollIntoViewIfNeeded()
-    const before = await readingPosition()
+    const before = await workbookReadingPosition(workbook)
     await workbook.press('Enter')
     const download = dialog.getByRole('button', { name: '下载', exact: true })
-    if (width === 320) {
-      await dialog.getByText('合成报销单预览暂不可用', { exact: true }).waitFor()
-      await waitForDialogAnimation(dialog)
-      const retry = dialog.getByRole('button', { name: '重试预览', exact: true })
-      const retryTop = await elementTop(retry)
-      const downloadTop = await elementTop(download)
-      const downloadStarted = Promise.withResolvers()
-      await page.route(originalDownload, localRoute(origin, async route => {
-        downloadStarted.resolve()
-        await releaseDownload.promise
-        return route.continue()
-      }), { times: 1 })
-      const downloadComplete = page.waitForEvent('download')
-      await download.press('Enter')
-      await downloadStarted.promise
-      assert(await retry.isDisabled())
-      assertStablePosition(await elementTop(retry), retryTop, 'Workbook retry during original download')
-      releaseDownload.resolve()
-      const downloaded = await downloadComplete
-      assert(downloaded.suggestedFilename().endsWith('.xlsx'))
-      await retry.and(dialog.locator(':enabled')).waitFor()
-      await retry.press('Enter')
-      await retry.and(dialog.locator(':focus[aria-busy="true"]')).waitFor()
-      assertStablePosition(await elementTop(retry), retryTop, 'Workbook retry while loading')
-      assertStablePosition(await elementTop(download), downloadTop, 'Workbook download during retry')
-      retryResponse.resolve()
-      await reader.and(dialog.locator(':focus')).waitFor()
-      assertStablePosition(await elementTop(download), downloadTop, 'Workbook download after recovery')
-    }
+    await dialog.getByText('合成报销单预览暂不可用', { exact: true }).waitFor()
+    await waitForDialogAnimation(dialog)
+    const retry = dialog.getByRole('button', { name: '重试预览', exact: true })
+    const retryTop = await elementTop(retry)
+    const downloadTop = await elementTop(download)
+    const downloadStarted = Promise.withResolvers()
+    await page.route(originalDownload, localRoute(origin, async route => {
+      downloadStarted.resolve()
+      await releaseDownload.promise
+      return route.continue()
+    }), { times: 1 })
+    const downloadComplete = page.waitForEvent('download')
+    await download.press('Enter')
+    await downloadStarted.promise
+    assert(await retry.isDisabled())
+    assertStablePosition(await elementTop(retry), retryTop, 'Workbook retry during original download')
+    releaseDownload.resolve()
+    const downloaded = await downloadComplete
+    assert(downloaded.suggestedFilename().endsWith('.xlsx'))
+    await retry.and(dialog.locator(':enabled')).waitFor()
+    await retry.press('Enter')
+    await retry.and(dialog.locator(':focus[aria-busy="true"]')).waitFor()
+    assertStablePosition(await elementTop(retry), retryTop, 'Workbook retry while loading')
+    assertStablePosition(await elementTop(download), downloadTop, 'Workbook download during retry')
+    retryResponse.resolve()
+    await reader.and(dialog.locator(':focus')).waitFor()
+    assertStablePosition(await elementTop(download), downloadTop, 'Workbook download after recovery')
     await reader.locator('[data-preview-page="1"] canvas').waitFor()
     await assertPreviewToolbar(dialog, download)
     assert.equal(downloadRequests, 0)
     await dialog.locator('.el-dialog__headerbtn').click()
     await dialog.waitFor({ state: 'hidden' })
     await workbook.and(page.locator(':focus')).waitFor()
-    const after = await readingPosition()
+    const after = await workbookReadingPosition(workbook)
     assertStablePosition(after.top, before.top, 'Workbook entrance after closing the preview')
     assertStablePosition(after.scroll, before.scroll, 'Review scroll after closing the workbook preview')
     console.log(`PASS ${currentCase}`)
@@ -1314,7 +1321,20 @@ async function previewGeneratedAttachments(context, fixture, csrfToken) {
           }, targetPage)
         }
         const trigger = attachments.getByRole('button', { name, exact: true })
-        await trigger.click()
+        const workbook = name.endsWith('.xlsx')
+        const checkDingTalk = workbook && width !== 320
+        let workbookPosition
+        let automaticDownloads = 0
+        const recordDownload = request => { if (isWorkbookDownload(request)) automaticDownloads++ }
+        if (checkDingTalk) {
+          await emulateDingTalk(page, mobile)
+          page.on('request', recordDownload)
+          await trigger.scrollIntoViewIfNeeded()
+          workbookPosition = await workbookReadingPosition(trigger)
+          await trigger.press('Enter')
+        } else {
+          await trigger.click()
+        }
         const dialog = page.getByRole('dialog', { name, exact: true })
         const reader = dialog.getByTestId('client-pdf-preview')
         await reader.locator('[data-preview-page="1"] canvas').waitFor()
@@ -1358,17 +1378,24 @@ async function previewGeneratedAttachments(context, fixture, csrfToken) {
           assert.equal(await dialog.getByText('125%', { exact: true }).count(), 1)
           assertStablePosition(await reader.evaluate(element => element.scrollTop), cursor, 'Document scroll after retry')
         }
+        if (checkDingTalk) page.off('request', recordDownload)
+        assert.equal(automaticDownloads, 0, 'Opening the workbook preview must not request the original file')
         const [file] = await Promise.all([page.waitForEvent('download'), download.click()])
-        const workbook = name.endsWith('.xlsx')
         assert(file.suggestedFilename().endsWith(workbook ? '.xlsx' : '.pdf'))
         const downloaded = await readFile(await file.path())
         assert.equal(downloaded.subarray(0, workbook ? 2 : 5).toString(), workbook ? 'PK' : '%PDF-')
         await dialog.locator('.el-dialog__headerbtn').click()
         await dialog.waitFor({ state: 'hidden' })
         await trigger.and(page.locator(':focus')).waitFor()
+        if (workbookPosition) {
+          const after = await workbookReadingPosition(trigger)
+          assertStablePosition(after.top, workbookPosition.top, 'Workbook entrance after closing the preview')
+          assertStablePosition(after.scroll, workbookPosition.scroll, 'Review scroll after closing the workbook preview')
+          await page.evaluate(() => { delete navigator.userAgent })
+        }
       }
       console.log(`PASS ${currentCase}`)
-      await previewWorkbookInDingTalk(page, width)
+      if (width === 320) await retryWorkbookPreviewInDingTalk(page)
     }
   } catch (error) {
     await page.screenshot({ path: join(root, `${currentCase}.private.png`) }).catch(() => {})
@@ -1376,12 +1403,111 @@ async function previewGeneratedAttachments(context, fixture, csrfToken) {
   } finally { await page.close() }
 }
 
+async function groupedMaterialActionsRemainVisible(page, draft) {
+  currentCase = 'grouped-material-keyboard-focus-320'
+  const origin = new URL(page.url()).origin
+  const filesUrl = origin + draft.path + '/files'
+  const names = [
+    '合成付款材料-1.png',
+    `合成住宿明细-${'差旅住宿明细逐项对照'.repeat(7)}.png`,
+    '合成付款材料-3.png',
+    '合成付款材料-4.png',
+  ]
+  let completedCount = 0
+  const addPendingProofs = localRoute(origin, async route => {
+    if (route.request().method() !== 'GET') return route.fallback()
+    const response = await route.fetch()
+    const payload = await response.json()
+    const proof = payload.data.items.find(file => file.id === draft.proofId)
+    assert(proof)
+    for (const [index, name] of names.entries()) {
+      payload.data.items.push({
+        ...proof, id: `synthetic-review-material-${index}`, name, attachmentKind: 'other',
+        ocrStatus: index < completedCount ? 'COMPLETE' : 'RUNNING',
+        materialClassification: null,
+      })
+    }
+    await route.fulfill({ response, json: payload })
+  })
+  await page.route(filesUrl, addPendingProofs)
+  try {
+    await page.goto('/m')
+    await page.getByTestId('switch-travel').and(page.locator('[aria-pressed="true"]')).waitFor()
+    await page.locator('.mobile-step-nav').getByRole('button', { name: /核对提交/ }).click()
+    const checklist = page.getByTestId('material-checklist')
+    const materialAction = index => checklist.getByRole('button', { name: `去处理 ${names[index]}`, exact: true })
+    await materialAction(3).waitFor()
+    await page.locator('.summary-card .el-loading-mask').waitFor({ state: 'hidden' })
+    const actions = await checklist.getByRole('button', { name: /^(去补齐|去处理) / }).all()
+    assert(actions.length >= 5)
+    const assertReadableAction = async action => {
+      assert(await action.evaluate(button => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => {
+        const box = button.getBoundingClientRect()
+        const footer = document.querySelector('.mobile-step-footer-dock').getBoundingClientRect()
+        const nav = document.querySelector('.mobile-step-nav').getBoundingClientRect()
+        const notice = document.querySelector('.attention-notice--mobile')?.getBoundingClientRect()
+        const label = button.closest('.material-checklist-row').querySelector('.material-checklist-detail')
+        const start = new Range()
+        start.setStart(label.firstChild, 0)
+        start.setEnd(label.firstChild, 1)
+        const firstLine = start.getBoundingClientRect()
+        const top = nav.top <= 1 ? nav.bottom : 0
+        const bottom = Math.min(footer.top, notice?.height ? notice.top : window.innerHeight)
+        resolve(button === document.activeElement && box.top >= top - 1 && box.bottom <= bottom + 1
+          && firstLine.top >= top - 1 && firstLine.bottom <= bottom + 1)
+      })))), `Focused material or its action is obscured: ${await action.locator('..').innerText()}`)
+    }
+    await page.getByRole('button', { name: '查看关联审批', exact: true }).focus()
+    for (const action of actions) {
+      await page.keyboard.press('Tab')
+      await assertReadableAction(action)
+    }
+    for (const action of actions.slice(0, -1).reverse()) {
+      await page.keyboard.press('Shift+Tab')
+      await assertReadableAction(action)
+    }
+
+    await materialAction(0).focus()
+    await materialAction(1).locator('..').evaluate(row => {
+      const nav = document.querySelector('.mobile-step-nav').getBoundingClientRect()
+      window.scrollBy({ top: row.getBoundingClientRect().top - nav.height + 20, behavior: 'instant' })
+    })
+    await page.keyboard.press('Tab')
+    await assertReadableAction(materialAction(1))
+
+    completedCount = 2
+    await materialAction(1).waitFor({ state: 'detached' })
+    await assertReadableAction(materialAction(2))
+    await page.keyboard.press('Tab')
+    await assertReadableAction(materialAction(3))
+    completedCount = 3
+    await materialAction(2).waitFor({ state: 'detached' })
+    await assertReadableAction(materialAction(3))
+    await page.keyboard.press('Enter')
+    await page.locator('[data-material-file-id="synthetic-review-material-3"]').and(page.locator(':focus')).waitFor()
+  } finally {
+    await page.unroute(filesUrl, addPendingProofs)
+  }
+  console.log(`PASS ${currentCase}`)
+}
+
 async function focusUploadIssue(page, mobile, png) {
   currentCase = `${mobile ? 'mobile' : 'desktop'}-upload-issue-focus`
   const files = '**/api/reimbursements/drafts/*/files*'
   const session = '**/api/me'
   const origin = new URL(page.url()).origin
-  const enableDelegation = localRoute(origin, sessionWithDelegation)
+  const home = mobile ? (page.viewportSize().width === 320 ? '/m/' : '/m') : '/'
+  let settingsChecking = Promise.withResolvers()
+  let settingsAllowed = Promise.withResolvers()
+  let holdSettingsCheck = false
+  const enableDelegation = localRoute(origin, async route => {
+    if (holdSettingsCheck) {
+      holdSettingsCheck = false
+      settingsChecking.resolve()
+      await settingsAllowed.promise
+    }
+    await sessionWithDelegation(route)
+  })
   const uploading = Promise.withResolvers()
   const retryUpload = Promise.withResolvers()
   await page.route(session, enableDelegation)
@@ -1409,12 +1535,41 @@ async function focusUploadIssue(page, mobile, png) {
     return route.fulfill({ response, json: payload })
   }))
   try {
-    await page.goto(mobile ? '/m' : '/')
+    if (home === '/m/') {
+      // The production SPA fallback serves the same document without redirecting /m/.
+      await page.route(origin + home, localRoute(origin, async route => {
+        await route.fulfill({ response: await route.fetch({ url: origin + '/m' }) })
+      }), { times: 1 })
+    }
+    await page.goto(home)
     await openKind(page, 'travel', mobile)
     if (mobile) {
       const doneStep = page.locator('.mobile-step-nav button.is-done').first()
       await assertColor(doneStep.locator('small'), 'color', 'rgb(103, 194, 58)')
       await assertColor(doneStep.locator('span'), 'color', 'rgb(255, 255, 255)')
+    }
+    const settingsLink = page.getByRole('link', { name: '系统设置', exact: true })
+    if (home === '/m/') {
+      holdSettingsCheck = true
+      await settingsLink.click()
+      await settingsChecking.promise
+      await page.getByTestId('edit-expense-item').filter({ visible: true }).first().click()
+      const editor = page.locator('.expense-item-editor:visible')
+      const description = editor.getByRole('textbox', { name: '说明', exact: true })
+      await description.fill('合成待保存说明')
+      assert(await page.evaluate(() => {
+        const event = new Event('beforeunload', { cancelable: true })
+        window.dispatchEvent(event)
+        return event.defaultPrevented
+      }))
+      settingsAllowed.resolve()
+      await page.getByText('请先保存或关闭当前编辑窗口', { exact: true }).waitFor()
+      assert.equal(await description.inputValue(), '合成待保存说明')
+      assert.equal(new URL(page.url()).pathname, home)
+      await editor.getByRole('button', { name: '取消', exact: true }).click()
+      await editor.waitFor({ state: 'hidden' })
+      settingsChecking = Promise.withResolvers()
+      settingsAllowed = Promise.withResolvers()
     }
     const headerBottom = () => page.getByTestId('reimbursement-workspace-start')
       .evaluate(element => element.getBoundingClientRect().bottom + window.scrollY)
@@ -1423,11 +1578,19 @@ async function focusUploadIssue(page, mobile, png) {
     await upload.focus()
     await page.keyboard.press('Tab')
     assert(await page.evaluate(() => !document.activeElement?.matches('input[type="file"]')))
+    holdSettingsCheck = true
+    await settingsLink.click()
+    await settingsChecking.promise
     const chooser = page.waitForEvent('filechooser')
     await upload.click()
     await (await chooser).setFiles({ name: '合成失败文件.png', mimeType: 'image/png', buffer: png })
     await page.getByTestId('select-reimbursement-employee').getByText('材料处理中', { exact: true }).waitFor()
     assertStablePosition(await headerBottom(), beforeUpload, 'Delegation during receipt upload')
+    const leaveNotice = page.getByText('请等待材料处理完成后重试', { exact: true })
+    settingsAllowed.resolve()
+    await leaveNotice.waitFor()
+    assert.equal(new URL(page.url()).pathname, home)
+    await leaveNotice.waitFor({ state: 'hidden' })
     uploading.resolve()
     const batch = page.getByTestId('batch-progress')
     const waiting = page.locator('[data-pending-uploads]')
@@ -1517,12 +1680,13 @@ async function focusUploadIssue(page, mobile, png) {
     await confirmation.getByText(/舍弃本页未上传成功的文件/).waitFor()
     await confirmation.getByRole('button', { name: '保留本页', exact: true }).click()
     await confirmation.waitFor({ state: 'hidden' })
-    assert.equal(new URL(page.url()).pathname, mobile ? '/m' : '/')
+    assert.equal(new URL(page.url()).pathname, home)
     await batch.getByText('合成失败文件.png', { exact: true }).waitFor()
     await settings.click()
     await confirmation.getByRole('button', { name: '舍弃本页修改并前往设置', exact: true }).click()
     await page.waitForURL(mobile ? '/m/settings#oa-template-catalog' : '/admin/settings#oa-template-catalog')
   } finally {
+    settingsAllowed.resolve()
     uploading.resolve()
     retryUpload.resolve()
     await page.unroute(session, enableDelegation)
@@ -4934,6 +5098,7 @@ async function run(signal) {
       narrow.on('pageerror', error => errors.push(error.message))
       await narrow.setViewportSize({ width: 320, height: 568 })
       await unknownRoute(narrow, true)
+      await groupedMaterialActionsRemainVisible(narrow, fixture.drafts.travel)
       await restoredSubsidyFieldErrors(narrow, fixture.drafts.travel.path, session.csrfToken)
       await stableReimbursementHeader(narrow, true, fixture.drafts.travel.path)
       await inlineReimbursementFeedback(narrow, true, fixture.png)
