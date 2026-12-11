@@ -148,6 +148,8 @@ watch(() => drafts.mutationError, () => { materialDraftReloadError.value = '' },
 const deferredMaterialRevision = ref<string | null>(null)
 const saveError = ref('')
 const saveRequiresReload = ref(false)
+const visibleSaveError = computed(() => saveError.value
+  || (saveRequiresReload.value && drafts.revisionConflict ? drafts.mutationError : ''))
 const editableInputBaseline = ref('')
 const expiredDraftId = ref('')
 const unavailableDraftId = ref('')
@@ -889,12 +891,20 @@ function finishAttachmentPreview(): void {
   const trigger = attachmentTrigger
   attachmentTrigger = null
   attachmentPreview.value = undefined
-  if (trigger?.isConnected) trigger.focus({ preventScroll: true })
+  if (!trigger) return
+  if (trigger.isConnected && !trigger.matches(':disabled, [aria-disabled="true"]')) {
+    trigger.focus({ preventScroll: true })
+    return
+  }
+  const recovery = reimbursementPage.value?.querySelector<HTMLButtonElement>('[data-testid="review-new-draft-action"]:not(:disabled)')
+  if (recovery) recovery.focus()
+  else restoreWorkspaceFocus()
 }
 
-watch([sessionScope, () => drafts.currentDraft?.id, () => drafts.currentDraft?.revision], () => {
-  attachmentTrigger = null
+watch([sessionScope, () => drafts.currentDraft?.id, () => drafts.currentDraft?.revision], ([scope, id], [oldScope, oldId]) => {
   attachmentPreviewVisible.value = false
+  if (scope === oldScope && id === oldId) return
+  attachmentTrigger = null
   attachmentPreview.value = undefined
 }, { flush: 'sync' })
 const attachmentPendingHint = computed(() => {
@@ -3541,9 +3551,9 @@ onBeforeUnmount(() => {
               data-attention-target="save"
             >
               <RequestErrorMessage
-                v-if="saveError"
+                v-if="visibleSaveError"
                 class="save-error-detail"
-                :message="saveError"
+                :message="visibleSaveError"
                 :omit-retry-hint="!formReadOnly && !delegationRevoked && !saveRequiresReload"
               />
               <template #actions>
@@ -3552,6 +3562,7 @@ onBeforeUnmount(() => {
                   link
                   type="primary"
                   :disabled="drafts.busy || saving"
+                  data-testid="review-new-draft-action"
                   @click="openSavedReimbursement(drafts.currentDraft.id)"
                 >
                   核对最新报销内容
@@ -4270,7 +4281,7 @@ onBeforeUnmount(() => {
                   :material-status-error="materialStatusError"
                   :refreshing-draft="reloadingMaterialDraft"
                   :draft-refresh-error="materialDraftReloadError"
-                  :save-error="saveError"
+                  :save-error="visibleSaveError"
                   @refresh-draft="reloadMaterialDraft"
                   @refresh-material-status="refreshMaterialStatus"
                   @material-revision-changed="reconcileMaterialRevision"

@@ -94,6 +94,7 @@ from app.services.reimbursement_drafts import (
     detach_draft_files_from_input,
     require_complete_draft_input,
     require_draft_catalog_binding,
+    require_general_draft_options,
     require_owned_draft,
     require_previewable_draft,
     validate_and_calculate_input,
@@ -1342,15 +1343,8 @@ def _bundle_preview_manifest(
         )
         if draft.kind == "general":
             catalog = get_general_catalog(database)
-            require_draft_catalog_binding(draft, CatalogBinding.from_catalog(catalog))
+            require_general_draft_options(draft, catalog)
             subjects = general_options(catalog, "subjects")
-            values = {subject.value for subject in subjects}
-            if any(item.subject_value not in values for item in draft_input.items):
-                raise ApiError(
-                    "REIMBURSEMENT_SUBJECT_OPTION_INVALID",
-                    "费用科目已更新，请重新选择后再预览",
-                    409,
-                )
             order = general_detail_order(draft_input.items, subjects)
             ordered_items = [draft_input.items[index] for index in order]
         else:

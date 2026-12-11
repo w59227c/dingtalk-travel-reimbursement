@@ -220,6 +220,24 @@ describe.each([false, true])('paste-only annual notice flow, mobile=%s', (mobile
     expect(wrapper.get('.calendar-years').text()).toContain('2042 年')
     expect(wrapper.find('.calendar-error[role="alert"]').exists()).toBe(false)
   })
+  it.each([{ years: [] }, { years: [saved] }])('distinguishes a failed refresh from a confirmed empty year list (%j)', async ({ years }) => {
+    vi.mocked(listAttendanceCalendars).mockReset().mockResolvedValueOnce(years)
+      .mockRejectedValueOnce(new Error('合成年度列表超时'))
+      .mockResolvedValueOnce([])
+    const wrapper = card(mobile)
+    await flushPromises()
+    await button(wrapper, '刷新状态').trigger('click'); await flushPromises()
+    expect(wrapper.get('.calendar-error[role="alert"]').text()).toBe('合成年度列表超时')
+    expect(wrapper.text()).not.toContain('尚未维护年度安排')
+    if (years.length) {
+      expect(wrapper.get('.calendar-years').text()).toContain('2042 年')
+      expect(wrapper.text()).toContain('显示上次成功读取的年度安排')
+    }
+    await button(wrapper, '刷新状态').trigger('click'); await flushPromises()
+    expect(wrapper.text()).toContain('尚未维护年度安排')
+    expect(wrapper.text()).not.toContain('显示上次成功读取的年度安排')
+    expect(wrapper.find('.calendar-error[role="alert"]').exists()).toBe(false)
+  })
   it('shows the manual save failure and treats a held lease as deferred', async () => {
     const year = new Date().getFullYear()
     const state = { enabled: false, startMonth: 11, intervalDays: 5, source: 'holiday_cn', items: [{

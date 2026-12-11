@@ -78,7 +78,7 @@
 | `PATCH /api/reimbursements/drafts/{draftId}/files/{fileId}` | 按 revision 修改文件名、角色、`attachmentKind` 或 `materialEdits`。显式传角色或用途（含同值）即人工确认。改为费用来源须核验原件并通过单页检查。原件丢失或损坏时返回 `REIMBURSEMENT_DRAFT_FILE_CHANGED`（409），提示重新上传 |
 | `DELETE /api/reimbursements/drafts/{draftId}/files/{fileId}?expectedRevision=` | 删除一份未锁定草稿文件 |
 | `POST /api/reimbursements/drafts/{draftId}/files/{fileId}/ocr` | 仅 `pending/needs_confirmation` 重新分类；`classified/confirmed` 的费用来源、行程单、住宿明细和运单明细沿用既定用途识别，其他材料和付款凭证拒绝单独 OCR 请求 |
-| `POST /api/reimbursements/drafts/{draftId}/attachment-preview/{kind}` | 使用有效 Session、CSRF 和已保存的 `expectedRevision`。`excel` 返回报销单打印版式 PDF，`bundle` 返回票据汇总 PDF。两种预览均重新核实可编辑代报草稿的审批抄送，锁定单沿用冻结快照。生成槽忙时返回 429，生成超时返回 504，客户端断开会取消生成并在收尾后释放槽位 |
+| `POST /api/reimbursements/drafts/{draftId}/attachment-preview/{kind}` | 使用有效 Session、CSRF 和已保存的 `expectedRevision`。`excel` 返回报销单打印版式 PDF，`bundle` 返回票据汇总 PDF。两种预览均复核可编辑普通费用的 OA 模板选项和可编辑代报草稿的审批抄送，锁定单沿用冻结快照。生成槽忙时返回 429，生成超时返回 504，客户端断开会取消生成并在收尾后释放槽位 |
 | `POST /api/reimbursements/drafts/{draftId}/excel-preview` | 传保存后的 `expectedRevision`，返回原格式 `.xlsx`。从报销记录下载时传查询参数 `history=true` |
 | `GET /api/reimbursements/drafts/{draftId}/excel-preview?expectedRevision=` | 使用当前登录 Session，按指定 revision 返回原格式 `.xlsx` |
 | `POST /api/reimbursements/drafts/{draftId}/excel-preview-ticket` | 校验归属、状态、版本和材料后签发 60 秒有效的原生下载凭证。从报销记录打开时传查询参数 `history=true` |

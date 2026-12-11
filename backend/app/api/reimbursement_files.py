@@ -879,6 +879,15 @@ async def _generate_checked_bundle(
 ) -> bytes:
     actor = draft_actor(current)
     login = SessionIdentity.from_record(current.record)
+    draft = require_previewable_draft(
+        database, actor=actor, draft_id=draft_id, expected_revision=expected_revision
+    )
+    refresh_options = draft.kind == "general" and draft.status != "LOCKED"
+    database.rollback()
+    if refresh_options:
+        await refresh_general_catalog(
+            request.app.state.database_session_factory, request.app.state.dingtalk_workflow
+        )
     await verify_delegated_saved_approvals(
         database,
         request.app.state.dingtalk_workflow,

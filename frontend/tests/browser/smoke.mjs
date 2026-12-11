@@ -1395,7 +1395,24 @@ async function previewGeneratedAttachments(context, fixture, csrfToken) {
         }
       }
       console.log(`PASS ${currentCase}`)
-      if (width === 320) await retryWorkbookPreviewInDingTalk(page)
+      if (width === 320) {
+        await retryWorkbookPreviewInDingTalk(page)
+        currentCase = 'attachment-revision-conflict-320'
+        const { path } = fixture.drafts[kind]
+        const saved = await data(await context.request.get(path))
+        const input = structuredClone(saved.input)
+        input.items[0].description = '另一页面已保存的合成费用说明'
+        await data(await context.request.put(path, { headers, data: { expectedRevision: saved.revision, input } }))
+        await attachments.getByRole('button', { name: '报销单.xlsx', exact: true }).press('Enter')
+        await page.getByRole('dialog', { name: '报销单.xlsx', exact: true }).waitFor({ state: 'hidden' })
+        const recovery = page.getByRole('button', { name: '核对最新报销内容', exact: true })
+        await recovery.and(page.locator(':focus')).waitFor()
+        assert(await recovery.evaluate(element => {
+          const rect = element.getBoundingClientRect()
+          return rect.top >= 0 && rect.bottom <= window.innerHeight
+        }), 'Focused conflict recovery must be visible at 320 px')
+        console.log(`PASS ${currentCase}`)
+      }
     }
   } catch (error) {
     await page.screenshot({ path: join(root, `${currentCase}.private.png`) }).catch(() => {})

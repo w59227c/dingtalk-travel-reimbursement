@@ -306,9 +306,22 @@ def test_general_budget_refresh_preserves_the_draft_and_requires_reselection_onl
     assert draft["input"]["budgetCodeValue"] == budget_value
     assert draft["input"]["project"]["text"] == new_label
 
+    uploaded = _upload(
+        client, headers["X-CSRF-Token"], draft["id"], revision=draft["revision"],
+        name="synthetic-proof.png", role="ATTACHMENT_ONLY", attachment_kind="other",
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    revision = uploaded.json()["data"]["revision"]
+    bundle_path = f"{path}/attachment-preview/bundle"
+    bundle = client.post(bundle_path, headers=headers, json={"expectedRevision": revision})
+    assert bundle.status_code == 200, bundle.text
+    assert bundle.content.startswith(b"%PDF-")
+
     set_budgets((*initial_budgets[1:], new_budget))
-    assert client.get(options_path).status_code == 200
-    edited = save(draft["revision"], description="停用后的合成草稿修改")
+    bundle = client.post(bundle_path, headers=headers, json={"expectedRevision": revision})
+    assert bundle.status_code == 422, bundle.text
+    assert bundle.json()["error"]["code"] == "REIMBURSEMENT_BUDGET_OPTION_INVALID"
+    edited = save(revision, description="停用后的合成草稿修改")
     assert edited.status_code == 200, edited.text
     draft = edited.json()["data"]
     assert draft["input"]["budgetCodeValue"] == budget_value
@@ -324,6 +337,10 @@ def test_general_budget_refresh_preserves_the_draft_and_requires_reselection_onl
     assert reselected.status_code == 200, reselected.text
     assert reselected.json()["data"]["input"]["project"]["text"] == new_budget.label
     draft = reselected.json()["data"]
+    bundle = client.post(
+        bundle_path, headers=headers, json={"expectedRevision": draft["revision"]},
+    )
+    assert bundle.status_code == 200, bundle.text
     schema = workflow.schemas[GENERAL_CODE]
     workflow.schemas[GENERAL_CODE] = _schema(
         GENERAL_CODE,

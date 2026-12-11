@@ -1459,9 +1459,10 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     downloadingPreview.value = true
     mutationError.value = ''
     revisionConflict.value = false
-    const isCurrent = () => accepts(context) && intentVersion === currentIntentVersion
+    const ownsPreview = () => context.epoch === lifecycleEpoch && intentVersion === currentIntentVersion
       && requestVersion === previewRequestVersion && currentDraft.value?.id === draftId
-      && currentDraft.value.revision === revision
+    const isCurrent = () => accepts(context) && ownsPreview()
+      && currentDraft.value?.revision === revision
     try {
       const preview = await read(draftId, revision, context.controller.signal)
       if (isCurrent()) {
@@ -1479,23 +1480,15 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
           context,
           refreshGuard,
         )
-        if (
-          accepts(context)
-          && intentVersion === currentIntentVersion
-          && requestVersion === previewRequestVersion
-          && currentDraft.value?.id === draftId
-        ) {
+        // Adopting the latest revision closes the old dialog and can abort its request.
+        if (ownsPreview() && (refreshed || accepts(context))) {
           revisionConflict.value = true
           mutationError.value = withApiErrorRequestId(refreshed
             ? '报销内容在操作期间已更新，已加载最新内容；请检查后重新操作'
             : '报销内容在操作期间已更新，但最新内容加载失败；请手动重新加载', error)
         }
       } else if (
-        accepts(context)
-        && intentVersion === currentIntentVersion
-        && requestVersion === previewRequestVersion
-        && currentDraft.value?.id === draftId
-        && !isCancellation(error)
+        accepts(context) && ownsPreview() && !isCancellation(error)
       ) {
         if (isCurrent()) await refreshGeneralPreviewOptions(target, error)
         if (isCurrent()) mutationError.value = apiErrorMessage(error, 'Excel 预览生成失败，请重试')

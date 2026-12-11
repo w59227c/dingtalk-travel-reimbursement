@@ -468,7 +468,13 @@ async function remove(item: AttendanceCalendarYear): Promise<void> {
       class="calendar-error"
     />
     <p
-      v-if="!years.length && loaded"
+      v-if="yearsReadError && years.length"
+      class="calendar-muted"
+    >
+      显示上次成功读取的年度安排。
+    </p>
+    <p
+      v-else-if="!yearsReadError && !years.length && loaded"
       class="calendar-muted"
     >
       尚未维护年度安排，相关年份的市内补助暂不能确认报销。

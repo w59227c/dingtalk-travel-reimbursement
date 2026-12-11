@@ -41,6 +41,7 @@ import {
   getOaReimbursementSubmissionForDraft,
   recheckOaReimbursementSubmission,
   getReimbursementDraft,
+  getReimbursementAttachmentPreview,
   listReimbursementDraftFiles,
   listReimbursementSubmissionHistory,
   listWorkspaceReimbursements,
@@ -58,6 +59,37 @@ import type { ReimbursementDraft, ReimbursementSubmission } from '@/types/reimbu
 
 describe('ReimburseView single-form OA flow', () => {
   setupReimburseViewTest()
+
+  it.each([false, true])('shows the draft conflict and focuses recovery after closing an outdated attachment, mobile=%s', async (mobile) => {
+    server.draft.input = canonicalNoSubsidyInput()
+    const response = deferred<Blob>()
+    const read = vi.mocked(getReimbursementAttachmentPreview).mockReturnValueOnce(response.promise)
+    const { wrapper, drafts } = await mountView(undefined, false, mobile, true)
+    try {
+      await openReviewStep(wrapper, mobile)
+      const trigger = wrapper.get<HTMLButtonElement>(`[data-testid="${mobile ? 'mobile-excel-preview-button' : 'excel-preview-button'}"]`)
+      trigger.element.focus()
+      await trigger.trigger('click')
+      await flushPromises()
+      expect(read).toHaveBeenCalledWith(server.draft.id, server.draft.revision, 'excel', expect.any(AbortSignal))
+      const revision = server.draft.revision + 1
+      server.draft = { ...server.draft, revision }
+      response.reject({ isAxiosError: true, response: { status: 409, data: {
+        requestId: 'synthetic-preview-conflict',
+        error: { code: 'REIMBURSEMENT_DRAFT_REVISION_CONFLICT', message: '报销内容已更新' },
+      } } })
+      await flushPromises()
+      expect(drafts.currentDraft?.revision).toBe(revision)
+      expect(drafts.revisionConflict).toBe(true)
+      expect(wrapper.get('[data-testid="autosave-error"]').text()).toContain('报销内容已更新，请核对最新报销内容')
+      expect(wrapper.get('[data-testid="autosave-error"]').text()).toContain('synthetic-preview-conflict')
+      const dialog = wrapper.getComponent({ name: 'ReviewAttachmentPreview' })
+      expect(dialog.props('modelValue')).toBe(false)
+      dialog.vm.$emit('closed')
+      await nextTick()
+      expect(document.activeElement).toBe(visibleButton(wrapper, '核对最新报销内容').element)
+    } finally { wrapper.unmount() }
+  })
 
   it.each([false, true].flatMap(mobile => ['travel', 'general'].map(kind => ({ mobile, kind }))))(
     'keeps a failed local upload through department correction and retry, kind=$kind mobile=$mobile', async ({ mobile, kind }) => {

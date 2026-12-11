@@ -76,6 +76,7 @@ vi.mock('@/api/reimbursements', () => ({
   getOaReimbursementSubmissionForDraft: vi.fn(),
   recheckOaReimbursementSubmission: vi.fn(),
   getReimbursementDraft: vi.fn(),
+  getReimbursementAttachmentPreview: vi.fn(),
   getReimbursementDraftExcelPreview: vi.fn(),
   getGeneralApprovalTemplates: vi.fn(),
   listGeneralApprovals: vi.fn(),
