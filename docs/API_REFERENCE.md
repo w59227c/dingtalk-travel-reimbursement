@@ -78,11 +78,11 @@
 | `PATCH /api/reimbursements/drafts/{draftId}/files/{fileId}` | 按 revision 修改文件名、角色、`attachmentKind` 或 `materialEdits`。显式传角色或用途（含同值）即人工确认。改为费用来源须核验原件并通过单页检查。原件丢失或损坏时返回 `REIMBURSEMENT_DRAFT_FILE_CHANGED`（409），提示重新上传 |
 | `DELETE /api/reimbursements/drafts/{draftId}/files/{fileId}?expectedRevision=` | 删除一份未锁定草稿文件 |
 | `POST /api/reimbursements/drafts/{draftId}/files/{fileId}/ocr` | 仅 `pending/needs_confirmation` 重新分类；`classified/confirmed` 的费用来源、行程单、住宿明细和运单明细沿用既定用途识别，其他材料和付款凭证拒绝单独 OCR 请求 |
-| `POST /api/reimbursements/drafts/{draftId}/attachment-preview/{kind}` | 使用有效 Session、CSRF 和已保存的 `expectedRevision`。`excel` 返回报销单打印版式 PDF，`bundle` 返回票据汇总 PDF。生成槽忙时返回 429，生成超时返回 504，客户端断开会取消生成 |
-| `POST /api/reimbursements/drafts/{draftId}/excel-preview` | 传保存后的 `expectedRevision`，下载原格式 Excel |
-| `GET /api/reimbursements/drafts/{draftId}/excel-preview?expectedRevision=` | 使用当前登录 Session 从指定 revision 生成预览 |
-| `POST /api/reimbursements/drafts/{draftId}/excel-preview-ticket` | 校验归属、状态、版本和材料后签发 60 秒有效的原生下载凭证 |
-| `GET /api/reimbursements/drafts/{draftId}/excel-preview/native` | 用 `X-Reimbursement-Download-Token` 校验凭证与绑定的 Session 后生成预览 |
+| `POST /api/reimbursements/drafts/{draftId}/attachment-preview/{kind}` | 使用有效 Session、CSRF 和已保存的 `expectedRevision`。`excel` 返回报销单打印版式 PDF，`bundle` 返回票据汇总 PDF。两种预览均重新核实可编辑代报草稿的审批抄送，锁定单沿用冻结快照。生成槽忙时返回 429，生成超时返回 504，客户端断开会取消生成并在收尾后释放槽位 |
+| `POST /api/reimbursements/drafts/{draftId}/excel-preview` | 传保存后的 `expectedRevision`，返回原格式 `.xlsx`。从报销记录下载时传查询参数 `history=true` |
+| `GET /api/reimbursements/drafts/{draftId}/excel-preview?expectedRevision=` | 使用当前登录 Session，按指定 revision 返回原格式 `.xlsx` |
+| `POST /api/reimbursements/drafts/{draftId}/excel-preview-ticket` | 校验归属、状态、版本和材料后签发 60 秒有效的原生下载凭证。从报销记录打开时传查询参数 `history=true` |
+| `GET /api/reimbursements/drafts/{draftId}/excel-preview/native` | 用 `X-Reimbursement-Download-Token` 校验凭证与绑定的 Session，按凭证记录的版本及历史范围返回原格式 `.xlsx` |
 | `GET /api/reimbursements/drafts/{draftId}/excel-preview/native-failure` | 用当前登录 Session 和原签名凭证读取本次原生下载的业务错误及请求编号，无记录时返回空 |
 
 上传要求有效会话、草稿归属、可编辑状态、revision 和 CSRF，按企业、报销人及实际经办人校验归属。请求体上限默认 25 MiB。`attachmentKind` 可用 `other`、`itinerary`、`hotel_bill`、`payment_proof` 和 `waybill`，费用来源仅用 `other`。原件、页面尺寸和单页预览统一校验归属、文件状态、有效期、大小与 SHA-256，响应禁止缓存。[材料限额](PRODUCT_CONTRACT.md#文件解析和资源防护)

@@ -65,6 +65,10 @@ make ocr-models-check
 make browser-smoke
 ```
 
+以实际导出的 PDF 核对中文。若本机已装中文字体，预览里仍只剩数字或拉丁字母，先确认当前 `soffice` 能读取中文字体，尤其是精简的无界面版本。使用 Fontconfig 的版本可用 `FONTCONFIG_FILE` 指向含中文字体实际目录和可写缓存目录的配置，再运行 `make browser-smoke`。核对标题、姓名、费用说明及大写金额是否正常显示。
+
+日常联调可用本机 LibreOffice。报销单预览涉及字体、换行、列宽或分页的改动，以本次按发布配置构建的后端 `linux/amd64` 镜像生成的 PDF 为验收依据。用含长项目名、多页明细的合成报销单检查首尾列显示和分页位置。[镜像本地复现](CI_AND_RELEASE.md#本地复现)
+
 同时运行常规验证与浏览器回归时，使用 `make verify browser-smoke` 共用一次前端构建。构建包含两条类型检查链。
 后端全量测试默认使用 4 个进程。需要串行排查时可用 `make backend-test BACKEND_TEST_WORKERS=0`。
 

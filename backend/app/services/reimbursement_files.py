@@ -8,6 +8,7 @@ import shutil
 import tempfile
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from typing import BinaryIO
@@ -49,7 +50,11 @@ from app.models.reimbursement import (
 from app.models.session import UserSession
 from app.schemas.material_details import MaterialEdits
 from app.schemas.reimbursements import ReimbursementDraftInput
-from app.services.document_preview import generate_document_preview, render_workbook_pdf
+from app.services.document_preview import (
+    generate_document_preview,
+    render_workbook_pdf,
+    run_preview_workbook_step,
+)
 from app.services.excel_generator import (
     ResolvedProject,
     WorkbookResult,
@@ -1428,7 +1433,7 @@ async def generate_draft_excel_preview(
             settings=settings,
         )
 
-    result = await asyncio.to_thread(
+    build_workbook = partial(
         generate_expense_workbook,
         template_path=settings.excel_template_path,
         employee_name=snapshot.excel.employee_name,
@@ -1448,11 +1453,16 @@ async def generate_draft_excel_preview(
         subject_labels=snapshot.excel.subject_labels,
     )
     if as_pdf:
-        spool = prepare_spool_directory(settings)
-        pdf = await generate_document_preview(lambda: render_workbook_pdf(result.content, spool))
+        async def build_pdf() -> bytes:
+            workbook = await run_preview_workbook_step(build_workbook)
+            return await render_workbook_pdf(workbook.content, prepare_spool_directory(settings))
+
+        pdf = await generate_document_preview(build_pdf)
         result = WorkbookResult(content=pdf, filename="报销单.pdf")
-    elif snapshot.filename:
-        result = replace(result, filename=snapshot.filename)
+    else:
+        result = await asyncio.to_thread(build_workbook)
+        if snapshot.filename:
+            result = replace(result, filename=snapshot.filename)
 
     # Check the saved content after the final rendering step, including PDF conversion.
     with session_factory() as database:

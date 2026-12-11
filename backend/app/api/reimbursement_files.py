@@ -675,29 +675,18 @@ async def preview_attachment(
         )
         content, filename = preview.content, preview.filename
     else:
-        actor = draft_actor(current)
-        login = SessionIdentity.from_record(current.record)
-        database.rollback()
         content = await _render_until_disconnect(
             request,
-            generate_document_preview(
-                lambda: generate_draft_bundle_preview(
-                    actor=actor,
-                    draft_id=draft_id,
-                    expected_revision=expected_revision,
-                    staging=request.app.state.reimbursement_staging,
-                    session_factory=request.app.state.database_session_factory,
-                    runner=request.app.state.bundle_preview_runner,
-                    worker_limits=request.app.state.settings.file_worker_limits,
-                ),
+            _generate_checked_bundle(
+                draft_id=draft_id,
+                expected_revision=expected_revision,
+                request=request,
+                database=database,
+                current=current,
             ),
             cancelled,
         )
         filename = "票据汇总.pdf"
-        login.require_active(database)
-        require_previewable_draft(
-            database, actor=actor, draft_id=draft_id, expected_revision=expected_revision
-        )
     return Response(
         content=content,
         media_type="application/pdf",
@@ -878,6 +867,42 @@ async def _excel_preview_response(
             "Cache-Control": "no-store",
         },
     )
+
+
+async def _generate_checked_bundle(
+    *,
+    draft_id: str,
+    expected_revision: int,
+    request: Request,
+    database: Session,
+    current: CurrentSession,
+) -> bytes:
+    actor = draft_actor(current)
+    login = SessionIdentity.from_record(current.record)
+    await verify_delegated_saved_approvals(
+        database,
+        request.app.state.dingtalk_workflow,
+        actor=actor,
+        draft_id=draft_id,
+        expected_revision=expected_revision,
+    )
+    database.rollback()
+    content = await generate_document_preview(
+        lambda: generate_draft_bundle_preview(
+            actor=actor,
+            draft_id=draft_id,
+            expected_revision=expected_revision,
+            staging=request.app.state.reimbursement_staging,
+            session_factory=request.app.state.database_session_factory,
+            runner=request.app.state.bundle_preview_runner,
+            worker_limits=request.app.state.settings.file_worker_limits,
+        ),
+    )
+    login.require_active(database)
+    require_previewable_draft(
+        database, actor=actor, draft_id=draft_id, expected_revision=expected_revision
+    )
+    return content
 
 
 async def _generate_checked_excel(

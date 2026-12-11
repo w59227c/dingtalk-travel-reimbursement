@@ -40,7 +40,7 @@ make verify browser-smoke
 make ocr-runtime-check
 ```
 
-`make verify` 包含 Docker Compose 配置和 OCR 模型校验。与浏览器回归一起运行时，前端只构建一次。首次运行浏览器回归需安装 Chromium，OCR 检查需准备固定模型及锁定依赖。[协作与验证要求](AGENTS.md#验证要求) · [本机回归步骤](docs/DEVELOPMENT.md#组合浏览器回归)
+`make verify` 包含 Docker Compose 配置和 OCR 模型校验。与浏览器回归一起运行时，前端只构建一次。浏览器回归需要 Chromium、可从 `PATH` 执行的 LibreOffice Calc (`soffice`) 和中文字体。[协作与验证要求](AGENTS.md#验证要求) · [本机回归步骤](docs/DEVELOPMENT.md#组合浏览器回归)
 
 ## 文档
 

@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import signal
 import subprocess
 from collections.abc import Awaitable, Callable
+from functools import partial
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Lock
+from typing import TypeVar
 
 import anyio
 from openpyxl import load_workbook
@@ -19,6 +22,7 @@ from app.services.temp_files import WORKBOOK_PREVIEW_PREFIX
 _preview_slot = Lock()
 _workbook_timeout = 25
 _workbook_pdf_max_bytes = 20 * 1024 * 1024
+_PreviewResult = TypeVar("_PreviewResult")
 
 
 async def generate_document_preview(build: Callable[[], Awaitable[bytes]]) -> bytes:
@@ -29,6 +33,30 @@ async def generate_document_preview(build: Callable[[], Awaitable[bytes]]) -> by
         return await build()
     finally:
         _preview_slot.release()
+
+
+async def _wait_for_preview_work(work: Awaitable[_PreviewResult]) -> _PreviewResult:
+    task = asyncio.ensure_future(work)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        # Keep the workspace and its slot until owned work has actually stopped.
+        with anyio.CancelScope(shield=True):
+            while not task.done():
+                try:
+                    await asyncio.wait((task,))
+                except asyncio.CancelledError:
+                    continue
+            if not task.cancelled():
+                task.exception()
+        raise
+
+
+async def run_preview_workbook_step(write: Callable[[], _PreviewResult]) -> _PreviewResult:
+    await anyio.lowlevel.checkpoint()
+    result = await _wait_for_preview_work(asyncio.to_thread(write))
+    await anyio.lowlevel.checkpoint()
+    return result
 
 
 def _write_preview_workbook(workbook: bytes, path: Path) -> None:
@@ -55,8 +83,7 @@ async def render_workbook_pdf(workbook: bytes, spool: Path) -> bytes:
         }
         converter_env["TMPDIR"] = directory
         try:
-            await anyio.to_thread.run_sync(_write_preview_workbook, workbook, source)
-            await anyio.lowlevel.checkpoint()
+            await run_preview_workbook_step(partial(_write_preview_workbook, workbook, source))
             # Once started, both the launcher and its children belong to this request.
             with anyio.CancelScope(shield=True):
                 converter = await anyio.open_process(
@@ -86,8 +113,7 @@ async def render_workbook_pdf(workbook: bytes, spool: Path) -> bytes:
                         os.killpg(converter.pid, signal.SIGKILL)
                     except ProcessLookupError:
                         pass
-                with anyio.CancelScope(shield=True):
-                    await converter.aclose()
+                await _wait_for_preview_work(converter.aclose())
             output = source.with_suffix(".pdf")
             if returncode == 0 and output.stat().st_size <= _workbook_pdf_max_bytes:
                 content = output.read_bytes()

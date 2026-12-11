@@ -618,16 +618,20 @@ def test_delegated_list_and_save_require_executed_cc_to_current_operator(
         "yes"
     ]
     revision = saved.json()["data"]["revision"]
-    delegation_api.approvals["yes"] = _approval("yes", recipient=SECOND_OPERATOR)
-    _assert_error(
-        operator.post(
-            f"/api/reimbursements/drafts/{draft['id']}/excel-preview",
-            headers=headers,
-            json={"expectedRevision": revision},
-        ),
-        409,
-        "TRAVEL_APPROVAL_CC_REQUIRED",
-    )
+    approval = _approval("yes", recipient=SECOND_OPERATOR)
+    draft_path = f"/api/reimbursements/drafts/{draft['id']}"
+    for detail, status, code in (
+        ({**approval, "operationRecords": None}, 502, "TRAVEL_APPROVAL_CC_UNVERIFIED"),
+        (approval, 409, "TRAVEL_APPROVAL_CC_REQUIRED"),
+    ):
+        delegation_api.approvals["yes"] = detail
+        for path in ("attachment-preview/bundle", "attachment-preview/excel", "excel-preview"):
+            _assert_error(
+                operator.post(f"{draft_path}/{path}", headers=headers,
+                              json={"expectedRevision": revision}),
+                status,
+                code,
+            )
     monkeypatch.setattr(operator.app.state.settings, "dingtalk_oa_worker_enabled", True)
     _assert_error(
         operator.post(

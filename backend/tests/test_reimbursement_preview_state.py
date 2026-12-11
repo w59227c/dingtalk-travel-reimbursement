@@ -3,6 +3,7 @@ import io
 import json
 from datetime import timedelta
 from pathlib import Path
+from threading import Event
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
@@ -10,8 +11,14 @@ import pytest
 from conftest import mock_login
 from openpyxl import load_workbook
 from pypdf import PdfReader
-from test_oa_reimbursement_integration import LocalWorkflowBoundary, _persist_ready_draft, _schemas
+from test_oa_reimbursement_integration import (
+    PERSONAL_ACTOR,
+    LocalWorkflowBoundary,
+    _persist_ready_draft,
+    _schemas,
+)
 
+from app.core.errors import ApiError
 from app.models.reimbursement import (
     ReimbursementDraft,
     ReimbursementDraftFile,
@@ -113,11 +120,143 @@ def test_attachment_previews_use_saved_revision_without_submitting(
     assert submitted.status_code == 202, submitted.text
 
 
-@pytest.mark.parametrize("kind", ["bundle", "excel"])
-def test_closing_attachment_preview_releases_the_shared_slot(
-    enabled_manual_worker_client, monkeypatch, kind,
+def test_workbook_build_keeps_the_pdf_slot_until_cancellation_finishes(
+    enabled_manual_worker_client, monkeypatch,
 ):
+    from app.services import document_preview, reimbursement_files
+    from app.services.excel_generator import WorkbookResult
+
+    client = enabled_manual_worker_client
+    identifier, _ = ready_form(client)
+
+    async def verify_slot():
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release_workbook = Event()
+
+        def build_workbook(**_kwargs):
+            if not started.is_set():
+                loop.call_soon_threadsafe(started.set)
+                assert release_workbook.wait(timeout=5)
+            return WorkbookResult(content=b"synthetic workbook", filename="synthetic.xlsx")
+
+        build = MagicMock(side_effect=build_workbook)
+        convert = AsyncMock(return_value=b"%PDF-synthetic")
+        monkeypatch.setattr(reimbursement_files, "generate_expense_workbook", build)
+        monkeypatch.setattr(reimbursement_files, "render_workbook_pdf", convert)
+
+        async def preview_excel():
+            return await reimbursement_files.generate_draft_excel_preview(
+                actor=PERSONAL_ACTOR, employee_name="合成员工", draft_id=identifier,
+                expected_revision=4, settings=client.app.state.settings,
+                session_factory=client.app.state.database_session_factory, as_pdf=True,
+            )
+
+        preview_bundle = AsyncMock(return_value=b"%PDF-synthetic bundle")
+        first = asyncio.create_task(preview_excel())
+        try:
+            await started.wait()
+            with pytest.raises(ApiError, match="文档预览正在生成") as busy:
+                await preview_excel()
+            assert busy.value.status_code == 429
+            assert build.call_count == 1
+
+            first.cancel()
+            await asyncio.sleep(0)
+            assert not first.done()
+            with pytest.raises(ApiError, match="文档预览正在生成") as busy:
+                await document_preview.generate_document_preview(preview_bundle)
+            assert busy.value.status_code == 429
+            preview_bundle.assert_not_called()
+        finally:
+            release_workbook.set()
+            await asyncio.gather(first, return_exceptions=True)
+        assert first.cancelled()
+        convert.assert_not_called()
+
+        result = await preview_excel()
+        assert result.content == b"%PDF-synthetic"
+        assert build.call_count == 2
+        convert.assert_awaited_once()
+
+    asyncio.run(asyncio.wait_for(verify_slot(), timeout=5))
+
+
+@pytest.mark.parametrize("stage", ["print-copy", "converter-cleanup"])
+async def test_cancelled_preview_keeps_print_workspace_until_cleanup(stage, tmp_path, monkeypatch):
     from app.services import document_preview
+
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    copy_finished = asyncio.Event()
+    cleanup_started = asyncio.Event()
+    finish_copy = Event()
+    finish_cleanup = asyncio.Event()
+
+    def write_copy(_workbook, _path):
+        if stage == "print-copy":
+            loop.call_soon_threadsafe(started.set)
+            assert finish_copy.wait(timeout=5)
+            loop.call_soon_threadsafe(copy_finished.set)
+
+    async def wait_for_converter():
+        started.set()
+        await asyncio.Future()
+
+    async def close_converter():
+        cleanup_started.set()
+        await finish_cleanup.wait()
+
+    converter = MagicMock(pid=12345, wait=wait_for_converter, aclose=close_converter)
+    start_converter = AsyncMock(return_value=converter)
+    kill = MagicMock()
+    monkeypatch.setattr(document_preview, "_write_preview_workbook", write_copy)
+    monkeypatch.setattr(document_preview.anyio, "open_process", start_converter)
+    monkeypatch.setattr(document_preview.os, "killpg", kill)
+
+    async def next_preview():
+        return b"synthetic next preview"
+
+    request = asyncio.create_task(document_preview.generate_document_preview(
+        lambda: document_preview.render_workbook_pdf(b"synthetic workbook", tmp_path)
+    ))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        directory, = tmp_path.iterdir()
+        request.cancel()
+        if stage == "converter-cleanup":
+            await asyncio.wait_for(cleanup_started.wait(), timeout=5)
+            kill.assert_called_once_with(converter.pid, document_preview.signal.SIGKILL)
+        request.cancel()
+        await asyncio.sleep(0)
+        with pytest.raises(ApiError) as busy:
+            await document_preview.generate_document_preview(next_preview)
+        assert busy.value.code == "DOCUMENT_PREVIEW_BUSY"
+        assert directory.is_dir()
+        assert not request.done()
+    finally:
+        finish_copy.set()
+        finish_cleanup.set()
+        await asyncio.gather(request, return_exceptions=True)
+        if stage == "print-copy" and started.is_set():
+            await asyncio.wait_for(copy_finished.wait(), timeout=5)
+
+    assert request.cancelled()
+    assert not list(tmp_path.iterdir())
+    result = await document_preview.generate_document_preview(next_preview)
+    assert result == b"synthetic next preview"
+    if stage == "print-copy":
+        start_converter.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("kind", "stage"), [("bundle", "merge"), ("excel", "convert"), ("excel", "workbook")]
+)
+def test_closing_attachment_preview_releases_the_shared_slot(
+    enabled_manual_worker_client, monkeypatch, kind, stage,
+):
+    from app.services import document_preview, reimbursement_files
+    from app.services.excel_generator import WorkbookResult
 
     client = enabled_manual_worker_client
     identifier, headers = ready_form(client)
@@ -129,6 +268,8 @@ def test_closing_attachment_preview_releases_the_shared_slot(
     async def verify_disconnect():
         started = asyncio.Event()
         released = asyncio.Event()
+        disconnected = asyncio.Event()
+        finish_workbook = Event()
         messages = []
         request_received = False
 
@@ -136,7 +277,19 @@ def test_closing_attachment_preview_releases_the_shared_slot(
             started.set()
             await asyncio.Future()
 
-        if kind == "bundle":
+        if stage == "workbook":
+            loop = asyncio.get_running_loop()
+
+            def run_workbook(**_kwargs):
+                loop.call_soon_threadsafe(started.set)
+                assert finish_workbook.wait(timeout=5)
+                loop.call_soon_threadsafe(released.set)
+                return WorkbookResult(content=b"synthetic workbook", filename="synthetic.xlsx")
+
+            convert = AsyncMock()
+            monkeypatch.setattr(reimbursement_files, "generate_expense_workbook", run_workbook)
+            monkeypatch.setattr(reimbursement_files, "render_workbook_pdf", convert)
+        elif stage == "merge":
             async def run_worker(_function, *_args, **_kwargs):
                 try:
                     await blocked()
@@ -160,12 +313,16 @@ def test_closing_attachment_preview_releases_the_shared_slot(
                 request_received = True
                 return {"type": "http.request", "body": request.content}
             await started.wait()
+            disconnected.set()
             return {"type": "http.disconnect"}
 
         async def send(message):
             messages.append(message)
 
-        await client.app({
+        async def next_preview():
+            return b"synthetic second preview"
+
+        preview = client.app({
             "type": "http",
             "asgi": {"version": "3.0", "spec_version": "2.4"},
             "http_version": "1.1",
@@ -178,13 +335,24 @@ def test_closing_attachment_preview_releases_the_shared_slot(
             "client": ("127.0.0.1", 12345),
             "server": (request.url.host, 80),
         }, receive, send)
+        if stage == "workbook":
+            task = asyncio.create_task(preview)
+            try:
+                await disconnected.wait()
+                with pytest.raises(ApiError) as busy:
+                    await document_preview.generate_document_preview(next_preview)
+                assert busy.value.code == "DOCUMENT_PREVIEW_BUSY"
+                assert not task.done()
+            finally:
+                finish_workbook.set()
+                await task
+            convert.assert_not_called()
+        else:
+            await preview
         assert released.is_set()
         assert messages[0]["status"] == 499
-        if kind == "excel":
+        if stage == "convert":
             kill.assert_called_once_with(process.pid, document_preview.signal.SIGKILL)
-
-        async def next_preview():
-            return b"synthetic second preview"
 
         result = await document_preview.generate_document_preview(next_preview)
         assert result == b"synthetic second preview"

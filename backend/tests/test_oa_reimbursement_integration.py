@@ -1351,6 +1351,12 @@ def test_submit_freezes_the_beneficiary_and_the_actual_oa_initiator(
         assert files.json()["data"]["revision"] == 4
         assert {file["id"] for file in files.json()["data"]["items"]} == set(original_ids)
     workflow.end_login_on_schema_read = mode == "login_ended"
+    if mode == "delegated":
+        editable_bundle = client.post(
+            f"/api/reimbursements/drafts/{draft_id}/attachment-preview/bundle",
+            json={"expectedRevision": 4}, headers=headers,
+        )
+        assert editable_bundle.status_code == 200, editable_bundle.text
     submitted = client.post(
         f"/api/oa/reimbursements/{draft_id}/submit",
         json={"expectedRevision": 4}, headers=headers,
@@ -1370,6 +1376,22 @@ def test_submit_freezes_the_beneficiary_and_the_actual_oa_initiator(
 
     assert submitted.status_code == 202, submitted.text
     submission_id = submitted.json()["data"]["submissionId"]
+    if mode == "delegated":
+        async def unexpected_approval_query(**_kwargs):
+            pytest.fail("Locked receipt bundle must use the frozen snapshot")
+
+        with client.app.state.database_session_factory() as database:
+            locked_revision = database.get(ReimbursementDraft, draft_id).revision
+        with monkeypatch.context() as patch:
+            patch.setattr(workflow, "list_process_instance_ids", unexpected_approval_query)
+            locked_bundle = client.post(
+                f"/api/reimbursements/drafts/{draft_id}/attachment-preview/bundle",
+                json={"expectedRevision": locked_revision}, headers=headers,
+            )
+        assert locked_bundle.status_code == 200, locked_bundle.text
+        for bundle in (editable_bundle, locked_bundle):
+            pages = PdfReader(io.BytesIO(bundle.content)).pages
+            assert len(pages) == 2 and pages[0].extract_text() == "Invoice"
     status_path = f"/api/oa/reimbursements/submissions/{submission_id}"
     storage = LocalStorageBoundary(reject_put_at=2 if mode == "upload_retry" else None)
     tick = [utc_now()]
