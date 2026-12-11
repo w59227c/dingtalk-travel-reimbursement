@@ -33,6 +33,7 @@ from app.services.reimbursement_drafts import (
     _canonical_input_data,
     _draft_summary,
     _workspace_drafts,
+    commit_draft_snapshot,
     draft_data,
     require_owned_draft,
     require_resolved_workspace,
@@ -486,15 +487,13 @@ def recover_failed_reimbursement(
                 target.recovery_pending = False
                 target.revision += 1
                 target.updated_at = utc_now()
-                database.commit()
-                return draft_data(database, target)
+                return commit_draft_snapshot(database, target)
         except StagingRecoveryBusy:
             with session_factory() as database:
                 database.connection().exec_driver_sql("BEGIN IMMEDIATE")
                 target = _require_current_recovery(database, target_id, actor, generation)
                 target.updated_at = utc_now() - _LEASE - timedelta(seconds=1)
-                database.commit()
-                return draft_data(database, target)
+                return commit_draft_snapshot(database, target)
     except BaseException as error:
         with session_factory() as database:
             database.execute(

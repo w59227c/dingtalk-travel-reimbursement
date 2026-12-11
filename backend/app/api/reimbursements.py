@@ -423,6 +423,8 @@ def get_draft(
     current: Annotated[CurrentSession, Depends(get_reimbursement_session)],
     history: bool = False,
 ) -> dict[str, object]:
+    # SELECT alone does not open a SQLite snapshot in legacy transaction mode.
+    database.connection().exec_driver_sql("BEGIN")
     return success(
         get_reimbursement_draft(
             database,
@@ -560,6 +562,7 @@ async def review_draft(
         await mark_reimbursement_draft_review_ready(
             database,
             request.app.state.dingtalk_workflow,
+            session_factory=request.app.state.database_session_factory,
             current=current,
             draft_id=draft_id,
             expected_revision=body.expected_revision,

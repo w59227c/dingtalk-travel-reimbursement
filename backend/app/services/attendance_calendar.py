@@ -366,12 +366,13 @@ def preview_notice(
 
 
 def _write_plan(
-    database: Session, records: dict, plan: dict[int, dict], *, commit: bool = True
+    database: Session, records: dict, plan: dict[int, dict], *, source_year: int
 ) -> None:
     try:
         for year, value in plan.items():
             raw, old = records.get(year, (None, None))
-            if _same(old, value):
+            # The source version covers its contributions to every year.
+            if year != source_year and _same(old, value):
                 continue
             key = f"{PREFIX}{year}"
             empty = not value["noticeParts"] and not value["legacyComplete"]
@@ -387,8 +388,6 @@ def _write_plan(
                 )
                 if result.rowcount != 1:
                     raise _conflict()
-        if commit:
-            database.commit()
     except IntegrityError:
         database.rollback()
         raise _conflict() from None
@@ -403,6 +402,9 @@ def apply_notice(database: Session, body: NoticeApply, *, commit: bool = True) -
         body.text, body.correction, body.editContext
     ):
         raise ApiError("ATTENDANCE_NOTICE_INVALID", "内容或预览已变化，请重新解析并核对后保存", 422)
+    if commit:
+        # The automatic fetch already holds this lock while checking its lease.
+        database.connection().exec_driver_sql("BEGIN IMMEDIATE")
     records = _records(database)
     plan = _plan(parsed, records, editing=body.editContext is not None)
     unchanged = all(
@@ -416,11 +418,15 @@ def apply_notice(database: Session, body: NoticeApply, *, commit: bool = True) -
     }:
         raise _conflict()
     if not unchanged:
-        _write_plan(database, records, plan, commit=commit)
-    return {"items": list_calendars(database), "unchanged": unchanged, "year": parsed.year}
+        _write_plan(database, records, plan, source_year=parsed.year)
+    items = list_calendars(database)
+    if commit:
+        database.commit()
+    return {"items": items, "unchanged": unchanged, "year": parsed.year}
 
 
-def delete_calendar(database: Session, year: int, revision: str) -> None:
+def delete_calendar(database: Session, year: int, revision: str) -> list[dict]:
+    database.connection().exec_driver_sql("BEGIN IMMEDIATE")
     records = _records(database)
     old = records.get(year, (None, None))[1]
     if old is None or old["revision"] != revision:
@@ -441,6 +447,8 @@ def delete_calendar(database: Session, year: int, revision: str) -> None:
     # A response already in flight must not restore a deliberately removed year.
     from app.services.attendance_calendar_sync import pause_year
 
-    _write_plan(database, records, plan, commit=False)
+    _write_plan(database, records, plan, source_year=year)
     pause_year(database, year)
+    items = list_calendars(database)
     database.commit()
+    return items

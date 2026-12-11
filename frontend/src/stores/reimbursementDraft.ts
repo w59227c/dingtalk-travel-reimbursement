@@ -30,6 +30,7 @@ import { downloadBlob } from '@/api/excel'
 import { downloadAndOpenDingTalkDocument } from '@/utils/dingtalk'
 import { fileRecognitionEvidence, manualMaterialState, matchesMaterialFileUpdate } from '@/utils/materialDetails'
 import { inputSignature } from '@/utils/reimbursementInput'
+import { reimbursementOptionErrorKind } from '@/utils/reimbursementOptionErrors'
 import type {
   OaReimbursementOptions,
   OaTravelApproval,
@@ -554,9 +555,8 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
         const code = apiErrorCode(error)
         const status = axios.isAxiosError(error) ? error.response?.status : undefined
         const transient = status !== 401 && status !== 403 && (code
-          ? [
-              'DINGTALK_OPENAPI_FAILED', 'DINGTALK_RATE_LIMITED',
-              'DINGTALK_API_QUOTA_EXCEEDED', 'INTERNAL_ERROR',
+          ? reimbursementOptionErrorKind(code) === 'rate-limit' || [
+              'DINGTALK_OPENAPI_FAILED', 'INTERNAL_ERROR',
               'DINGTALK_REQUEST_TIMEOUT', 'DINGTALK_CONNECTION_FAILED', 'DINGTALK_UPSTREAM_BUSY',
             ].includes(code)
           : status === undefined || status === 429 || status >= 500)
@@ -1426,12 +1426,11 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
   ): Promise<void> {
     if (target.kind !== 'general' || target.status === 'LOCKED') return
     const code = apiErrorCode(error)
-    if (nativeDownloadStarted || [
-      'OA_GENERAL_TEMPLATE_NOT_CONFIGURED', 'OA_GENERAL_TEMPLATE_CHANGED', 'OA_GENERAL_TEMPLATE_INVALID',
-      'REIMBURSEMENT_DRAFT_TEMPLATE_CHANGED', 'REIMBURSEMENT_COMPANY_OPTION_INVALID',
-      'REIMBURSEMENT_BUDGET_OPTION_INVALID', 'REIMBURSEMENT_SUBJECT_OPTION_INVALID',
-      'REIMBURSEMENT_PREVIEW_CHANGED',
-    ].includes(code ?? '')) await loadReimbursementOptions({ storedOnly: true })
+    const kind = reimbursementOptionErrorKind(code)
+    if (nativeDownloadStarted || code === 'REIMBURSEMENT_PREVIEW_CHANGED'
+      || kind === 'selection' || kind === 'general-template' || kind === 'draft-template-changed') {
+      await loadReimbursementOptions({ storedOnly: true })
+    }
   }
 
   function syncOptionsAfterPreview(target: ReimbursementDraft): void {

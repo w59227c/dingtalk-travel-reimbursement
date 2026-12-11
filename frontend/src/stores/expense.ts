@@ -225,6 +225,12 @@ export const useExpenseStore = defineStore('expense', () => {
     if (generalMode.value && items.value.some(item => !item.subjectValue)) {
       return '请逐项选择费用科目'
     }
+    if (generalMode.value && !snapshotLocked.value) {
+      const changed = items.value.find(item => generalSubjects.value.some(
+        option => option.value === item.subjectValue && option.categoryId !== item.category,
+      ))
+      if (changed) return `“${changed.description || '本笔费用'}”的科目类别已更新，请编辑核对`
+    }
     if (items.value.some((item) => !item.date || !CALENDAR_DATE_PATTERN.test(item.date))) {
       return '请补全每条费用明细的发生日期'
     }

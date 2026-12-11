@@ -10,6 +10,7 @@ import type {
 } from '@/types/reimbursements'
 import { mappedTravelTypeOption } from '@/utils/travelTypes'
 import { approvalQueryDateError, defaultApprovalQueryWindow, shanghaiToday, type ApprovalQueryRange } from '@/utils/approvalQueryDates'
+import { reimbursementOptionErrorKind } from '@/utils/reimbursementOptionErrors'
 import ApprovalAccountingLine from './ApprovalAccountingLine.vue'
 import ApprovalSelectorPanel from './ApprovalSelectorPanel.vue'
 
@@ -64,9 +65,10 @@ const queryNeedsAdjustment = computed(() => !!approvalQueryDateError(...(dateRan
   'TRAVEL_APPROVAL_QUERY_HISTORY_UNAVAILABLE', 'TRAVEL_APPROVAL_QUERY_FUTURE',
   'TRAVEL_APPROVAL_QUERY_WINDOW_INVALID', 'DINGTALK_QUERY_TIME_INVALID',
 ].includes(drafts.travelApprovalsErrorCode))
-const optionsNeedRefresh = computed(() => [
-  'OA_TEMPLATE_CONFIGURATION_CHANGED', 'OA_TEMPLATE_SCHEMA_CHANGED', 'OA_TEMPLATE_CONFIRMATION_REQUIRED',
-].includes(drafts.travelApprovalsErrorCode))
+const optionsNeedRefresh = computed(() => {
+  const kind = reimbursementOptionErrorKind(drafts.travelApprovalsErrorCode)
+  return kind === 'travel-template-changed' || kind === 'travel-template-review'
+})
 const candidateCache = new Map<string, OaTravelApproval>()
 
 const selectedIds = computed(() => new Set(

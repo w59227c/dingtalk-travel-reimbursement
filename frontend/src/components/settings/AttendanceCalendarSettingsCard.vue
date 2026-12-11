@@ -187,9 +187,8 @@ async function fetchOnline(): Promise<void> {
       message.value = `${year} 年获取尚未完成，请稍后刷新状态。`
       return
     }
-    const items = await listAttendanceCalendars(signal)
+    await readCalendarYears(signal)
     if (signal.aborted) return
-    setCalendarYears(items)
     const job = state.items.find((item) => item.year === year)
     if (job?.status === 'completed') message.value = `${year} 年安排已维护`
     else if (job?.message) error.value = withRequestId(job.message, job.requestId)
@@ -199,16 +198,16 @@ async function close(done?: () => void): Promise<void> {
   if (busy.value || !await discard()) return
   open.value = false; text.value = ''; preview.value = null; viewed.value = null; error.value = ''; done?.()
 }
-async function load(): Promise<void> {
+async function load(suggestNextYear = false): Promise<void> {
   await run(async (signal) => {
-    await Promise.all([readCalendarYears(signal), refreshSyncStatus(signal)])
+    await Promise.all([readCalendarYears(signal, { suggestNextYear }), refreshSyncStatus(signal)])
   }, 'load')
 }
-async function readCalendarYears(signal: AbortSignal): Promise<void> {
+async function readCalendarYears(signal: AbortSignal, { suggestNextYear = false } = {}): Promise<void> {
   try {
     const items = await listAttendanceCalendars(signal)
     if (signal.aborted) return
-    if (!loaded.value && items.some((item) => item.year === exampleYear && item.complete)) {
+    if (suggestNextYear && !loaded.value && items.some((item) => item.year === exampleYear && item.complete)) {
       fetchYear.value = Math.min(9999, exampleYear + 1)
     }
     setCalendarYears(items)
@@ -225,7 +224,7 @@ async function refreshSyncStatus(signal: AbortSignal): Promise<void> {
     if (!signal.aborted) syncReadError.value = apiErrorMessage(failure, '暂时无法读取自动获取状态')
   }
 }
-onMounted(() => { window.addEventListener('beforeunload', beforeUnload); void load() })
+onMounted(() => { window.addEventListener('beforeunload', beforeUnload); void load(true) })
 async function view(item: AttendanceCalendarYear): Promise<void> {
   await run(async (signal) => {
     const items = await listAttendanceCalendars(signal)
@@ -367,7 +366,7 @@ async function remove(item: AttendanceCalendarYear): Promise<void> {
           class="settings-card-action calendar-sync-refresh"
           :loading="operation === 'load'"
           :disabled="busy"
-          @click="load"
+          @click="load()"
         >
           刷新状态
         </el-button>

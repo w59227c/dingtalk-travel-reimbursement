@@ -14,8 +14,8 @@ from app.services.reimbursement_drafts import (
     _revision_conflict_error,
     _workspace_drafts,
     bump_owned_draft_revision,
+    commit_draft_snapshot,
     draft_actor,
-    draft_data,
     require_owned_draft,
     require_resolved_workspace,
     workspace_candidate_version,
@@ -89,8 +89,7 @@ def correct_general_department(
     if session is not None:
         session.current_department_id = target.department_id
         session.current_department_name = target.department_name
-    database.commit()
-    return draft_data(database, draft)
+    return commit_draft_snapshot(database, draft)
 
 
 def actor_for_draft(actor: DraftActor, draft: ReimbursementDraft) -> DraftActor:

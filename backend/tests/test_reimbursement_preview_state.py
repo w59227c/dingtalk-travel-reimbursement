@@ -25,9 +25,11 @@ from app.models.reimbursement import (
     ReimbursementSubmission,
     utc_now,
 )
+from app.models.session import UserSession
 from app.schemas.reimbursements import ReimbursementDraftInput
 from app.services.oa_reimbursement_payload import parse_snapshot
 from app.services.reimbursement_drafts import validate_draft_file_references
+from app.services.sessions import SessionIdentity
 
 pytest_plugins = ["test_oa_reimbursement_integration"]
 
@@ -180,6 +182,48 @@ def test_workbook_build_keeps_the_pdf_slot_until_cancellation_finishes(
         convert.assert_awaited_once()
 
     asyncio.run(asyncio.wait_for(verify_slot(), timeout=5))
+
+
+def test_cancelled_excel_preview_waits_for_ocr_recovery(
+    enabled_manual_worker_client, monkeypatch,
+):
+    from app.services import reimbursement_files
+
+    client = enabled_manual_worker_client
+    identifier, _ = ready_form(client)
+    factory = client.app.state.database_session_factory
+    with factory() as database:
+        login = SessionIdentity.from_record(database.query(UserSession).one())
+
+    async def verify_cleanup():
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        finish = Event()
+        build = MagicMock()
+
+        def recover(*_args, **_kwargs):
+            loop.call_soon_threadsafe(started.set)
+            assert finish.wait(timeout=5)
+
+        monkeypatch.setattr(reimbursement_files, "_recover_excel_preview_ocr", recover)
+        monkeypatch.setattr(reimbursement_files, "generate_expense_workbook", build)
+        preview = asyncio.create_task(reimbursement_files.generate_draft_excel_preview(
+            actor=PERSONAL_ACTOR, employee_name="合成员工", draft_id=identifier,
+            expected_revision=4, settings=client.app.state.settings,
+            session_factory=factory, as_pdf=True, ocr_recovery_session=login,
+        ))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            preview.cancel()
+            await asyncio.sleep(0)
+            assert not preview.done()
+        finally:
+            finish.set()
+            await asyncio.gather(preview, return_exceptions=True)
+        assert preview.cancelled()
+        build.assert_not_called()
+
+    asyncio.run(verify_cleanup())
 
 
 @pytest.mark.parametrize("stage", ["print-copy", "converter-cleanup"])

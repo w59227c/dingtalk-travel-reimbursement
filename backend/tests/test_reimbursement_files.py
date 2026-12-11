@@ -16,7 +16,7 @@ from conftest import mock_login
 from fastapi.testclient import TestClient
 from openpyxl import load_workbook
 from PIL import Image
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, event, func, select, update
 from sqlalchemy.orm import Session
 
 from app.api import reimbursement_files as reimbursement_files_api
@@ -34,6 +34,7 @@ from app.models.reimbursement import (
 from app.models.session import UserSession
 from app.ocr.engine import FakeOcrEngine
 from app.ocr.types import OcrLine
+from app.services import reimbursement_files
 from app.services.dingtalk import DepartmentIdentity, DingTalkIdentity
 from app.services.file_coordination import SessionFilesRetired, UploadBusy
 from app.services.reimbursement_drafts import DraftActor
@@ -1034,6 +1035,99 @@ def test_patch_and_delete_use_revision_cas_and_delete_physical_first(client_fact
     assert repeated.json()["data"]["revision"] == 4
 
 
+@pytest.mark.parametrize("operation", ["upload", "edit"])
+def test_material_write_returns_the_file_from_its_own_revision(
+    client_factory, monkeypatch, operation,
+) -> None:
+    client = client_factory(auth_mock_enabled=True)
+    csrf = str(mock_login(client)["csrfToken"])
+    second_page = TestClient(client.app, cookies=client.cookies)
+    headers = {"X-CSRF-Token": csrf}
+    draft_id = _insert_draft(client)
+    files_path = f"/api/reimbursements/drafts/{draft_id}/files"
+    first_name, later_name = "合成材料 A.png", "合成材料 B.png"
+    competing = None
+
+    def edit_from_second_page():
+        nonlocal competing
+        listed = second_page.get(files_path).json()["data"]
+        (file,) = listed["items"]
+        assert file["name"] == first_name
+        competing = second_page.patch(f"{files_path}/{file['id']}", headers=headers, json={
+            "expectedRevision": listed["revision"], "name": later_name,
+        })
+        assert competing.status_code == 200, competing.text
+
+    if operation == "upload":
+        quota = client.app.state.reimbursement_quota
+        finalize = quota.finalize_draft_file
+
+        def finalize_then_edit(*args, **kwargs):
+            result = finalize(*args, **kwargs)
+            edit_from_second_page()
+            return result
+
+        monkeypatch.setattr(quota, "finalize_draft_file", finalize_then_edit)
+        response = _upload(client, csrf, draft_id, revision=1, name=first_name)
+        expected_revision = 2
+    else:
+        uploaded = _upload(client, csrf, draft_id, revision=1)
+        assert uploaded.status_code == 201, uploaded.text
+        file_id = uploaded.json()["data"]["file"]["id"]
+        commit = Session.commit
+
+        def commit_then_edit(database):
+            commit(database)
+            with client.app.state.database_session_factory() as other:
+                if other.get(ReimbursementDraft, draft_id).revision != 3:
+                    return
+            edit_from_second_page()
+
+        monkeypatch.setattr(Session, "commit", commit_then_edit)
+        response = client.patch(f"{files_path}/{file_id}", headers=headers, json={
+            "expectedRevision": 2, "name": first_name,
+        })
+        expected_revision = 3
+
+    assert response.is_success, response.text
+    returned = response.json()["data"]
+    assert (returned["revision"], returned["file"]["name"]) == (expected_revision, first_name)
+    assert competing is not None
+    latest = competing.json()["data"]
+    assert (latest["revision"], latest["file"]["name"]) == (expected_revision + 1, later_name)
+
+
+def test_file_list_keeps_items_from_its_snapshot_during_concurrent_edit(
+    client_factory, monkeypatch,
+) -> None:
+    client = client_factory(auth_mock_enabled=True)
+    csrf = str(mock_login(client)["csrfToken"])
+    draft_id = _insert_draft(client)
+    uploaded = _upload(client, csrf, draft_id, revision=1, name="合成材料 A.png")
+    assert uploaded.status_code == 201, uploaded.text
+    file_id = uploaded.json()["data"]["file"]["id"]
+    path = f"/api/reimbursements/drafts/{draft_id}/files"
+    original = reimbursement_files.require_owned_draft
+    edited = None
+
+    def read_then_edit(*args, **kwargs):
+        nonlocal edited
+        draft = original(*args, **kwargs)
+        if draft.revision == 2 and not kwargs.get("mutable") and edited is None:
+            edited = client.patch(f"{path}/{file_id}", headers={"X-CSRF-Token": csrf}, json={
+                "expectedRevision": 2, "name": "合成材料 B.png",
+            })
+            assert edited.status_code == 200, edited.text
+        return draft
+
+    monkeypatch.setattr(reimbursement_files, "require_owned_draft", read_then_edit)
+    earlier = client.get(path).json()["data"]
+    assert (earlier["revision"], earlier["items"][0]["name"]) == (2, "合成材料 A.png")
+    assert edited is not None
+    latest = client.get(path).json()["data"]
+    assert (latest["revision"], latest["items"][0]["name"]) == (3, "合成材料 B.png")
+
+
 @pytest.mark.parametrize("damage", ["missing", "hash_mismatch"])
 def test_expense_source_conversion_reports_missing_or_changed_original(
     client_factory, damage: str,
@@ -1644,10 +1738,12 @@ def test_excel_preview_recalculates_from_saved_draft_without_submission_side_eff
         assert database.scalar(select(func.count()).select_from(ReimbursementUpload)) == 0
 
 
+@pytest.mark.parametrize("configured", [False, True])
 def test_excel_preview_recovers_stale_ocr_and_requires_explicit_disposition(
     client_factory,
     monkeypatch,
     synthetic_preview_catalog,
+    configured,
 ) -> None:
     from test_reimbursement_drafts import _catalog
 
@@ -1658,6 +1754,8 @@ def test_excel_preview_recovers_stale_ocr_and_requires_explicit_disposition(
     )
     client = client_factory(auth_mock_enabled=True)
     csrf = str(mock_login(client)["csrfToken"])
+    if configured:
+        assert client.get("/api/settings").status_code == 200
     draft_id = _insert_draft(client, amount="44.89")
     uploaded = _upload(client, csrf, draft_id, revision=1)
     assert uploaded.status_code == 201
@@ -1673,8 +1771,23 @@ def test_excel_preview_recovers_stale_ocr_and_requires_explicit_disposition(
         )
         database.commit()
 
+    path = f"/api/reimbursements/drafts/{draft_id}/excel-preview"
+    direct = client.get(path, params={"expectedRevision": 2})
+    assert direct.status_code == 409, direct.text
+    ticket = client.post(
+        f"{path}-ticket", headers={"X-CSRF-Token": csrf}, json={"expectedRevision": 2},
+    )
+    assert ticket.status_code == 200, ticket.text
+    token = ticket.json()["data"]["downloadToken"]
+    native = client.get(f"{path}/native", headers={"X-Reimbursement-Download-Token": token})
+    assert native.status_code == 409, native.text
+    with client.app.state.database_session_factory() as database:
+        file = database.get(ReimbursementDraftFile, file_id)
+        assert file.ocr_status == "RUNNING"
+        assert json.loads(file.ocr_result_json)["operationId"] == "interrupted-operation"
+
     response = client.post(
-        f"/api/reimbursements/drafts/{draft_id}/excel-preview",
+        path,
         headers={"X-CSRF-Token": csrf},
         json={"expectedRevision": 2},
     )
@@ -1690,6 +1803,7 @@ def test_excel_preview_recovers_stale_ocr_and_requires_explicit_disposition(
             "requestId": "fixture-ocr-before-restart",
         }
         draft = database.get(ReimbursementDraft, draft_id)
+        assert draft.revision == 2
         value = json.loads(draft.input_json)
         value["dismissedOcrFileIds"] = [file_id]
         draft.input_json = json.dumps(value)
@@ -1708,6 +1822,81 @@ def test_excel_preview_recovers_stale_ocr_and_requires_explicit_disposition(
         json={"expectedRevision": 3},
     )
     assert resolved.status_code == 200
+
+
+@pytest.mark.parametrize("endpoint", ["excel-preview", "attachment-preview/excel"])
+@pytest.mark.parametrize("change", ["expire_session", "replace_draft"])
+def test_excel_preview_rechecks_authority_before_recovering_ocr(
+    client_factory, monkeypatch, synthetic_preview_catalog, endpoint, change,
+) -> None:
+    from test_reimbursement_drafts import _catalog
+
+    monkeypatch.setattr(
+        reimbursement_files, "require_submission_ready_catalog", lambda _: _catalog(),
+    )
+    client = client_factory(auth_mock_enabled=True)
+    headers = {"X-CSRF-Token": str(mock_login(client)["csrfToken"])}
+    draft_id = _insert_draft(client)
+    uploaded = _upload(client, headers["X-CSRF-Token"], draft_id, revision=1)
+    assert uploaded.status_code == 201
+    file_id = uploaded.json()["data"]["file"]["id"]
+    factory = client.app.state.database_session_factory
+    engine = client.app.state.database_engine
+    with factory() as database:
+        file = database.get(ReimbursementDraftFile, file_id)
+        file.ocr_status = "RUNNING"
+        marker = json.dumps({"operationId": "synthetic-interrupted-ocr"})
+        file.ocr_result_json = marker
+        file.updated_at = utc_now() - timedelta(
+            seconds=client.app.state.settings.ocr_operation_timeout_seconds + 31
+        )
+        database.commit()
+
+    checked_preview = reimbursement_files_api.verify_delegated_saved_approvals
+    recovery_pending = False
+    changed = False
+
+    async def check_preview_then_arm(*args, **kwargs):
+        nonlocal recovery_pending
+        await checked_preview(*args, **kwargs)
+        recovery_pending = True
+
+    def change_authority_before_first_write(_connection, _cursor, statement, *_):
+        nonlocal changed
+        if changed or not recovery_pending or not (
+            statement == "BEGIN IMMEDIATE"
+            or statement.startswith("UPDATE reimbursement_draft_files ")
+        ):
+            return
+        changed = True
+        with factory() as other:
+            if change == "expire_session":
+                other.execute(update(UserSession).values(expires_at=utc_now()))
+            else:
+                draft = other.get(ReimbursementDraft, draft_id)
+                draft.workspace_retired = True
+                draft.revision += 1
+            other.commit()
+
+    monkeypatch.setattr(
+        reimbursement_files_api, "verify_delegated_saved_approvals", check_preview_then_arm,
+    )
+    event.listen(engine, "before_cursor_execute", change_authority_before_first_write)
+    try:
+        response = client.post(
+            f"/api/reimbursements/drafts/{draft_id}/{endpoint}",
+            headers=headers, json={"expectedRevision": 2},
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", change_authority_before_first_write)
+    assert changed
+    with factory() as database:
+        file = database.get(ReimbursementDraftFile, file_id)
+        assert (file.ocr_status, file.ocr_result_json) == ("RUNNING", marker)
+    expected = (401, "UNAUTHORIZED") if change == "expire_session" else (
+        409, "REIMBURSEMENT_DRAFT_REVISION_CONFLICT",
+    )
+    assert (response.status_code, response.json()["error"]["code"]) == expected
 
 
 @pytest.mark.parametrize("grant", ("employee", "department"))

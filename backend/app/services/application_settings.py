@@ -107,10 +107,12 @@ def _admin_settings_snapshot(database: Session, corp_id: str) -> AdminSettingsSn
     )
 
 
-def ensure_expense_setting_rows(database: Session) -> dict[str, Setting]:
-    """Seed the complete set of current application settings."""
+def ensure_expense_setting_rows(
+    database: Session, *, persist_missing: bool = True
+) -> dict[str, Setting]:
+    """Resolve missing settings, optionally persisting their defaults."""
 
-    changed = False
+    missing: list[Setting] = []
     rows: dict[str, Setting] = {}
     for trip_type, key in RATE_KEYS.items():
         row = database.get(Setting, key)
@@ -124,29 +126,26 @@ def ensure_expense_setting_rows(database: Session) -> dict[str, Setting]:
                 key=key,
                 value=legacy.value if legacy else format(DEFAULT_RATES[trip_type], ".2f"),
             )
-            database.add(row)
-            changed = True
+            missing.append(row)
         rows[key] = row
 
     mode = database.get(Setting, CALCULATION_MODE_KEY)
     if mode is None:
         mode = Setting(key=CALCULATION_MODE_KEY, value=DEFAULT_CALCULATION_MODE)
-        database.add(mode)
-        changed = True
+        missing.append(mode)
     rows[CALCULATION_MODE_KEY] = mode
     title = database.get(Setting, APP_TITLE_KEY)
     if title is None:
         title = Setting(key=APP_TITLE_KEY, value=DEFAULT_APP_TITLE)
-        database.add(title)
-        changed = True
+        missing.append(title)
     rows[APP_TITLE_KEY] = title
     admins = database.get(Setting, ADMIN_USER_IDS_KEY)
     if admins is None:
         admins = Setting(key=ADMIN_USER_IDS_KEY, value="[]")
-        database.add(admins)
-        changed = True
+        missing.append(admins)
     rows[ADMIN_USER_IDS_KEY] = admins
-    if changed:
+    if persist_missing and missing:
+        database.add_all(missing)
         database.commit()
     return rows
 
@@ -175,8 +174,8 @@ def _validated_rate(row: Setting, key: str) -> Decimal:
     return amount.quantize(MONEY_QUANTUM)
 
 
-def get_expense_settings(database: Session) -> ExpenseSettings:
-    rows = ensure_expense_setting_rows(database)
+def get_expense_settings(database: Session, *, persist_missing: bool = True) -> ExpenseSettings:
+    rows = ensure_expense_setting_rows(database, persist_missing=persist_missing)
     rates = {trip_type: _validated_rate(rows[key], key) for trip_type, key in RATE_KEYS.items()}
     mode = rows[CALCULATION_MODE_KEY]
     if mode.value != DEFAULT_CALCULATION_MODE:

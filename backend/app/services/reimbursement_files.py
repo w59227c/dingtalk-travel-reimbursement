@@ -85,7 +85,6 @@ from app.services.process_jobs import (
 from app.services.receipt_bundle import render_receipt_bundle_preview
 from app.services.receipt_keywords import load_receipt_keyword_rules
 from app.services.reimbursement_drafts import (
-    CatalogBinding,
     DraftActor,
     apply_ocr_evidence,
     bump_owned_draft_revision,
@@ -93,7 +92,6 @@ from app.services.reimbursement_drafts import (
     detach_draft_file_from_input,
     detach_draft_files_from_input,
     require_complete_draft_input,
-    require_draft_catalog_binding,
     require_general_draft_options,
     require_owned_draft,
     require_previewable_draft,
@@ -124,6 +122,7 @@ from app.services.reimbursement_staging import (
     StagingObjectExists,
     StagingObjectNotFound,
 )
+from app.services.sessions import SessionIdentity
 from app.services.subsidy_calculation import (
     calculate_trip_subsidies,
     merge_overlapping_subsidy_trips,
@@ -482,6 +481,9 @@ async def persist_draft_upload(
     content_sha256 = await asyncio.to_thread(_sha256_file, worker_path)
 
     with session_factory() as database:
+        if upload_operation_id:
+            # A replay returns an existing file and its draft revision together.
+            database.connection().exec_driver_sql("BEGIN")
         draft = require_owned_draft(
             database,
             draft_id=draft_id,
@@ -616,7 +618,7 @@ async def persist_draft_upload(
             upload.file,
             expected_size=size_bytes,
         )
-        new_revision = quota.finalize_draft_file(
+        new_revision, file = quota.finalize_draft_file(
             owner,
             reservation,
             staged,
@@ -628,10 +630,7 @@ async def persist_draft_upload(
             _abandon_upload_without_masking_error(quota, owner, reservation)
         raise
 
-    with session_factory() as database:
-        actor.require_current_delegation(database)
-        file = _require_active_file(database, draft_id=draft_id, file_id=reservation.record_id)
-        return DraftFileMutationResult(revision=new_revision, file=_snapshot(file))
+    return DraftFileMutationResult(revision=new_revision, file=_snapshot(file))
 
 
 async def validate_expense_source_conversion(
@@ -788,9 +787,10 @@ def update_draft_file(
             .values(input_json=detached_input_json)
             .execution_options(synchronize_session=False)
         )
+    database.flush()
+    result = DraftFileMutationResult(revision=new_revision, file=_snapshot(file))
     database.commit()
-    database.refresh(file)
-    return DraftFileMutationResult(revision=new_revision, file=_snapshot(file))
+    return result
 
 
 def begin_draft_files_clear(
@@ -1407,6 +1407,29 @@ async def generate_draft_bundle_preview(
     return content
 
 
+def _recover_excel_preview_ocr(
+    session_factory: sessionmaker[Session],
+    *,
+    login: SessionIdentity,
+    actor: DraftActor,
+    draft_id: str,
+    expected_revision: int,
+    ocr_timeout_seconds: int,
+) -> None:
+    with session_factory() as database:
+        database.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        login.require_active(database)
+        draft = require_previewable_draft(
+            database, actor=actor, draft_id=draft_id, expected_revision=expected_revision,
+        )
+        if draft.status != ReimbursementDraftStatus.LOCKED.value and recover_stale_running_ocr(
+            database, draft_id=draft.id, ocr_timeout_seconds=ocr_timeout_seconds,
+        ):
+            # Keep the OCR retry available even if this draft cannot be rendered yet.
+            login.require_active(database)
+            database.commit()
+
+
 async def generate_draft_excel_preview(
     *,
     actor: DraftActor,
@@ -1416,7 +1439,18 @@ async def generate_draft_excel_preview(
     settings: Settings,
     session_factory: sessionmaker[Session],
     as_pdf: bool = False,
+    ocr_recovery_session: SessionIdentity | None = None,
 ) -> WorkbookResult:
+    if ocr_recovery_session is not None:
+        await run_preview_workbook_step(partial(
+            _recover_excel_preview_ocr,
+            session_factory,
+            login=ocr_recovery_session,
+            actor=actor,
+            draft_id=draft_id,
+            expected_revision=expected_revision,
+            ocr_timeout_seconds=settings.ocr_operation_timeout_seconds,
+        ))
     with session_factory() as database:
         snapshot = _workbook_preview_snapshot(
             database,
@@ -1501,11 +1535,6 @@ def _workbook_preview_snapshot(
         actor=actor,
         expected_revision=expected_revision,
     )
-    recover_stale_running_ocr(
-        database,
-        draft_id=draft.id,
-        ocr_timeout_seconds=settings.ocr_operation_timeout_seconds,
-    )
     if draft.status == ReimbursementDraftStatus.LOCKED.value:
         submission = database.scalar(
             select(ReimbursementSubmission).where(ReimbursementSubmission.draft_id == draft.id)
@@ -1545,7 +1574,7 @@ def _workbook_preview_snapshot(
         get_general_catalog if draft.kind == "general" else require_submission_ready_catalog
     )(database)
     if catalog.is_general:
-        require_draft_catalog_binding(draft, CatalogBinding.from_catalog(catalog))
+        require_general_draft_options(draft, catalog)
     calculation = validate_and_calculate_input(
         database,
         catalog=catalog,
@@ -1878,9 +1907,10 @@ def _finish_ocr(
             separators=(",", ":"),
             sort_keys=True,
         )
+        database.flush()
+        result = DraftFileMutationResult(revision=draft.revision, file=_snapshot(file))
         database.commit()
-        database.refresh(file)
-        return DraftFileMutationResult(revision=draft.revision, file=_snapshot(file))
+        return result
 
 
 def _settle_interrupted_ocr_without_revision(

@@ -141,6 +141,8 @@ def get_files(
     current: Annotated[CurrentSession, Depends(get_reimbursement_session)],
     history: bool = False,
 ) -> dict[str, object]:
+    # Keep the file list and its draft revision in one SQLite read snapshot.
+    database.connection().exec_driver_sql("BEGIN")
     revision, files, pending_uploads = list_draft_files(
         database,
         draft_id=draft_id,
@@ -622,6 +624,7 @@ async def preview_excel(
         database=database,
         current=current,
         history=history,
+        recover_interrupted_ocr=True,
     )
 
 
@@ -670,6 +673,7 @@ async def preview_attachment(
                 database=database,
                 current=current,
                 as_pdf=True,
+                recover_interrupted_ocr=True,
             ),
             cancelled,
         )
@@ -854,10 +858,12 @@ async def _excel_preview_response(
     database: Session,
     current: CurrentSession,
     history: bool = False,
+    recover_interrupted_ocr: bool = False,
 ) -> StreamingResponse:
     result = await _generate_checked_excel(
         draft_id=draft_id, expected_revision=expected_revision, request=request,
         database=database, current=current, history=history,
+        recover_interrupted_ocr=recover_interrupted_ocr,
     )
     return StreamingResponse(
         iter((result.content,)),
@@ -923,6 +929,7 @@ async def _generate_checked_excel(
     current: CurrentSession,
     history: bool = False,
     as_pdf: bool = False,
+    recover_interrupted_ocr: bool = False,
 ) -> WorkbookResult:
     login = SessionIdentity.from_record(current.record)
     actor = history_draft_actor(database, current, draft_id) if history else draft_actor(current)
@@ -968,6 +975,7 @@ async def _generate_checked_excel(
         settings=request.app.state.settings,
         session_factory=request.app.state.database_session_factory,
         as_pdf=as_pdf,
+        ocr_recovery_session=login if recover_interrupted_ocr and not locked else None,
     )
     login.require_active(database)
     return result

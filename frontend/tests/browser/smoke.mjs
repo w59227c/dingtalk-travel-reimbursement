@@ -2825,17 +2825,48 @@ async function settingsNavigation(page, mobile) {
 }
 
 async function attendanceSyncControls(page, mobile) {
-  currentCase = mobile ? 'mobile-attendance-sync-controls' : 'desktop-attendance-sync-controls'
+  currentCase = `attendance-sync-controls-${page.viewportSize().width}`
   const origin = new URL(page.url()).origin
   const path = '**/api/admin/attendance-calendars/sync'
+  const listPath = origin + '/api/admin/attendance-calendars'
   let reads = 0
   let checks = 0
+  let completedYear
+  let failListRead = false
+  const listHandler = localRoute(origin, route => {
+    if (completedYear === undefined || failListRead) {
+      failListRead = false
+      return route.fulfill({ status: 504, json: {
+        error: { code: 'SYNTHETIC_TIMEOUT', message: '年度安排列表读取超时' },
+        requestId: 'browser-calendar-list-timeout',
+      } })
+    }
+    const items = [new Date().getFullYear(), completedYear].map(year => ({
+      year, revision: 'synthetic-calendar', complete: true, legacy: false,
+      updatedAt: '2042-01-01T00:00:00Z', sourceYears: [year],
+      noticeTitle: '合成年安排', days: [],
+    }))
+    return route.fulfill({ json: { data: { items } } })
+  })
+  await page.route(listPath, listHandler)
   const finishFirstFetch = Promise.withResolvers()
   await page.route(path, localRoute(origin, async route => {
     if (route.request().method() === 'POST') {
       const { year } = route.request().postDataJSON()
       const failed = checks++ === 0
       if (failed) await finishFirstFetch.promise
+      if (checks === 3) {
+        completedYear = year
+        failListRead = true
+        return route.fulfill({ json: { data: {
+          enabled: false, startMonth: 11, intervalDays: 5, source: 'holiday_cn',
+          attempt: { year, outcome: 'completed' },
+          items: [{
+            year, status: 'completed', lastAttemptAt: null, nextAttemptAt: null,
+            completedAt: '2042-01-01T00:00:00Z', errorCode: '', message: '',
+          }],
+        } } })
+      }
       const attempt = failed ? {
         year, outcome: 'failed', errorCode: 'CALENDAR_SYNC_STORAGE',
         message: '保存节假日安排失败，可稍后重试或手动录入。', requestId: 'browser-calendar-storage',
@@ -2857,15 +2888,13 @@ async function attendanceSyncControls(page, mobile) {
       requestId: 'browser-calendar-timeout',
     } })
   }))
-  const originalViewport = page.viewportSize()
-  if (mobile) await page.setViewportSize({ width: 320, height: originalViewport.height })
   try {
     await page.goto((mobile ? '/m/settings' : '/admin/settings') + '#attendance-calendar')
     const calendar = page.getByTestId('attendance-calendar-settings')
     const refresh = calendar.getByRole('button', { name: '刷新状态', exact: true })
     await calendar.getByText('读取失败', { exact: true }).waitFor()
     await calendar.getByText('browser-calendar-timeout', { exact: true }).waitFor()
-    await assertColor(calendar.locator('.request-reference'), 'color', 'rgb(140, 141, 148)')
+    await assertColor(calendar.locator('.calendar-sync-status-note .request-reference'), 'color', 'rgb(140, 141, 148)')
     const before = await refresh.boundingBox()
     assert(before)
     await refresh.click()
@@ -2879,7 +2908,7 @@ async function attendanceSyncControls(page, mobile) {
 
     const year = calendar.getByLabel('联网获取年份')
     const current = Number(await year.inputValue())
-    const alternate = current % 10 === 9 ? current - 1 : current + 1
+    const alternate = current % 10 === 0 ? current + 2 : current - 1
     const getYear = calendar.getByRole('button', { name: '立即获取', exact: true })
     const yearBox = await year.boundingBox()
     const buttonBox = await getYear.boundingBox()
@@ -2916,10 +2945,21 @@ async function attendanceSyncControls(page, mobile) {
     await getYear.click()
     await calendar.getByText(`${alternate} 年获取尚未完成，请稍后刷新状态。`, { exact: true }).waitFor()
     assert.equal(checks, 2)
+
+    await getYear.click()
+    await calendar.getByText(`${alternate} 年安排已维护`, { exact: true }).waitFor()
+    await calendar.getByText('年度安排列表读取超时', { exact: true }).waitFor()
+    assert.equal(await calendar.getByText(/尚未维护年度安排/u).count(), 0)
+    assert.equal(await year.inputValue(), String(alternate))
+    await refresh.click()
+    await calendar.getByRole('button', { name: `查看 ${alternate} 年日历`, exact: true }).waitFor()
+    assert.equal(await calendar.getByText('年度安排列表读取超时', { exact: true }).count(), 0)
+    assert.equal(await year.inputValue(), String(alternate))
+    assert.equal(checks, 3)
   } finally {
     finishFirstFetch.resolve()
     await page.unroute(path)
-    await page.setViewportSize(originalViewport)
+    await page.unroute(listPath, listHandler)
     await page.goto(mobile ? '/m' : '/')
   }
   console.log(`PASS ${currentCase}`)
@@ -4672,6 +4712,89 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
   console.log(`PASS ${currentCase}`)
 }
 
+async function retiredBudgetRecovery(page, context, mobile, draft, csrfToken, approvalLimited = false) {
+  currentCase = `retired-budget-recovery-${page.viewportSize().width}`
+  const before = await data(await context.request.get(draft.path))
+  const headers = { 'X-CSRF-Token': csrfToken }
+  const files = await data(await context.request.get(`${draft.path}/files`))
+  const sourceId = before.input.items.find(item => item.sourceFileId)?.sourceFileId
+  let revision = before.revision
+  if (files.items.find(file => file.id === sourceId)?.ocrStatus === 'NOT_REQUESTED') {
+    const recognized = await data(await context.request.post(`${draft.path}/files/${sourceId}/ocr`, {
+      headers, data: { expectedRevision: revision },
+    }))
+    revision = recognized.revision
+  }
+  if (before.input.items.some(item => Number(item.amount) > 500 && !item.paymentProofFileIds?.length)) {
+    await data(await context.request.put(draft.path, { headers, data: {
+      expectedRevision: revision,
+      input: { ...before.input, items: before.input.items.map(item => Number(item.amount) > 500
+        ? { ...item, paymentProofFileIds: [draft.proofId] } : item) },
+    } }))
+  }
+  const origin = new URL(page.url()).origin
+  const review = origin + draft.path + '/review'
+  const options = '**/api/oa/reimbursements/options?*'
+  const config = '**/api/config/public'
+  const replacement = { value: 'synthetic-new-budget', label: '合成可用预算代码', key: null }
+  let rejectedReview = false
+  let storedReads = 0
+  let liveReads = 0
+  await page.route(config, localRoute(origin, async route => {
+    const response = await route.fetch()
+    const payload = await response.json()
+    payload.data.oaSubmissionEnabled = true
+    return route.fulfill({ response, json: payload })
+  }))
+  await page.route(review, localRoute(origin, route => {
+    rejectedReview = true
+    return route.fulfill(approvalLimited
+      ? failure(429, 'DINGTALK_RATE_LIMITED', '关联审批读取限流，请稍后重试')
+      : failure(422, 'REIMBURSEMENT_BUDGET_OPTION_INVALID', '预算代码已停用，请重新选择'))
+  }))
+  await page.route(options, localRoute(origin, async route => {
+    if (!rejectedReview) return route.fallback()
+    if (new URL(route.request().url()).searchParams.get('storedOnly') !== 'true') {
+      liveReads += 1
+      return route.fulfill(failure(429, 'DINGTALK_API_QUOTA_EXCEEDED', '合成钉钉调用额度已用完'))
+    }
+    storedReads += 1
+    const response = await route.fetch()
+    const payload = await response.json()
+    payload.data.budgetCodeOptions = [replacement]
+    return route.fulfill({ response, json: payload })
+  }))
+  try {
+    await page.goto(mobile ? '/m' : '/')
+    await openKind(page, 'general', mobile)
+    if (mobile) await page.locator('.mobile-step-nav').getByRole('button', { name: /核对提交/ }).click()
+    await page.getByRole('button', { name: '提交 OA', exact: true }).click()
+    await page.getByRole('button', { name: '确认提交', exact: true }).click()
+    await page.getByText('原预算代码已停用，请重新选择', { exact: true }).first().waitFor({ state: 'attached' })
+    if (mobile) await page.locator('.mobile-step-nav button').first().click()
+    const budget = page.getByRole('combobox', { name: '预算代码', exact: true })
+    await budget.click()
+    await page.getByRole('option', { name: replacement.label, exact: true }).click({ trial: true })
+    await page.keyboard.press('Escape')
+    if (mobile) await page.locator('.mobile-step-nav').getByRole('button', { name: /费用材料/ }).click()
+    await page.getByTestId('edit-expense-item').filter({ visible: true }).first().click({ trial: true })
+    assert.equal(storedReads, 1)
+    assert.equal(liveReads, 0)
+  } finally {
+    await page.unroute(review)
+    await page.unroute(options)
+    await page.unroute(config)
+    const current = await data(await context.request.get(draft.path))
+    if (current.revision !== before.revision) {
+      await data(await context.request.put(draft.path, {
+        headers, data: { expectedRevision: current.revision, input: before.input },
+      }))
+    }
+    await page.goto(mobile ? '/m' : '/')
+  }
+  console.log(`PASS ${currentCase}`)
+}
+
 async function saveBeforeLeaving(page, context, mobile, kind, draft) {
   currentCase = `${mobile ? 'mobile' : 'desktop'}-${kind}-save-navigation`
   await openKind(page, kind, mobile)
@@ -5104,6 +5227,7 @@ async function run(signal) {
       await associatePaymentProof(page, context, mobile, kind, fixture.drafts[kind], session.csrfToken)
       await saveBeforeLeaving(page, context, mobile, kind, fixture.drafts[kind])
     }
+    await retiredBudgetRecovery(page, context, mobile, fixture.drafts.general, session.csrfToken)
     await focusUploadIssue(page, mobile, fixture.png)
     await longApprovalSummary(page, mobile)
     await paymentProofCap(page, context, mobile, fixture.drafts.travel)
@@ -5131,6 +5255,7 @@ async function run(signal) {
       await requestDiagnostics(narrow, context, true, session.csrfToken)
       await switchFromLongTimeline(narrow, true)
       await openTimelineNeighborWhileLoading(narrow, true)
+      await attendanceSyncControls(narrow, true)
       await calendarDateAlignment(narrow, true)
       await departmentPickerLayout(narrow, true)
       await stableTemplatePicker(narrow, true)
@@ -5146,6 +5271,7 @@ async function run(signal) {
       await narrow.setViewportSize({ width: 320, height: 568 })
       await focusAfterLastUploadRetry(narrow, fixture.png, fixture.drafts.travel, session.csrfToken)
       await associatePendingWaybill(narrow, context, true, fixture.drafts.travel, session.csrfToken)
+      await retiredBudgetRecovery(narrow, context, true, fixture.drafts.general, session.csrfToken, true)
       await narrow.setViewportSize({ width: 320, height: 844 })
       await submissionNotices(narrow, true, fixture.drafts.travel)
       assert.equal(await narrow.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)

@@ -95,6 +95,7 @@ async def verify_general_approvals(
 
 # Up to 20 saved approvals are read in order under the shared DingTalk rate limiter.
 _SUBMISSION_APPROVAL_READ_TIMEOUT_SECONDS = 180
+GENERAL_PREFLIGHT_TIMEOUT_SECONDS = 195
 
 
 @asynccontextmanager

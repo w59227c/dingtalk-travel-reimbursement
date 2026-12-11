@@ -20,6 +20,7 @@ from app.schemas.common import json_responses, success
 from app.schemas.reimbursement_submissions import SubmitReimbursementRequest
 from app.schemas.responses import SubmissionData
 from app.services.general_approvals import (
+    GENERAL_PREFLIGHT_TIMEOUT_SECONDS,
     general_submission_prewrite_deadline,
     verify_general_submission_approvals,
 )
@@ -61,8 +62,6 @@ from app.services.sessions import (
     require_admin_csrf,
     selectable_departments,
 )
-
-_GENERAL_SUBMISSION_PREFLIGHT_TIMEOUT_SECONDS = 195
 
 router = APIRouter(tags=["reimbursement-submissions"])
 
@@ -171,7 +170,7 @@ async def submit_reimbursement(
     finish_before = None
     if draft_kind == "general":
         finish_before = (
-            asyncio.get_running_loop().time() + _GENERAL_SUBMISSION_PREFLIGHT_TIMEOUT_SECONDS
+            asyncio.get_running_loop().time() + GENERAL_PREFLIGHT_TIMEOUT_SECONDS
         )
         async with general_submission_prewrite_deadline(finish_before):
             await refresh_general_catalog(factory, workflow)

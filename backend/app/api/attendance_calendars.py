@@ -4,6 +4,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Path, Query, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.core.errors import ApiError
 from app.core.request_diagnostics import SystemIssue
@@ -113,7 +114,7 @@ async def apply_calendar(
     _current: Annotated[CurrentSession, Depends(require_admin_csrf)],
 ):
     body = await _body(request, NoticeApply)
-    result = apply_notice(database, body)
+    result = await run_in_threadpool(apply_notice, database, body)
     for year in result["items"]:
         if year["complete"]:
             request.app.state.request_diagnostics.observe_system(
@@ -129,5 +130,4 @@ def remove_calendar(
     _current: Annotated[CurrentSession, Depends(require_admin_csrf)],
     revision: Annotated[str, Query(min_length=1, max_length=36)],
 ):
-    delete_calendar(database, year, revision)
-    return success({"items": list_calendars(database)})
+    return success({"items": delete_calendar(database, year, revision)})

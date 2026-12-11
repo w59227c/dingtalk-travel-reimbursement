@@ -88,7 +88,8 @@ def calculate_trip_subsidies(
                 raise ApiError("ATTENDANCE_DATES_REQUIRED", "请核对并选择市内出差的出勤日期", 422)
             if any(day < trip.start_date or day > trip.end_date for day in trip.attendance_dates):
                 raise ApiError("INVALID_ATTENDANCE_DATES", "出勤日期必须位于所属审批日期内", 422)
-    settings = get_expense_settings(database)
+    # Draft responses and attachment previews must keep the caller's transaction.
+    settings = get_expense_settings(database, persist_missing=False)
     results: list[SubsidyCalculation] = []
     for trip in merge_overlapping_subsidy_trips(trips):
         trip_type = trip.subsidy_trip_type()

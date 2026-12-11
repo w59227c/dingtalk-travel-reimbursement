@@ -5,6 +5,7 @@ from collections.abc import Iterable, Sequence
 
 from sqlalchemy import update
 from sqlalchemy.orm import Session, sessionmaker
+from starlette.concurrency import run_in_threadpool
 
 from app.core.errors import ApiError
 from app.domain.categories import EXPENSE_CATEGORIES, ExpenseCategory
@@ -44,6 +45,14 @@ def subject_category(label: str) -> ExpenseCategory:
     return _CATEGORIES.get(label, ExpenseCategory.OTHER)
 
 
+def subject_category_changed_error(index: int) -> ApiError:
+    return ApiError(
+        "REIMBURSEMENT_SUBJECT_CATEGORY_CHANGED",
+        f"第 {index} 笔费用的科目类别已更新，请重新核对科目和所需材料",
+        409,
+    )
+
+
 def require_current_subject_categories(
     options: Sequence[FormOption],
     frozen_items: Iterable[tuple[str | None, ExpenseCategory]],
@@ -51,11 +60,7 @@ def require_current_subject_categories(
     categories = {option.value: subject_category(option.label) for option in options}
     for index, (value, category) in enumerate(frozen_items, 1):
         if value is None or categories.get(value) != category:
-            raise ApiError(
-                "REIMBURSEMENT_SUBJECT_CATEGORY_CHANGED",
-                f"第 {index} 笔费用的科目类别已更新，请重新核对科目和所需材料",
-                409,
-            )
+            raise subject_category_changed_error(index)
 
 
 def general_options(catalog: OaTemplateCatalogContract, key: str):
@@ -207,10 +212,20 @@ async def refresh_general_catalog(
     factory: sessionmaker[Session],
     workflow: DingTalkWorkflowClient,
 ) -> OaTemplateCatalogContract:
+    catalog = await run_in_threadpool(_read_general_catalog, factory)
+    live = await workflow.get_form_schema(catalog.reimbursement.process_code)
+    return await run_in_threadpool(_persist_live_catalog, factory, catalog, live)
+
+
+def _read_general_catalog(factory: sessionmaker[Session]) -> OaTemplateCatalogContract:
     with factory() as database:
-        catalog = get_general_catalog(database)
+        return get_general_catalog(database)
+
+
+def _persist_live_catalog(
+    factory: sessionmaker[Session], catalog: OaTemplateCatalogContract, live: FormSchema
+) -> OaTemplateCatalogContract:
     template = catalog.reimbursement
-    live = await workflow.get_form_schema(template.process_code)
     try:
         compatible = (
             classify_schema_change(

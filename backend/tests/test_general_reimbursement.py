@@ -11,7 +11,8 @@ import pytest
 from conftest import mock_login
 from fastapi.testclient import TestClient
 from openpyxl import load_workbook
-from sqlalchemy import select
+from sqlalchemy import event, select
+from sqlalchemy.orm import Session
 from test_oa_reimbursement_integration import (
     MAPPINGS,
     OA_INSTANCE_ID,
@@ -43,6 +44,7 @@ from app.models.reimbursement import ReimbursementDraft, ReimbursementSubmission
 from app.models.session import UserSession
 from app.services import (
     general_approvals,
+    general_reimbursement,
     receipt_bundle,
     reimbursement_drafts,
     reimbursement_files,
@@ -213,9 +215,11 @@ async def configure_profiles(app, workflow: GeneralWorkflow) -> None:
         )
 
 
+@pytest.mark.parametrize("first_check", ["attachment-preview/bundle", "review"])
 def test_general_budget_refresh_preserves_the_draft_and_requires_reselection_only_when_removed(
     client_factory,
     monkeypatch,
+    first_check,
 ):
     client = client_factory(auth_mock_enabled=True)
     headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
@@ -318,9 +322,13 @@ def test_general_budget_refresh_preserves_the_draft_and_requires_reselection_onl
     assert bundle.content.startswith(b"%PDF-")
 
     set_budgets((*initial_budgets[1:], new_budget))
-    bundle = client.post(bundle_path, headers=headers, json={"expectedRevision": revision})
-    assert bundle.status_code == 422, bundle.text
-    assert bundle.json()["error"]["code"] == "REIMBURSEMENT_BUDGET_OPTION_INVALID"
+    blocked = client.post(
+        f"{path}/{first_check}", headers=headers, json={"expectedRevision": revision}
+    )
+    assert blocked.status_code == 422, blocked.text
+    assert blocked.json()["error"]["code"] == "REIMBURSEMENT_BUDGET_OPTION_INVALID"
+    unchanged = client.get(path).json()["data"]
+    assert (unchanged["revision"], unchanged["status"]) == (revision, "DRAFT")
     edited = save(revision, description="停用后的合成草稿修改")
     assert edited.status_code == 200, edited.text
     draft = edited.json()["data"]
@@ -341,6 +349,12 @@ def test_general_budget_refresh_preserves_the_draft_and_requires_reselection_onl
         bundle_path, headers=headers, json={"expectedRevision": draft["revision"]},
     )
     assert bundle.status_code == 200, bundle.text
+    reviewed = client.post(
+        f"{path}/review", headers=headers, json={"expectedRevision": draft["revision"]}
+    )
+    assert reviewed.status_code == 200, reviewed.text
+    draft = reviewed.json()["data"]
+    assert draft["status"] == "REVIEW_READY"
     schema = workflow.schemas[GENERAL_CODE]
     workflow.schemas[GENERAL_CODE] = _schema(
         GENERAL_CODE,
@@ -373,6 +387,240 @@ def test_general_budget_refresh_preserves_the_draft_and_requires_reselection_onl
         },
     )
     assert duplicate.status_code == 409
+
+
+@pytest.mark.parametrize("operation", ["save", "review"])
+def test_draft_write_returns_its_own_revision_when_another_page_saves_before_response(
+    client_factory, monkeypatch, operation,
+):
+    first_page = client_factory(auth_mock_enabled=True)
+    headers = {"X-CSRF-Token": mock_login(first_page)["csrfToken"]}
+    asyncio.run(configure_profiles(first_page.app, GeneralWorkflow()))
+    second_page = TestClient(first_page.app, cookies=first_page.cookies)
+    root = "/api/reimbursements/drafts"
+    created = first_page.post(root, headers=headers, json={
+        "expectedRevision": 0, "kind": "general", "input": {"items": []},
+    })
+    assert created.status_code == 201, created.text
+    draft = created.json()["data"]
+    path = f"{root}/{draft['id']}"
+    item = {
+        "category": "office", "subjectValue": "synthetic-subject-0", "date": "2026-10-20",
+        "displayDate": "10月20日", "description": "合成页面 A", "amount": "15.00",
+    }
+    input_data = {
+        "companyValue": "synthetic-company", "budgetCodeValue": "synthetic-budget",
+        "items": [item],
+    }
+    if operation == "review":
+        saved = first_page.put(path, headers=headers, json={
+            "expectedRevision": draft["revision"], "input": input_data,
+        })
+        assert saved.status_code == 200, saved.text
+        uploaded = _upload(
+            first_page, headers["X-CSRF-Token"], draft["id"],
+            revision=saved.json()["data"]["revision"], name="synthetic-proof.png",
+            role="ATTACHMENT_ONLY", attachment_kind="other",
+        )
+        assert uploaded.status_code == 201, uploaded.text
+        draft["revision"] = uploaded.json()["data"]["revision"]
+
+    first_revision = draft["revision"] + 1
+    first_status = "DRAFT" if operation == "save" else "REVIEW_READY"
+    competing_saved = None
+    original_commit = Session.commit
+    factory = first_page.app.state.database_session_factory
+
+    def commit_then_save_from_second_page(database):
+        nonlocal competing_saved
+        original_commit(database)
+        if competing_saved is not None:
+            return
+        with factory() as other:
+            saved = other.get(ReimbursementDraft, draft["id"])
+            # Skip the live catalog refresh. Interleave only after the draft write.
+            if saved.revision != first_revision:
+                return
+        latest = second_page.get(path).json()["data"]
+        assert latest["status"] == first_status
+        competing = second_page.put(path, headers=headers, json={
+            "expectedRevision": latest["revision"],
+            "input": {
+                **latest["input"],
+                "items": [{
+                    **latest["input"]["items"][0], "description": "合成页面 B", "amount": "26.00",
+                }],
+            },
+        })
+        assert competing.status_code == 200, competing.text
+        competing_saved = competing.json()["data"]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Session, "commit", commit_then_save_from_second_page)
+        if operation == "save":
+            response = first_page.put(path, headers=headers, json={
+                "expectedRevision": draft["revision"], "input": input_data,
+            })
+        else:
+            response = first_page.post(f"{path}/review", headers=headers, json={
+                "expectedRevision": draft["revision"],
+            })
+        assert response.status_code == 200, response.text
+        returned = response.json()["data"]
+        assert (returned["revision"], returned["status"]) == (first_revision, first_status)
+        assert returned["input"]["items"][0]["description"] == "合成页面 A"
+        assert returned["totals"]["totalAmount"] == "15.00"
+        assert competing_saved is not None
+        assert competing_saved["revision"] == first_revision + 1
+        assert competing_saved["totals"]["totalAmount"] == "26.00"
+        conflict = first_page.put(path, headers=headers, json={
+            "expectedRevision": returned["revision"], "input": returned["input"],
+        })
+        assert conflict.status_code == 409, conflict.text
+        assert conflict.json()["error"]["code"] == "REIMBURSEMENT_DRAFT_REVISION_CONFLICT"
+        latest = second_page.get(path).json()["data"]
+        assert latest["revision"] == competing_saved["revision"]
+        assert latest["input"]["items"][0]["description"] == "合成页面 B"
+
+
+@pytest.mark.parametrize("refresh_during_save", [False, True])
+def test_review_requires_reconfirming_changed_subject_with_same_total(
+    client_factory, refresh_during_save,
+):
+    client = client_factory(auth_mock_enabled=True)
+    headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
+    workflow = GeneralWorkflow()
+    asyncio.run(configure_profiles(client.app, workflow))
+    root = "/api/reimbursements/drafts"
+    created = client.post(root, headers=headers, json={
+        "expectedRevision": 0, "kind": "general", "input": {"items": []},
+    })
+    assert created.status_code == 201, created.text
+    draft = created.json()["data"]
+    path = f"{root}/{draft['id']}"
+    data = {
+        "companyValue": "synthetic-company", "budgetCodeValue": "synthetic-budget",
+        "items": [{
+            "category": "office", "subjectValue": "synthetic-subject-0", "date": "2026-10-20",
+            "displayDate": "10月20日", "description": "合成费用", "amount": "15.00",
+        }],
+    }
+    saved = client.put(
+        path, headers=headers, json={"expectedRevision": draft["revision"], "input": data},
+    )
+    assert saved.status_code == 200, saved.text
+    uploaded = _upload(
+        client, headers["X-CSRF-Token"], draft["id"], revision=saved.json()["data"]["revision"],
+        name="synthetic-proof.png", role="ATTACHMENT_ONLY", attachment_kind="other",
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    revision = uploaded.json()["data"]["revision"]
+
+    schema = workflow.schemas[GENERAL_CODE]
+
+    def reclassify_subject(label):
+        labels = {"办公费": label, label: "办公费"}
+        workflow.schemas[GENERAL_CODE] = _schema(GENERAL_CODE, tuple(
+            replace(component, options=tuple(
+                replace(option, label=labels.get(option.label, option.label))
+                for option in component.options
+            )) if component.component_id == "subjects" else component
+            for component in schema.components
+        ))
+
+    reclassify_subject("招待费")
+    blocked = client.post(f"{path}/review", headers=headers, json={"expectedRevision": revision})
+    assert blocked.status_code == 409, blocked.text
+    assert blocked.json()["error"]["code"] == "REIMBURSEMENT_SUBJECT_CATEGORY_CHANGED"
+    for endpoint in ("excel-preview", "attachment-preview/excel", "attachment-preview/bundle"):
+        preview = client.post(
+            f"{path}/{endpoint}", headers=headers, json={"expectedRevision": revision},
+        )
+        assert preview.status_code == 409, preview.text
+        assert preview.json()["error"]["code"] == "REIMBURSEMENT_SUBJECT_CATEGORY_CHANGED"
+    current = client.get(path).json()["data"]
+    assert (current["revision"], current["status"]) == (revision, "DRAFT")
+    assert current["input"]["items"][0]["category"] == "office"
+
+    data["items"][0].update(
+        description="只修改费用说明",
+        receiptAttachmentFileIds=[uploaded.json()["data"]["file"]["id"]],
+    )
+    unrelated = client.put(
+        path, headers=headers, json={"expectedRevision": revision, "input": data},
+    )
+    assert unrelated.status_code == 200, unrelated.text
+    saved = unrelated.json()["data"]
+    assert saved["input"]["items"][0]["description"] == "只修改费用说明"
+    assert saved["input"]["items"][0]["category"] == "office"
+    revision = saved["revision"]
+    still_blocked = client.post(
+        f"{path}/review", headers=headers, json={"expectedRevision": revision},
+    )
+    assert still_blocked.status_code == 409, still_blocked.text
+    assert still_blocked.json()["error"]["code"] == "REIMBURSEMENT_SUBJECT_CATEGORY_CHANGED"
+
+    reclassify_subject("通讯费")
+    factory = client.app.state.database_session_factory
+    engine = client.app.state.database_engine
+    refreshed = False
+
+    def refresh_before_first_write(_connection, _cursor, statement, *_):
+        nonlocal refreshed
+        if refreshed or not (
+            statement == "BEGIN IMMEDIATE" or statement.startswith("UPDATE reimbursement_drafts ")
+        ):
+            return
+        refreshed = True
+        asyncio.run(refresh_general_catalog(factory, workflow))
+
+    if refresh_during_save:
+        event.listen(engine, "before_cursor_execute", refresh_before_first_write)
+    else:
+        options = client.get("/api/oa/reimbursements/options?kind=general")
+        assert options.status_code == 200, options.text
+    data["items"][0].update(category="hospitality")
+    try:
+        stale = client.put(
+            path, headers=headers, json={"expectedRevision": revision, "input": data},
+        )
+    finally:
+        if refresh_during_save:
+            event.remove(engine, "before_cursor_execute", refresh_before_first_write)
+    assert refreshed == refresh_during_save
+    assert stale.status_code == 409, stale.text
+    assert stale.json()["error"]["code"] == "REIMBURSEMENT_SUBJECT_CATEGORY_CHANGED"
+    stored = client.get(path).json()["data"]
+    assert (stored["revision"], stored["input"]["items"]) == (revision, saved["input"]["items"])
+
+    data["items"][0].update(category="communications")
+    confirmed = client.put(
+        path, headers=headers, json={"expectedRevision": revision, "input": data},
+    )
+    assert confirmed.status_code == 200, confirmed.text
+    ready = client.post(f"{path}/review", headers=headers, json={
+        "expectedRevision": confirmed.json()["data"]["revision"],
+    })
+    assert ready.status_code == 200, ready.text
+    assert ready.json()["data"]["input"]["items"][0]["category"] == "communications"
+    assert ready.json()["data"]["totals"]["totalAmount"] == "15.00"
+
+
+@pytest.mark.asyncio
+async def test_general_catalog_refresh_keeps_sqlite_off_the_event_loop(client_factory, monkeypatch):
+    client = client_factory(auth_mock_enabled=True)
+    workflow = GeneralWorkflow()
+    await configure_profiles(client.app, workflow)
+    get_catalog = general_reimbursement.get_general_catalog
+
+    def read_in_worker(database):
+        with pytest.raises(RuntimeError, match="no running event loop"):
+            asyncio.get_running_loop()
+        return get_catalog(database)
+
+    monkeypatch.setattr(general_reimbursement, "get_general_catalog", read_in_worker)
+    refreshed = await refresh_general_catalog(client.app.state.database_session_factory, workflow)
+    assert refreshed.reimbursement.process_code == GENERAL_CODE
 
 
 def test_admin_general_template_reports_the_persisted_schema_fingerprint(client_factory):
@@ -1184,12 +1432,15 @@ def test_general_rechecks_association_ownership_before_preview_and_submit(
             assert timed_out.json()["error"]["code"] == "OA_GENERAL_APPROVAL_CHECK_TIMEOUT"
     with monkeypatch.context() as stalled:
         stalled.setattr(workflow, "hold_schema", True)
-        stalled.setattr(
-            reimbursement_submissions, "_GENERAL_SUBMISSION_PREFLIGHT_TIMEOUT_SECONDS", 0.01
-        )
-        timed_out = client.post(submit_path, headers=submit_headers, json=revision)
-        assert timed_out.status_code == 504, timed_out.text
-        assert timed_out.json()["error"]["code"] == "OA_GENERAL_APPROVAL_CHECK_TIMEOUT"
+        for module in (reimbursement_drafts, reimbursement_submissions):
+            stalled.setattr(module, "GENERAL_PREFLIGHT_TIMEOUT_SECONDS", 0.01)
+        for endpoint, request_headers in (
+            (f"{path}/review", headers),
+            (submit_path, submit_headers),
+        ):
+            timed_out = client.post(endpoint, headers=request_headers, json=revision)
+            assert timed_out.status_code == 504, timed_out.text
+            assert timed_out.json()["error"]["code"] == "OA_GENERAL_APPROVAL_CHECK_TIMEOUT"
     with monkeypatch.context() as stalled:
         stalled.setattr(workflow, "timeout_details", True)
         for endpoint, request_headers in (
@@ -1811,7 +2062,7 @@ def test_general_reimbursement_separates_workspaces_and_submits_exact_frozen_sub
 
     def item(subject, description, amount, **fields):
         return {
-            "category": "other",
+            "category": {0: "office", 1: "local_transport", 2: "express", 13: "lodging"}[subject],
             "subjectValue": f"synthetic-subject-{subject}",
             "date": "2026-11-10",
             "displayDate": "11月10日",
@@ -1994,7 +2245,21 @@ def test_general_reimbursement_separates_workspaces_and_submits_exact_frozen_sub
                 f"{draft}/review", headers=headers, json={"expectedRevision": stored["revision"]}
             )
             assert retry.status_code == 409
-            assert "住宿明细" in retry.json()["error"]["message"]
+            assert retry.json()["error"]["code"] == "REIMBURSEMENT_SUBJECT_CATEGORY_CHANGED"
+            confirmed_input = stored["input"]
+            for line in confirmed_input["items"]:
+                if line["subjectValue"] == "synthetic-subject-0":
+                    line["category"] = "lodging"
+            reconfirmed = data(client.put(
+                draft, headers=headers,
+                json={"expectedRevision": stored["revision"], "input": confirmed_input},
+            ))
+            lacking_proof = client.post(
+                f"{draft}/review", headers=headers,
+                json={"expectedRevision": reconfirmed["revision"]},
+            )
+            assert lacking_proof.status_code == 409
+            assert "住宿明细" in lacking_proof.json()["error"]["message"]
         assert workflow.create_calls == 0
         return
     submitted = data(result, 202)

@@ -62,8 +62,8 @@ export function inputSignature(input: ReimbursementDraftInput): string {
       originalDetailsEdited: item.originalDetailsEdited ?? false,
       cnyAmountConfirmed: item.cnyAmountConfirmed ?? false,
       requiresCnyConfirmation: item.requiresCnyConfirmation ?? false,
-      // Ordinary expense categories are derived from the employee's selected OA option.
-      category: item.subjectValue ? undefined : item.category,
+      // An unchanged OA option value can have a new category that needs confirmation.
+      category: item.category,
       date: item.date,
       displayDate: item.displayDate,
       description: item.description,

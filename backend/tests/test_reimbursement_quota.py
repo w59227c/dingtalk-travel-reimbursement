@@ -295,7 +295,12 @@ def test_draft_file_reservation_moves_to_writing_and_finalizes_with_cas(
             "corp-test", "employee-1", "department-1", "测试部门",
             operator_user_id=operator_user_id,
         )
-        assert coordinator.finalize_draft_file(owner, reservation, staged, actor=actor) == 2
+        revision, finalized = coordinator.finalize_draft_file(
+            owner, reservation, staged, actor=actor
+        )
+        assert revision == 2
+        assert finalized.file_status == "ACTIVE"
+        assert finalized.sha256 == staged.sha256
 
     with Session(engine) as database:
         row = database.get(ReimbursementDraftFile, reservation.record_id)

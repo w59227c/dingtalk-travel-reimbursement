@@ -82,7 +82,7 @@ function responseError(code: string, message: string, status = 422): Error {
 }
 
 describe('persistent reimbursement draft store', () => {
-  it.each(['derived-category', 'amount', 'proof', 'subject', 'approval'] as const)(
+  it.each(['unchanged', 'category', 'amount', 'proof', 'subject', 'approval'] as const)(
     'reconciles a lost ordinary expense save without hiding a changed %s', async (change) => {
       const store = useReimbursementDraftStore()
       store.reimbursementKind = 'general'
@@ -93,14 +93,14 @@ describe('persistent reimbursement draft store', () => {
       const sent = structuredClone(original)
       sent.items[0]!.description = '合成费用说明'
       const readback = structuredClone(sent)
-      readback.items[0]!.category = 'other'
+      if (change === 'category') readback.items[0]!.category = 'hospitality'
       if (change === 'amount') readback.items[0]!.amount = '44.90'
       if (change === 'proof') readback.items[0]!.paymentProofFileIds = ['synthetic-other-file']
       if (change === 'subject') readback.items[0]!.subjectValue = 'synthetic-other-subject'
       if (change === 'approval') readback.generalApprovalIds = ['synthetic-other-approval']
       vi.mocked(getReimbursementDraft).mockResolvedValueOnce({ ...draft('draft-1', 2), kind: 'general', input: readback })
       vi.mocked(updateReimbursementDraft).mockRejectedValueOnce(new Error('Synthetic committed response lost'))
-      if (change === 'derived-category') {
+      if (change === 'unchanged') {
         await expect(store.saveDraft(sent)).resolves.toMatchObject({ revision: 2, input: readback })
         expect(store.currentDraft?.revision).toBe(2)
         expect(store.mutationError).toBe('')
@@ -1802,6 +1802,23 @@ describe('persistent reimbursement draft store', () => {
       expect(store.currentDraft?.input.budgetCodeValue).toBe(input.budgetCodeValue)
     },
   )
+
+  it.each([
+    { status: 'DRAFT', code: 'DINGTALK_RATE_LIMITED' },
+    { status: 'LOCKED', code: 'REIMBURSEMENT_BUDGET_OPTION_INVALID' },
+  ] as const)('leaves saved options alone on a $status preview error ($code)', async ({ status, code }) => {
+    const store = useReimbursementDraftStore()
+    store.reimbursementKind = 'general'
+    store.currentDraft = { ...draft(), kind: 'general', status }
+    const error = responseError(code, '预览暂不可用')
+    vi.mocked(getReimbursementDraftExcelPreview).mockRejectedValueOnce(error)
+
+    await expect(store.downloadExcelPreview()).rejects.toBe(error)
+
+    expect(getOaReimbursementOptions).not.toHaveBeenCalled()
+    expect(store.currentDraft?.status).toBe(status)
+    expect(store.mutationError).toContain('预览暂不可用')
+  })
 
   it.each(['desktop', 'mobile'] as const)('syncs a renamed general budget after successful %s Excel preview', async (mode) => {
     const store = useReimbursementDraftStore()

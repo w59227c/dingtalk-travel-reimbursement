@@ -197,6 +197,27 @@ def test_stale_preview_rejected_without_partial_changes(client_factory):
     assert items(client) == before
 
 
+def test_cross_year_only_change_invalidates_previous_delete_confirmation(client_factory):
+    client, headers = admin(client_factory)
+    assert save(client, headers, NOTICE_2025.replace("2025", "2019")).status_code == 200
+    (previous,) = items(client)
+    saved = save(client, headers, CROSS_NOTICE)
+    assert saved.status_code == 200, saved.text
+    adjacent, source = saved.json()["data"]["items"]
+    assert adjacent["year"] == 2018 and adjacent["sourceYears"] == [2019]
+    assert source["days"] == previous["days"]
+    assert source["revision"] != previous["revision"]
+
+    path = "/api/admin/attendance-calendars/2019"
+    stale = client.delete(path, headers=headers, params={"revision": previous["revision"]})
+    assert stale.status_code == 409, stale.text
+    assert stale.json()["error"]["code"] == "ATTENDANCE_CALENDAR_CONFLICT"
+    assert items(client) == [adjacent, source]
+    deleted = client.delete(path, headers=headers, params={"revision": source["revision"]})
+    assert deleted.status_code == 200, deleted.text
+    assert deleted.json()["data"]["items"] == items(client) == []
+
+
 def test_newer_notice_precedence_and_delete_restores_legacy_base(client_factory):
     client, headers = admin(client_factory)
     with client.app.state.database_session_factory() as database:

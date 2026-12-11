@@ -80,9 +80,9 @@
 | `POST /api/reimbursements/drafts/{draftId}/files/{fileId}/ocr` | 仅 `pending/needs_confirmation` 重新分类；`classified/confirmed` 的费用来源、行程单、住宿明细和运单明细沿用既定用途识别，其他材料和付款凭证拒绝单独 OCR 请求 |
 | `POST /api/reimbursements/drafts/{draftId}/attachment-preview/{kind}` | 使用有效 Session、CSRF 和已保存的 `expectedRevision`。`excel` 返回报销单打印版式 PDF，`bundle` 返回票据汇总 PDF。两种预览均复核可编辑普通费用的 OA 模板选项和可编辑代报草稿的审批抄送，锁定单沿用冻结快照。生成槽忙时返回 429，生成超时返回 504，客户端断开会取消生成并在收尾后释放槽位 |
 | `POST /api/reimbursements/drafts/{draftId}/excel-preview` | 传保存后的 `expectedRevision`，返回原格式 `.xlsx`。从报销记录下载时传查询参数 `history=true` |
-| `GET /api/reimbursements/drafts/{draftId}/excel-preview?expectedRevision=` | 使用当前登录 Session，按指定 revision 返回原格式 `.xlsx` |
+| `GET /api/reimbursements/drafts/{draftId}/excel-preview?expectedRevision=` | 使用当前登录 Session，按指定 revision 返回原格式 `.xlsx`，保持票据识别状态 |
 | `POST /api/reimbursements/drafts/{draftId}/excel-preview-ticket` | 校验归属、状态、版本和材料后签发 60 秒有效的原生下载凭证。从报销记录打开时传查询参数 `history=true` |
-| `GET /api/reimbursements/drafts/{draftId}/excel-preview/native` | 用 `X-Reimbursement-Download-Token` 校验凭证与绑定的 Session，按凭证记录的版本及历史范围返回原格式 `.xlsx` |
+| `GET /api/reimbursements/drafts/{draftId}/excel-preview/native` | 用 `X-Reimbursement-Download-Token` 校验凭证与绑定的 Session，按凭证记录的版本及历史范围返回原格式 `.xlsx`，保持票据识别状态 |
 | `GET /api/reimbursements/drafts/{draftId}/excel-preview/native-failure` | 用当前登录 Session 和原签名凭证读取本次原生下载的业务错误及请求编号，无记录时返回空 |
 
 上传要求有效会话、草稿归属、可编辑状态、revision 和 CSRF，按企业、报销人及实际经办人校验归属。请求体上限默认 25 MiB。`attachmentKind` 可用 `other`、`itinerary`、`hotel_bill`、`payment_proof` 和 `waybill`，费用来源仅用 `other`。原件、页面尺寸和单页预览统一校验归属、文件状态、有效期、大小与 SHA-256，响应禁止缓存。[材料限额](PRODUCT_CONTRACT.md#文件解析和资源防护)
@@ -130,7 +130,7 @@ OCR 请求体可传严格布尔值 `allowUploadOverlap: true`，仅供本批新�
 | `GET /api/admin/attendance-calendars/{year}/edit` | 读取该年度来源的逐日贡献及旧版基底，返回可编辑的日期段和 `editContext` |
 | `POST /api/admin/attendance-calendars/parse` | 离线解析 `{text}` 或手工修正，返回来源、问题、日期差异、`previewDigest` 和 `expectedRevisions`，只读 |
 | `POST /api/admin/attendance-calendars/apply` | 重新解析同一份输入并核对摘要和版本，原子更新相关年度。相同内容可幂等重试 |
-| `DELETE /api/admin/attendance-calendars/{year}?revision=…` | 校验 revision 后移除该年度来源的跨年贡献，并暂停该年度自动获取 |
+| `DELETE /api/admin/attendance-calendars/{year}?revision=…` | 校验来源年度 revision 后移除该年度来源的所有日期（含跨年贡献），并暂停该年度自动获取。仅修改跨年贡献也会更新来源年度的 revision |
 | `GET /api/admin/attendance-calendars/sync` | 读取自动获取状态 |
 | `POST /api/admin/attendance-calendars/sync` | 指定 `{year}` 立即获取，返回 `attempt`，已有租约而暂缓时返回 `202` |
 
@@ -152,7 +152,7 @@ OCR 请求体可传严格布尔值 `allowUploadOverlap: true`，仅供本批新�
 | `POST /api/oa/reimbursements/submissions/{submissionId}/recheck` | 当前办理人凭 CSRF 请求重新核对已知 OA 实例。无需额外参数 |
 | `POST /api/admin/oa/reimbursements/submissions/{submissionId}/recover` | 管理员凭 CSRF 补录核实的实例，或确认未创建，继续处理原任务 |
 
-普通费用核对时读取关联审批，正式提交锁定前刷新模板并复核关联审批。这些检查中的单次钉钉请求或整轮检查超时均返回 `504 / OA_GENERAL_APPROVAL_CHECK_TIMEOUT`。收到此响应后，草稿仍可编辑，revision 和提交任务保持原状。其他提交超时仍按结果待确认处理。
+普通费用核对和正式提交锁定前都刷新模板并复核关联审批。预算代码已停用时返回 `422 / REIMBURSEMENT_BUDGET_OPTION_INVALID`，重选后可继续。可编辑预览和核对时，已选科目的类别变化返回 `409 / REIMBURSEMENT_SUBJECT_CATEGORY_CHANGED`。可保存其他修改，原类别和材料关联保留。新增科目或确认新类别时，请求中的类别必须符合当前目录，否则保存返回相同错误。员工确认新类别后重新核对所需材料。这些检查中的单次钉钉请求或整轮检查超时均返回 `504 / OA_GENERAL_APPROVAL_CHECK_TIMEOUT`，草稿仍可编辑，revision 和提交任务保持原状。其他提交超时仍按结果待确认处理。
 
 提交请求：
 

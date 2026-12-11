@@ -11,7 +11,7 @@ from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 
 from sqlalchemy import Select, and_, case, delete, func, or_, select, update
-from sqlalchemy.orm import Session, undefer
+from sqlalchemy.orm import Session, sessionmaker, undefer
 from starlette.concurrency import run_in_threadpool
 
 from app.core.config import Settings
@@ -51,14 +51,19 @@ from app.schemas.reimbursements import (
 )
 from app.services.dingtalk import DepartmentIdentity
 from app.services.general_approvals import (
+    GENERAL_PREFLIGHT_TIMEOUT_SECONDS,
     approval_summary,
+    general_submission_prewrite_deadline,
     verify_general_approvals,
     verify_general_submission_approvals,
 )
 from app.services.general_reimbursement import (
     general_options,
     get_general_catalog,
+    refresh_general_catalog,
+    require_current_subject_categories,
     subject_category,
+    subject_category_changed_error,
 )
 from app.services.oa_template_profiles import (
     OaTemplateCatalogContract,
@@ -358,7 +363,6 @@ def create_reimbursement_draft(
             raise _template_changed_error()
         draft_input = _travel_accounting_input(draft_input, initial_travel.selection)
     bound_union_id = bind_department_for.dingtalk_union_id if bind_department_for else None
-    # Calculating subsidies can seed settings and commit on an empty database.
     calculation = validate_and_calculate_input(
         database,
         catalog=catalog,
@@ -441,8 +445,7 @@ def create_reimbursement_draft(
                         "已有当前报销，请确认新开后再替换",
                         409,
                     )
-                database.commit()
-                return draft_data(database, existing, now=created_at)
+                return commit_draft_snapshot(database, existing, now=created_at)
         # Reuse is independent of a page's stale department choice. Only after
         # deciding to create a record do we validate and adopt its explicit value.
         if expected_department_id is not None or expected_department_name is not None:
@@ -502,12 +505,10 @@ def create_reimbursement_draft(
             created_id = draft.id
             database.commit()
             return {"id": created_id}
-        database.commit()
-        database.refresh(draft)
+        return commit_draft_snapshot(database, draft, calculation=calculation, now=created_at)
     except Exception:
         database.rollback()
         raise
-    return draft_data(database, draft, calculation=calculation, now=created_at)
 
 
 def list_reimbursement_drafts(
@@ -700,6 +701,9 @@ def update_reimbursement_draft(
     max_items: int,
     now: datetime | None = None,
 ) -> dict[str, object]:
+    # A compatible OA catalog refresh does not bump the draft revision.
+    # Hold the write lock from option validation through the draft CAS.
+    database.connection().exec_driver_sql("BEGIN IMMEDIATE")
     changed_at = now or utc_now()
     draft = require_owned_draft(
         database,
@@ -707,6 +711,7 @@ def update_reimbursement_draft(
         actor=actor,
         mutable=True,
         now=changed_at,
+        expected_revision=expected_revision,
     )
     catalog = (
         get_general_catalog if draft.kind == "general" else require_submission_ready_catalog
@@ -766,19 +771,17 @@ def update_reimbursement_draft(
             .values(input_json=calculation.canonical_json)
             .execution_options(synchronize_session=False)
         )
-        database.commit()
-        database.expire_all()
+        return commit_draft_snapshot(database, draft, calculation=calculation, now=changed_at)
     except Exception:
         database.rollback()
         raise
-    updated = require_owned_draft(database, draft_id=draft_id, actor=actor)
-    return draft_data(database, updated, calculation=calculation, now=changed_at)
 
 
 async def mark_reimbursement_draft_review_ready(
     database: Session,
     workflow: DingTalkWorkflowClient,
     *,
+    session_factory: sessionmaker[Session],
     current: CurrentSession,
     draft_id: str,
     expected_revision: int,
@@ -798,17 +801,22 @@ async def mark_reimbursement_draft_review_ready(
             now=now,
             expected_revision=expected_revision,
         )
-        general_ids = _stored_input(draft).general_approval_ids if draft.kind == "general" else []
-        login = SessionIdentity.from_record(current.record) if general_ids else None
-        if login is not None:
-            database.rollback()
+        if draft.kind != "general":
+            return actor, [], None
+        general_ids = _stored_input(draft).general_approval_ids
+        login = SessionIdentity.from_record(current.record)
+        database.rollback()
         return actor, general_ids, login
 
     actor, general_ids, login = await run_in_threadpool(prepare_review)
-    if general_ids:
-        await verify_general_submission_approvals(
-            workflow, user_id=actor.user_id, instance_ids=general_ids
-        )
+    if login is not None:
+        deadline = asyncio.get_running_loop().time() + GENERAL_PREFLIGHT_TIMEOUT_SECONDS
+        async with general_submission_prewrite_deadline(deadline):
+            await refresh_general_catalog(session_factory, workflow)
+            if general_ids:
+                await verify_general_submission_approvals(
+                    workflow, user_id=actor.user_id, instance_ids=general_ids
+                )
     return await run_in_threadpool(
         _persist_review_ready,
         database,
@@ -835,6 +843,8 @@ def _persist_review_ready(
 ) -> dict[str, object]:
     if login is not None:
         login.require_active(database)
+        # Keep the refreshed catalog and validated draft stable through the CAS.
+        database.connection().exec_driver_sql("BEGIN IMMEDIATE")
     changed_at = now or utc_now()
     draft = require_owned_draft(
         database,
@@ -853,8 +863,10 @@ def _persist_review_ready(
     catalog = (
         get_general_catalog if draft.kind == "general" else require_submission_ready_catalog
     )(database)
-    binding = CatalogBinding.from_catalog(catalog)
-    require_draft_catalog_binding(draft, binding)
+    if catalog.is_general:
+        require_general_draft_options(draft, catalog)
+    else:
+        require_draft_catalog_binding(draft, CatalogBinding.from_catalog(catalog))
     if not catalog.is_general and not json.loads(draft.related_instance_ids_json):
         raise _not_ready_error("请先关联至少一张已通过的出差审批单")
     draft_input = _stored_input(draft)
@@ -922,13 +934,10 @@ def _persist_review_ready(
         # The CAS now holds the SQLite write lock, so logout cannot race this check and commit.
         if login is not None:
             login.require_active(database)
-        database.commit()
-        database.expire_all()
+        return commit_draft_snapshot(database, draft, calculation=calculation, now=changed_at)
     except Exception:
         database.rollback()
         raise
-    updated = require_owned_draft(database, draft_id=draft_id, actor=actor)
-    return draft_data(database, updated, calculation=calculation, now=changed_at)
 
 
 async def replace_related_approvals(
@@ -1072,9 +1081,7 @@ async def replace_general_approvals(
             related_instance_ids_json=json.dumps(instance_ids),
         )
     )
-    database.commit()
-    database.expire_all()
-    return get_reimbursement_draft(database, actor=actor, draft_id=draft_id)
+    return commit_draft_snapshot(database, draft, calculation=calculation)
 
 
 async def read_general_approval_summaries(
@@ -1198,25 +1205,32 @@ def validate_and_calculate_input(
             or (draft_input.editing_state and draft_input.editing_state.include_subsidy)
         ):
             raise _not_ready_error("普通费用报销不能申请差旅补助")
-        subjects = {option.value: option for option in general_options(catalog, "subjects")}
+        subjects = {
+            option.value: subject_category(option.label)
+            for option in general_options(catalog, "subjects")
+        }
         retained_subjects = Counter(
             (item.subject_value, item.category)
             for item in (previous.items if previous else [])
-            if item.subject_value and item.subject_value not in subjects
+            if item.subject_value and subjects.get(item.subject_value) != item.category
         )
         normalized = []
         for index, item in enumerate(draft_input.items, 1):
             selected = subjects.get(item.subject_value or "")
-            if item.subject_value and selected is None:
-                retained = (item.subject_value, item.category)
-                if not retained_subjects[retained]:
-                    raise _invalid_general_subject_error(index)
+            # Saving other fields can keep an existing inactive or reclassified
+            # subject. Only the current category can replace the old one.
+            retained = (item.subject_value, item.category)
+            if retained_subjects[retained]:
                 retained_subjects[retained] -= 1
                 normalized.append(item)
                 continue
+            if item.subject_value and selected is None:
+                raise _invalid_general_subject_error(index)
+            if previous is not None and selected is not None and selected != item.category:
+                raise subject_category_changed_error(index)
             if selected is None and not allow_partial:
                 raise _not_ready_error("请逐项选择费用科目")
-            category = subject_category(selected.label) if selected else ExpenseCategory.OTHER
+            category = selected or ExpenseCategory.OTHER
             normalized.append(
                 item.model_copy(
                     update={
@@ -1697,6 +1711,22 @@ def _calculate_input(
     )
 
 
+def commit_draft_snapshot(
+    database: Session,
+    draft: ReimbursementDraft,
+    *,
+    calculation: DraftCalculation | None = None,
+    now: datetime | None = None,
+) -> dict[str, object]:
+    # Refresh bulk CAS writes and read related rows while this transaction still
+    # owns the write lock. A later revision must never label this response.
+    database.flush()
+    database.refresh(draft)
+    response = draft_data(database, draft, calculation=calculation, now=now)
+    database.commit()
+    return response
+
+
 def draft_data(
     database: Session,
     draft: ReimbursementDraft,
@@ -1860,13 +1890,10 @@ def _store_related_approvals(
         if bind_department_for is not None:
             bind_department_for.current_department_id = destination.department_id
             bind_department_for.current_department_name = destination.department_name
-        database.commit()
-        database.expire_all()
+        return commit_draft_snapshot(database, current_draft, now=changed_at)
     except Exception:
         database.rollback()
         raise
-    updated = require_owned_draft(database, draft_id=draft_id, actor=destination)
-    return draft_data(database, updated, now=changed_at)
 
 
 def _travel_accounting_input(
@@ -2055,12 +2082,16 @@ def require_general_draft_options(
     draft_input = _stored_input(draft)
     _require_exact_option(catalog, "company", draft_input.company_value)
     _require_exact_option(catalog, "budgetCode", draft_input.budget_code_value)
-    subjects = {option.value for option in general_options(catalog, "subjects")}
+    options = general_options(catalog, "subjects")
+    subjects = {option.value for option in options}
     for index, item in enumerate(draft_input.items, 1):
         if not item.subject_value:
             raise _not_ready_error("请逐项选择费用科目")
         if item.subject_value not in subjects:
             raise _invalid_general_subject_error(index)
+    require_current_subject_categories(
+        options, ((item.subject_value, item.category) for item in draft_input.items)
+    )
 
 
 def _invalid_general_subject_error(index: int) -> ApiError:

@@ -55,12 +55,11 @@ import type {
   OaTravelApproval,
 } from '@/types/reimbursements'
 import {
-  isActiveProof,
   hasCourierInvoice,
   materialSubmissionBlockReason,
   missingExpenseMaterials,
-  requiresPaymentProof,
 } from '@/utils/expenseProofs'
+import { reimbursementOptionErrorKind } from '@/utils/reimbursementOptionErrors'
 import { groupOverlappingSubsidyTrips } from '@/utils/subsidyTripGroups'
 import { shortNotice } from '@/utils/shortNotice'
 import { firstVisibleWorkspaceAction, workspaceViewport } from '@/utils/visibleAction'
@@ -398,11 +397,12 @@ const templateMismatch = computed(() => {
 const reimbursementOptionsUnavailable = computed(() => Boolean(drafts.reimbursementOptionsError))
 const delegationRevoked = computed(() => Boolean(deniedDelegationScope.value
   && deniedDelegationScope.value === sessionScope()))
-const templateNeedsAdmin = computed(() => [
-  'OA_TEMPLATE_CONFIRMATION_REQUIRED', 'OA_TEMPLATE_SCHEMA_CHANGED', 'OA_TEMPLATE_NOT_CONFIGURED',
-  'INVALID_SYSTEM_CONFIGURATION',
-  'OA_GENERAL_TEMPLATE_NOT_CONFIGURED', 'OA_GENERAL_TEMPLATE_CHANGED', 'OA_GENERAL_TEMPLATE_INVALID',
-].includes(drafts.reimbursementOptionsErrorCode))
+const templateNeedsAdmin = computed(() => {
+  const code = drafts.reimbursementOptionsErrorCode
+  const kind = reimbursementOptionErrorKind(code)
+  return code === 'INVALID_SYSTEM_CONFIGURATION' || kind === 'general-template'
+    || kind === 'travel-template-review' || kind === 'travel-template-missing'
+})
 const draftExpired = computed(() => Boolean(drafts.currentDraft
   && (drafts.currentDraft.status === 'EXPIRED' || drafts.currentDraft.id === expiredDraftId.value)))
 const draftUnavailable = computed(() => Boolean(drafts.currentDraft && drafts.currentDraft.id === unavailableDraftId.value))
@@ -930,8 +930,13 @@ const submissionButtonReason = computed(() => outputAvailability.value.submitRea
 const mobileNextLabel = computed(() => mobileStep.value === mobileSteps.value.length - 1
   ? '提交 OA'
   : `下一步：${mobileSteps.value[mobileStep.value + 1]}`)
-const missingMaterialItems = computed(() => expense.sortedItems.map((item) => ({ item, missing: missingExpenseMaterials(item, drafts.files) }))
-  .filter((entry) => entry.missing.length))
+const missingMaterialsByItem = computed(() => new Map(
+  expense.items.map(item => [item, missingExpenseMaterials(item, drafts.files)] as const),
+))
+const missingMaterialItems = computed(() => expense.sortedItems.flatMap(item => {
+  const missing = missingMaterialsByItem.value.get(item)
+  return missing?.length ? [{ item, missing }] : []
+}))
 const previewDisabledReason = computed(() => outputAvailability.value.previewReason)
 const materialPreviewNoticeId = useId()
 const materialPreviewNotice = computed(() => formReadOnly.value ? undefined : outputAvailability.value.materialPreviewNotice)
@@ -1824,16 +1829,10 @@ function validateSubmission(): SubmissionValidationIssue | null {
   if (!isGeneral.value && !selectedRelatedApprovals.value.length) return issue('请至少关联一张已通过的出差审批', 0)
   if (!hasActiveMaterials.value && !excelOnlySubmission.value) return issue('请上传报销材料', materialStep.value)
   for (const item of expense.items) {
-    if (item.category === 'lodging' && !item.hotelBillFileIds?.some((id) =>
-      drafts.files.some((file) => file.id === id && isActiveProof(file, 'hotel_bill')),
-    )) return issue(`“${item.description || '住宿费用'}”缺少住宿明细，请补充后提交`, materialStep.value, item.id)
-    if (item.transportType !== 'taxi' && (item.requiresItinerary || item.transportType === 'ride_hailing') && !item.itineraryFileIds?.some((id) =>
-      drafts.files.some((file) => file.id === id && isActiveProof(file, 'itinerary')),
-    )) return issue(`“${item.description || '网约车费用'}”缺少对应行程单，请点击编辑补齐`, materialStep.value, item.id)
-    const sourceFile = drafts.files.find(file => file.id === item.sourceFileId)
-    if (requiresPaymentProof(item, sourceFile) && !item.paymentProofFileIds?.some((id) =>
-      drafts.files.some((file) => file.id === id && isActiveProof(file, 'payment_proof')),
-    )) return issue(`“${item.description || '本行费用'}”超过 500 元，请补充付款凭证`, materialStep.value, item.id)
+    const missing = missingMaterialsByItem.value.get(item)
+    if (missing?.includes('住宿明细')) return issue(`“${item.description || '住宿费用'}”缺少住宿明细，请补充后提交`, materialStep.value, item.id)
+    if (missing?.includes('行程单')) return issue(`“${item.description || '网约车费用'}”缺少对应行程单，请点击编辑补齐`, materialStep.value, item.id)
+    if (missing?.includes('付款凭证')) return issue(`“${item.description || '本行费用'}”超过 500 元，请补充付款凭证`, materialStep.value, item.id)
   }
   return null
 }
@@ -1861,6 +1860,7 @@ async function confirmAndSubmit(): Promise<void> {
   const scope = sessionScope(), draftId = drafts.currentDraft?.id
   const acceptsSubmit = () => !disposed && scope === sessionScope() && draftId === drafts.currentDraft?.id
   const confirmedInput = inputSignature(currentFormInput.value)
+  const confirmedCategories = currentFormInput.value.items.map(item => item.category)
   const confirmedDepartment = { ...drafts.currentDraft!.department }
   const requireConfirmedDepartment = (draft: ReimbursementDraft): void => {
     if (draft.department.id !== confirmedDepartment.id || draft.department.name !== confirmedDepartment.name) {
@@ -1893,6 +1893,12 @@ async function confirmAndSubmit(): Promise<void> {
     requireConfirmedDepartment(ready)
     if (confirmedInput !== inputSignature(currentFormInput.value)) {
       throw new Error('报销内容已更新，请核对后重新提交')
+    }
+    if (isGeneral.value && (ready.input.items.length !== confirmedCategories.length
+      || ready.input.items.some((item, index) => item.category !== confirmedCategories[index]))) {
+      hydrate(ready)
+      void drafts.loadReimbursementOptions({ storedOnly: true })
+      throw new Error('费用科目类别已更新，请核对科目和所需材料后重新提交')
     }
     if (confirmedTotals !== JSON.stringify([ready.totals.expenseTotal, ready.totals.subsidyTotal,
       ready.totals.totalAmount, ready.totals.receiptCount])) {
@@ -2044,14 +2050,11 @@ async function recoverAccountingOptions(): Promise<void> {
 }
 
 async function refreshOptionsAfterError(error: unknown): Promise<void> {
-  if ([
-    'OA_TEMPLATE_CONFIGURATION_CHANGED', 'OA_TEMPLATE_SCHEMA_CHANGED', 'OA_TEMPLATE_CONFIRMATION_REQUIRED',
-    'OA_TEMPLATE_NOT_CONFIGURED',
-    'OA_GENERAL_TEMPLATE_NOT_CONFIGURED', 'OA_GENERAL_TEMPLATE_CHANGED', 'OA_GENERAL_TEMPLATE_INVALID',
-    'REIMBURSEMENT_DRAFT_TEMPLATE_CHANGED', 'REIMBURSEMENT_COMPANY_OPTION_INVALID',
-    'REIMBURSEMENT_BUDGET_OPTION_INVALID', 'REIMBURSEMENT_SUBJECT_OPTION_INVALID',
-    'REIMBURSEMENT_SUBJECT_CATEGORY_CHANGED',
-  ].includes(apiErrorCode(error) ?? '')) await refreshFormOptions()
+  const kind = reimbursementOptionErrorKind(apiErrorCode(error))
+  if (isGeneral.value && (kind === 'selection' || kind === 'rate-limit')) {
+    // Review may have saved the catalog before a later approval read was rate limited.
+    await drafts.loadReimbursementOptions({ storedOnly: true, background: kind === 'rate-limit' })
+  } else if (kind && kind !== 'rate-limit') await refreshFormOptions()
 }
 
 async function openSavedReimbursement(

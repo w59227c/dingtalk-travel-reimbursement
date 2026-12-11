@@ -16,6 +16,7 @@ export const expenseProofFields = {
 type ExpenseProofReferences = Pick<ExpenseItem, typeof expenseProofFields[ReimbursementAttachmentKind]>
 type LinkedProofReferences = Pick<ExpenseItem, 'itineraryFileIds' | 'paymentProofFileIds' | 'hotelBillFileIds' | 'waybillFileIds'>
 type CourierInvoiceFields = Pick<ExpenseItem, 'category' | 'welfareType' | 'sourceFileId' | 'receiptAttachmentFileIds'>
+type RequiredExpenseMaterial = '行程单' | '付款凭证' | '住宿明细'
 
 export function isRailExpense(
   item: Pick<ExpenseItem, 'category'> & Partial<Pick<ExpenseItem, 'transportType'>>,
@@ -132,8 +133,8 @@ export function missingExpenseMaterials(
   item: ExpenseItem,
   files: readonly ReimbursementDraftFile[],
   options: { allowPurged?: boolean } = {},
-): string[] {
-  const missing: string[] = []
+): RequiredExpenseMaterial[] {
+  const missing: RequiredExpenseMaterial[] = []
   if (item.transportType !== 'taxi' && (item.requiresItinerary || item.transportType === 'ride_hailing')
     && !linkedExpenseProofs(item, files, 'itinerary', options).length) missing.push('行程单')
   const sourceFile = files.find(file => file.id === item.sourceFileId)

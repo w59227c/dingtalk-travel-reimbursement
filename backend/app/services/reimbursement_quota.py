@@ -404,8 +404,8 @@ class ReimbursementQuotaCoordinator:
         staged: StagedObject,
         *,
         actor: DraftActor,
-    ) -> int:
-        """Finalize a durable draft file and claim its draft revision atomically."""
+    ) -> tuple[int, ReimbursementDraftFile]:
+        """Finalize a durable draft file and return the matching revision and file."""
 
         _validate_staged_object(reservation, staged)
         if reservation.kind is not ReservationKind.DRAFT_FILE:
@@ -430,7 +430,9 @@ class ReimbursementQuotaCoordinator:
             record.reservation_expires_at = None
             record.file_status = ReimbursementDraftFileStatus.ACTIVE.value
             record.part_storage_key = None
-        return _draft_operation_revision(owner)
+        # The write session closes without expiring the loaded file. Returning
+        # it avoids pairing this revision with a later edit of the same file.
+        return _draft_operation_revision(owner), record
 
     def abandon_draft_file(
         self,

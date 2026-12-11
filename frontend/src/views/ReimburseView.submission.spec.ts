@@ -30,6 +30,7 @@ import {
   reimbursementSubmissionFixture as submissionResult,
 } from '@/tests/fixtures/reimbursements'
 import { getPublicConfig } from '@/api/auth'
+import { ReportedApiError } from '@/api/errors'
 import { calculateTotals } from '@/api/expenses'
 import {
   correctReimbursementDepartment,
@@ -554,6 +555,143 @@ describe('ReimburseView single-form OA flow', () => {
       } finally { wrapper.unmount() }
     })
 
+  it.each([false, true].flatMap(mobile => [
+    'REIMBURSEMENT_BUDGET_OPTION_INVALID', 'DINGTALK_RATE_LIMITED', 'DINGTALK_API_QUOTA_EXCEEDED',
+  ].map(code => ({ mobile, code }))))('keeps editing after budget retirement and a $code review error, mobile=$mobile', async ({ mobile, code }) => {
+    vi.useFakeTimers()
+    vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue(undefined as never)
+    const input = canonicalNoSubsidyInput()
+    delete input.editingState
+    input.items[0] = { ...input.items[0]!, category: 'office', subjectValue: 'synthetic-subject',
+      date: '2026-09-01', displayDate: '2026-09-01', transportType: 'other', requiresItinerary: false }
+    server.draft = makeDraft({ kind: 'general', input })
+    server.files = [{ ...activeFile, role: 'ATTACHMENT_ONLY', attachmentKind: 'other' }]
+    const generalOptions = { ...options, travelProfiles: [], subjectOptions: [
+      { value: 'synthetic-subject', label: '办公费', key: null, categoryId: 'office' as const },
+    ] }
+    vi.mocked(getOaReimbursementOptions).mockResolvedValue(generalOptions)
+    const activeBudget = { value: 'DEMO-002', label: 'DEMO-002 · 可用项目', key: null }
+    vi.mocked(markReimbursementDraftReviewReady).mockImplementationOnce(async () => {
+      vi.mocked(getOaReimbursementOptions).mockImplementation(async query => {
+        if (query?.storedOnly) return { ...generalOptions, budgetCodeOptions: [activeBudget] }
+        throw new ReportedApiError('DINGTALK_API_QUOTA_EXCEEDED', '钉钉接口已达额度', 'synthetic-quota')
+      })
+      throw new ReportedApiError(code, '核对未完成，请检查报销选项', 'synthetic-budget')
+    })
+    const { wrapper, drafts, expense } = await mountView(() => { useReimbursementDraftStore().reimbursementKind = 'general' }, false, mobile)
+    try {
+      await openReviewStep(wrapper, mobile)
+      await visibleButton(wrapper, '提交 OA').trigger('click'); await flushPromises()
+      expect(markReimbursementDraftReviewReady).toHaveBeenCalledOnce()
+      expect(submitOaReimbursement).not.toHaveBeenCalled()
+      expect(getOaReimbursementOptions).toHaveBeenLastCalledWith(expect.objectContaining({
+        kind: 'general', storedOnly: true,
+      }))
+      expect(drafts.reimbursementOptions?.budgetCodeOptions).toEqual([activeBudget])
+      expect(drafts.reimbursementOptionsError).toBe('')
+      expect(wrapper.findComponent(ExpenseItemsCardStub).props('readonly')).toBe(false)
+
+      expense.items[0]!.description = '预算待重选时继续修改费用说明'
+      await nextTick()
+      await vi.advanceTimersByTimeAsync(650); await flushPromises()
+      expect(server.draft.input.items[0]!.description).toBe('预算待重选时继续修改费用说明')
+      expect(server.draft.input.budgetCodeValue).toBe(input.budgetCodeValue)
+    } finally { wrapper.unmount() }
+  })
+
+  it.each([false, true])('retries subject confirmation if the category changes again before saving, mobile=%s', async (mobile) => {
+    vi.useFakeTimers()
+    vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue(undefined as never)
+    const input = canonicalNoSubsidyInput()
+    delete input.editingState
+    input.items[0] = { ...input.items[0]!, category: 'office', subjectValue: 'synthetic-subject',
+      date: '2026-09-01', displayDate: '2026-09-01', transportType: 'other', requiresItinerary: false }
+    server.draft = makeDraft({ kind: 'general', input })
+    server.files = [{ ...activeFile, role: 'ATTACHMENT_ONLY', attachmentKind: 'other' }]
+    const priorOption = { value: 'synthetic-subject', label: '办公费', key: null, categoryId: 'office' as const }
+    const generalOptions = { ...options, travelProfiles: [], subjectOptions: [priorOption] }
+    vi.mocked(getOaReimbursementOptions).mockResolvedValue(generalOptions)
+    vi.mocked(markReimbursementDraftReviewReady).mockImplementationOnce(async () => {
+      vi.mocked(getOaReimbursementOptions).mockResolvedValue({ ...generalOptions, subjectOptions: [
+        { ...priorOption, label: '招待费', categoryId: 'hospitality' },
+      ] })
+      throw new ReportedApiError('REIMBURSEMENT_SUBJECT_CATEGORY_CHANGED', '第 1 笔费用的科目类别已更新', 'synthetic-category')
+    })
+    vi.mocked(updateReimbursementDraft).mockImplementationOnce(async () => {
+      vi.mocked(getOaReimbursementOptions).mockResolvedValue({ ...generalOptions, subjectOptions: [
+        { ...priorOption, label: '通讯费', categoryId: 'communications' },
+      ] })
+      throw new ReportedApiError('REIMBURSEMENT_SUBJECT_CATEGORY_CHANGED', '第 1 笔费用的科目类别已更新', 'synthetic-save')
+    })
+    const { wrapper, expense } = await mountView(() => { useReimbursementDraftStore().reimbursementKind = 'general' }, true, mobile)
+    try {
+      await openReviewStep(wrapper, mobile)
+      await visibleButton(wrapper, '提交 OA').trigger('click'); await flushPromises()
+      expect(submitOaReimbursement).not.toHaveBeenCalled()
+      expect(wrapper.findComponent(ExpenseSummaryCardStub).props('previewDisabledReason')).toContain('科目类别已更新')
+      expect(server.draft.input.items[0]!.category).toBe('office')
+      expect(updateReimbursementDraft).not.toHaveBeenCalled()
+
+      if (mobile) await wrapper.findAll('.mobile-step-nav button').at(-2)!.trigger('click')
+      const saveEditedCategory = async () => {
+        const edit = wrapper.findAll('[data-testid="edit-expense-item"]').find(button => button.isVisible())!
+        await edit.trigger('click'); await flushPromises()
+        const editor = wrapper.findAllComponents({ name: 'ElDialog' }).find(dialog => dialog.props('title') === '编辑费用明细')!
+        await visibleButton(editor, '保存').trigger('click'); await flushPromises()
+        await vi.advanceTimersByTimeAsync(650); await flushPromises()
+      }
+      await saveEditedCategory()
+      expect(updateReimbursementDraft).toHaveBeenCalledTimes(1)
+      expect(server.draft.input.items[0]!.category).toBe('office')
+      expect(expense.items[0]!.category).toBe('hospitality')
+      expect(expense.itemReadinessError).toContain('科目类别已更新')
+
+      await saveEditedCategory()
+      expect(updateReimbursementDraft).toHaveBeenCalledTimes(2)
+      expect(server.draft.input.items[0]).toMatchObject({ category: 'communications', subjectValue: priorOption.value,
+        amount: input.items[0]!.amount, description: input.items[0]!.description })
+
+      await openReviewStep(wrapper, mobile)
+      await visibleButton(wrapper, '提交 OA').trigger('click'); await flushPromises()
+      expect(submitOaReimbursement).toHaveBeenCalledOnce()
+    } finally { wrapper.unmount() }
+  })
+
+  it.each([false, true])('requires another confirmation if a newly saved line was classified differently, mobile=%s', async (mobile) => {
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue(undefined as never)
+    const input = canonicalNoSubsidyInput()
+    delete input.editingState
+    input.items[0] = { ...input.items[0]!, category: 'office', subjectValue: 'synthetic-existing', transportType: 'other' }
+    server.draft = makeDraft({ kind: 'general', input })
+    server.files = [{ ...activeFile, role: 'ATTACHMENT_ONLY', attachmentKind: 'other' }]
+    const oldOption = { value: 'synthetic-subject', label: '办公费', key: null, categoryId: 'office' as const }
+    const existingOption = { ...oldOption, value: 'synthetic-existing', label: '日常办公费' }
+    const generalOptions = { ...options, travelProfiles: [], subjectOptions: [existingOption, oldOption] }
+    vi.mocked(getOaReimbursementOptions).mockResolvedValue(generalOptions)
+    vi.mocked(updateReimbursementDraft).mockImplementationOnce(async (_id, revision, saved) => {
+      server.draft = { ...server.draft, revision: revision + 1, status: 'DRAFT', input: {
+        ...structuredClone(saved), items: [{ ...saved.items[0]!, category: 'hospitality' }],
+      } }
+      vi.mocked(getOaReimbursementOptions).mockResolvedValue({ ...generalOptions, subjectOptions: [
+        existingOption, { ...oldOption, label: '招待费', categoryId: 'hospitality' },
+      ] })
+      return structuredClone(server.draft)
+    })
+    const { wrapper, expense } = await mountView(() => { useReimbursementDraftStore().reimbursementKind = 'general' }, false, mobile)
+    try {
+      expect(expense.changeItemCategory(expense.items[0]!.id, oldOption.value)).toBe(true)
+      await openReviewStep(wrapper, mobile)
+      await visibleButton(wrapper, '提交 OA').trigger('click'); await flushPromises()
+      expect(updateReimbursementDraft).toHaveBeenCalledOnce()
+      expect(submitOaReimbursement).not.toHaveBeenCalled()
+      expect(wrapper.text()).toContain('费用科目类别已更新，请核对科目和所需材料后重新提交')
+      expect(expense.items[0]!.category).toBe('hospitality')
+      await visibleButton(wrapper, '提交 OA').trigger('click'); await flushPromises()
+      expect(confirm).toHaveBeenCalledTimes(2)
+      expect(submitOaReimbursement).toHaveBeenCalledOnce()
+    } finally { wrapper.unmount() }
+  })
+
   it.each([false, true])('keeps editing and preview available while the OA worker is disabled, mobile=%s', async (mobile) => {
     vi.useFakeTimers()
     server.draft.input = canonicalNoSubsidyInput()
@@ -623,8 +761,8 @@ describe('ReimburseView single-form OA flow', () => {
     const expenseWithReceipt = input.items[0]!
     expenseWithReceipt.amount = '600.00'
     input.items.push({
-      category: 'lodging', date: expenseWithReceipt.date, displayDate: expenseWithReceipt.displayDate,
-      description: '住宿费', amount: '480.00', receiptCount: 1,
+      category: 'lodging', date: '2026-08-31', displayDate: '8月31日',
+      description: '住宿费', amount: '580.00', receiptCount: 1,
     })
     server.draft = makeDraft({ input })
     const { wrapper, expense, drafts } = await mountView(undefined, false, mobile)
@@ -635,8 +773,8 @@ describe('ReimburseView single-form OA flow', () => {
       expect(checklist.text()).toContain('还有 2 笔费用需补材料')
       const rows = checklist.findAll('[role="listitem"]')
       expect(rows.map(row => row.text())).toEqual([
+        expect.stringContaining('住宿费 · ¥580.00 · 缺付款凭证、住宿明细'),
         expect.stringContaining('缺付款凭证'),
-        expect.stringContaining('住宿费 · ¥480.00 · 缺住宿明细'),
       ])
       expect(rows.map(row => row.get('button').text())).toEqual(['去补齐', '去补齐'])
       expect(visibleButton(wrapper, '提交 OA').attributes('disabled')).toBeDefined()

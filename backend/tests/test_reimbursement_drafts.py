@@ -31,6 +31,7 @@ from app.models.reimbursement import (
     ReimbursementUpload,
     utc_now,
 )
+from app.models.setting import Setting
 from app.schemas.reimbursements import ReimbursementDraftInput, RelatedApprovalSelectionInput
 from app.services import reimbursement_drafts
 from app.services.reimbursement_files import list_draft_files, require_previewable_draft_file
@@ -1666,6 +1667,44 @@ def test_related_approvals_are_reverified_and_atomically_replace_the_snapshot(
         assert stored.related_instance_ids_json == '["travel-1"]'
         assert len(rows) == 1
         assert rows[0].travel_schema_fingerprint == "d" * 64
+
+
+def test_draft_read_keeps_approval_snapshot_during_concurrent_association(
+    client_factory, monkeypatch,
+) -> None:
+    catalog = _catalog_with_travel()
+    monkeypatch.setattr(reimbursement_drafts, "require_submission_ready_catalog", lambda _: catalog)
+    client = client_factory(auth_mock_enabled=True)
+    headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
+    client.app.state.dingtalk_workflow = FakeTravelWorkflow()
+    created = _create(client, headers)
+    assert created.status_code == 201, created.text
+    path = f"/api/reimbursements/drafts/{created.json()['data']['id']}"
+    original = reimbursement_drafts.draft_data
+    associated = None
+
+    def read_after_association(database, draft, **kwargs):
+        nonlocal associated
+        if draft.revision == 1 and associated is None:
+            associated = client.put(
+                f"{path}/related-approvals", headers=headers,
+                json={"expectedRevision": 1, "selections": [_selection()]},
+            )
+            assert associated.status_code == 200, associated.text
+        return original(database, draft, **kwargs)
+
+    monkeypatch.setattr(reimbursement_drafts, "draft_data", read_after_association)
+    response = client.get(path)
+    assert response.status_code == 200, response.text
+    earlier = response.json()["data"]
+    assert (earlier["revision"], earlier["relatedApprovals"]) == (1, [])
+    assert associated is not None
+    latest = client.get(path).json()["data"]
+    assert latest["revision"] == 2
+    assert latest["relatedApprovals"][0]["processInstanceId"] == "travel-1"
+    assert latest["totals"]["subsidyTotal"] == earlier["totals"]["subsidyTotal"]
+    with client.app.state.database_session_factory() as database:
+        assert database.get(Setting, "subsidy_business_per_day") is None
 
 
 def test_related_accounting_cannot_be_overridden_and_clear_preserves_work(

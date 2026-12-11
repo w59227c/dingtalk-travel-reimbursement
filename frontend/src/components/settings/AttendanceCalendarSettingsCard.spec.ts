@@ -238,6 +238,45 @@ describe.each([false, true])('paste-only annual notice flow, mobile=%s', (mobile
     expect(wrapper.text()).not.toContain('显示上次成功读取的年度安排')
     expect(wrapper.find('.calendar-error[role="alert"]').exists()).toBe(false)
   })
+  it.each([false, true])('keeps a completed acquisition when reading the year list fails (cached=%s)', async (cached) => {
+    const currentYear = new Date().getFullYear()
+    const chosenYear = currentYear - 1
+    const previous = { ...saved, year: currentYear }
+    const acquired = { ...saved, year: chosenYear }
+    const state = { enabled: true, startMonth: 11, intervalDays: 5, source: 'holiday_cn', items: [] }
+    const completed = {
+      ...state,
+      items: [{
+        year: chosenYear, status: 'completed' as const, lastAttemptAt: saved.updatedAt,
+        completedAt: saved.updatedAt, nextAttemptAt: null, errorCode: '', message: '',
+      }],
+    }
+    vi.mocked(attendanceSyncStatus).mockResolvedValueOnce(state).mockResolvedValue(completed)
+    vi.mocked(checkAttendanceYear).mockResolvedValue(completed)
+    const list = vi.mocked(listAttendanceCalendars).mockReset()
+    if (cached) list.mockResolvedValueOnce([previous])
+    else list.mockRejectedValueOnce(new Error('首次读取年度列表超时'))
+    list.mockRejectedValueOnce(new Error('合成年度列表超时')).mockResolvedValue([previous, acquired])
+    const wrapper = card(mobile)
+    await flushPromises()
+    const picker = wrapper.get('.calendar-fetch').getComponent({ name: 'ElDatePicker' })
+    picker.vm.$emit('update:modelValue', new Date(chosenYear, 0, 1))
+    await flushPromises()
+    await button(wrapper, '立即获取').trigger('click'); await flushPromises()
+
+    expect(wrapper.get('.calendar-status-feedback.calendar-success').text()).toBe(`${chosenYear} 年安排已维护`)
+    expect(wrapper.get('.calendar-error[role="alert"]').text()).toBe('合成年度列表超时')
+    expect(wrapper.text()).not.toContain('尚未维护年度安排')
+    expect(wrapper.text().includes('显示上次成功读取的年度安排')).toBe(cached)
+    expect(wrapper.find('.calendar-years').exists()).toBe(cached)
+    if (cached) expect(wrapper.get('.calendar-years').text()).toContain(`${currentYear} 年`)
+
+    await button(wrapper, '刷新状态').trigger('click'); await flushPromises()
+    expect(checkAttendanceYear).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('.calendar-years').text()).toContain(`${chosenYear} 年`)
+    expect(wrapper.find('.calendar-error[role="alert"]').exists()).toBe(false)
+    expect(picker.get('input').element.value).toBe(String(chosenYear))
+  })
   it('shows the manual save failure and treats a held lease as deferred', async () => {
     const year = new Date().getFullYear()
     const state = { enabled: false, startMonth: 11, intervalDays: 5, source: 'holiday_cn', items: [{
