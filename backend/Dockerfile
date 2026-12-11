@@ -17,14 +17,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PADDLE_PDX_CACHE_HOME=/tmp/expense/.paddlex \
     OCR_DETECTION_MODEL_DIR=/opt/expense/models/PP-OCRv6_small_det \
     OCR_RECOGNITION_MODEL_DIR=/opt/expense/models/PP-OCRv6_small_rec \
-    UV_COMPILE_BYTECODE=1 \
-    UV_LINK_MODE=copy \
     TMPDIR=/tmp/expense/.spool \
     PATH="/app/.venv/bin:$PATH"
 
 WORKDIR /app
 
-COPY --from=uv /uv /usr/local/bin/uv
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends --yes \
         libgl1 \
@@ -36,8 +33,9 @@ RUN apt-get update \
 COPY pyproject.toml uv.lock ./
 ARG INSTALL_OCR=true
 ARG TARGETARCH
-# uv's temporary cache needs a build-time directory, before the runtime spool is created.
-RUN export TMPDIR=/tmp \
+# Mount uv only while installing dependencies, before the runtime spool is created.
+RUN --mount=type=bind,from=uv,source=/uv,target=/usr/local/bin/uv,readonly \
+    export TMPDIR=/tmp UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy \
     && if [ "$INSTALL_OCR" = "true" ]; then \
         test "$TARGETARCH" = "amd64" \
             || { echo "Linux OCR images require --platform linux/amd64" >&2; exit 1; }; \
