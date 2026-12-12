@@ -54,6 +54,9 @@ ghcr.io/<owner>/<repository>-web
 ## 镜像验证
 
 工作流加载最终的 `linux/amd64` 镜像，运行[镜像冒烟脚本](../scripts/smoke-images.sh)验证镜像权限、凭据隔离、空库和旧库迁移、离线 OCR、内存及 Web 代理。代理检查包含后端地址变化后恢复。脚本还在断网的只读后端容器中用 LibreOffice Calc 将合成中文报销单转换为 PDF，并核对生成的中文文本。标准和低内存 OCR 的核对步骤见[运行与运维](OPERATIONS.md#本地-ocr-制品上架步骤)。冒烟通过后才登录 GHCR 并推送镜像，再核对远端 digest。
+
+冒烟日志中的 `Nginx reconnect timing` 分别记录新网段创建、Web 接入、替代后端开始监听和代理等待的秒数，以及探测次数和恢复结果。替代后端的监听时间在代理探测结束后读取，计时与原有恢复断言分开。
+
 前端 CI 任务执行单测、Lint、Nginx 策略和 Compose 配置检查。类型检查和生产构建由 PR 与发布共用的前端 Dockerfile 执行一次。Chromium 交互回归由本机按改动范围执行。[验证要求](../AGENTS.md#验证要求) · [组合浏览器回归](DEVELOPMENT.md#组合浏览器回归)
 
 ## 本地复现

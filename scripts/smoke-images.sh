@@ -271,12 +271,24 @@ if docker logs "$web_container" 2>&1 | grep -F "$privacy_marker" >/dev/null; the
 fi
 echo 'Nginx proxy failures preserve HTTP errors without logging request query values'
 
+record_reconnect_time() {
+  local timestamp=${EPOCHREALTIME:-}
+  if [[ -z "$timestamp" ]]; then
+    timestamp=$(python3 -c 'import time; print(time.time())')
+  fi
+  printf -v "$1" '%s' "$timestamp"
+}
+
 # A separate internal subnet guarantees the new backend gets a different IP.
 # Keep the same Web container running throughout the failure and recovery.
+record_reconnect_time reconnect_started_at
 docker network create --internal "$replacement_network" >/dev/null
+record_reconnect_time replacement_network_created_at
 docker network connect "$replacement_network" "$web_container"
+record_reconnect_time web_connected_at
 docker run --detach --name "$replacement_container" --network "$replacement_network" --network-alias backend \
   "${backend_options[@]}" --entrypoint python "$backend_image" -c '
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 class Ready(BaseHTTPRequestHandler):
@@ -288,16 +300,39 @@ class Ready(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b"synthetic-replacement-ready")
 
-HTTPServer(("0.0.0.0", 8000), Ready).serve_forever()
+server = HTTPServer(("0.0.0.0", 8000), Ready)
+print("smoke-replacement-listening", time.time(), flush=True)
+server.serve_forever()
 ' >/dev/null
 replacement_ready=false
-for _ in {1..20}; do
+for replacement_attempt in {1..20}; do
   if [[ $(docker exec "$web_container" wget -q -T 2 -O - http://127.0.0.1:8080/api/ready) == synthetic-replacement-ready ]]; then
     replacement_ready=true
     break
   fi
   sleep 1
 done
+record_reconnect_time reconnect_probe_finished_at
+# Read the socket-bind marker after polling so the measurement adds no readiness wait.
+replacement_listening_at=$(docker logs "$replacement_container" 2>/dev/null |
+  awk '$1 == "smoke-replacement-listening" { print $2 }' || true)
+python3 - "$reconnect_started_at" "$replacement_network_created_at" "$web_connected_at" \
+  "$replacement_listening_at" "$reconnect_probe_finished_at" "$replacement_attempt" "$replacement_ready" <<'PY' || true
+import sys
+
+start, network, web, listening, end, attempts, recovered = sys.argv[1:]
+start, network, web, end = map(float, (start, network, web, end))
+backend_ready = proxy_wait = "n/a"
+if listening and web <= float(listening) <= end:
+    backend_ready = f"{float(listening) - web:.3f}"
+    proxy_wait = f"{end - float(listening):.3f}"
+print(
+    f"Nginx reconnect timing (s) network_create={network - start:.3f} "
+    f"web_connect={web - network:.3f} backend_ready={backend_ready} "
+    f"proxy_wait={proxy_wait} total={end - start:.3f} "
+    f"attempts={attempts} recovered={recovered}"
+)
+PY
 [[ "$replacement_ready" == true ]] || { echo 'Nginx did not recover after the backend address changed' >&2; exit 1; }
 echo 'Nginx resumed proxying to the replacement backend without restarting'
 
