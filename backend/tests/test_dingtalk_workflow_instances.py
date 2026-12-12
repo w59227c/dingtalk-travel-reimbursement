@@ -528,6 +528,8 @@ async def test_list_process_instance_ids_does_not_overmatch_invalid_parameter_co
         {"success": True, "result": {"list": "instance-1"}},
         {"success": True, "result": {"list": ["instance-1", "instance-1"]}},
         {"success": True, "result": {"list": [""]}},
+        {"success": True, "result": {"list": ["x" * 512 + " "]}},
+        {"success": True, "result": {"list": ["instance-1\r"]}},
         {"success": True, "result": {"list": [], "nextToken": 20}},
         {"success": True, "result": {"list": [], "nextToken": "0"}},
         {"success": True, "result": {"list": [], "nextToken": "not-a-number"}},
@@ -721,6 +723,79 @@ def test_process_instance_uses_only_executed_cc_operations_as_recipient_evidence
 
     assert instance.executed_cc_user_ids == expected
     assert instance.originator_user_id == "employee-1"
+
+
+def test_matching_instance_id_echoes_are_accepted_in_summary_and_detail():
+    payload = process_instance_payload(processInstanceId="instance-1", instanceId="instance-1")
+    assert normalize_process_instance_summary("instance-1", payload).instance_id == "instance-1"
+    assert normalize_process_instance("instance-1", payload).instance_id == "instance-1"
+
+
+@pytest.mark.parametrize("raw", ["x" * 128 + " ", " " + "x" * 128, "x" * 512])
+def test_read_preserves_unstorable_approval_ids_for_reconciliation(raw):
+    page = workflow_module.normalize_instance_id_page(
+        {"success": True, "result": {"list": [raw]}},
+        requested_next_token=0, requested_max_results=1,
+    )
+    assert page.instance_ids == (raw,)
+    payload = process_instance_payload(
+        processInstanceId=raw, instanceId=raw, businessId=raw,
+        originatorUserId="u" * 511 + " ",
+    )
+    for read in (normalize_process_instance_summary, normalize_process_instance):
+        result = read(page.instance_ids[0], payload)
+        assert result.instance_id == result.business_id == raw
+        assert result.originator_user_id == "u" * 511
+
+
+@pytest.mark.parametrize("key", ["processInstanceId", "instanceId"])
+def test_overlong_padded_echo_cannot_match_an_id_at_the_storage_limit(key):
+    identifier = "x" * 128
+    payload = process_instance_payload(**{key: identifier + " "})
+    for read in (normalize_process_instance_summary, normalize_process_instance):
+        with pytest.raises(ApiError) as caught:
+            read(identifier, payload)
+        assert caught.value.code == "DINGTALK_WORKFLOW_INSTANCE_INVALID"
+
+
+def test_approval_ids_at_wire_limit_keep_existing_whitespace_normalization():
+    raw = "x" * 127 + " "
+    payload = process_instance_payload(processInstanceId=raw, businessId=raw)
+    result = normalize_process_instance(raw, payload)
+    assert result.instance_id == result.business_id == "x" * 127
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("summary", [False, True])
+@pytest.mark.parametrize(
+    "echo",
+    [
+        {"instanceId": "other"},
+        {"processInstanceId": "other"},
+        {"processInstanceId": "instance-1", "instanceId": "other"},
+        {"instanceId": 1},
+        {"processInstanceId": None},
+        {"processInstanceId": " "},
+        {"processInstanceId": "\tinstance-1"},
+        {"instanceId": "instance-1\r\n"},
+        {"processInstanceId": "instance-1", "instanceId": "instance-1\u0085"},
+    ],
+)
+async def test_detail_rejects_inconsistent_echoed_instance_ids(settings_factory, summary, echo):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/token"):
+            return token_response()
+        return httpx.Response(200, json=process_instance_payload(**echo))
+
+    client, workflow = workflow_client(settings_factory, handler)
+    try:
+        read = workflow.get_process_instance_summary if summary else workflow.get_process_instance
+        with pytest.raises(ApiError) as caught:
+            await read("instance-1")
+        assert caught.value.code == "DINGTALK_WORKFLOW_INSTANCE_INVALID"
+        assert caught.value.status_code == 502
+    finally:
+        await client.close()
 
 
 @pytest.mark.asyncio
@@ -1186,6 +1261,9 @@ async def test_create_process_instance_maps_explicit_200_rejection_payload(
     (200, "processSetupNoPermission", "钉钉应用权限不足", "private-instance\x00"),
     (200, "needAuth", "钉钉应用权限不足", "private-instance\x00"),
     (200, "needAuth", "钉钉应用权限不足", 0),
+    (200, "needAuth", "钉钉应用权限不足", "private-instance\r"),
+    (403, "Forbidden.AccessDenied.PermissionDenied", "钉钉应用权限不足", "\tprivate-instance"),
+    (200, "needAuth", "钉钉应用权限不足", "x" * 128 + " "),
     (200, "processSetupNoPermission", "钉钉应用权限不足", []),
     (403, "Forbidden.AccessDenied.PermissionDenied", "钉钉应用权限不足", False),
     (401, "InvalidAuthentication", "钉钉应用凭证已失效", {}),

@@ -13,7 +13,7 @@ from conftest import mock_login
 from fastapi.testclient import TestClient
 from openpyxl import load_workbook
 from pypdf import PdfReader
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, event, select, update
 from test_dingtalk_storage import dentry_payload
 from test_receipt_bundle import image_bytes, pdf_bytes
 from test_reimbursement_submission_api import _persist_submission_for_mock_user
@@ -733,9 +733,11 @@ def _worker(
         workflow=workflow,
         staging=client.app.state.reimbursement_staging,
         excel_template_path=settings.excel_template_path,
+        file_worker_limits=settings.file_worker_limits,
         approval_url_factory=settings.dingtalk_approval_url,
     )
     state = DatabaseSubmissionState(
+        corp_id=client.app.state.settings.dingtalk_corp_id,
         session_factory=client.app.state.database_session_factory,
         worker_id=worker_id,
         quota=client.app.state.reimbursement_quota,
@@ -752,6 +754,7 @@ def _worker(
         clock=clock,
     )
     maintenance = LinkedLocalFileMaintenance(
+        corp_id=client.app.state.settings.dingtalk_corp_id,
         session_factory=client.app.state.database_session_factory,
         staging=client.app.state.reimbursement_staging,
     )
@@ -2497,6 +2500,82 @@ def test_old_mutable_accounting_requires_reconfirmation_before_lock(
         assert database.scalar(select(ReimbursementSubmission)) is None
 
 
+def test_expense_only_travel_rechecks_an_old_review_in_an_approval_gap_before_lock(
+    enabled_manual_worker_client,
+) -> None:
+    reimbursement, travel, travel_type = _schemas()
+    ids = (TRAVEL_INSTANCE_ID, TRAVEL_INSTANCE_ID_2)
+    workflow = LocalWorkflowBoundary(reimbursement, travel, membership_pages=(ids,))
+    client = enabled_manual_worker_client
+    headers = {
+        "X-CSRF-Token": mock_login(client)["csrfToken"],
+        "Idempotency-Key": "190a76c4-dc13-4391-bfb1-99e7ae273fe2",
+    }
+    draft_id, _ = _persist_ready_draft(client, workflow, travel_type, travel_instance_ids=ids)
+    base = f"/api/reimbursements/drafts/{draft_id}"
+    submit = f"/api/oa/reimbursements/{draft_id}/submit"
+    revision = {"expectedRevision": 4}
+    # Simulate a previously issued ticket and a REVIEW_READY draft from the
+    # old span-only check. Monday and Wednesday do not cover Tuesday's taxi.
+    ticket = client.post(f"{base}/excel-preview-ticket", json=revision, headers=headers)
+    assert ticket.status_code == 200, ticket.text
+    credential = ticket.json()["data"]
+    with client.app.state.database_session_factory() as database:
+        draft = database.get(ReimbursementDraft, draft_id)
+        value = json.loads(draft.input_json)
+        taxi = dict(value["items"][0], description="出租车费", transportType="taxi")
+        assert taxi["date"] == "2026-09-01"
+        value.update(trip=None, items=[taxi])
+        draft.input_json = json.dumps(
+            value, ensure_ascii=False, separators=(",", ":"), sort_keys=True,
+        )
+        approvals = database.scalars(
+            select(ReimbursementDraftRelatedApproval)
+            .where(ReimbursementDraftRelatedApproval.draft_id == draft_id)
+            .order_by(ReimbursementDraftRelatedApproval.sort_order)
+        )
+        for row, day in zip(approvals, (date(2026, 8, 31), date(2026, 9, 2)), strict=True):
+            row.travel_start_date = row.travel_end_date = day
+        database.commit()
+
+    for response in (
+        client.post(f"{base}/excel-preview-ticket", json=revision, headers=headers),
+        client.get(f"{base}/excel-preview", params=revision),
+        client.get(credential["downloadUrl"], headers={
+            "X-Reimbursement-Download-Token": credential["downloadToken"],
+        }),
+        client.post(f"{base}/excel-preview", json=revision, headers=headers),
+        client.post(f"{base}/attachment-preview/excel", json=revision, headers=headers),
+        client.post(f"{base}/review", json=revision, headers=headers),
+        client.post(submit, json=revision, headers=headers),
+    ):
+        assert response.status_code == 409, response.request.url.path
+        error = response.json()["error"]
+        assert error["code"] == "REIMBURSEMENT_TRAVEL_DATE_MISMATCH"
+        assert "补选" in error["message"] and "核对费用日期" in error["message"]
+    with client.app.state.database_session_factory() as database:
+        draft = database.get(ReimbursementDraft, draft_id)
+        assert draft.revision == 4 and draft.locked_at is None
+        assert database.scalar(select(ReimbursementSubmission)) is None
+        assert database.scalar(select(ReimbursementUpload)) is None
+
+    taxi.update(date="2026-09-02", displayDate="9月2日")
+    saved = client.put(base, json={**revision, "input": value}, headers=headers)
+    assert saved.status_code == 200, saved.text
+    reviewed = client.post(f"{base}/review", json={"expectedRevision": 5}, headers=headers)
+    assert reviewed.status_code == 200, reviewed.text
+    accepted = client.post(submit, json={"expectedRevision": 6}, headers=headers)
+    assert accepted.status_code == 202, accepted.text
+    with client.app.state.database_session_factory() as database:
+        submission = database.scalars(select(ReimbursementSubmission)).one()
+        snapshot = parse_snapshot(
+            submission.form_snapshot_json, expected_sha256=submission.snapshot_sha256,
+        )
+        assert snapshot.travel_period.duration_days == 3
+        assert snapshot.subsidy is None and not snapshot.subsidies
+    assert workflow.create_calls == 0
+
+
 def test_validation_shares_membership_pages_across_related_approvals(
     enabled_manual_worker_client,
 ) -> None:
@@ -3014,13 +3093,37 @@ def test_submit_worker_readback_and_cleanup_are_one_durable_local_flow(
             return delete(storage_key, **kwargs)
 
         maintenance = LinkedLocalFileMaintenance(
+            corp_id=client.app.state.settings.dingtalk_corp_id,
             session_factory=client.app.state.database_session_factory, staging=staging,
         )
         with monkeypatch.context() as failure:
             failure.setattr(staging, "delete", fail_first_in_each_scan)
+            other_maintenance = LinkedLocalFileMaintenance(
+                corp_id="corp-other",
+                session_factory=client.app.state.database_session_factory, staging=staging,
+            )
+            assert asyncio.run(other_maintenance.release_linked_local_files(limit=1)) == 0
+            assert not attempted
             assert asyncio.run(maintenance.release_linked_local_files(limit=1)) == 0
             assert attempted == [first_upload, first_source]
-            assert asyncio.run(maintenance.release_linked_local_files(limit=1)) == 2
+            # Both scans and both finalizations must allow API coroutines to run
+            # even when a synchronous SQLite statement has to wait for a lock.
+            loop_queries = []
+            with client.app.state.database_session_factory() as database:
+                engine = database.get_bind()
+
+            def observe_sql(*_args):
+                try:
+                    loop_queries.append(asyncio.get_running_loop())
+                except RuntimeError:
+                    pass
+
+            event.listen(engine, "before_cursor_execute", observe_sql)
+            try:
+                assert asyncio.run(maintenance.release_linked_local_files(limit=1)) == 2
+                assert not loop_queries
+            finally:
+                event.remove(engine, "before_cursor_execute", observe_sql)
             assert not {first_upload, first_source}.intersection(attempted[2:])
 
     assert asyncio.run(_worker(client, workflow, storage).run_once()) is False
@@ -3138,6 +3241,10 @@ def test_resume_generation_keeps_existing_pdf_without_duplicate_generation(
             raise ApiError("REIMBURSEMENT_STAGING_UNAVAILABLE", "temporary failure", 503)
         return original_excel(self, job)
 
+    def forbid_api_process_write(*_args, **_kwargs):
+        pytest.fail("submission PDF must be serialized in an isolated worker")
+
+    monkeypatch.setattr("pypdf.PdfWriter.write", forbid_api_process_write)
     monkeypatch.setattr(SnapshotSubmissionMaterializer, "generate_bundle", generate_bundle)
     monkeypatch.setattr(SnapshotSubmissionMaterializer, "generate_excel", generate_excel)
     now = [utc_now()]
@@ -3162,15 +3269,61 @@ def test_resume_generation_keeps_existing_pdf_without_duplicate_generation(
         assert upload is not None and upload.upload_status == "LINKED"
 
 
+@pytest.mark.parametrize("missing", [False, True])
+def test_preview_and_submission_report_the_same_repair_before_lock(
+    enabled_manual_worker_client, missing,
+):
+    reimbursement, travel, travel_type = _schemas()
+    workflow = LocalWorkflowBoundary(reimbursement, travel)
+    client = enabled_manual_worker_client
+    headers = {
+        "X-CSRF-Token": str(mock_login(client)["csrfToken"]),
+        "Idempotency-Key": "44444444-4444-4444-8444-444444444444",
+    }
+    draft_id, sources = _persist_ready_draft(client, workflow, travel_type)
+    with client.app.state.database_session_factory() as database:
+        source = database.get(ReimbursementDraftFile, sources[0])
+        path = client.app.state.reimbursement_staging.root / source.storage_key
+        before = database.get(ReimbursementDraft, draft_id).input_json
+    original = path.read_bytes()
+    if missing:
+        path.unlink()
+    else:
+        path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+
+    base = f"/api/reimbursements/drafts/{draft_id}"
+    submit = f"/api/oa/reimbursements/{draft_id}/submit"
+    for url in (f"{base}/attachment-preview/bundle", submit):
+        response = client.post(url, headers=headers, json={"expectedRevision": 4})
+        assert response.status_code == 409, response.text
+        error = response.json()["error"]
+        assert error["code"] == "REIMBURSEMENT_DRAFT_FILE_CHANGED"
+        assert ("先删除" if missing else "联系管理员") in error["message"]
+        assert ("删除" in error["message"]) == missing
+
+    with client.app.state.database_session_factory() as database:
+        draft = database.get(ReimbursementDraft, draft_id)
+        assert draft.revision == 4 and draft.input_json == before
+        assert draft.status == "REVIEW_READY" and draft.locked_at is None
+        assert database.get(ReimbursementDraftFile, sources[0]).file_status == "ACTIVE"
+        assert database.query(ReimbursementSubmission).count() == 0
+    path.write_bytes(original)
+    retry = client.post(submit, headers=headers, json={"expectedRevision": 4})
+    assert retry.status_code == 202, retry.text
+    assert workflow.create_calls == 0
+
+
 @pytest.mark.parametrize(
     ("damage", "expected_error_code"),
     (
         ("missing", "REIMBURSEMENT_LOCAL_FILE_MISSING"),
         ("corrupt", "REIMBURSEMENT_LOCAL_FILE_CHANGED"),
+        ("timeout", "REIMBURSEMENT_BUNDLE_TIMEOUT"),
     ),
 )
-def test_damaged_locked_source_stops_before_any_remote_upload(
+def test_bundle_failure_stops_before_any_remote_upload(
     enabled_manual_worker_client,
+    monkeypatch,
     damage: str,
     expected_error_code: str,
 ) -> None:
@@ -3198,7 +3351,9 @@ def test_damaged_locked_source_stops_before_any_remote_upload(
     with client.app.state.database_session_factory() as database:
         damaged = database.get(ReimbursementDraftFile, _source_file_ids[1])
         assert damaged is not None
-        if damage == "missing":
+        if damage == "timeout":
+            monkeypatch.setattr("app.services.oa_reimbursement.BUNDLE_TIMEOUT_SECONDS", 0.001)
+        elif damage == "missing":
             assert client.app.state.reimbursement_staging.delete(
                 damaged.storage_key,
                 expected_size=damaged.size_bytes,
@@ -3207,6 +3362,15 @@ def test_damaged_locked_source_stops_before_any_remote_upload(
         else:
             damaged_path = client.app.state.reimbursement_staging.root / damaged.storage_key
             damaged_path.write_bytes(b"corrupted locked attachment")
+
+    if damage != "timeout":
+        preview = client.get(
+            f"/api/reimbursements/drafts/{draft_id}/files/{_source_file_ids[1]}/content"
+        )
+        assert preview.status_code == 409, preview.text
+        error = preview.json()["error"]
+        assert error["code"] == "REIMBURSEMENT_DRAFT_FILE_CHANGED"
+        assert "联系管理员" in error["message"] and "删除" not in error["message"]
 
     worker = _worker(client, workflow, storage)
     assert asyncio.run(worker.run_once()) is True
@@ -3222,6 +3386,9 @@ def test_damaged_locked_source_stops_before_any_remote_upload(
         assert submission.status == ReimbursementSubmissionStatus.FAILED_FINAL.value
         assert uploads == []
         assert submission.last_error_code == expected_error_code
+        if damage != "timeout":
+            assert "联系管理员" in submission.last_error_message
+            assert "删除" not in submission.last_error_message
     assert storage.recycled == []
     assert storage.put_files == []
     assert workflow.create_calls == 0

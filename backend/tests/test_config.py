@@ -148,6 +148,31 @@ def test_production_requires_staging_outside_temporary_storage(
         )
 
 
+@pytest.mark.parametrize("path_kind", ["direct", "relative", "alias", "sqlite-uri", "db-link"])
+def test_database_must_not_be_in_temporary_storage(
+    settings_factory, tmp_path, monkeypatch, path_kind,
+):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "alias").symlink_to(cache, target_is_directory=True)
+    (cache / "linked.db").symlink_to(tmp_path / "persistent.db")
+    database = {
+        "direct": f"{cache}/expense.db",
+        "relative": "./cache/nested/../expense.db?timeout=2",
+        "alias": "alias/.spool/expense.db",
+        "sqlite-uri": f"file:{tmp_path}/%63ache/expense.db?uri=true",
+        "db-link": f"{cache}/linked.db",
+    }[path_kind]
+    with pytest.raises(ValidationError, match="DATABASE_URL"):
+        settings_factory(
+            app_env="production",
+            session_cookie_secure=True,
+            temp_dir=cache,
+            database_url=f"sqlite:///{database}",
+        )
+
+
 def test_file_and_ocr_workers_have_distinct_memory_limits() -> None:
     settings = Settings()
     assert settings.file_worker_limits["memory_bytes"] == 512 * 1024 * 1024

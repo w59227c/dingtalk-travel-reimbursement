@@ -9,7 +9,7 @@ from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import Any
 
-from starlette.datastructures import FormData, Headers, UploadFile
+from starlette.datastructures import Headers, UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
 from app.core.config import Settings
@@ -17,7 +17,6 @@ from app.core.errors import ApiError
 from app.services.temp_files import (
     UploadBudget,
     charge_upload_bytes,
-    close_upload_file,
     spool_directory,
 )
 
@@ -143,6 +142,7 @@ class BoundedUploadParser(MultiPartParser):
         self._budget = budget
         self._spool_directory = prepare_spool_directory(settings)
         self._current_file_bytes = 0
+        self._ended = False
 
     def on_part_begin(self) -> None:
         super().on_part_begin()
@@ -203,9 +203,24 @@ class BoundedUploadParser(MultiPartParser):
         self._current_file_bytes += chunk_bytes
         super().on_part_data(data, start, end)
 
-    async def parse(self) -> FormData:
+    def on_end(self) -> None:
+        self._ended = True
+
+    async def parse_file(self) -> UploadFile:
+        # EOF can yield an empty form or a completed first part even when the
+        # terminating boundary never arrived. Own every spool until handoff.
         try:
-            return await super().parse()
+            form = await super().parse()
+            if not self._ended:
+                raise UploadMultipartError("MALFORMED_MULTIPART", "上传未完成，请重新上传", 400)
+            files = form.getlist("files[]")
+            if not files:
+                raise UploadMultipartError("NO_FILES", "请选择要上传的票据", 400)
+            if len(files) != 1:
+                raise UploadMultipartError("TOO_MANY_FILES", "每次请求只能上传一个票据文件", 413)
+            if not isinstance(files[0], UploadFile):
+                raise UploadMultipartError("MALFORMED_MULTIPART", "上传请求包含无效文件字段", 400)
+            return files[0]
         except BaseException:
             for spool in self._files_to_close_on_error:
                 spool.close()
@@ -221,7 +236,7 @@ async def parse_upload_files(
     parser = BoundedUploadParser(headers, stream, settings=settings, budget=budget)
     try:
         async with asyncio.timeout(settings.upload_receive_timeout_seconds):
-            form = await parser.parse()
+            return [await parser.parse_file()]
     except TimeoutError:
         raise ApiError("UPLOAD_RECEIVE_TIMEOUT", "材料上传超时，请检查网络后重试", 408) from None
     except UploadMultipartError as exc:
@@ -232,18 +247,3 @@ async def parse_upload_files(
         raise
     except Exception as exc:
         raise ApiError("MALFORMED_MULTIPART", "上传请求无效", 400) from exc
-
-    files = form.getlist("files[]")
-    if not files:
-        raise ApiError("NO_FILES", "请选择要上传的票据", 400)
-    if any(not isinstance(item, UploadFile) for item in files):
-        for item in files:
-            if isinstance(item, UploadFile):
-                close_upload_file(item)
-        raise ApiError("MALFORMED_MULTIPART", "上传请求包含无效文件字段", 400)
-    if len(files) != 1:
-        for item in files:
-            if isinstance(item, UploadFile):
-                close_upload_file(item)
-        raise ApiError("TOO_MANY_FILES", "每次请求只能上传一个票据文件", 413)
-    return list(files)  # type: ignore[arg-type]

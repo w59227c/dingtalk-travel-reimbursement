@@ -1,9 +1,8 @@
 <script setup lang="ts">
 import ActionableAlert from '@/components/ActionableAlert.vue'
 import RequestErrorMessage from '@/components/RequestErrorMessage.vue'
-import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 import { ElMessageBox } from 'element-plus'
-import { matchedRouteKey, onBeforeRouteLeave } from 'vue-router'
 import { apiErrorCode, apiErrorMessage, withRequestId } from '@/api/errors'
 import { applyAttendanceNotice, deleteAttendanceCalendar, getAttendanceCalendarEditor, listAttendanceCalendars, parseAttendanceNotice, attendanceSyncStatus, checkAttendanceYear } from '@/api/attendanceCalendars'
 import { useAuthStore } from '@/stores/auth'
@@ -112,10 +111,11 @@ watch([() => auth.session?.user.userId, () => auth.isAdmin], () => {
   syncReadError.value = ''; yearsReadError.value = ''; lastOperation.value = undefined
 }, { flush: 'sync' })
 watch(text, () => { preview.value = null; correction.value = null; error.value = ''; if (mode.value === 'review' || mode.value === 'correct') mode.value = 'paste' }, { flush: 'sync' })
-function beforeUnload(event: BeforeUnloadEvent): void { if (unsaved.value) event.preventDefault() }
-const routeRecord = inject(matchedRouteKey, undefined)
-if (routeRecord?.value) onBeforeRouteLeave(async () => (!busy.value || operation.value === 'load') && await discard())
-onBeforeUnmount(() => { window.removeEventListener('beforeunload', beforeUnload); invalidate() })
+defineExpose({
+  hasUnsavedChanges: unsaved,
+  isSaving: computed(() => busy.value && operation.value !== 'load'),
+})
+onBeforeUnmount(invalidate)
 async function run(action: (signal: AbortSignal) => Promise<void>, kind: CalendarOperation = 'action'): Promise<void> {
   if (busy.value) return
   const active = new AbortController(), version = generation
@@ -224,7 +224,7 @@ async function refreshSyncStatus(signal: AbortSignal): Promise<void> {
     if (!signal.aborted) syncReadError.value = apiErrorMessage(failure, '暂时无法读取自动获取状态')
   }
 }
-onMounted(() => { window.addEventListener('beforeunload', beforeUnload); void load(true) })
+onMounted(() => { void load(true) })
 async function view(item: AttendanceCalendarYear): Promise<void> {
   await run(async (signal) => {
     const items = await listAttendanceCalendars(signal)

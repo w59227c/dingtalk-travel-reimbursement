@@ -27,6 +27,7 @@ from app.integrations.dingtalk.workflow import (
     CreateWorkflowFormValue,
     DingTalkProcessInstanceCreateOutcomeUnknown,
     DingTalkProcessInstanceCreateRejected,
+    DingTalkWorkflowClient,
     WorkflowFormValue,
     WorkflowInstanceIdPage,
     WorkflowProcessInstance,
@@ -965,6 +966,42 @@ async def test_reconciliation_requires_one_candidate_with_a_storable_id(
     assert workflow.created == 0
 
 
+async def test_reconciliation_keeps_padded_overlength_candidate_for_manual_review():
+    candidate_id = "x" * 128 + " "
+    reads = []
+
+    class SyntheticClient:
+        async def request_openapi_json(self, method, path, **kwargs):
+            if path.endswith("/instanceIds/query"):
+                return {"success": True, "result": {"list": [candidate_id]}}
+            assert method == "GET" and path.endswith("/processInstances")
+            reads.append(kwargs["params"]["processInstanceId"])
+            return {"success": True, "result": {
+                "instanceId": candidate_id, "businessId": "202609040001",
+                "title": "合成审批", "originatorUserId": "user-1", "originatorDeptId": "42",
+                "status": "RUNNING", "createTime": "2026-09-04T08:00:01Z",
+                "formComponentValues": [{
+                    "id": "TextField_1", "name": "说明", "componentType": "TextField",
+                    "bizAlias": "description", "value": "出差报销",
+                }],
+            }}
+
+    state = FakeState(_job(
+        ReimbursementSubmissionStatus.RECONCILING,
+        upload=_upload(ReimbursementUploadStatus.COMMITTED),
+        checkpointed=True,
+    ))
+    storage = FakeStorage()
+    workflow = DingTalkWorkflowClient(SyntheticClient())
+    await _processor(state, workflow, storage).process(
+        _lease(ReimbursementSubmissionStatus.RECONCILING)
+    )
+    assert state.job.status is ReimbursementSubmissionStatus.MANUAL_REVIEW
+    assert state.job.process_instance_id is None
+    assert reads == [candidate_id]
+    assert storage.events == []
+
+
 async def test_reconciliation_heartbeats_keep_latest_short_lease_across_pages() -> None:
     clock_value = [NOW]
 
@@ -1299,6 +1336,13 @@ def test_readback_matching_accepts_dingtalk_related_titles_only_with_exact_ext_i
             ),
         ),
     )
+    # A direct ID echo must not hide conflicting or invalid explicit IDs.
+    echoed = replace(value, value=command.form_values[0].value)
+    assert strict_instance_matches_command(command, replace(instance, form_values=(echoed,)))
+    for ext in ('{"list":[{"procInstId":"other"}]}', '{"list":[]}', 'invalid'):
+        assert not strict_instance_matches_command(
+            command, replace(instance, form_values=(replace(echoed, ext_value=ext),))
+        )
     assert not strict_instance_matches_command(
         command,
         replace(instance, form_values=(replace(value, ext_value=None),)),

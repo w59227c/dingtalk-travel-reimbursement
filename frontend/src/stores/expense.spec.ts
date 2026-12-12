@@ -343,6 +343,13 @@ describe('expense store', () => {
     draft.input.trip = { tripType: 'same_city_project', startDate: '2026-12-31', endDate: '2027-01-03', startTime: '09:00', endTime: '18:00', attendanceDates: ['2027-01-02'] }
     store.attendanceCalendar = { years: [2026], days: {} }
     store.hydrateFromDraft(draft, [])
+    expect(store.legacySubsidyReviewRequired).toBe(true)
+    expect(store.tripPayload()).toBeNull()
+    draft.relatedApprovalCount = 1
+    draft.relatedApprovals = [{ processInstanceId: 'city', profileKey: 'city', sourceProcessCode: 'city',
+      title: '合成跨年出差', businessId: 'cross-year', startDate: draft.input.trip.startDate, endDate: draft.input.trip.endDate,
+      queryWindow: { startTimeMs: 1, endTimeMs: 2 }, verifiedAt: draft.updatedAt }]
+    store.hydrateFromDraft(draft, [])
     expect(store.missingCalendarYears).toEqual([2027])
     expect(store.policyInputError).toContain('2027 年')
     expect(store.tripPayload()).toBeNull()

@@ -2835,6 +2835,318 @@ describe('ReimburseView single-form OA flow', () => {
     restored.wrapper.unmount()
   })
 
+  it.each([false, true].flatMap(mobile => ['empty', 'one', 'unset', 'absence', 'trip-only'].map(kind => ({ mobile, kind }))))(
+    'preserves legacy city attendance on opening the draft, mobile=$mobile kind=$kind', async ({ mobile, kind }) => {
+      vi.useFakeTimers()
+      const cityOptions = { ...structuredClone(options), attendanceCalendar: { years: [2026], days: {} } }
+      cityOptions.travelProfiles[0]!.travelTypeOption = { value: 'city', label: '境内市内项目出差（长/短期）', key: null }
+      vi.mocked(getOaReimbursementOptions).mockResolvedValue(cityOptions)
+      const attendanceDates = kind === 'unset' ? undefined : kind === 'empty' ? [] : [linkedApproval.endDate]
+      const excludedPeriods = kind === 'absence' ? [{
+        startDate: linkedApproval.startDate, startTime: '09:00', endDate: linkedApproval.startDate, endTime: '18:00',
+      }] : []
+      const trip = {
+        tripType: 'same_city_project' as const, startDate: linkedApproval.startDate, startTime: '09:00',
+        endDate: linkedApproval.endDate, endTime: '18:00', attendanceDates, excludedPeriods,
+      }
+      server.draft = makeDraft({ relatedApprovalCount: 1, relatedApprovals: [linkedApproval], input: {
+        ...structuredClone(baseInput), trip: excludedPeriods.length || !attendanceDates ? null : trip,
+        editingState: kind === 'trip-only' ? undefined : { includeSubsidy: true, trip, trips: [] },
+      } })
+      const { wrapper, expense } = await mountView(undefined, false, mobile)
+      try {
+        await vi.advanceTimersByTimeAsync(1300)
+        await flushPromises()
+        expect(expense.subsidyTrips[0]?.attendanceDates).toEqual(attendanceDates)
+        const unload = new Event('beforeunload', { cancelable: true })
+        window.dispatchEvent(unload)
+        expect(unload.defaultPrevented).toBe(false)
+        const sent = vi.mocked(updateReimbursementDraft).mock.calls.at(-1)![2]
+        expect(sent.editingState!.trips![0]?.attendanceDates).toEqual(attendanceDates)
+        if (kind === 'absence' || kind === 'unset') {
+          expect(expense.policyInputError).toContain('核对')
+          expect(sent.trips).toEqual([])
+          if (kind === 'absence') expect(sent.editingState!.trips![0]?.excludedPeriods).toEqual(excludedPeriods)
+        } else {
+          expect(sent.trips![0]?.attendanceDates).toEqual(attendanceDates)
+        }
+      } finally { wrapper.unmount() }
+    },
+  )
+
+  it.each([false, true].flatMap(mobile => ['business', 'old-id', 'editing-id'].map(kind => ({ mobile, kind }))))(
+    'requires confirmation across reloads for an unmatched legacy trip, mobile=$mobile kind=$kind', async ({ mobile, kind }) => {
+      vi.useFakeTimers()
+      const city = kind !== 'business'
+      if (city) {
+        const catalog = { ...structuredClone(options), attendanceCalendar: { years: [2026], days: {} } }
+        catalog.travelProfiles[0]!.travelTypeOption = { value: 'city', label: '境内市内项目出差（长/短期）', key: null }
+        vi.mocked(getOaReimbursementOptions).mockResolvedValue(catalog)
+      }
+      const trip = {
+        tripType: city ? 'same_city_project' as const : 'business' as const,
+        startDate: city ? linkedApproval.startDate : '2026-09-01', startTime: '09:00',
+        endDate: city ? linkedApproval.endDate : '2026-09-01', endTime: '18:00',
+        ...(city ? { relatedApprovalId: 'old-id', attendanceDates: [linkedApproval.startDate] } : {}),
+      }
+      server.draft = makeDraft({
+        relatedApprovalCount: 1, relatedApprovals: [linkedApproval],
+        input: {
+          ...structuredClone(baseInput), accountingSourceVerified: true,
+          trip: kind === 'editing-id' ? null : trip,
+          editingState: kind === 'business' ? undefined : {
+            includeSubsidy: true, trip: kind === 'editing-id' ? trip : { ...trip, relatedApprovalId: undefined }, trips: [],
+          },
+        },
+      })
+      for (let opening = 0; opening < 2; opening++) {
+        const { wrapper, expense } = await mountView(undefined, false, mobile)
+        try {
+          await vi.advanceTimersByTimeAsync(1300)
+          await flushPromises()
+          expect(expense.policyInputError).toContain('核对旧稿')
+          expect(expense.tripPayloads()).toEqual([])
+          expect(server.draft.input.editingState?.trip).toMatchObject(trip)
+          expect(server.draft.input.trips ?? []).toEqual([])
+          if (kind !== 'editing-id') expect(server.draft.input.trip).toMatchObject(trip)
+        } finally { wrapper.unmount() }
+      }
+    },
+  )
+
+  it.each([false, true])('waits for an explicit attendance choice after the calendar is supplied, mobile=%s', async (mobile) => {
+    vi.useFakeTimers()
+    const catalog = { ...structuredClone(options), attendanceCalendar: { years: [], days: {} } }
+    catalog.travelProfiles[0]!.travelTypeOption = { value: 'city', label: '境内市内项目出差（长/短期）', key: null }
+    vi.mocked(getOaReimbursementOptions).mockResolvedValue(catalog)
+    server.draft = makeDraft({ relatedApprovalCount: 1, relatedApprovals: [linkedApproval], input: {
+      ...structuredClone(baseInput), accountingSourceVerified: true,
+    } })
+    const { wrapper, expense, drafts } = await mountView(undefined, false, mobile)
+    try {
+      expense.setSubsidyIncluded(true)
+      await vi.advanceTimersByTimeAsync(1300)
+      expect(expense.policyInputError).toContain('节假日')
+      drafts.reimbursementOptions!.attendanceCalendar = { years: [2026], days: {} }
+      await vi.advanceTimersByTimeAsync(1300)
+      expect(expense.policyInputError).toContain('核对并选择')
+      expect(server.draft.input.editingState?.trips?.[0]?.attendanceDates).toBeUndefined()
+      expect(server.draft.input.trips).toEqual([])
+      expense.subsidyTrips[0]!.attendanceDates = []
+      await vi.advanceTimersByTimeAsync(1300)
+      expect(server.draft.input.trips?.[0]?.attendanceDates).toEqual([])
+    } finally { wrapper.unmount() }
+  })
+
+  it.each([false, true])('keeps city attendance choices when approvals overlap and change, mobile=%s', async (mobile) => {
+    vi.useFakeTimers()
+    const catalog = { ...structuredClone(options), attendanceCalendar: { years: [2026], days: {} } }
+    catalog.travelProfiles[0]!.travelTypeOption = { value: 'city', label: '境内市内项目出差（长/短期）', key: null }
+    vi.mocked(getOaReimbursementOptions).mockResolvedValue(catalog)
+    const trip = {
+      relatedApprovalId: linkedApproval.processInstanceId, tripType: 'same_city_project' as const,
+      startDate: linkedApproval.startDate, startTime: '09:00', endDate: linkedApproval.endDate, endTime: '18:00',
+      attendanceDates: [linkedApproval.startDate, linkedApproval.endDate],
+    }
+    server.draft = makeDraft({ relatedApprovalCount: 1, relatedApprovals: [linkedApproval], input: {
+      ...structuredClone(baseInput), accountingSourceVerified: true, trips: [trip],
+      editingState: { includeSubsidy: true, trip, trips: [trip] },
+    } })
+    const { wrapper } = await mountView(undefined, false, mobile)
+    try {
+      const other = { ...linkedApproval, processInstanceId: 'B', startDate: '2026-09-01', endDate: '2026-09-03' }
+      const picker = wrapper.getComponent(TravelApprovalSelectorStub)
+      for (const rows of [[linkedApproval, other], [other]]) {
+        vi.mocked(replaceReimbursementRelatedApprovals).mockImplementationOnce(async (_id, revision) => {
+          server.draft = { ...server.draft, revision: revision + 1, relatedApprovalCount: rows.length, relatedApprovals: rows }
+          return server.draft
+        })
+        picker.vm.$emit('update:modelValue', rows.map(row => ({ ...selection, processInstanceId: row.processInstanceId })))
+        await flushPromises()
+        await vi.advanceTimersByTimeAsync(1300)
+        await flushPromises()
+        expect(server.draft.input.trips).toHaveLength(rows.length)
+        const days = server.draft.input.trips!.flatMap(item => item.attendanceDates).sort()
+        expect(days).toEqual(rows.length === 2 ? ['2026-08-31', '2026-09-02', '2026-09-03'] : ['2026-09-02', '2026-09-03'])
+      }
+    } finally { wrapper.unmount() }
+  })
+
+  it.each([false, true])('keeps ambiguous legacy attendance for review instead of splitting it, mobile=%s', async (mobile) => {
+    vi.useFakeTimers()
+    const cityOptions = { ...structuredClone(options), attendanceCalendar: { years: [2025, 2026], days: {} } }
+    cityOptions.travelProfiles[0]!.travelTypeOption = { value: 'city', label: '境内市内项目出差（长/短期）', key: null }
+    vi.mocked(getOaReimbursementOptions).mockResolvedValue(cityOptions)
+    const trip = {
+      tripType: 'same_city_project' as const, startDate: '2025-12-31', startTime: '09:00',
+      endDate: '2026-01-02', endTime: '18:00', attendanceDates: ['2025-12-31'],
+    }
+    server.draft = makeDraft({
+      relatedApprovalCount: 2,
+      relatedApprovals: [
+        { ...linkedApproval, startDate: trip.startDate, endDate: '2026-01-01' },
+        { ...linkedApproval, processInstanceId: 'other', startDate: '2026-01-01', endDate: trip.endDate },
+      ],
+      input: { ...structuredClone(baseInput), trip, editingState: { includeSubsidy: true, trip, trips: [] } },
+    })
+    const { wrapper, expense } = await mountView(undefined, false, mobile)
+    try {
+      await vi.advanceTimersByTimeAsync(1300)
+      await flushPromises()
+      expect(expense.subsidyTrips).toEqual([])
+      expect(expense.policyInputError).toContain('核对旧稿')
+      expect(server.draft.input.trip?.attendanceDates).toEqual(['2025-12-31'])
+      expect(server.draft.input.editingState?.trip.attendanceDates).toEqual(['2025-12-31'])
+      expect(expense.tripPayloads()).toEqual([])
+    } finally { wrapper.unmount() }
+  })
+
+  it.each([false, true])('clears expired travel approvals together only after confirmation, mobile=%s', async (mobile) => {
+    const queryWindow = { from: '2025-12-13', to: '2026-01-05' }
+    server.draft.relatedApprovals = ['A', 'B'].map(processInstanceId => ({
+      ...linkedApproval, processInstanceId, queryWindow: {
+        startTimeMs: Date.parse(queryWindow.from + 'T00:00:00+08:00'),
+        endTimeMs: Date.parse(queryWindow.to + 'T23:59:59.999+08:00'),
+      },
+    }))
+    server.draft.relatedApprovalCount = 2
+    server.draft.input.accountingSourceVerified = true
+    const { wrapper } = await mountView(undefined, false, mobile)
+    try {
+      vi.mocked(replaceReimbursementRelatedApprovals).mockRejectedValueOnce(new Error('审批查询窗口已过期'))
+      const picker = wrapper.findComponent(TravelApprovalSelectorStub)
+      picker.vm.$emit('update:modelValue', [{ ...selection, processInstanceId: 'A', queryWindow }])
+      await flushPromises()
+      expect(picker.props('modelValue')).toHaveLength(2)
+      vi.spyOn(ElMessageBox, 'confirm').mockRejectedValueOnce('cancel').mockResolvedValueOnce('confirm' as never)
+      await visibleButton(wrapper, '清空已选审批').trigger('click')
+      await flushPromises()
+      expect(replaceReimbursementRelatedApprovals).toHaveBeenCalledOnce()
+      const { id, revision } = server.draft
+      await visibleButton(wrapper, '清空已选审批').trigger('click')
+      await flushPromises()
+      expect(replaceReimbursementRelatedApprovals).toHaveBeenLastCalledWith(id, revision, [], { signal: expect.any(AbortSignal) })
+      expect(picker.props('modelValue')).toEqual([])
+      expect(wrapper.text()).not.toContain('审批查询窗口已过期')
+      expect(server.draft.id).toBe(id)
+    } finally { wrapper.unmount() }
+  })
+
+  it.each([false, true].flatMap(mobile => ['one', 'multiple', 'empty', 'revision', 'unchanged'].map(outcome => ({ mobile, outcome }))))(
+    'ties a failed bulk clear retry to the original approvals and revision, mobile=$mobile outcome=$outcome', async ({ mobile, outcome }) => {
+      vi.useFakeTimers()
+      const approvals = (ids: string[]) => ids.map(processInstanceId => ({ ...linkedApproval, processInstanceId }))
+      server.draft = makeDraft({ relatedApprovals: approvals(['A', 'B']), relatedApprovalCount: 2,
+        input: { ...canonicalNoSubsidyInput(), accountingSourceVerified: true } })
+      const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+      const { wrapper } = await mountView(undefined, false, mobile)
+      try {
+        const ids = outcome === 'one' ? ['C'] : outcome === 'multiple' ? ['C', 'D'] : outcome === 'empty' ? [] : ['A', 'B']
+        vi.mocked(getReimbursementDraft).mockImplementationOnce(async () => {
+          server.draft = { ...server.draft, revision: outcome === 'unchanged' ? 1 : 2,
+            relatedApprovalCount: ids.length, relatedApprovals: approvals(ids),
+            input: ids.length ? server.draft.input : { ...server.draft.input, companyValue: '', budgetCodeValue: '', accountingSourceVerified: false } }
+          throw new Error('读取超时')
+        })
+        await visibleButton(wrapper, '清空已选审批').trigger('click')
+        await flushPromises()
+        const picker = wrapper.getComponent(TravelApprovalSelectorStub)
+        expect(picker.props('modelValue')).toEqual(ids.map(processInstanceId => ({ ...selection, processInstanceId })))
+        expect(replaceReimbursementRelatedApprovals).not.toHaveBeenCalled()
+        if (outcome === 'unchanged') {
+          await visibleButton(wrapper, '重试保存').trigger('click')
+          await flushPromises()
+          expect(confirm).toHaveBeenCalledTimes(2)
+          expect(replaceReimbursementRelatedApprovals).toHaveBeenCalledWith('draft-1', 1, [], expect.anything())
+          expect(picker.props('modelValue')).toEqual([])
+        } else {
+          expect(wrapper.text()).not.toContain('重试保存')
+          if (ids.length) {
+            await vi.advanceTimersByTimeAsync(1300)
+            expect(updateReimbursementDraft).not.toHaveBeenCalled()
+            await visibleButton(wrapper, '核对最新报销内容').trigger('click')
+            await flushPromises()
+            expect(picker.props('modelValue')).toEqual(ids.map(processInstanceId => ({ ...selection, processInstanceId })))
+          }
+          expect(replaceReimbursementRelatedApprovals).not.toHaveBeenCalled()
+        }
+        expect(wrapper.find('[data-testid="autosave-error"]').exists()).toBe(false)
+      } finally { wrapper.unmount() }
+    },
+  )
+
+  it.each([false, true].flatMap(mobile => ['confirm', 'cancel'].map(action => ({ mobile, action }))))(
+    'keeps preview available after autosave advances the revision during a clear dialog, mobile=$mobile action=$action', async ({ mobile, action }) => {
+      vi.useFakeTimers()
+      server.draft = makeDraft({ relatedApprovals: ['A', 'B'].map(processInstanceId => ({ ...linkedApproval, processInstanceId })),
+        relatedApprovalCount: 2, input: { ...canonicalNoSubsidyInput(), accountingSourceVerified: true } })
+      const confirmation = deferred<Awaited<ReturnType<typeof ElMessageBox.confirm>>>()
+      vi.spyOn(ElMessageBox, 'confirm').mockReturnValueOnce(confirmation.promise)
+      const notice = vi.spyOn(shortNotice, 'warning')
+      const { wrapper, expense, drafts } = await mountView(undefined, false, mobile, true)
+      try {
+        expense.items[0]!.description = '确认清空期间保存'
+        await visibleButton(wrapper, '清空已选审批').trigger('click')
+        await vi.advanceTimersByTimeAsync(650)
+        expect(server.draft.revision).toBe(2)
+        if (action === 'confirm') confirmation.resolve('confirm' as never)
+        else confirmation.reject('cancel')
+        await flushPromises()
+        expect(wrapper.find('[data-testid="autosave-error"]').exists()).toBe(false)
+        expect(wrapper.get('[data-testid="autosave-status"]').text()).toBe('已保存')
+        if (action === 'confirm') expect(notice).toHaveBeenCalledWith(expect.stringContaining('核对'))
+        expect(replaceReimbursementRelatedApprovals).not.toHaveBeenCalled()
+        await openReviewStep(wrapper, mobile)
+        const preview = vi.spyOn(drafts, 'readAttachmentPreview').mockResolvedValue(undefined)
+        const trigger = wrapper.get<HTMLButtonElement>(`[data-testid="${mobile ? 'mobile-excel-preview-button' : 'excel-preview-button'}"]`)
+        expect(trigger.element.disabled).toBe(false)
+        await trigger.trigger('click')
+        await flushPromises()
+        expect(preview).toHaveBeenCalledExactlyOnceWith('excel', expect.any(AbortSignal))
+        expect(updateReimbursementDraft).toHaveBeenCalledOnce()
+      } finally { wrapper.unmount() }
+    },
+  )
+
+  it.each([false, true].flatMap(mobile => ['changed', 'lost'].map(outcome => ({ mobile, outcome }))))(
+    'checks the revision and reconciles a bulk approval clear, mobile=$mobile outcome=$outcome', async ({ mobile, outcome }) => {
+      server.draft.relatedApprovals = ['A', 'B'].map(processInstanceId => ({ ...linkedApproval, processInstanceId }))
+      server.draft.relatedApprovalCount = 2
+      server.draft.input.accountingSourceVerified = true
+      server.files = [activeFile]
+      const { wrapper, drafts } = await mountView(undefined, false, mobile)
+      try {
+        const { department, input, revision } = server.draft
+        vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+        if (outcome === 'changed') {
+          server.draft = { ...server.draft, revision: revision + 1,
+            relatedApprovalCount: 3, relatedApprovals: [...server.draft.relatedApprovals, linkedApproval] }
+        } else {
+          vi.mocked(replaceReimbursementRelatedApprovals).mockImplementationOnce(async () => {
+            server.draft = { ...server.draft, revision: revision + 1, relatedApprovalCount: 0, relatedApprovals: [],
+              input: { ...input, accountingSourceVerified: false, companyValue: '', budgetCodeValue: '' } }
+            throw new Error('Synthetic clear response lost')
+          })
+        }
+        await visibleButton(wrapper, '清空已选审批').trigger('click')
+        await flushPromises()
+        const selected = wrapper.findComponent(TravelApprovalSelectorStub).props('modelValue')
+        if (outcome === 'changed') {
+          expect(replaceReimbursementRelatedApprovals).not.toHaveBeenCalled()
+          expect(selected).toHaveLength(3)
+          expect(drafts.revisionConflict).toBe(true)
+        } else {
+          expect(replaceReimbursementRelatedApprovals).toHaveBeenCalledOnce()
+          expect(selected).toEqual([])
+          expect(wrapper.text()).not.toContain('所选出差审批未保存')
+        }
+        expect(drafts.currentDraft?.department).toEqual(department)
+        expect(drafts.currentDraft?.input.items).toEqual(input.items)
+        expect(drafts.files.map(file => file.id)).toEqual([activeFile.id])
+      } finally { wrapper.unmount() }
+    },
+  )
+
   it.each([false, true])('autosaves and restores exact attendance dates after changing only a day selection, mobile=%s', async (mobile) => {
     vi.useFakeTimers()
     const cityOptions = { ...structuredClone(options), attendanceCalendar: { years: [2026], days: { [linkedApproval.startDate]: { working: false, name: "合成休息日" } } } }
@@ -3403,6 +3715,48 @@ describe('ReimburseView single-form OA flow', () => {
     wrapper.unmount()
   })
 
+  it.each([false, true])('resumes a paused autosave when new reimbursement is cancelled, mobile=%s', async mobile => {
+    vi.useFakeTimers()
+    server.draft.input = canonicalNoSubsidyInput()
+    const pending = deferred<Awaited<ReturnType<typeof ElMessageBox.confirm>>>()
+    vi.spyOn(ElMessageBox, 'confirm').mockReturnValueOnce(pending.promise)
+    const { wrapper, expense } = await mountView(undefined, false, mobile)
+    try {
+      expense.items[0]!.description = '继续原单'
+      await nextTick()
+      await visibleButton(wrapper, '新开一笔').trigger('click')
+      await vi.advanceTimersByTimeAsync(750)
+      expect(updateReimbursementDraft).not.toHaveBeenCalled()
+      pending.reject('cancel')
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(1250)
+      await flushPromises()
+      expect(server.draft.input.items[0]?.description).toBe('继续原单')
+      expect(updateReimbursementDraft).toHaveBeenCalledOnce()
+    } finally { wrapper.unmount() }
+  })
+
+  it.each([false, true])('retries an autosave once when only the revision changed, mobile=%s', async mobile => {
+    vi.useFakeTimers()
+    server.draft.input = canonicalNoSubsidyInput()
+    const { wrapper, expense, drafts } = await mountView(undefined, false, mobile)
+    try {
+      vi.mocked(updateReimbursementDraft).mockImplementationOnce(async () => {
+        const input = structuredClone(server.draft.input)
+        delete input.items[0]!.paymentProofFileIds
+        server.draft = { ...server.draft, revision: 3, input }
+        throw { isAxiosError: true, response: { status: 409, data: { error: { code: 'REIMBURSEMENT_DRAFT_REVISION_CONFLICT' } } } }
+      })
+      expense.items[0]!.description = '本页新说明'
+      await nextTick()
+      await vi.advanceTimersByTimeAsync(850)
+      await flushPromises()
+      expect(server.draft.input.items[0]?.description).toBe('本页新说明')
+      expect(server.draft.revision).toBe(4)
+      expect(drafts.revisionConflict).toBe(false)
+    } finally { wrapper.unmount() }
+  })
+
   it.each([false, true])('does not replay conflicting edits before an explicit reload, mobile=%s', async (mobile) => {
     vi.useFakeTimers()
     const conflict = Object.assign(new Error('报销内容版本已更新'), {
@@ -3819,9 +4173,49 @@ describe('ReimburseView single-form OA flow', () => {
     wrapper.unmount()
   })
 
+  it.each([false, true].flatMap(mobile => ['add', 'remove', 'department', 'rename'].map(change => ({ mobile, change }))))(
+    'keeps the entire original form when a failed replacement finds a concurrent $change, mobile=$mobile', async ({ mobile, change }) => {
+      vi.useFakeTimers()
+      const { request, readback } = savedExpenseReadbackFixture()
+      server.draft.input = request
+      const attachment = reimbursementFileFixture({ id: 'independent', role: 'ATTACHMENT_ONLY', sortOrder: 1 })
+      if (change === 'remove') server.files.push(attachment)
+      const originalFiles = structuredClone(server.files)
+      vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+      const { wrapper, drafts, expense } = await mountView(undefined, false, mobile)
+      try {
+        expense.items[0]!.description = '须保留在原单的本页输入'
+        vi.mocked(createReimbursementDraft).mockImplementationOnce(async () => {
+          server.draft = { ...server.draft, input: readback, revision: 2 }
+          if (change === 'add') server.files.push(attachment)
+          if (change === 'remove') server.files = [activeFile]
+          if (change === 'department') server.draft.department = { id: '200', name: '另一部门' }
+          if (change === 'rename') server.draft.department = { id: '100', name: '更名部门' }
+          throw new Error('新开超时')
+        })
+        await visibleButton(wrapper, '新开一笔').trigger('click')
+        await flushPromises()
+        await vi.advanceTimersByTimeAsync(1300)
+        expect(updateReimbursementDraft).not.toHaveBeenCalled()
+        expect(drafts.currentDraft?.revision).toBe(1)
+        expect(drafts.currentDraft?.department).toEqual({ id: '100', name: '测试部门' })
+        expect(drafts.files).toEqual(originalFiles)
+        expect(expense.items[0]!.description).toBe('须保留在原单的本页输入')
+        expect(wrapper.getComponent(ExpenseItemsCardStub).props('readonly')).toBe(true)
+        await visibleButton(wrapper, '核对最新报销内容').trigger('click')
+        await flushPromises()
+        expect(drafts.currentDraft?.revision).toBe(2)
+        expect(drafts.currentDraft?.department).toEqual(server.draft.department)
+        expect(drafts.files).toEqual(server.files)
+        expect(createReimbursementDraft).toHaveBeenCalledOnce()
+      } finally { wrapper.unmount() }
+    },
+  )
+
   it.each([false, true])('uses a newer compatible revision while retaining local input after confirmation, mobile=%s', async (mobile) => {
     vi.useFakeTimers()
-    server.draft.input = canonicalNoSubsidyInput()
+    const { request, readback } = savedExpenseReadbackFixture()
+    server.draft.input = request
     vi.mocked(listWorkspaceReimbursements).mockImplementation(async () => ({ items: [server.draft], total: 1 }))
     vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
     const { wrapper, drafts, expense } = await mountView(undefined, false, mobile)
@@ -3832,7 +4226,7 @@ describe('ReimburseView single-form OA flow', () => {
     })
     await visibleButton(wrapper, '新开一笔').trigger('click')
     await flushPromises()
-    server.draft = { ...server.draft, revision: 5 }
+    server.draft = { ...server.draft, input: readback, revision: 5 }
     await visibleButton(wrapper, '核对当前报销').trigger('click')
     await flushPromises()
     expect(drafts.currentDraft?.revision).toBe(5)

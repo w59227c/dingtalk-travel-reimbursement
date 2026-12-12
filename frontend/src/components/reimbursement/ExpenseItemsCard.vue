@@ -858,8 +858,17 @@ watch([() => drafts.fileReadVersion, durableBusy, isDurableDraftEditable, () => 
 watch(
   [() => drafts.currentDraft?.id, () => drafts.currentDraft?.status, () => props.readonly],
   ([draftId], [previousDraftId]) => {
-    materialEditorVisible.value = false
-    materialEditorFile.value = null
+    const sameEditableDraft = draftId === previousDraftId
+      && ['DRAFT', 'REVIEW_READY'].includes(drafts.currentDraft?.status ?? '')
+      && !drafts.currentDraft?.workspaceRetired && !drafts.currentDraft?.recoveryPending
+    const sameDraftConflict = sameEditableDraft && drafts.revisionConflict
+    // A fresh DRAFT/REVIEW_READY may arrive before the save reports its conflict.
+    if (sameDraftConflict && props.readonly && materialEditorVisible.value) {
+      materialEditorError.value = '本次修改尚未保存，请保留需要的信息，关闭后核对最新报销内容'
+    } else if (!(sameEditableDraft && materialEditorSaving.value && !props.readonly)) {
+      materialEditorVisible.value = false
+      materialEditorFile.value = null
+    }
     expenseAssociationVisible.value = false
     if (draftId !== previousDraftId) {
       pendingRecognitions.clear()
@@ -890,9 +899,7 @@ watch(
     retryingRecognition.value = null
     durableOperating.value = false
     materialEditorSaving.value = false
-    const keepLocalUploads = draftId === previousDraftId && drafts.revisionConflict
-      && ['DRAFT', 'REVIEW_READY'].includes(drafts.currentDraft?.status ?? '')
-    batchFiles.value = keepLocalUploads ? batchFiles.value.filter(entry =>
+    batchFiles.value = sameDraftConflict ? batchFiles.value.filter(entry =>
       needsLocalUploadAction(entry) || (!entry.uploaded && entry.source)) : []
     for (const entry of batchFiles.value) {
       if (needsLocalUploadAction(entry)) continue
@@ -2412,12 +2419,36 @@ async function clearDurableFiles(): Promise<void> {
   if (clearFilesDisabledReason.value || !clearableDurableFiles.value.length) return
   const scope = beginDurableOperation()
   if (!scope) return
-  const targets = [...clearableDurableFiles.value]
-  const sourceIds = new Set(targets.map((file) => file.id))
-  const linkedCount = expense.items.filter((item) => sourceIds.has(item.sourceFileId ?? '')).length
   let deletedCount = 0
   durableOperating.value = true
+  batchScope = scope
+  drafts.processingFiles = true
   try {
+    // File reads carry the draft revision from the same database snapshot.
+    // Never replace the scope of an already confirmed bulk deletion.
+    const revision = drafts.currentDraft!.revision
+    const refresh = async () => {
+      const before = drafts.fileReadVersion
+      const outcome = await drafts.refreshCurrentFiles()
+      if (!acceptsDurableOperation(scope)) return false
+      if (outcome === 'revision-changed' || drafts.currentDraft?.revision !== revision) {
+        drafts.mutationError = '报销内容已更新，请核对最新报销内容后再清空文件'
+        drafts.revisionConflict = true
+        return false
+      }
+      if (before === drafts.fileReadVersion) throw new Error('材料状态未确认，请重新清空文件')
+      if (clearFilesWaitingReason.value) {
+        shortNotice.info(clearFilesWaitingReason.value)
+        return false
+      }
+      return true
+    }
+    if (!await refresh() || !clearableDurableFiles.value.length) return
+    const targets = [...clearableDurableFiles.value]
+    const sourceIds = new Set(targets.map(file => file.id))
+    const linkedCount = expense.items.filter(item => sourceIds.has(item.sourceFileId ?? '')).length
+    const signature = () => JSON.stringify([clearableDurableFiles.value, expense.buildDraftExpenseItems()])
+    const confirmed = signature()
     try {
       const linkedNote = linkedCount ? `其中 ${linkedCount} 条由票据生成的费用明细也会移除。` : ''
       await ElMessageBox.confirm(
@@ -2426,15 +2457,13 @@ async function clearDurableFiles(): Promise<void> {
         { confirmButtonText: '确认清空', cancelButtonText: '取消', type: 'warning' },
       )
     } catch { return }
-    if (!acceptsDurableOperation(scope)) return
-    if (clearFilesWaitingReason.value) {
-      shortNotice.info(clearFilesWaitingReason.value)
+    if (!acceptsDurableOperation(scope) || !await refresh()) return
+    if (confirmed !== signature()) {
+      shortNotice.info('材料或费用已变化，请重新确认清空范围')
       return
     }
-    batchScope = scope
-    drafts.processingFiles = true
     try {
-      const result = await drafts.clearFiles()
+      const result = await drafts.clearFiles(revision)
       if (!acceptsDurableOperation(scope)) return
       if (result.draftId !== scope.draftId) throw new Error('清空结果与当前报销不一致')
     } catch (error) {
@@ -2459,6 +2488,8 @@ async function clearDurableFiles(): Promise<void> {
     batchFiles.value = batchFiles.value.filter(needsLocalUploadAction)
     batchPhase.value = batchFiles.value.length ? 'done' : null
     shortNotice.success(`已清空 ${deletedCount} 个上传文件，手工费用和基本信息已保留`)
+  } catch (error) {
+    if (acceptsDurableOperation(scope)) drafts.mutationError = readableOperationError(error, '材料读取失败，请重试')
   } finally {
     if (scope.generation === durableOperationGeneration) {
       drafts.processingFiles = false

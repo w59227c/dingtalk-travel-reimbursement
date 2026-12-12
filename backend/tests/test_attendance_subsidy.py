@@ -15,6 +15,7 @@ from app.domain.expenses import calculate_expense_totals
 from app.domain.subsidy import TripPeriod, TripType, calculate_subsidy
 from app.integrations.dingtalk.workflow import FormOption
 from app.schemas.expenses import TripInput
+from app.schemas.reimbursements import ReimbursementDraftInput, ReimbursementEditingStateInput
 from app.services.excel_generator import generate_expense_workbook
 from app.services.oa_reimbursement_payload import (
     build_snapshot,
@@ -237,6 +238,24 @@ def attendance_source():
     return replace(source, catalog=catalog, draft_input=draft_input, totals_data=totals)
 
 
+@pytest.mark.parametrize("change", ["second", "wider", "other-id"])
+def test_new_snapshot_rejects_unmatched_legacy_city_attendance(change):
+    source = attendance_source()
+    (first,) = source.related_approvals
+    if change == "second":
+        other = replace(first, sort_order=1, process_instance_id="travel-2")
+        source = replace(source, related_approvals=(first, other))
+    elif change == "wider":
+        source = replace(source, related_approvals=(replace(first, end_date=date(2026, 9, 4)),))
+    else:
+        trip = source.draft_input.trip.model_copy(update={"related_approval_id": "other"})
+        source = replace(source, draft_input=source.draft_input.model_copy(update={"trip": trip}))
+
+    with pytest.raises(ApiError) as caught:
+        build_snapshot(source)
+    assert caught.value.code == "REIMBURSEMENT_SUBSIDY_APPROVAL_MISMATCH"
+
+
 def test_attendance_snapshot_freezes_dates_explanation_and_rejects_tampering():
     snapshot = build_snapshot(attendance_source())
     assert snapshot.snapshot_version == 11
@@ -339,7 +358,6 @@ def test_attendance_dates_and_conflicting_range_save_restore_without_losing_choi
 ):
     from test_reimbursement_drafts import _create, _install_catalog
 
-    from app.schemas.reimbursements import ReimbursementDraftInput
     from app.services.reimbursement_drafts import require_complete_draft_input
 
     _install_catalog(monkeypatch)
@@ -367,3 +385,173 @@ def test_attendance_dates_and_conflicting_range_save_restore_without_losing_choi
     assert loaded["input"]["editingState"]["trip"]["attendanceDates"] == editing["attendanceDates"]
     with pytest.raises(ApiError):
         require_complete_draft_input(ReimbursementDraftInput.model_validate(loaded["input"]))
+
+
+def test_pending_attendance_is_bounded_and_absent_defaults_do_not_change_draft_json():
+    state = {"includeSubsidy": True, "trip": attendance_trip()}
+    expected = ReimbursementEditingStateInput.model_validate(state).model_dump(by_alias=True)
+    assert "legacySubsidyReviewRequired" not in expected
+    assert "pendingAttendanceDates" not in expected["trip"]
+    explicit = dict(
+        state, legacySubsidyReviewRequired=False, trip=attendance_trip(pendingAttendanceDates=[]),
+    )
+    normalized = ReimbursementEditingStateInput.model_validate(explicit).model_dump(by_alias=True)
+    assert normalized == expected
+    for invalid in (
+        dict(state, legacySubsidyReviewRequired="true"),
+        dict(state, trip=attendance_trip(pendingAttendanceDates=["2026-09-04"] * 3661)),
+        dict(state, trip=attendance_trip(pendingAttendanceDates=["invalid-long"])),
+    ):
+        with pytest.raises(ValueError):
+            ReimbursementEditingStateInput.model_validate(invalid)
+
+
+@pytest.mark.parametrize("pending", ["legacy", "partial"])
+def test_pending_city_edits_survive_reload_but_cannot_authorize_subsidies(
+    client_factory, monkeypatch, pending,
+):
+    from test_reimbursement_drafts import (
+        FakeTravelWorkflow,
+        _add_active_file,
+        _catalog_with_travel,
+        _create,
+        _input,
+        _selection,
+    )
+
+    from app.api import reimbursement_files as file_routes
+    from app.services import reimbursement_drafts, reimbursement_files
+
+    catalog = _catalog_with_travel(travel_type="境内市内项目出差（长/短期）")
+
+    async def fresh_catalog(*_args, **_kwargs):
+        return catalog
+
+    monkeypatch.setattr(file_routes, "load_fresh_submission_catalog", fresh_catalog)
+    monkeypatch.setattr(reimbursement_drafts, "require_submission_ready_catalog", lambda _: catalog)
+    monkeypatch.setattr(reimbursement_files, "require_submission_ready_catalog", lambda _: catalog)
+    client = client_factory(auth_mock_enabled=True)
+    install_calendar(client)
+    headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
+    client.app.state.dingtalk_workflow = FakeTravelWorkflow()
+    trip = attendance_trip(endDate="2026-09-02", attendanceDates=["2026-09-01"])
+    data = {**_input(), "trip": trip}
+    state = {"includeSubsidy": True, "trip": trip}
+    if pending == "legacy":
+        state["legacySubsidyReviewRequired"] = True
+    else:
+        segment = dict(trip, relatedApprovalId="travel-1")
+        data.update(trip=None, trips=[segment])
+        state["trips"] = [dict(segment, pendingAttendanceDates=["2026-09-02"])]
+    data["editingState"] = state
+    created = _create(client, headers, data)
+    assert created.status_code == 201, created.text
+    draft_id = created.json()["data"]["id"]
+    base = f"/api/reimbursements/drafts/{draft_id}"
+    linked = client.put(
+        f"{base}/related-approvals", headers=headers,
+        json={"expectedRevision": 1, "selections": [_selection()]},
+    )
+    assert linked.status_code == 200, linked.text
+    _add_active_file(client, draft_id)
+    loaded = client.get(base).json()["data"]
+    editing = loaded["input"]["editingState"]
+    assert loaded["totals"]["subsidies"] == []
+    assert editing["trip"]["attendanceDates"] == ["2026-09-01"]
+    if pending == "legacy":
+        assert editing["legacySubsidyReviewRequired"] is True
+    else:
+        assert editing["trips"][0]["pendingAttendanceDates"] == ["2026-09-02"]
+    for action in ("excel-preview-ticket", "excel-preview", "review"):
+        response = client.post(f"{base}/{action}", json={"expectedRevision": 2}, headers=headers)
+        assert response.status_code == 409, action
+        assert response.json()["error"]["code"] == "REIMBURSEMENT_DRAFT_NOT_READY"
+
+    # Turning the subsidy off keeps the unresolved selections for later.
+    editing["includeSubsidy"] = False
+    disabled = dict(loaded["input"], trip=None, trips=[])
+    saved = client.put(base, headers=headers, json={"expectedRevision": 2, "input": disabled})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["data"]["input"]["editingState"] == editing
+    preview = client.post(f"{base}/excel-preview", json={"expectedRevision": 3}, headers=headers)
+    assert preview.status_code == 200, preview.text
+    book = load_workbook(BytesIO(preview.content))
+    try:
+        assert book.active["G55"].value == 44.89
+    finally:
+        book.close()
+
+    # Confirm explicitly against the linked approval. Only the selected day is paid.
+    confirmed = dict(trip, relatedApprovalId="travel-1")
+    data = dict(loaded["input"], trip=None, trips=[confirmed])
+    data["editingState"] = {"includeSubsidy": True, "trip": trip, "trips": [confirmed]}
+    saved = client.put(base, headers=headers, json={"expectedRevision": 3, "input": data})
+    assert saved.status_code == 200, saved.text
+    review = client.post(f"{base}/review", json={"expectedRevision": 4}, headers=headers)
+    assert review.status_code == 200, review.text
+    assert review.json()["data"]["totals"]["subsidyTotal"] == "50.00"
+
+
+@pytest.mark.parametrize("pending", ["legacy", "partial"])
+def test_pending_edits_never_enter_a_new_snapshot(pending):
+    source = attendance_source()
+    trip = attendance_trip(endDate="2026-09-03", attendanceDates=["2026-09-01", "2026-09-03"])
+    state = {"includeSubsidy": True, "trip": trip}
+    if pending == "legacy":
+        state["legacySubsidyReviewRequired"] = True
+    else:
+        state["trips"] = [dict(trip, pendingAttendanceDates=["2026-09-02"])]
+    draft_input = source.draft_input.model_copy(
+        update={"editing_state": ReimbursementEditingStateInput.model_validate(state)},
+    )
+    with pytest.raises(ApiError) as caught:
+        build_snapshot(replace(source, draft_input=draft_input))
+    assert caught.value.code == "REIMBURSEMENT_DRAFT_NOT_READY"
+
+
+@pytest.mark.parametrize("with_editing_state", [True, False])
+def test_clearing_ambiguous_city_approvals_keeps_legacy_review_pending_in_same_revision(
+    client_factory, monkeypatch, with_editing_state,
+):
+    from test_reimbursement_drafts import (
+        FakeTravelWorkflow,
+        _catalog_with_travel,
+        _create,
+        _selection,
+    )
+
+    from app.services import reimbursement_drafts
+
+    catalog = _catalog_with_travel(travel_type="境内市内项目出差（长/短期）")
+    monkeypatch.setattr(reimbursement_drafts, "require_submission_ready_catalog", lambda _: catalog)
+    client = client_factory(auth_mock_enabled=True)
+    install_calendar(client)
+    headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
+    client.app.state.dingtalk_workflow = FakeTravelWorkflow(("A", "B", "C"))
+    trip = attendance_trip(endDate="2026-09-02", attendanceDates=["2026-09-01"])
+    data = {"items": [], "trip": trip}
+    if with_editing_state:
+        data["editingState"] = {"includeSubsidy": True, "trip": trip}
+    draft_id = _create(client, headers, data).json()["data"]["id"]
+    base = f"/api/reimbursements/drafts/{draft_id}"
+
+    def link(revision, ids):
+        response = client.put(
+            f"{base}/related-approvals", headers=headers,
+            json={"expectedRevision": revision, "selections": [_selection(key) for key in ids]},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["data"]["revision"] == revision + 1
+
+    link(1, ["A", "B"])
+    link(2, [])
+    editing = client.get(base).json()["data"]["input"]["editingState"]
+    assert editing["legacySubsidyReviewRequired"] is True
+    assert editing["trip"]["attendanceDates"] == ["2026-09-01"]
+    link(3, ["C"])
+    restored = client.get(base).json()["data"]
+    assert restored["input"]["editingState"] == editing
+    assert restored["totals"]["subsidies"] == []
+    blocked = client.post(f"{base}/review", json={"expectedRevision": 4}, headers=headers)
+    assert blocked.status_code == 409, blocked.text
+    assert "旧稿" in blocked.json()["error"]["message"]

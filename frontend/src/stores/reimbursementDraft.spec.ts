@@ -99,6 +99,7 @@ describe('persistent reimbursement draft store', () => {
       if (change === 'subject') readback.items[0]!.subjectValue = 'synthetic-other-subject'
       if (change === 'approval') readback.generalApprovalIds = ['synthetic-other-approval']
       vi.mocked(getReimbursementDraft).mockResolvedValueOnce({ ...draft('draft-1', 2), kind: 'general', input: readback })
+      vi.mocked(listReimbursementDraftFiles).mockResolvedValueOnce({ draftId: 'draft-1', revision: 2, items: [] })
       vi.mocked(updateReimbursementDraft).mockRejectedValueOnce(new Error('Synthetic committed response lost'))
       if (change === 'unchanged') {
         await expect(store.saveDraft(sent)).resolves.toMatchObject({ revision: 2, input: readback })
@@ -121,6 +122,7 @@ describe('persistent reimbursement draft store', () => {
     if (lostResponse) {
       vi.mocked(updateReimbursementDraft).mockRejectedValueOnce(new Error('Synthetic committed response lost'))
       vi.mocked(getReimbursementDraft).mockResolvedValueOnce(saved)
+      vi.mocked(listReimbursementDraftFiles).mockResolvedValueOnce({ draftId: saved.id, revision: saved.revision, items: [serverFile()] })
     } else vi.mocked(updateReimbursementDraft).mockResolvedValueOnce(saved)
     await expect(store.saveDraft(request)).resolves.toEqual(saved)
     expect(store.revisionConflict).toBe(false)
@@ -276,7 +278,7 @@ describe('persistent reimbursement draft store', () => {
     vi.mocked(listReimbursementDraftFiles).mockResolvedValue({ draftId: 'draft-1', revision: 5, items: [serverFile('new-file')] })
     const shouldAdopt = vi.fn(() => false)
     expect(await store.loadDraft('draft-1', true, shouldAdopt)).toBe(false)
-    expect(shouldAdopt).toHaveBeenCalledWith(latest)
+    expect(shouldAdopt).toHaveBeenCalledWith({ draft: latest, files: [serverFile('new-file')], pendingUploads: [] })
     expect(store.currentDraft.revision).toBe(1)
     expect(store.files.map((f) => f.id)).toEqual(['old-file'])
     expect(store.loadError).toBe('')

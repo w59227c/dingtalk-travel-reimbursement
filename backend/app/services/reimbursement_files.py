@@ -82,7 +82,11 @@ from app.services.process_jobs import (
     ProcessJobResourceLimit,
     ProcessJobTimeout,
 )
-from app.services.receipt_bundle import render_receipt_bundle_preview
+from app.services.receipt_bundle import (
+    BUNDLE_TIMEOUT_SECONDS,
+    ReceiptBundleEntry,
+    render_receipt_bundle,
+)
 from app.services.receipt_keywords import load_receipt_keyword_rules
 from app.services.reimbursement_drafts import (
     DraftActor,
@@ -98,6 +102,7 @@ from app.services.reimbursement_drafts import (
     validate_and_calculate_input,
     validate_draft_file_references,
 )
+from app.services.reimbursement_file_errors import AttachmentContext, attachment_read_error
 from app.services.reimbursement_ocr_state import (
     OCR_RUNNING_REQUEST_ID_KEY,
     failed_ocr_result,
@@ -115,6 +120,7 @@ from app.services.reimbursement_quota import (
 )
 from app.services.reimbursement_staging import (
     ReimbursementStaging,
+    ReimbursementStagingError,
     StagedObject,
     StagingIntegrityError,
     StagingLayoutError,
@@ -414,8 +420,11 @@ def read_draft_file_content(
         content = staging.read_bytes(
             file.storage_key, expected_size=file.size_bytes, expected_sha256=file.sha256
         )
-    except (StagingIntegrityError, StagingObjectNotFound, StagingLayoutError, OSError):
-        raise _file_changed_error() from None
+    except (ReimbursementStagingError, OSError) as exc:
+        draft = require_owned_draft(database, draft_id=draft_id, actor=actor)
+        raise attachment_read_error(
+            exc, context="locked" if draft.status == ReimbursementDraftStatus.LOCKED else "draft",
+        ) from None
     return file, content
 
 
@@ -656,10 +665,7 @@ async def validate_expense_source_conversion(
         raise ApiError("REIMBURSEMENT_FILE_BUSY", "材料正在识别，请稍后再修改", 409)
     source = _snapshot(file)
     database.rollback()
-    try:
-        path = await _materialize_cancellation_safe(source, settings, staging)
-    except (StagingIntegrityError, StagingObjectNotFound, StagingLayoutError):
-        raise _file_changed_error() from None
+    path = await _materialize_cancellation_safe(source, settings, staging)
     try:
         await validate_new_file(path, source.extension, settings, process_runner)
     finally:
@@ -1303,7 +1309,7 @@ def _bundle_preview_manifest(
     actor: DraftActor,
     draft_id: str,
     expected_revision: int,
-) -> list[tuple[str, str, str, int, str]]:
+) -> tuple[list[ReceiptBundleEntry], AttachmentContext]:
     # Only the workspace actor can read original material, including a locked draft.
     require_owned_draft(database, draft_id=draft_id, actor=actor)
     draft = require_previewable_draft(
@@ -1328,10 +1334,7 @@ def _bundle_preview_manifest(
             raise ApiError(
                 "REIMBURSEMENT_BUNDLE_UNAVAILABLE", "原件已清理，请在钉钉 OA 查看票据汇总", 409
             )
-        manifest = [
-            (item.file_name, item.file_type, item.storage_key, item.size_bytes, item.sha256)
-            for item in originals
-        ]
+        manifest = [ReceiptBundleEntry.from_snapshot(item) for item in originals]
     else:
         draft_input = ReimbursementDraftInput.model_validate_json(draft.input_json)
         require_complete_draft_input(draft_input)
@@ -1360,10 +1363,16 @@ def _bundle_preview_manifest(
             by_id.values(), key=lambda file: (ranks.get(file.id, len(ranks)), file.sort_order)
         )
         manifest = [
-            (file.original_name, file.extension, file.storage_key, file.size_bytes, file.sha256)
+            ReceiptBundleEntry(
+                file_name=file.original_name,
+                file_type=file.extension,
+                storage_key=file.storage_key,
+                size_bytes=file.size_bytes,
+                sha256=file.sha256,
+            )
             for file in ordered_files
         ]
-    return manifest
+    return manifest, "locked" if draft.status == ReimbursementDraftStatus.LOCKED else "draft"
 
 
 async def generate_draft_bundle_preview(
@@ -1377,13 +1386,14 @@ async def generate_draft_bundle_preview(
     worker_limits: dict[str, int],
 ) -> bytes:
     with session_factory() as database:
-        manifest = _bundle_preview_manifest(
+        manifest, context = _bundle_preview_manifest(
             database, actor=actor, draft_id=draft_id, expected_revision=expected_revision
         )
 
     try:
         content = await runner.run(
-            render_receipt_bundle_preview, manifest, staging, worker_limits, timeout_seconds=25,
+            render_receipt_bundle, manifest, staging, worker_limits, context,
+            timeout_seconds=BUNDLE_TIMEOUT_SECONDS,
         )
     except ProcessJobBusy as exc:
         raise ApiError("DOCUMENT_PREVIEW_BUSY", "文档预览正在生成，请稍后重试", 429) from exc
@@ -1391,8 +1401,6 @@ async def generate_draft_bundle_preview(
         raise ApiError("DOCUMENT_PREVIEW_TIMEOUT", "票据汇总预览生成超时，请重试", 504) from exc
     except ProcessJobResourceLimit as exc:
         raise ApiError("DOCUMENT_PREVIEW_UNAVAILABLE", "票据汇总暂时无法预览，请重试", 503) from exc
-    if content is None:
-        raise _file_changed_error()
     if not isinstance(content, bytes):
         raise ApiError(*content)
     # Ordinary expense templates can change independently of the draft revision.
@@ -1400,7 +1408,7 @@ async def generate_draft_bundle_preview(
         current = _bundle_preview_manifest(
             database, actor=actor, draft_id=draft_id, expected_revision=expected_revision
         )
-        if current != manifest:
+        if current != (manifest, context):
             raise ApiError(
                 "REIMBURSEMENT_PREVIEW_CHANGED", "报销选项或材料已更新，请重新预览", 409
             )
@@ -1502,9 +1510,9 @@ async def generate_draft_excel_preview(
         )
         if current.input_json != snapshot.canonical_input_json:
             raise _revision_conflict_error()
-        if (as_pdf or current.kind == "general") and (
-            current.status != ReimbursementDraftStatus.LOCKED.value
-        ):
+        # Both travel subsidy rates and general expense options can change
+        # independently of the saved draft revision.
+        if current.status != ReimbursementDraftStatus.LOCKED.value:
             latest = _workbook_preview_snapshot(
                 database,
                 actor=actor,
@@ -1515,7 +1523,7 @@ async def generate_draft_excel_preview(
             )
             if latest != snapshot:
                 raise ApiError(
-                    "REIMBURSEMENT_PREVIEW_CHANGED", "报销选项或材料已更新，请重新预览", 409
+                    "REIMBURSEMENT_PREVIEW_CHANGED", "报销金额、选项或材料已更新，请重新预览", 409
                 )
     return result
 
@@ -1719,12 +1727,20 @@ def _delete_file_and_release_quota(
     session_factory: sessionmaker[Session],
     staging: ReimbursementStaging,
 ) -> int:
-    staging.delete(
-        deletion.storage_key,
-        expected_size=deletion.size_bytes,
-        expected_sha256=deletion.sha256,
-        missing_ok=True,
-    )
+    try:
+        staging.delete(
+            deletion.storage_key,
+            expected_size=deletion.size_bytes,
+            expected_sha256=deletion.sha256,
+            missing_ok=True,
+        )
+    except StagingIntegrityError:
+        # Retain the DELETING checkpoint and quota until the original can be verified.
+        raise ApiError(
+            "REIMBURSEMENT_DRAFT_FILE_CHANGED",
+            "附件校验不一致，删除尚未完成。请联系管理员核对并恢复原件后重试删除，或新开一笔报销",
+            409,
+        ) from None
     with session_factory() as database:
         file = database.scalar(
             select(ReimbursementDraftFile)
@@ -1797,6 +1813,8 @@ async def _materialize_cancellation_safe(
     )
     try:
         return await asyncio.shield(task)
+    except (ReimbursementStagingError, OSError) as exc:
+        raise attachment_read_error(exc, context="draft") from None
     except asyncio.CancelledError:
         # The copy runs in a thread and cannot be force-cancelled. Wait for it
         # and remove any completed copy before unwinding the request.
@@ -2225,12 +2243,6 @@ def _file_not_found_error() -> ApiError:
         "REIMBURSEMENT_FILE_NOT_FOUND",
         "票据文件不存在",
         404,
-    )
-
-
-def _file_changed_error() -> ApiError:
-    return ApiError(
-        "REIMBURSEMENT_DRAFT_FILE_CHANGED", "附件已丢失或内容发生变化，请重新上传", 409
     )
 
 

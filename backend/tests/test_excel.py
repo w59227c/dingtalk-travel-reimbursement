@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import shutil
 from io import BytesIO
 from pathlib import Path
 from urllib.parse import unquote
@@ -13,12 +15,14 @@ from openpyxl.comments import Comment
 from openpyxl.formatting.rule import FormulaRule
 from openpyxl.workbook.defined_name import DefinedName
 from openpyxl.worksheet.table import Table
+from pypdf import PdfReader
 
 from app.core.errors import ApiError
 from app.domain.expenses import calculate_expense_totals
 from app.excel.template_contract import EXCEL_TEMPLATE, apply_output_page_setup
 from app.schemas.excel import ExcelGenerateRequest
 from app.schemas.reimbursements import ReimbursementDraftInput
+from app.services.document_preview import _write_preview_workbook, render_workbook_pdf
 from app.services.excel_generator import (
     ResolvedProject,
     WorkbookResult,
@@ -74,6 +78,40 @@ def body(*, items: list[dict[str, object]] | None = None) -> dict[str, object]:
     }
 
 
+def test_long_descriptions_wrap_without_counting_continuations_as_expenses():
+    descriptions = ["合" * 97 + "END", "说明\n" * 46 + "结尾", "下一条"]
+    items = complete_expense_items(ReimbursementDraftInput.model_validate({
+        "items": [item(description=text, amount="10.00") for text in descriptions],
+    }))
+    result = generate_expense_workbook(
+        template_path=TEMPLATE_PATH,
+        employee_name="合成员工",
+        department_name="合成部门",
+        project=ResolvedProject(display_text="合成预算", filename_component="合成预算"),
+        trip=None,
+        items=items,
+        subsidy=None,
+        totals=calculate_expense_totals(items, None),
+        expense_labels=("办公费", "交通费", "餐费"),
+        subject_labels=("办公费", "交通费", "餐费"),
+    )
+    workbook = open_result(result)
+    try:
+        sheet = workbook.active
+        assert sheet["D4"].value == descriptions[0]
+        assert sheet.row_dimensions[4].height >= 7 * 18
+        assert sheet["B5"].value == "交通费"
+        assert sheet["B8"].value == "餐费"
+        assert "".join(sheet[f"D{row}"].value for row in range(5, 8)) == descriptions[1]
+        for row in (6, 7):
+            assert all(sheet[f"{column}{row}"].value is None for column in "BCGHI")
+        assert all(sheet.row_dimensions[row].height <= 409.5 for row in range(4, 9))
+        assert sheet["G55"].value == 30
+        assert sheet["I55"].value == 3
+    finally:
+        workbook.close()
+
+
 def test_courier_label_preserves_all_500_expense_description_characters():
     description = "合" * 497 + "末尾字"
     draft_input = ReimbursementDraftInput.model_validate(
@@ -95,8 +133,10 @@ def test_courier_label_preserves_all_500_expense_description_characters():
     ).content
     workbook = load_workbook(BytesIO(workbook_bytes))
     try:
-        description_cell = f"{EXCEL_TEMPLATE.description_column}{EXCEL_TEMPLATE.detail_start_row}"
-        assert workbook.active[description_cell].value == f"快递｜{description}"
+        sheet = workbook.active
+        assert sheet["D4"].value + sheet["D5"].value == f"快递｜{description}"
+        assert sheet["G5"].value is None and sheet["I5"].value is None
+        assert sheet["G55"].value == 1 and sheet["I55"].value == 1
     finally:
         workbook.close()
 
@@ -130,6 +170,83 @@ def generate(
 
 def open_result(result: WorkbookResult):
     return load_workbook(BytesIO(result.content), data_only=False, keep_links=True)
+
+
+WORD_LENGTHS = (11, 12, 13, 15, 16, 17, 21, 22, 23, 24)
+SPACED_DESCRIPTIONS = [
+    ("A" * size + " ") * (480 // (size + 1)) + f"FIN{size}" for size in WORD_LENGTHS
+] + [
+    ("发票编号ABC0" + "1" * 23 + " ") * 15 + "完成标记DONE",
+]
+
+
+@pytest.mark.parametrize(
+    "description",
+    ["W" * 497 + "END", "x\r" * 44 + "END", "x\r\n" * 44 + "END", *SPACED_DESCRIPTIONS],
+    ids=["wide", "cr", "crlf", *(f"word{size}" for size in WORD_LENGTHS), "mixed"],
+)
+def test_long_description_preserves_breaks_and_amount_once(client_factory, description):
+    result = generate(client_factory(), {
+        "project": {"mode": "manual", "text": "合成项目"},
+        "items": [item(description=description, amount="12.30")],
+    })
+    sheet = open_result(result).active
+    rows = [row for row in range(4, 55) if sheet[f"D{row}"].value]
+    assert len(rows) > 1
+    assert "".join(sheet[f"D{row}"].value for row in rows) == "\n".join(description.splitlines())
+    assert all(sheet.row_dimensions[row].height <= 409.5 for row in rows)
+    for row in rows[1:]:
+        assert sheet[f"G{row}"].value is None and sheet[f"I{row}"].value is None
+    assert sheet["G55"].value == 12.30 and sheet["I55"].value == 1
+
+
+@pytest.mark.skipif(shutil.which("soffice") is None, reason="LibreOffice is unavailable")
+def test_printed_description_reaches_the_last_line(client_factory, tmp_path):
+    result = generate(client_factory(), {
+        "project": {"mode": "manual", "text": "合成项目"},
+        "items": [
+            item(description=description)
+            for description in ("W" * 497 + "END", "x\r" * 44 + "FINISH", *SPACED_DESCRIPTIONS)
+        ],
+    })
+    pdf = asyncio.run(render_workbook_pdf(result.content, tmp_path))
+    text = "".join("".join(p.extract_text().split()) for p in PdfReader(BytesIO(pdf)).pages)
+    assert text.count("W") == 497 and "END" in text
+    assert text.count("x") == 44 and "FINISH" in text
+    assert text.count("A") == sum(value.count("A") for value in SPACED_DESCRIPTIONS)
+    assert all(f"FIN{size}" in text for size in WORD_LENGTHS)
+    assert "DONE" in text
+
+
+def test_print_copy_formats_large_amounts_in_extended_sheet_only(client_factory, tmp_path):
+    result = generate(client_factory(), {
+        "project": {"mode": "manual", "text": "合成项目"},
+        "items": [item(amount="1.00") for _ in range(51)] + [item(amount="999999999948.99")],
+    })
+    path = tmp_path / "print.xlsx"
+    _write_preview_workbook(result.content, path)
+    original = open_result(result).active
+    printed = load_workbook(path).active
+    assert printed["G4"].number_format == original["G4"].number_format
+    assert printed.page_setup.fitToWidth == 1
+    for address, value in (("G55", 999999999948.99), ("G56", 999999999999.99)):
+        assert original[address].value == printed[address].value == value
+        assert printed[address].data_type == "n"
+        assert printed[address].number_format != original[address].number_format
+        assert printed[address].alignment.shrink_to_fit
+
+
+@pytest.mark.skipif(shutil.which("soffice") is None, reason="LibreOffice is unavailable")
+@pytest.mark.parametrize("amount", ["99999999.99", "999999999999.99"])
+def test_printed_amounts_are_readable_to_the_cent(client_factory, tmp_path, amount):
+    result = generate(client_factory(), {
+        "project": {"mode": "manual", "text": "合成项目"},
+        "items": [item(amount=amount)],
+    })
+    pdf = asyncio.run(render_workbook_pdf(result.content, tmp_path))
+    text = "".join(page.extract_text() for page in PdfReader(BytesIO(pdf)).pages)
+    assert "###" not in text
+    assert text.replace(",", "").count(amount) == 2
 
 
 def assert_template_invalid(client_factory, template_path: Path) -> None:
@@ -311,6 +428,26 @@ def test_formula_injection_is_saved_as_text(client_factory, prefix: str) -> None
         assert worksheet[coordinate].value.startswith("'")
     assert not any(cell.data_type == "f" for row in worksheet.iter_rows() for cell in row)
     workbook.close()
+
+
+@pytest.mark.parametrize("count, subsidy", [(51, False), (52, False), (51, True)])
+def test_detail_capacity_includes_subsidy_before_moving_totals(client_factory, count, subsidy):
+    payload = body(items=[item(description=f"费用 {index}") for index in range(count)])
+    if not subsidy:
+        payload.pop("trip")
+    workbook = open_result(generate(client_factory(), payload))
+    try:
+        sheet = workbook.active
+        last = 3 + count + int(subsidy)
+        assert sheet[f"D{3 + count}"].value == f"费用 {count - 1}"
+        if subsidy:
+            assert sheet[f"B{last}"].value == "出差补助"
+        assert sheet[f"B{last + 1}"].value == "总合计"
+        assert sheet[f"I{last + 1}"].value == count
+        assert str(sheet.data_validations.dataValidation[0].sqref) == f"B4:B{last}"
+        assert sheet.print_area == f"'费用报销模板'!$B$1:$I${last + 1}"
+    finally:
+        workbook.close()
 
 
 def test_workbook_dynamically_extends_detail_rows(client_factory) -> None:

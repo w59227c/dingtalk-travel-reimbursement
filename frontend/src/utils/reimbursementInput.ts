@@ -14,6 +14,7 @@ function tripSignature(trip: TripInput | null | undefined): object | null {
     endTime: trip.endTime,
     policyConfirmed: trip.policyConfirmed ?? false,
     attendanceDates: trip.attendanceDates,
+    pendingAttendanceDates: trip.pendingAttendanceDates?.length ? trip.pendingAttendanceDates : undefined,
     confirmedEffectiveDays: trip.confirmedEffectiveDays ?? '',
     noSubsidyException: trip.noSubsidyException ?? false,
     excludedPeriods: (trip.excludedPeriods ?? []).map(adjustmentPayload),
@@ -40,6 +41,7 @@ export function inputSignature(input: ReimbursementDraftInput): string {
     editingState: input.editingState
       ? {
           includeSubsidy: input.editingState.includeSubsidy,
+          legacySubsidyReviewRequired: input.editingState.legacySubsidyReviewRequired || undefined,
           trip: tripSignature(input.editingState.trip),
           trips: (input.editingState.trips ?? []).map(tripSignature),
         }

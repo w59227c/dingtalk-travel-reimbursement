@@ -463,6 +463,19 @@ def test_cleanup_uses_file_age_and_skips_an_active_session(
     assert directory.exists(), "fresh file must survive an old directory mtime"
 
 
+def test_cleanup_leaves_unowned_root_files_intact(settings_factory):
+    settings = settings_factory()
+    settings.temp_dir.mkdir()
+    files = [settings.temp_dir / name for name in (
+        "expense.db", "expense.db-wal", "expense.db-shm", "unrelated", "notes.part",
+    )]
+    for path in files:
+        path.write_bytes(b"retain")
+        os.utime(path, (1, 1))
+    assert cleanup_expired_temp_files(settings) == 0
+    assert all(path.read_bytes() == b"retain" for path in files)
+
+
 def test_cleanup_removes_only_expired_workbook_preview_directories(settings_factory, tmp_path):
     settings = settings_factory(temp_dir=tmp_path / "temp", upload_ttl_minutes=4)
     spool = settings.temp_dir / ".spool"
@@ -1218,5 +1231,6 @@ def test_backend_container_is_non_root_read_only_and_proxy_only() -> None:
     assert 'max-size: "10m"' in backend_block
     assert 'max-file: "3"' in backend_block
     assert "/tmp/expense:uid=10001,gid=10001,mode=0700" in backend_block
+    assert "TEMP_DIR: /tmp/expense\n" in backend_block
     assert "ports:" not in backend_block
     assert "ports:" in web_block

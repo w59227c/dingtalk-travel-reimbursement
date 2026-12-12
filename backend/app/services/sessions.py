@@ -250,7 +250,9 @@ def create_session(
         current_department_id=selected.id if selected else None,
         current_department_name=selected.name if selected else None,
         csrf_token_hash=token_hash(csrf_token, settings.session_secret),
-        is_admin=identity.user_id in (settings.admin_ids | get_additional_admin_ids(database)),
+        is_admin=identity.user_id in (
+            settings.admin_ids | get_additional_admin_ids(database, settings.dingtalk_corp_id)
+        ),
         created_at=now,
         expires_at=now + timedelta(minutes=settings.session_ttl_minutes),
         last_seen_at=now,
@@ -350,7 +352,7 @@ def get_current_session(
     set_diagnostic_identity(record.corp_id, record.dingtalk_user_id)
     changed = False
     current_admin = record.dingtalk_user_id in (
-        settings.admin_ids | get_additional_admin_ids(database)
+        settings.admin_ids | get_additional_admin_ids(database, record.corp_id)
     )
     if record.is_admin != current_admin:
         # The database column is only a cache for inspection. Authorization is
@@ -418,7 +420,7 @@ async def has_admin_access(
     record = current.record
     settings = _configured_settings(request)
     user_id = record.dingtalk_user_id
-    if user_id in (settings.admin_ids | get_additional_admin_ids(database)):
+    if user_id in (settings.admin_ids | get_additional_admin_ids(database, record.corp_id)):
         return True
     corp_id = record.corp_id
     department_ids = get_admin_department_ids(database, corp_id)

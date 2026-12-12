@@ -38,7 +38,7 @@ import {
 import { isDelegationContextError, useAuthStore } from '@/stores/auth'
 import { useExpenseStore } from '@/stores/expense'
 import { useHealthStore } from '@/stores/health'
-import { useReimbursementDraftStore } from '@/stores/reimbursementDraft'
+import { sameDepartment, saveScope, useReimbursementDraftStore } from '@/stores/reimbursementDraft'
 import type { ExpenseMaterialFocus } from '@/utils/expenseReview'
 import { REIMBURSEMENT_SUBMISSION_PROGRESS_LABELS, useReimbursementSubmissionStore } from '@/stores/reimbursementSubmission'
 import type { TripType } from '@/types/expenses'
@@ -273,13 +273,18 @@ const historyOrigin = ref<{
   pendingApproval: ReimbursementRelatedApprovalSelection | null
 } | null>(null)
 const verifyingRelatedApprovals = ref(false)
-const relatedApprovalRetry = ref<ReimbursementRelatedApprovalSelection[] | null>(null)
+const relatedApprovalRetry = ref<{
+  selections: ReimbursementRelatedApprovalSelection[]
+  clearScope?: string
+} | null>(null)
 const submitFlowPending = ref(false)
 const replacingTemplate = ref(false)
 const refreshingServiceStatus = ref(false)
 const serviceRefreshError = ref('')
 const refreshingServiceMessage = ref('')
 const savedInputSignature = ref('')
+// Returning to the last acknowledged input cannot undo a write whose response was lost.
+const unverifiedSave = ref<'normalization' | 'edit' | null>(null)
 const savedRelatedSignature = ref('')
 let calculationTimer: ReturnType<typeof setTimeout> | undefined
 let initializationPromise: Promise<void> | null = null
@@ -463,10 +468,13 @@ const currentFormInput = computed<ReimbursementDraftInput>(() => {
     ocrDispositionVersion: 1,
     companyValue: companyValue.value,
     budgetCodeValue: budgetCodeValue.value,
-    trip: expense.subsidyTrips.length ? null : trips[0] ?? null,
+    trip: expense.legacySubsidyReviewRequired && expense.includeSubsidy
+      ? drafts.currentDraft?.input.trip ?? null
+      : expense.subsidyTrips.length ? null : trips[0] ?? null,
     trips: expense.subsidyTrips.length ? trips : [],
     editingState: {
       includeSubsidy: expense.includeSubsidy,
+      ...(expense.legacySubsidyReviewRequired ? { legacySubsidyReviewRequired: true } : {}),
       trip: {
         ...expense.trip,
         // Persist the same half-day encoding checked by the backend at submission.
@@ -486,13 +494,13 @@ const currentFormInput = computed<ReimbursementDraftInput>(() => {
     dismissedOcrFileIds: [...expense.dismissedOcrFileIds],
   }
 })
-const inputDirty = computed(() => inputSignature(currentFormInput.value) !== savedInputSignature.value)
+const inputDirty = computed(() => unverifiedSave.value !== null || inputSignature(currentFormInput.value) !== savedInputSignature.value)
 const relatedDirty = computed(() => relatedSignature(selectedRelatedApprovals.value) !== savedRelatedSignature.value)
 const formDirty = computed(() => inputDirty.value || relatedDirty.value)
 // Saved legacy input may gain defaults or half-day time encoding on hydration.
 // It still needs canonical saving when editable, but is not an employee edit.
-const hasUnsavedUserChanges = computed(() => relatedDirty.value || (inputDirty.value
-  && inputSignature(currentFormInput.value) !== editableInputBaseline.value))
+const hasUnsavedUserChanges = computed(() => relatedDirty.value || unverifiedSave.value === 'edit'
+  || (inputDirty.value && inputSignature(currentFormInput.value) !== editableInputBaseline.value))
 const pendingApprovalAccounting = computed(() => {
   if (!relatedDirty.value || !selectedRelatedApprovals.value.length) return null
   const candidates = selectedRelatedApprovals.value.map((selection) => drafts.travelApprovals.find(
@@ -1175,6 +1183,10 @@ function sessionScope(): string {
   return identity ? `${sessionGeneration.value}:${identity}` : ''
 }
 function relatedSignature(selections: ReimbursementRelatedApprovalSelection[]): string { return JSON.stringify(selections) }
+function approvalClearScope(): string {
+  const draft = drafts.currentDraft
+  return JSON.stringify([sessionScope(), draft?.id, draft?.revision, selectedRelatedApprovals.value])
+}
 function acceptDerivedAccounting(): void {
   if (isGeneral.value) return
   const input = drafts.currentDraft?.input
@@ -1184,6 +1196,12 @@ function acceptDerivedAccounting(): void {
   // Merge only server-owned values; expense edits made during the request stay live.
   if (savedInputSignature.value) {
     const saved = JSON.parse(savedInputSignature.value) as ReimbursementDraftInput
+    // Changing approvals can persist the pending legacy review in the same
+    // transaction. Only allow that marker and the original, unmodified trip.
+    if (expense.legacySubsidyReviewRequired && input.editingState?.legacySubsidyReviewRequired) {
+      if (!saved.editingState && saved.trip) saved.editingState = { includeSubsidy: true, trip: saved.trip }
+      if (saved.editingState) saved.editingState.legacySubsidyReviewRequired = true
+    }
     savedInputSignature.value = inputSignature({ ...saved, companyValue: input.companyValue, budgetCodeValue: input.budgetCodeValue })
   }
   if (editableInputBaseline.value) {
@@ -1226,6 +1244,7 @@ function reconcileRelatedApprovalsFromServer(
   targetSignature: string,
   draftId: string,
   scope: string,
+  clearScope?: string,
 ): 'accepted' | 'restored' | 'conflict' | 'stale' {
   const draft = drafts.currentDraft
   if (
@@ -1235,35 +1254,48 @@ function reconcileRelatedApprovalsFromServer(
     || relatedSignature(selectedRelatedApprovals.value) !== targetSignature
   ) return 'stale'
   if (!acceptApprovalReadback(draft)) return 'conflict'
-  return savedRelatedSignature.value === targetSignature
-    && (targetSignature === relatedSignature([]) || draft.input.accountingSourceVerified === true)
-    ? 'accepted'
-    : 'restored'
+  if (savedRelatedSignature.value === targetSignature
+    && (targetSignature === relatedSignature([]) || draft.input.accountingSourceVerified === true)) return 'accepted'
+  // A failed removal may have loaded another tab's choices. An empty target
+  // alone is never permission to remove the newly loaded approvals.
+  if (clearScope && clearScope !== approvalClearScope()) {
+    saveRequiresReload.value = true
+    return 'conflict'
+  }
+  return 'restored'
 }
 async function verifyRelatedApprovals(
   selections: ReimbursementRelatedApprovalSelection[],
+  confirmedRevision?: number,
 ): Promise<'accepted' | 'restored' | 'conflict' | 'stale'> {
   const requestedSelections = cloneRelatedApprovalSelections(selections)
   const targetSignature = relatedSignature(requestedSelections)
+  const clearScope = requestedSelections.length ? undefined : approvalClearScope()
   const draftId = drafts.currentDraft?.id ?? ''
   const scope = sessionScope()
   relatedApprovalRetry.value = null
   verifyingRelatedApprovals.value = true
   selectedRelatedApprovals.value = requestedSelections
   try {
-    await saveCoordinator.run(() => drafts.saveRelatedApprovals(requestedSelections))
-    const reconciliation = reconcileRelatedApprovalsFromServer(targetSignature, draftId, scope)
+    if (expense.legacySubsidyReviewRequired && expense.trip.tripType === 'same_city_project'
+      && !drafts.currentDraft?.relatedApprovals.length
+      && !drafts.currentDraft?.input.editingState?.legacySubsidyReviewRequired) {
+      await flushAutosave({ includeRelated: false })
+      if (draftId !== drafts.currentDraft?.id || scope !== sessionScope()) return 'stale'
+    }
+    await saveCoordinator.run(() => drafts.saveRelatedApprovals(requestedSelections, confirmedRevision))
+    const reconciliation = reconcileRelatedApprovalsFromServer(targetSignature, draftId, scope, clearScope)
     if (reconciliation === 'accepted') {
       drafts.mutationError = ''
       saveError.value = ''
     } else if (reconciliation === 'restored') {
       drafts.mutationError = ''
       saveError.value = '所选出差审批未保存，请重新选择或重试'
-      relatedApprovalRetry.value = requestedSelections
+      relatedApprovalRetry.value = { selections: requestedSelections, clearScope }
     }
     return reconciliation
   } catch (error) {
-    const reconciliation = reconcileRelatedApprovalsFromServer(targetSignature, draftId, scope)
+    const reconciliation = reconcileRelatedApprovalsFromServer(targetSignature, draftId, scope, clearScope)
     if (reconciliation === 'accepted') {
       drafts.mutationError = ''
       saveError.value = ''
@@ -1271,7 +1303,7 @@ async function verifyRelatedApprovals(
       saveError.value = drafts.mutationError
         || (error instanceof Error ? error.message : '出差审批核验失败，请重新选择或重试')
       drafts.mutationError = ''
-      relatedApprovalRetry.value = requestedSelections
+      relatedApprovalRetry.value = { selections: requestedSelections, clearScope }
     }
     if (reconciliation === 'restored') void refreshOptionsAfterError(error)
     return reconciliation
@@ -1288,8 +1320,18 @@ async function reconfirmRelatedApprovals(): Promise<void> {
 }
 async function retrySave(): Promise<void> {
   if (verifyingRelatedApprovals.value || formReadOnly.value) return
-  if (relatedApprovalRetry.value) await verifyRelatedApprovals(relatedApprovalRetry.value)
-  else await flushAutosave().catch(() => undefined)
+  const retry = relatedApprovalRetry.value
+  if (!retry) return flushAutosave().catch(() => undefined)
+  if (retry.clearScope) {
+    if (retry.clearScope !== approvalClearScope()) {
+      relatedApprovalRetry.value = null
+      saveError.value = ''
+      shortNotice.warning('报销单已变化，请核对后重新选择审批')
+      return
+    }
+    if (selectedRelatedApprovals.value.length > 1) return clearRelatedApprovals()
+  }
+  await verifyRelatedApprovals(retry.selections, retry.clearScope ? drafts.currentDraft?.revision : undefined)
 }
 async function prepareExcelPreview(): Promise<void> {
   const scope = sessionScope(), draftId = drafts.currentDraft?.id
@@ -1321,6 +1363,7 @@ function hydrate(draft: ReimbursementDraft): void {
   drafts.acknowledgeDraftInput(draft.id, draft.revision)
   selectedRelatedApprovals.value = draft.relatedApprovals.map(approvalSelection)
   savedInputSignature.value = inputSignature(draft.input)
+  unverifiedSave.value = null
   savedRelatedSignature.value = relatedSignature(selectedRelatedApprovals.value)
   saveError.value = ''
   saveRequiresReload.value = false
@@ -1362,17 +1405,19 @@ async function readReplacementResult(previousId: string, context: WorkspaceReadC
   if (workspace.kind === 'legacy') throw new Error('发现多笔旧报销，请重新加载并选择保留哪一笔')
   if (workspace.kind === 'empty') return { kind: 'empty' }
   const latest = workspace.draft, previous = drafts.currentDraft
-  if (latest.id === previousId && latest.revision === previous.revision && latest.status === previous.status
+  if (!formDirty.value && latest.id === previousId && latest.revision === previous.revision && latest.status === previous.status
     && Boolean(latest.recoveryPending) === Boolean(previous.recoveryPending)
     && Boolean(latest.workspaceRetired) === Boolean(previous.workspaceRetired)) {
     workspaceConfirmationRequired.value = false
     return { kind: 'unchanged' }
   }
   let conflict = false, preserveEdits = false
-  const loaded = await workspaceReader.load(context, latest.id, { accept: (incoming) => {
+  const loaded = await workspaceReader.load(context, latest.id, { accept: ({ draft: incoming, files, pendingUploads }) => {
     if (incoming.id !== previousId || !formDirty.value) return true
     const editable = ['DRAFT', 'REVIEW_READY'].includes(incoming.status) && !incoming.recoveryPending
     if (!editable || inputSignature(incoming.input) !== savedInputSignature.value
+      || !sameDepartment(previous.department, incoming.department)
+      || saveScope(previous, drafts.files, drafts.pendingUploads) !== saveScope(incoming, files, pendingUploads)
       || relatedSignature(incoming.relatedApprovals.map(approvalSelection)) !== savedRelatedSignature.value) {
       conflict = true
       return false
@@ -1543,6 +1588,7 @@ async function switchReimbursementEmployee(userId: string | null): Promise<void>
       budgetCodeValue.value = ''
       selectedRelatedApprovals.value = []
       savedInputSignature.value = ''
+      unverifiedSave.value = null
       savedRelatedSignature.value = ''
       editableInputBaseline.value = ''
     }
@@ -1681,6 +1727,7 @@ async function flushAutosave(options: { includeRelated?: boolean } = {}): Promis
     const scope = sessionScope()
     saving.value = true
     saveError.value = ''
+    relatedApprovalRetry.value = null
     try {
       // Keep typing enabled, save snapshots, and never hydrate an older response over live edits.
       while ((inputDirty.value || (includeRelated && relatedDirty.value))
@@ -1697,8 +1744,13 @@ async function flushAutosave(options: { includeRelated?: boolean } = {}): Promis
         if (inputDirty.value) {
           if (saveBlockedByMaterials.value) throw fileOperationPause
           const snapshot = JSON.parse(JSON.stringify(currentFormInput.value)) as ReimbursementDraftInput
+          // Returning to the baseline cannot confirm an earlier write whose response was lost.
+          if (unverifiedSave.value !== 'edit') {
+            unverifiedSave.value = inputSignature(snapshot) === editableInputBaseline.value ? 'normalization' : 'edit'
+          }
           await drafts.saveDraft(snapshot)
           if (drafts.currentDraft?.id !== draftId || sessionScope() !== scope) return
+          unverifiedSave.value = null
           savedInputSignature.value = inputSignature(snapshot)
           editableInputBaseline.value = savedInputSignature.value
           acceptDerivedAccounting()
@@ -1860,6 +1912,7 @@ async function confirmAndSubmit(): Promise<void> {
   const scope = sessionScope(), draftId = drafts.currentDraft?.id
   const acceptsSubmit = () => !disposed && scope === sessionScope() && draftId === drafts.currentDraft?.id
   const confirmedInput = inputSignature(currentFormInput.value)
+  const confirmedApprovals = relatedSignature(selectedRelatedApprovals.value)
   const confirmedCategories = currentFormInput.value.items.map(item => item.category)
   const confirmedDepartment = { ...drafts.currentDraft!.department }
   const requireConfirmedDepartment = (draft: ReimbursementDraft): void => {
@@ -1891,7 +1944,8 @@ async function confirmAndSubmit(): Promise<void> {
     const ready = await drafts.markReviewReady()
     if (!acceptsSubmit() || ready.id !== draftId) return
     requireConfirmedDepartment(ready)
-    if (confirmedInput !== inputSignature(currentFormInput.value)) {
+    if (confirmedInput !== inputSignature(currentFormInput.value)
+      || confirmedApprovals !== relatedSignature(selectedRelatedApprovals.value)) {
       throw new Error('报销内容已更新，请核对后重新提交')
     }
     if (isGeneral.value && (ready.input.items.length !== confirmedCategories.length
@@ -1904,6 +1958,11 @@ async function confirmAndSubmit(): Promise<void> {
       ready.totals.totalAmount, ready.totals.receiptCount])) {
       hydrate(ready)
       throw new Error('报销金额已更新，请核对最新金额后重新提交')
+    }
+    if (confirmedInput !== inputSignature(ready.input)
+      || confirmedApprovals !== relatedSignature(ready.relatedApprovals.map(approvalSelection))) {
+      saveRequiresReload.value = true
+      throw new Error('报销内容已更新，请核对最新报销内容后重新提交')
     }
     await submission.submit(ready.id, ready.revision, confirmedTotalAmount)
   } catch (error) {
@@ -1977,8 +2036,14 @@ async function startNewInDepartment(newSelection?: ReimbursementRelatedApprovalS
         '新开一笔报销',
         { confirmButtonText: '确认新开', cancelButtonText: '继续当前报销', type: 'warning' },
       )
-    } catch { return }
-    finally { if (workspaceReader.accepts(readContext)) confirmingDraftReload.value = false }
+    } catch {
+      if (workspaceReader.accepts(readContext) && draftId === drafts.currentDraft?.id) {
+        confirmingDraftReload.value = false
+        if (!saveError.value) scheduleAutosave()
+      }
+      return
+    }
+    if (workspaceReader.accepts(readContext)) confirmingDraftReload.value = false
     if (!workspaceReader.accepts(readContext) || draftId !== drafts.currentDraft?.id
       || !canStartNewReimbursement.value || drafts.busy || reimbursementOptionsUnavailable.value) return
   }
@@ -2538,6 +2603,29 @@ async function resolveDepartmentForApproval(
     }
   }
 }
+const clearingApprovalsBlocked = computed(() => formReadOnly.value || isGeneral.value
+  || selectedRelatedApprovals.value.length < 2 || verifyingRelatedApprovals.value
+  || bindingApprovalDepartment.value || localMaterialWorkPending.value || drafts.busy || saving.value)
+async function clearRelatedApprovals(): Promise<void> {
+  const draft = drafts.currentDraft
+  if (!draft || clearingApprovalsBlocked.value) return
+  const { id, revision } = draft
+  const scope = sessionScope()
+  const clearScope = approvalClearScope()
+  try {
+    await ElMessageBox.confirm(
+      '将移除全部已选审批和带入的公司、预算代码。原单、部门、费用和材料会保留，重选审批后请重新核对补助。',
+      '清空已选审批？',
+      { confirmButtonText: '清空审批', cancelButtonText: '取消', type: 'warning' },
+    )
+  } catch { return }
+  if (disposed || scope !== sessionScope() || drafts.currentDraft?.id !== id) return
+  if (clearingApprovalsBlocked.value || approvalClearScope() !== clearScope) {
+    shortNotice.warning('本次未清空审批，请核对报销单后重新操作')
+    return
+  }
+  await verifyRelatedApprovals([], revision)
+}
 function updateRelatedApprovals(
   selections: ReimbursementRelatedApprovalSelection[],
 ): void {
@@ -2811,7 +2899,7 @@ watch(budgetLabel, (label) => { expense.manualProjectText = label })
 watch(() => drafts.reimbursementOptions?.attendanceCalendar, (calendar) => {
   expense.attendanceCalendar = calendar
 }, { immediate: true, flush: 'sync' })
-const deferSubsidySync = computed(() => verifyingRelatedApprovals.value || bindingApprovalDepartment.value
+const deferSubsidySync = computed(() => expense.legacySubsidyReviewRequired || verifyingRelatedApprovals.value || bindingApprovalDepartment.value
   || relatedDirty.value || saveRequiresReload.value
   || (drafts.currentDraft && !['DRAFT', 'REVIEW_READY'].includes(drafts.currentDraft.status)))
 watch([selectedSubsidyApprovals, deferSubsidySync], ([approvals, deferred]) => {
@@ -4157,6 +4245,15 @@ onBeforeUnmount(() => {
                   :busy="drafts.processingFiles || verifyingRelatedApprovals || bindingApprovalDepartment"
                   @update:model-value="updateRelatedApprovals"
                 />
+                <el-button
+                  v-if="!isGeneral && selectedRelatedApprovals.length > 1 && !formReadOnly"
+                  type="danger"
+                  plain
+                  :disabled="clearingApprovalsBlocked"
+                  @click="clearRelatedApprovals"
+                >
+                  清空已选审批
+                </el-button>
                 <section
                   v-if="!isGeneral"
                   class="derived-accounting-section"

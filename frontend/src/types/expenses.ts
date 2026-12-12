@@ -43,6 +43,8 @@ export interface TripInput {
   policyConfirmed?: boolean
   /** Undefined on legacy drafts; an explicit empty array means no attendance. */
   attendanceDates?: string[]
+  /** Editing only. These shared days still need a choice after an approval change. */
+  pendingAttendanceDates?: string[]
   excludedPeriods?: ExcludedPeriodInput[]
   confirmedEffectiveDays?: string
   noSubsidyException?: boolean

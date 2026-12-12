@@ -58,6 +58,31 @@ def assert_no_spool_files(settings) -> None:
     assert not any(path.is_file() for path in spool.iterdir())
 
 
+@pytest.mark.parametrize("tail", [b"", b"\r\n--broken-", b"\r\n--broken\r\n"])
+async def test_unfinished_multipart_never_hands_off_an_upload_or_leaks_spool(
+    settings_factory, tail,
+):
+    settings = settings_factory(upload_spool_memory_bytes=32)
+
+    async def truncated():
+        yield (
+            b'--broken\r\nContent-Disposition: form-data; name="files[]"; '
+            b'filename="receipt.png"\r\n\r\n' + b"x" * 256
+        )
+        yield tail
+
+    with pytest.raises(ApiError) as error:
+        await parse_upload_files(
+            Headers({"Content-Type": "multipart/form-data; boundary=broken"}),
+            truncated(),
+            settings,
+            new_upload_budget(settings, "a" * 64, 1),
+        )
+    assert_no_spool_files(settings)
+    assert error.value.status_code == 400
+    assert error.value.code == "MALFORMED_MULTIPART"
+
+
 @pytest.mark.asyncio
 async def test_body_read_cancellation_closes_spool_and_releases_upload_admission(
     settings_factory,

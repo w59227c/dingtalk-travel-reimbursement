@@ -40,13 +40,14 @@ from app.models.reimbursement import (
 )
 from app.models.session import UserSession
 from app.schemas.excel import ExcelExpenseItemInput
-from app.schemas.expenses import TripInput
+from app.schemas.expenses import TripInput, TripPurpose
 from app.schemas.reimbursements import (
     CURRENT_OCR_DISPOSITION_VERSION,
     BudgetProjectInput,
     GeneralApprovalSummary,
     ReimbursementDraftExpenseItemInput,
     ReimbursementDraftInput,
+    ReimbursementEditingStateInput,
     RelatedApprovalSelectionInput,
 )
 from app.services.dingtalk import DepartmentIdentity
@@ -75,6 +76,8 @@ from app.services.sessions import CurrentSession, SessionIdentity
 from app.services.subsidy_calculation import (
     calculate_trip_subsidies,
     request_trips,
+    require_legacy_trip_coverage,
+    require_travel_dates,
     subsidy_purpose_for_travel_type,
 )
 from app.services.travel_approvals import (
@@ -249,7 +252,18 @@ def require_previewable_draft(
         files = database.scalars(
             select(ReimbursementDraftFile).where(ReimbursementDraftFile.draft_id == draft.id)
         ).all()
-        _validate_linked_support_files(_stored_input(draft), files)
+        editable_input = _stored_input(draft)
+        _validate_linked_support_files(editable_input, files)
+        require_confirmed_subsidy_edits(editable_input)
+        if draft.kind == "travel" and (
+            editable_input.trip or editable_input.trips or _stored_related_ids(draft)
+        ):
+            _validate_related_snapshot(
+                draft,
+                _ordered_approvals(database, draft.id),
+                require_submission_ready_catalog(database),
+                draft_input=editable_input,
+            )
     return draft
 
 
@@ -720,7 +734,7 @@ def update_reimbursement_draft(
     # Accounting values belong to the verified approval selection. An ordinary
     # autosave can carry a stale client snapshot, but cannot replace these values.
     stored_input = _stored_input(draft)
-    has_related = bool(json.loads(draft.related_instance_ids_json))
+    has_related = bool(_stored_related_ids(draft))
     draft_input = draft_input.model_copy(
         update={
             "company_value": draft_input.company_value
@@ -867,7 +881,7 @@ def _persist_review_ready(
         require_general_draft_options(draft, catalog)
     else:
         require_draft_catalog_binding(draft, CatalogBinding.from_catalog(catalog))
-    if not catalog.is_general and not json.loads(draft.related_instance_ids_json):
+    if not catalog.is_general and not _stored_related_ids(draft):
         raise _not_ready_error("请先关联至少一张已通过的出差审批单")
     draft_input = _stored_input(draft)
     if not catalog.is_general and not draft_input.accounting_source_verified:
@@ -879,14 +893,11 @@ def _persist_review_ready(
         draft_input=draft_input,
         max_items=max_items,
     )
-    related = database.scalars(
-        select(ReimbursementDraftRelatedApproval)
-        .where(ReimbursementDraftRelatedApproval.draft_id == draft.id)
-        .order_by(ReimbursementDraftRelatedApproval.sort_order)
-    ).all()
     draft_input = ReimbursementDraftInput.model_validate(calculation.input_data)
     if not catalog.is_general:
-        _validate_related_snapshot(draft, related, catalog, draft_input=draft_input)
+        _validate_related_snapshot(
+            draft, _ordered_approvals(database, draft.id), catalog, draft_input=draft_input
+        )
     elif not database.scalar(
         select(ReimbursementDraftFile.id)
         .where(
@@ -1310,7 +1321,18 @@ def express_description(description: str) -> str:
     return description if description.startswith("快递") else f"快递｜{description}"
 
 
+def require_confirmed_subsidy_edits(draft_input: ReimbursementDraftInput) -> None:
+    state = draft_input.editing_state
+    if state is None or not state.include_subsidy:
+        return
+    if state.legacy_subsidy_review_required:
+        raise _not_ready_error("请先核对旧稿补助，按当前审批重新填写")
+    if any(item.pending_attendance_dates for item in (state.trip, *state.trips)):
+        raise _not_ready_error("请核对并确认市内出差的出勤日期")
+
+
 def require_complete_draft_input(draft_input: ReimbursementDraftInput) -> None:
+    require_confirmed_subsidy_edits(draft_input)
     try:
         complete_expense_items(draft_input)
     except ValueError:
@@ -1677,6 +1699,7 @@ def _calculate_input(
 ) -> DraftCalculation:
     subsidies = []
     try:
+        require_confirmed_subsidy_edits(draft_input)
         subsidies = calculate_trip_subsidies(
             database,
             request_trips(trip=draft_input.trip, trips=draft_input.trips),
@@ -1740,11 +1763,7 @@ def draft_data(
             calculation = _locked_draft_calculation(database, draft, stored_input)
         else:
             calculation = _calculate_input(database, stored_input)
-    related = database.scalars(
-        select(ReimbursementDraftRelatedApproval)
-        .where(ReimbursementDraftRelatedApproval.draft_id == draft.id)
-        .order_by(ReimbursementDraftRelatedApproval.sort_order)
-    ).all()
+    related = _ordered_approvals(database, draft.id)
     return {
         **_draft_summary(draft, now=now or utc_now()),
         "template": {
@@ -1850,7 +1869,8 @@ def _store_related_approvals(
     )
     approvals = verified.approvals if verified is not None else ()
     instance_ids = [item.instance.instance_id for item in approvals]
-    derived_input = _travel_accounting_input(_stored_input(current_draft), verified)
+    draft_input = _preserve_legacy_city_review(database, current_draft)
+    derived_input = _travel_accounting_input(draft_input, verified)
     try:
         bump_owned_draft_revision(
             database,
@@ -1894,6 +1914,41 @@ def _store_related_approvals(
     except Exception:
         database.rollback()
         raise
+
+
+def _preserve_legacy_city_review(
+    database: Session, draft: ReimbursementDraft,
+) -> ReimbursementDraftInput:
+    """Keep the prior mismatch when replacing approvals before the first autosave."""
+    value = _stored_input(draft)
+    state = value.editing_state
+    if value.trips or (state and (state.trips or state.legacy_subsidy_review_required)):
+        return value
+    legacy = state.trip if state else value.trip
+    if not legacy or legacy.trip_type != TripPurpose.SAME_CITY_PROJECT:
+        return value
+    if not (
+        legacy.start_date or legacy.end_date or legacy.related_approval_id
+        or legacy.attendance_dates is not None or legacy.excluded_periods or value.trip
+    ) or not _stored_related_ids(draft):
+        return value
+    approvals = _ordered_approvals(database, draft.id)
+    if len(approvals) == 1:
+        approval = approvals[0]
+        if all(
+            str(item.start_date) == approval.travel_start_date.isoformat()
+            and str(item.end_date) == approval.travel_end_date.isoformat()
+            and item.related_approval_id in (None, approval.process_instance_id)
+            for item in (legacy, value.trip) if item
+        ):
+            return value
+    if state is None and value.trip is not None:
+        state = ReimbursementEditingStateInput.model_validate({
+            "includeSubsidy": True, "trip": _canonical_trip(value.trip),
+        })
+    return value.model_copy(update={
+        "editing_state": state.model_copy(update={"legacy_subsidy_review_required": True}),
+    })
 
 
 def _travel_accounting_input(
@@ -1944,6 +1999,13 @@ def _add_verified_travel_rows(
         )
 
 
+def _canonical_trip(trip: TripInput) -> dict[str, object]:
+    value = trip.model_dump(mode="json", by_alias=True, exclude_none=True, exclude_defaults=True)
+    value["startTime"] = trip.start_time.strftime("%H:%M")
+    value["endTime"] = trip.end_time.strftime("%H:%M")
+    return value
+
+
 def _canonical_input_data(draft_input: ReimbursementDraftInput) -> dict[str, object]:
     project = (
         draft_input.project.model_dump(mode="json", by_alias=True) if draft_input.project else None
@@ -1956,40 +2018,18 @@ def _canonical_input_data(draft_input: ReimbursementDraftInput) -> dict[str, obj
             value["date"] = None
         if item.amount is None:
             value["amount"] = None
-    trip: dict[str, object] | None = None
-    if draft_input.trip is not None:
-        trip = draft_input.trip.model_dump(
-            mode="json",
-            by_alias=True,
-            exclude_none=True,
-            exclude_defaults=True,
-        )
-        trip["startTime"] = draft_input.trip.start_time.strftime("%H:%M")
-        trip["endTime"] = draft_input.trip.end_time.strftime("%H:%M")
     result = {
         "ocrDispositionVersion": draft_input.ocr_disposition_version,
         "companyValue": draft_input.company_value,
         "accountingSourceVerified": draft_input.accounting_source_verified,
         "budgetCodeValue": draft_input.budget_code_value,
         "project": project,
-        "trip": trip,
+        "trip": _canonical_trip(draft_input.trip) if draft_input.trip else None,
         "items": items,
         "dismissedOcrFileIds": list(draft_input.dismissed_ocr_file_ids),
     }
     if draft_input.trips:
-        trips = [
-            item.model_dump(
-                mode="json",
-                by_alias=True,
-                exclude_none=True,
-                exclude_defaults=True,
-            )
-            for item in draft_input.trips
-        ]
-        for item, value in zip(draft_input.trips, trips, strict=True):
-            value["startTime"] = item.start_time.strftime("%H:%M")
-            value["endTime"] = item.end_time.strftime("%H:%M")
-        result["trips"] = trips
+        result["trips"] = [_canonical_trip(item) for item in draft_input.trips]
     if draft_input.editing_state is not None:
         result["editingState"] = draft_input.editing_state.model_dump(mode="json", by_alias=True)
     if draft_input.general_reason:
@@ -2100,6 +2140,16 @@ def _invalid_general_subject_error(index: int) -> ApiError:
     )
 
 
+def _ordered_approvals(database: Session, draft_id: str) -> list[ReimbursementDraftRelatedApproval]:
+    return list(
+        database.scalars(
+            select(ReimbursementDraftRelatedApproval)
+            .where(ReimbursementDraftRelatedApproval.draft_id == draft_id)
+            .order_by(ReimbursementDraftRelatedApproval.sort_order)
+        )
+    )
+
+
 def _validate_related_snapshot(
     draft: ReimbursementDraft,
     related: list[ReimbursementDraftRelatedApproval],
@@ -2111,11 +2161,7 @@ def _validate_related_snapshot(
         raise _not_ready_error("请先关联至少一张已通过的出差审批单")
 
     expected_ids = [item.process_instance_id for item in related]
-    try:
-        stored_ids = json.loads(draft.related_instance_ids_json)
-    except (TypeError, ValueError):
-        raise _corrupted_error() from None
-    if stored_ids != expected_ids:
+    if _stored_related_ids(draft) != expected_ids:
         raise _corrupted_error()
 
     profiles = {profile.profile_key: profile for profile in catalog.travel_profiles}
@@ -2145,12 +2191,11 @@ def _validate_related_snapshot(
         raise _template_changed_error()
 
     periods = [(item.travel_start_date, item.travel_end_date) for item in related]
-    approval_start = min(start for start, _end in periods)
-    approval_end = max(end for _start, end in periods)
-
-    subsidy_trips = draft_input.trips or (
-        [draft_input.trip] if draft_input.trip is not None else []
+    require_legacy_trip_coverage(
+        draft_input.trip,
+        ((row.process_instance_id, row.travel_start_date, row.travel_end_date) for row in related),
     )
+    subsidy_trips = request_trips(trip=draft_input.trip, trips=draft_input.trips)
     selected_travel_type = next(iter(travel_type_options.values()))
     expected_purpose = subsidy_purpose_for_travel_type(
         selected_travel_type.label, related[0].source_travel_type_value
@@ -2184,29 +2229,7 @@ def _validate_related_snapshot(
                     "补助项与关联出差审批不一致，请刷新后重新确认",
                     409,
                 )
-    if subsidy_trips:
-        reimbursement_start = min(item.start_date for item in subsidy_trips)
-        reimbursement_end = max(item.end_date for item in subsidy_trips)
-        if approval_start > reimbursement_start or approval_end < reimbursement_end:
-            raise ApiError(
-                "REIMBURSEMENT_TRAVEL_DATE_MISMATCH",
-                "所选出差审批日期必须完整覆盖出差补助日期",
-                409,
-            )
-    elif draft_input.items:
-        reimbursement_start = min(item.date for item in draft_input.items)
-        reimbursement_end = max(item.date for item in draft_input.items)
-    else:
-        return
-
-    if not subsidy_trips and (
-        approval_end < reimbursement_start or approval_start > reimbursement_end
-    ):
-        raise ApiError(
-            "REIMBURSEMENT_TRAVEL_DATE_MISMATCH",
-            "所选出差审批日期与本次报销费用日期不重叠，请重新选择",
-            409,
-        )
+    require_travel_dates(periods, subsidy_trips, (item.date for item in draft_input.items))
 
 
 def _validate_file_snapshot(
@@ -2315,6 +2338,16 @@ def _related_summary(
         "startDate": min(item.travel_start_date for item in related).isoformat(),
         "endDate": max(item.travel_end_date for item in related).isoformat(),
     }
+
+
+def _stored_related_ids(draft: ReimbursementDraft) -> list[str]:
+    try:
+        ids = json.loads(draft.related_instance_ids_json)
+    except (TypeError, ValueError):
+        raise _corrupted_error() from None
+    if not isinstance(ids, list) or not all(isinstance(value, str) for value in ids):
+        raise _corrupted_error()
+    return ids
 
 
 def _related_id_count(value: str) -> int:

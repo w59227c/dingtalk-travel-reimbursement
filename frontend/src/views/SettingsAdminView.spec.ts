@@ -1,6 +1,7 @@
 import ElementPlus from 'element-plus'
 import { ElMessageBox } from 'element-plus'
 import { createPinia } from 'pinia'
+import { createMemoryHistory, createRouter } from 'vue-router'
 import { DOMWrapper, flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -607,6 +608,51 @@ describe('SettingsAdminView receipt keywords', () => {
     expect(getReimbursementDelegationSettings).not.toHaveBeenCalled()
     wrapper.unmount()
   })
+
+  it.each([false, true].flatMap(mobile => ['title', 'calendar'].map(editor => ({ mobile, editor }))))(
+    'protects $editor edited during an asynchronous return guard, mobile=$mobile', async ({ mobile, editor }) => {
+      const settings = mobile ? '/m/settings' : '/admin/settings'
+      const home = mobile ? '/m' : '/'
+      const router = createRouter({
+        history: createMemoryHistory(),
+        routes: [
+          { path: settings, component: SettingsAdminView, props: { mobile } },
+          { path: home, component: { template: '<div>报销单</div>' } },
+        ],
+      })
+      await router.push(settings)
+      let finish!: () => void
+      const refresh = new Promise<void>(resolve => { finish = resolve })
+      router.beforeEach(() => refresh)
+      const confirm = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValueOnce('cancel').mockResolvedValueOnce('confirm' as never)
+      const wrapper = mount({ template: '<router-view />' }, { global: { plugins: [adminPinia(), ElementPlus, router] } })
+      try {
+        await flushPromises()
+        const navigating = router.push(home)
+        await flushPromises()
+        if (editor === 'calendar') {
+          await wrapper.findAll('button').find(button => button.text() === '粘贴内容录入')!.trigger('click')
+          await flushPromises()
+        }
+        const field = wrapper.get<HTMLInputElement | HTMLTextAreaElement>(
+          editor === 'calendar' ? '.calendar-notice-dialog textarea' : '#app-display input',
+        )
+        const value = editor === 'calendar' ? '合成年度通知内容' : '返回时仍在编辑的标题'
+        await field.setValue(value)
+        finish()
+        await navigating
+        expect(router.currentRoute.value.path).toBe(settings)
+        expect(field.element.value).toBe(value)
+        await router.push(home)
+        expect(router.currentRoute.value.path).toBe(home)
+        expect(confirm).toHaveBeenCalledTimes(2)
+      } finally {
+        finish()
+        wrapper.unmount()
+        confirm.mockRestore()
+      }
+    },
+  )
 
   it.each([false, true])('keeps the return link after the current administrator loses access, mobile=%s', async (mobile) => {
     const pinia = adminPinia()

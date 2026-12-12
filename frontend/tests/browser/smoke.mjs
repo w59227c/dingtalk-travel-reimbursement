@@ -337,8 +337,21 @@ async function reviewSourceReceipt(page, mobile) {
       await retry.waitFor()
       await waitForDialogAnimation(history)
       if (mobile) {
-        assert(await history.evaluate(drawer => getComputedStyle(drawer).position === 'absolute'
-          && Math.abs(drawer.getBoundingClientRect().bottom - innerHeight) <= 1))
+        const layout = await history.evaluate(async drawer => {
+          const deadline = performance.now() + 2500
+          let matchedFrames = 0
+          let sample
+          do {
+            await new Promise(resolve => requestAnimationFrame(resolve))
+            const { bottom, height } = drawer.getBoundingClientRect()
+            const position = getComputedStyle(drawer).position
+            sample = { bottom, height, position, viewport: [innerWidth, innerHeight] }
+            matchedFrames = position === 'absolute' && Math.abs(bottom - innerHeight) <= 1
+              ? matchedFrames + 1 : 0
+          } while (matchedFrames < 3 && performance.now() < deadline)
+          return { ...sample, matchedFrames, animations: drawer.getAnimations().length }
+        })
+        assert.equal(layout.matchedFrames, 3, `Mobile history drawer layout: ${JSON.stringify(layout)}`)
       }
       const top = await elementTop(retry)
       const bodyHeight = (await history.boundingBox()).height
@@ -1289,6 +1302,25 @@ async function previewGeneratedAttachments(context, fixture, csrfToken) {
       revision = recognized.revision
     }
     input.items[0].paymentProofFileIds = [proofId]
+    if (kind === 'travel') {
+      const [approval] = saved.relatedApprovals
+      assert(approval?.startDate && approval.endDate)
+      // The synthetic approval and today's expense date can be in different months.
+      const after = new Date(approval.endDate)
+      after.setUTCDate(after.getUTCDate() + 1)
+      const outside = after.toISOString().slice(0, 10)
+      const dated = date => input.items.map(item => ({ ...item, date, displayDate: date }))
+      const mismatch = await data(await context.request.put(path, {
+        headers, data: { expectedRevision: revision, input: { ...input, items: dated(outside) } },
+      }))
+      revision = mismatch.revision
+      const rejected = await context.request.post(`${path}/attachment-preview/bundle`, {
+        headers, data: { expectedRevision: revision },
+      })
+      assert.equal(rejected.status(), 409)
+      assert.equal((await rejected.json()).error.code, 'REIMBURSEMENT_TRAVEL_DATE_MISMATCH')
+      input.items = dated(approval.startDate)
+    }
     const { category, date, subjectValue } = input.items[0]
     input.items.push(...Array.from({ length: 66 }, (_, index) => ({
       category, date, displayDate: date, description: `合成费用明细 ${index + 1}`, amount: '1.00', receiptCount: 1,

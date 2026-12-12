@@ -101,7 +101,10 @@ def failed_form(client, *, recognized_materials=False):
     )
     assert submitted.status_code == 202, submitted.text
     with client.app.state.database_session_factory() as database:
-        claim = claim_due_submission(database, worker_id="recovery-test", lease_seconds=180)
+        claim = claim_due_submission(
+            database, corp_id=client.app.state.settings.dingtalk_corp_id,
+            worker_id="recovery-test", lease_seconds=180,
+        )
         assert claim is not None
         fail_submission_final(
             database,
@@ -290,7 +293,10 @@ def test_recovered_form_can_fail_again_and_recover_its_latest_snapshot(
     )
     assert submitted.status_code == 202, submitted.text
     with client.app.state.database_session_factory() as database:
-        claim = claim_due_submission(database, worker_id="repeat-recovery-test", lease_seconds=180)
+        claim = claim_due_submission(
+            database, corp_id=client.app.state.settings.dingtalk_corp_id,
+            worker_id="repeat-recovery-test", lease_seconds=180,
+        )
         assert claim is not None
         fail_submission_final(
             database,
@@ -507,6 +513,21 @@ def _interrupt_recovery(client, monkeypatch, *, published=False):
         )
         target_id = target.id
     return identifier, revision, headers, target_id, real_copy
+
+
+def test_other_company_startup_leaves_interrupted_recovery_untouched(
+    enabled_manual_worker_client, client_factory, monkeypatch,
+):
+    client = enabled_manual_worker_client
+    _, _, _, target_id, _ = _interrupt_recovery(client, monkeypatch, published=False)
+    with client.app.state.database_session_factory() as database:
+        draft = database.get(ReimbursementDraft, target_id)
+        before = draft.revision, draft.updated_at
+    client_factory(auth_mock_enabled=True, dingtalk_corp_id="corp-other")
+    with client.app.state.database_session_factory() as database:
+        draft = database.get(ReimbursementDraft, target_id)
+        assert draft.recovery_pending
+        assert (draft.revision, draft.updated_at) == before
 
 
 @pytest.mark.parametrize("published", [False, True])

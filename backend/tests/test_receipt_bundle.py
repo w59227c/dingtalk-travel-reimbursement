@@ -101,6 +101,21 @@ def test_corrupt_source_fails_instead_of_omitting_the_evidence() -> None:
     assert "行程单.pdf" in caught.value.message
 
 
+def test_bundle_stops_writing_at_the_first_oversized_chunk(monkeypatch) -> None:
+    source = ReceiptBundleSource("receipt.pdf", "pdf", pdf_bytes("Receipt"))
+
+    def write_chunks(_writer, output):
+        output.write(b"1234")
+        output.write(b"5")
+        pytest.fail("the oversized write must stop PDF serialization")
+
+    monkeypatch.setattr(PdfWriter, "write", write_chunks)
+    with pytest.raises(ApiError) as caught:
+        generate_receipt_bundle([source], max_bytes=4)
+    assert caught.value.code == "REIMBURSEMENT_BUNDLE_TOO_LARGE"
+    assert caught.value.status_code == 413
+
+
 def test_bundle_has_output_size_and_page_limits(monkeypatch) -> None:
     source = ReceiptBundleSource("receipt.pdf", "pdf", pdf_bytes("Receipt", "Details"))
     with pytest.raises(ApiError) as caught:

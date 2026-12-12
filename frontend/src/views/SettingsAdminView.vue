@@ -43,18 +43,26 @@ const travelTemplate = ref<SettingsEditor>()
 const generalTemplate = ref<SettingsEditor>()
 const approvalExclusions = ref<SettingsEditor>()
 const receiptKeywords = ref<SettingsEditor>()
-const editors = [expenseSettings, delegationSettings, travelTemplate, generalTemplate, approvalExclusions, receiptKeywords]
+const attendanceCalendar = ref<SettingsEditor>()
+const editors = [
+  expenseSettings, delegationSettings, travelTemplate, generalTemplate,
+  approvalExclusions, attendanceCalendar, receiptKeywords,
+]
 const hasUnsavedChanges = computed(() => editors.some(editor => editor.value?.hasUnsavedChanges))
 const isSaving = computed(() => editors.some(editor => editor.value?.isSaving))
 let confirmingLeave = false
 const routeRecord = inject(matchedRouteKey, undefined)
-if (routeRecord?.value) onBeforeRouteLeave(async () => {
-  if (isSaving.value) {
-    shortNotice.warning('设置正在保存，请稍候再返回')
-    return false
-  }
+function canLeaveSettings(): boolean {
+  if (isSaving.value) shortNotice.warning('设置正在保存，请稍候再返回')
+  return !isSaving.value && !confirmingLeave
+}
+const settingsRoute = routeRecord?.value
+if (settingsRoute) onBeforeRouteLeave(canLeaveSettings)
+// The global guard may still await the operator's current authorization.
+const stopLeaveCheck = router?.beforeResolve(async (to, from) => {
+  if (!settingsRoute || !from.matched.includes(settingsRoute) || to.matched.includes(settingsRoute)) return true
+  if (!canLeaveSettings()) return false
   if (!hasUnsavedChanges.value) return true
-  if (confirmingLeave) return false
   confirmingLeave = true
   try {
     await ElMessageBox.confirm('返回报销单会放弃此页尚未保存的设置。', '有未保存的设置', {
@@ -70,6 +78,7 @@ if (routeRecord?.value) onBeforeRouteLeave(async () => {
     confirmingLeave = false
   }
 })
+onBeforeUnmount(() => stopLeaveCheck?.())
 function beforeUnload(event: BeforeUnloadEvent): void {
   if (hasUnsavedChanges.value || isSaving.value) event.preventDefault()
 }
@@ -298,7 +307,10 @@ watch(activeSection, async () => {
           />
         </template>
       </ExpenseSettingsCards>
-      <AttendanceCalendarSettingsCard :mobile="props.mobile" />
+      <AttendanceCalendarSettingsCard
+        ref="attendanceCalendar"
+        :mobile="props.mobile"
+      />
       <ReceiptKeywordSettingsCard
         ref="receiptKeywords"
         :mobile="props.mobile"

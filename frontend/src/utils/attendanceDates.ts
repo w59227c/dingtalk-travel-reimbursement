@@ -1,5 +1,6 @@
 import type { SubsidyTripGroup } from '@/utils/subsidyTripGroups'
 import type { AttendanceCalendar } from '@/types/attendance'
+import type { TripInput } from '@/types/expenses'
 import { adjustmentType } from '@/utils/subsidyAdjustments'
 import { subsidyWindow } from '@/utils/subsidyWindow'
 
@@ -11,17 +12,21 @@ export function attendanceDate(day: string): Date | null {
   return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === day ? date : null
 }
 
-export function defaultAttendanceDates(start: string, end: string, calendar?: AttendanceCalendar): string[] {
+function attendanceRange(start: string, end: string, workdaysOnly?: AttendanceCalendar): string[] {
   const first = attendanceDate(start), last = attendanceDate(end)
-  if (!first || !last || first > last || (last.getTime() - first.getTime()) / 86_400_000 >= MAX_ATTENDANCE_DATES || missingAttendanceYears(start, end, calendar).length) return []
+  if (!first || !last || first > last || (last.getTime() - first.getTime()) / 86_400_000 >= MAX_ATTENDANCE_DATES) return []
   const dates: string[] = []
   for (let day = first.getTime(); day <= last.getTime(); day += 86_400_000) {
     const date = new Date(day)
     const key = date.toISOString().slice(0, 10)
-    const override = calendar?.days[key]
-    if (override?.working ?? (date.getUTCDay() !== 0 && date.getUTCDay() !== 6)) dates.push(key)
+    if (!workdaysOnly || (workdaysOnly.days[key]?.working ?? (date.getUTCDay() !== 0 && date.getUTCDay() !== 6))) dates.push(key)
   }
   return dates
+}
+
+export function defaultAttendanceDates(start: string, end: string, calendar?: AttendanceCalendar): string[] {
+  if (!calendar || missingAttendanceYears(start, end, calendar).length) return []
+  return attendanceRange(start, end, calendar)
 }
 
 export function missingAttendanceYears(start: string, end: string, calendar?: AttendanceCalendar): number[] {
@@ -31,14 +36,89 @@ export function missingAttendanceYears(start: string, end: string, calendar?: At
     .filter((year) => !calendar?.years.includes(year))
 }
 
+function covers(trip: TripInput, day: string): boolean {
+  return trip.startDate <= day && day <= trip.endDate
+}
+
+function hasAttendanceChoice(trips: readonly TripInput[]) {
+  const confirmed = trips.filter(trip => trip.attendanceDates !== undefined)
+    .map(trip => ({ trip, pending: new Set(trip.pendingAttendanceDates) }))
+  return (day: string) => confirmed.some(({ trip, pending }) => covers(trip, day) && !pending.has(day))
+}
+
+/** Initialize only newly covered days. An unchecked day inside an existing
+ * approval is as much an employee choice as a checked day. */
+export function syncCityAttendance(
+  previous: readonly TripInput[],
+  next: TripInput[],
+  calendar?: AttendanceCalendar,
+): void {
+  const oldIds = new Set(previous.map(item => item.relatedApprovalId))
+  const nextIds = new Set(next.map(item => item.relatedApprovalId))
+  const retained = previous.filter(item => nextIds.has(item.relatedApprovalId))
+  const alreadyCovered = (day: string) => retained.some(prior => covers(prior, day))
+  const alreadyConfirmed = hasAttendanceChoice(retained)
+  for (const item of next) {
+    if (oldIds.has(item.relatedApprovalId)) continue
+    if (missingAttendanceYears(item.startDate, item.endDate, calendar).length) continue
+    // An approval with a complete calendar can overlap an earlier, unconfirmed
+    // cross-year range. The overlap stays pending even if the first is removed.
+    if (retained.some(needsAttendanceChoice)) {
+      const days = attendanceRange(item.startDate, item.endDate)
+      const pending = days.filter(day => alreadyCovered(day) && !alreadyConfirmed(day))
+      if (pending.length === days.length) continue
+      if (pending.length) item.pendingAttendanceDates = pending
+    }
+    item.attendanceDates = defaultAttendanceDates(item.startDate, item.endDate, calendar)
+      .filter(day => !alreadyCovered(day))
+  }
+  const removed = previous.filter(item => !nextIds.has(item.relatedApprovalId))
+  if (!removed.length) return
+  // A retained approval can have a missing calendar. Carry over both checked
+  // and unchecked shared days without treating the rest as zero attendance.
+  const confirmed = hasAttendanceChoice(removed)
+  for (const item of next) {
+    if (!oldIds.has(item.relatedApprovalId)) continue
+    const pending = item.attendanceDates === undefined
+      ? attendanceRange(item.startDate, item.endDate) : item.pendingAttendanceDates
+    if (!pending?.some(confirmed)) continue
+    item.attendanceDates ??= []
+    const remaining = pending.filter(day => !confirmed(day))
+    if (remaining.length) item.pendingAttendanceDates = remaining
+    else delete item.pendingAttendanceDates
+  }
+  const selected = new Set(next.flatMap(item => item.attendanceDates ?? []))
+  for (const item of removed) {
+    for (const day of item.attendanceDates ?? []) {
+      if (selected.has(day)) continue
+      const owner = next.find(row => oldIds.has(row.relatedApprovalId) && covers(row, day))
+      if (!owner?.attendanceDates) continue
+      owner.attendanceDates.push(day)
+      selected.add(day)
+    }
+  }
+}
+
 export function groupAttendanceDates(group: SubsidyTripGroup): string[] | undefined {
-  if (group.trips.some((trip) => trip.attendanceDates === undefined)) return undefined
+  if (group.trips.every(trip => trip.attendanceDates === undefined)) return undefined
   return [...new Set(group.trips.flatMap((trip) => trip.attendanceDates ?? []))].sort()
+}
+
+function needsAttendanceChoice(trip: TripInput): boolean {
+  return trip.attendanceDates === undefined || Boolean(trip.pendingAttendanceDates?.length)
+}
+
+export function pendingWorkdays(group: SubsidyTripGroup, calendar?: AttendanceCalendar): string[] | undefined {
+  if (!group.trips.some(needsAttendanceChoice)) return undefined
+  const { startDate, endDate } = subsidyWindow(group)
+  const confirmed = hasAttendanceChoice(group.trips)
+  return defaultAttendanceDates(startDate, endDate, calendar).filter(day => !confirmed(day))
 }
 
 export function setGroupAttendanceDates(group: SubsidyTripGroup, dates: readonly string[]): void {
   for (const trip of group.trips) {
     trip.attendanceDates = []
+    delete trip.pendingAttendanceDates
     trip.confirmedEffectiveDays = undefined
     trip.noSubsidyException = false
   }
@@ -57,7 +137,7 @@ export function attendanceInputError(group: SubsidyTripGroup, calendar?: Attenda
   if ((end.getTime() - start.getTime()) / 86_400_000 >= MAX_ATTENDANCE_DATES) return '出勤范围过长，请缩小补助日期范围'
   if (group.excludedPeriods.some((item) => adjustmentType(item) === 'temporary_absence')) return '请核对并逐项删除市内出差的旧非补助时段，改用出勤日期'
   const dates = groupAttendanceDates(group)
-  if (dates === undefined) return '请核对并选择市内出差的出勤日期'
+  if (dates === undefined || group.trips.some(needsAttendanceChoice)) return '请核对并选择市内出差的出勤日期'
   if (dates.length > MAX_ATTENDANCE_DATES) return '出勤日期数量超出限制'
   for (const trip of group.trips) {
     if (new Set(trip.attendanceDates).size !== trip.attendanceDates!.length) return '出勤日期重复，请重新勾选对应日期'

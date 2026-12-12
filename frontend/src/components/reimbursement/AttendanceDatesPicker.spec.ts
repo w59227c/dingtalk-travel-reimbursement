@@ -11,11 +11,13 @@ function picker(dates: string[] | undefined = ['2026-09-01', '2026-09-02']) {
   // The native TypeScript pass uses the generic *.vue shim; keep props typed there too.
   const component = AttendanceDatesPicker as DefineComponent<{
     modelValue?: readonly string[]
+    pendingWorkdays?: readonly string[]
     startDate: string
     endDate: string
     label: string
     readonly?: boolean
     calendar?: AttendanceCalendar
+    refreshing?: boolean
   }>
   return mount(component, { props: { modelValue: dates, startDate: '2026-09-01', endDate: '2026-09-07', label: '合成出勤日期', calendar: { years: [2026], days: {} } }, global: { plugins: [ElementPlus] } })
 }

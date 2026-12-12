@@ -11,7 +11,7 @@
     "lint": "eslint . --max-warnings=0",
     "test": "vitest run",
     "test:browser": "node tests/browser/run-smoke.mjs",
-    "test:browser:runner": "node --test tests/browser/runner-support.test.mjs",
+    "test:browser:runner": "node --test tests/browser/*.test.mjs",
     "test:browser:install": "playwright install chromium"
   },
   "dependencies": {

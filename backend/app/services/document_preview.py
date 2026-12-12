@@ -5,6 +5,7 @@ import os
 import signal
 import subprocess
 from collections.abc import Awaitable, Callable
+from copy import copy
 from functools import partial
 from io import BytesIO
 from pathlib import Path
@@ -66,6 +67,23 @@ def _write_preview_workbook(workbook: bytes, path: Path) -> None:
         sheet.sheet_properties.pageSetUpPr.fitToPage = True
         sheet.page_setup.fitToWidth = 1
         sheet.page_setup.fitToHeight = 0
+        # The total moves when detail rows expand. The last numeric amount is
+        # always the total, including on a subsidy-only sheet.
+        amounts = [
+            cell for cell in sheet[EXCEL_TEMPLATE.amount_column]
+            if cell.row >= EXCEL_TEMPLATE.detail_start_row and isinstance(cell.value, (int, float))
+        ]
+        for cell in amounts:
+            if abs(cell.value) < 1_000_000:
+                continue
+            cell.number_format = '"¥"0.00' if cell is amounts[-1] else "0.00"
+            alignment = copy(cell.alignment)
+            alignment.wrap_text = False
+            alignment.shrink_to_fit = True
+            cell.alignment = alignment
+            font = copy(cell.font)
+            font.sz = 8
+            cell.font = font
         preview.save(path)
     finally:
         preview.close()

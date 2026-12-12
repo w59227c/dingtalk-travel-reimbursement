@@ -46,7 +46,7 @@ import type {
 } from '@/types/reimbursements'
 import ReimburseView from './ReimburseView.vue'
 
-// Both specs import this module first so these mocks apply to their API imports.
+// View specs import this module first so these mocks apply to their API imports.
 vi.mock('@/api/health', () => ({ fetchReadiness: vi.fn() }))
 
 vi.mock('@/api/auth', async (importOriginal) => ({
@@ -304,7 +304,7 @@ export async function selectCoworker(wrapper: VueWrapper): Promise<void> {
   await flushPromises()
 }
 
-export async function mountView(setup?: (auth: ReturnType<typeof useAuthStore>) => void, realMaterials = false, mobile = false, realSummary = false, realApprovals = false): Promise<{
+export async function mountView(setup?: (auth: ReturnType<typeof useAuthStore>) => void, realMaterials = false, mobile = false, realSummary = false, realApprovals = false, realSubsidy = false): Promise<{
   wrapper: VueWrapper
   expense: ReturnType<typeof useExpenseStore>
   drafts: ReturnType<typeof useReimbursementDraftStore>
@@ -344,7 +344,7 @@ export async function mountView(setup?: (auth: ReturnType<typeof useAuthStore>) 
           template: '<a :data-to="to"><slot /></a>',
         },
         TravelApprovalSelector: realApprovals ? false : TravelApprovalSelectorStub,
-        TripSubsidyCard: TripSubsidyCardStub,
+        TripSubsidyCard: realSubsidy ? false : TripSubsidyCardStub,
       },
     },
   })

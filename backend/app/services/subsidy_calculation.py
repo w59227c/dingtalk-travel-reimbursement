@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
+from datetime import date
+
 from sqlalchemy.orm import Session
 
 from app.core.errors import ApiError
@@ -12,6 +15,78 @@ from app.domain.subsidy import (
 from app.schemas.expenses import TripInput, TripPurpose
 from app.services.application_settings import get_expense_settings
 from app.services.attendance_calendar import attendance_calendar
+
+
+def require_legacy_trip_coverage(
+    trip: TripInput | None, approvals: Iterable[tuple[str, date, date]]
+) -> None:
+    """Validate a legacy period against the selected approvals before any new lock."""
+    if trip is None:
+        return
+    rows = list(approvals)
+    next_day = trip.start_date.toordinal()
+    for start, end in sorted((start, end) for _, start, end in rows):
+        if start.toordinal() > next_day:
+            break
+        next_day = max(next_day, end.toordinal() + 1)
+        if next_day > trip.end_date.toordinal():
+            if trip.trip_type is TripPurpose.SAME_CITY_PROJECT and (
+                len(rows) != 1
+                or (start, end) != (trip.start_date, trip.end_date)
+                or (trip.related_approval_id and trip.related_approval_id != rows[0][0])
+            ):
+                raise ApiError(
+                    "REIMBURSEMENT_SUBSIDY_APPROVAL_MISMATCH",
+                    "旧稿市内补助无法对应到一张审批，请核对后按当前审批重新填写",
+                    409,
+                )
+            return
+    raise ApiError(
+        "REIMBURSEMENT_TRAVEL_DATE_MISMATCH",
+        "所选审批未完整覆盖补助日期，请按每张出差审批重新确认补助",
+        409,
+    )
+
+
+def require_travel_dates(
+    periods: list[tuple[date, date]],
+    subsidy_trips: list[TripInput],
+    expense_dates: Iterable[date | None],
+) -> None:
+    """Use the full span for subsidy bounds only, after checking the actual trips."""
+    if not subsidy_trips:
+        require_expense_date_overlap(periods, expense_dates)
+        return
+    approval_start = min(start for start, _end in periods)
+    approval_end = max(end for _start, end in periods)
+    reimbursement_start = min(item.start_date for item in subsidy_trips)
+    reimbursement_end = max(item.end_date for item in subsidy_trips)
+    if approval_start > reimbursement_start or approval_end < reimbursement_end:
+        raise ApiError(
+            "REIMBURSEMENT_TRAVEL_DATE_MISMATCH",
+            "所选出差审批日期必须完整覆盖出差补助日期",
+            409,
+        )
+
+
+def require_expense_date_overlap(
+    periods: Iterable[tuple[date, date]], expense_dates: Iterable[date | None],
+) -> None:
+    """Match the expense range against individual approvals without filling approval gaps."""
+    dates = []
+    for value in expense_dates:
+        if value is None:
+            raise ApiError("REIMBURSEMENT_DRAFT_NOT_READY", "请补齐费用的日期", 409)
+        dates.append(value)
+    if not dates:
+        return
+    first, last = min(dates), max(dates)
+    if not any(start <= last and first <= end for start, end in periods):
+        raise ApiError(
+            "REIMBURSEMENT_TRAVEL_DATE_MISMATCH",
+            "费用日期范围与已选出差审批都没有交集，请补选能覆盖费用的审批，或核对费用日期",
+            409,
+        )
 
 
 def require_attendance_calendars(database: Session, trips: list[TripInput]) -> None:

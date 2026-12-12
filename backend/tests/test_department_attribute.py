@@ -82,7 +82,10 @@ def failed_general(client, *, before_submit=None, terminal=True):
             revision = database.get(ReimbursementDraft, identifier).revision
         return identifier, revision, [uploaded["file"]["id"]], headers
     with client.app.state.database_session_factory() as database:
-        claim = claim_due_submission(database, worker_id="general-local-review", lease_seconds=180)
+        claim = claim_due_submission(
+            database, corp_id=client.app.state.settings.dingtalk_corp_id,
+            worker_id="general-local-review", lease_seconds=180,
+        )
         assert claim is not None
         fail_submission_final(
             database,

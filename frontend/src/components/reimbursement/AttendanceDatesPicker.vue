@@ -6,13 +6,14 @@ import type { AttendanceCalendar } from '@/types/attendance'
 
 const props = withDefaults(defineProps<{
   modelValue?: readonly string[]
+  pendingWorkdays?: readonly string[]
   startDate: string
   endDate: string
   label: string
   readonly?: boolean
   calendar?: AttendanceCalendar
   refreshing?: boolean
-}>(), { modelValue: undefined, readonly: false, calendar: undefined })
+}>(), { modelValue: undefined, pendingWorkdays: undefined, readonly: false, calendar: undefined })
 const emit = defineEmits<{ 'update:modelValue': [dates: string[]]; refresh: [] }>()
 const month = ref(props.startDate.slice(0, 7))
 watch(() => [props.startDate, props.endDate], () => {
@@ -49,6 +50,11 @@ function toggle(day: string): void {
   else if (attendanceDate(day) && day >= props.startDate && day <= props.endDate && next.size < MAX_ATTENDANCE_DATES) next.add(day)
   emit('update:modelValue', [...next].sort())
 }
+function addDefaultWorkdays(): void {
+  if (props.readonly || missingYears.value.length || !canDefault.value) return
+  const defaults = props.pendingWorkdays ?? defaultAttendanceDates(props.startDate, props.endDate, props.calendar)
+  emit('update:modelValue', [...new Set([...selected.value, ...defaults])].sort())
+}
 </script>
 
 <template>
@@ -78,16 +84,16 @@ function toggle(day: string): void {
       </el-button>
     </div>
     <p
-      v-if="props.modelValue === undefined && !props.readonly && !missingYears.length"
+      v-if="(props.modelValue === undefined || props.pendingWorkdays) && !props.readonly && !missingYears.length"
       class="attendance-legacy"
       role="status"
     >
-      尚未填写出勤日期，请带入默认工作日后核对。
+      {{ props.modelValue === undefined ? '尚未填写出勤日期，请带入默认工作日后核对。' : '还有出勤日期待核对。可直接勾选，或只为未填写的日期带入默认工作日。' }}
       <el-button
         link
         type="primary"
         :disabled="!canDefault"
-        @click="emit('update:modelValue', defaultAttendanceDates(props.startDate, props.endDate, props.calendar))"
+        @click="addDefaultWorkdays"
       >
         带入默认工作日
       </el-button>

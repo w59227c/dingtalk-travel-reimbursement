@@ -19,7 +19,6 @@ logger = logging.getLogger(__name__)
 CALCULATION_MODE_KEY = "calculation_mode"
 DEFAULT_CALCULATION_MODE = "half_day_12"
 APP_TITLE_KEY = "app_title"
-ADMIN_USER_IDS_KEY = "admin_user_ids"
 DEFAULT_APP_TITLE = "智能差旅费报销申请"
 MAX_APP_TITLE_LENGTH = 40
 MAX_ADDITIONAL_ADMINS = 50
@@ -102,7 +101,7 @@ def get_admin_settings_snapshot(database: Session, corp_id: str) -> AdminSetting
 def _admin_settings_snapshot(database: Session, corp_id: str) -> AdminSettingsSnapshot:
     return AdminSettingsSnapshot(
         get_expense_settings(database),
-        tuple(sorted(get_additional_admin_ids(database))),
+        tuple(sorted(get_additional_admin_ids(database, corp_id))),
         tuple(sorted(get_admin_department_ids(database, corp_id))),
     )
 
@@ -139,11 +138,6 @@ def ensure_expense_setting_rows(
         title = Setting(key=APP_TITLE_KEY, value=DEFAULT_APP_TITLE)
         missing.append(title)
     rows[APP_TITLE_KEY] = title
-    admins = database.get(Setting, ADMIN_USER_IDS_KEY)
-    if admins is None:
-        admins = Setting(key=ADMIN_USER_IDS_KEY, value="[]")
-        missing.append(admins)
-    rows[ADMIN_USER_IDS_KEY] = admins
     if persist_missing and missing:
         database.add_all(missing)
         database.commit()
@@ -194,8 +188,14 @@ def _validated_app_title(row: Setting) -> str:
     return title
 
 
-def get_additional_admin_ids(database: Session) -> frozenset[str]:
-    row = database.get(Setting, ADMIN_USER_IDS_KEY)
+def _admin_user_key(corp_id: str) -> str:
+    # The legacy unscoped row has no verifiable owner. Keep it for offline
+    # reconciliation, but only a new grant in this company authorizes access.
+    return f"admin_user_ids:{hashlib.sha256(corp_id.encode()).hexdigest()}"
+
+
+def get_additional_admin_ids(database: Session, corp_id: str) -> frozenset[str]:
+    row = database.get(Setting, _admin_user_key(corp_id), populate_existing=True)
     if row is None:
         return frozenset()
     try:
@@ -291,9 +291,11 @@ def update_expense_settings(
         rows[key].value = format(daily_rates[trip_type], ".2f")
     rows[CALCULATION_MODE_KEY].value = calculation_mode
     rows[APP_TITLE_KEY].value = app_title
-    rows[ADMIN_USER_IDS_KEY].value = json.dumps(
-        sorted(set(additional_admin_ids)), ensure_ascii=False, separators=(",", ":")
-    )
+    if proposed.admin_user_ids != current.admin_user_ids:
+        database.merge(Setting(
+            key=_admin_user_key(corp_id),
+            value=json.dumps(proposed.admin_user_ids, ensure_ascii=False, separators=(",", ":")),
+        ))
     if proposed.admin_department_ids != current.admin_department_ids:
         database.merge(Setting(
             key=_admin_department_key(corp_id),

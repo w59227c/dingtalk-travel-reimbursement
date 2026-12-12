@@ -12,7 +12,8 @@ services:
       APP_ENV: ${APP_ENV:?Set APP_ENV explicitly to development or production}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       DATABASE_URL: ${DATABASE_URL:-sqlite:////app/data/app.db}
-      TEMP_DIR: ${TEMP_DIR:-/tmp/expense}
+      # Match the tmpfs mount and the image's TMPDIR, even with a legacy .env.
+      TEMP_DIR: /tmp/expense
       # The volume target is intentionally fixed: overriding this inside Compose
       # would redirect durable files onto the container's read-only root.
       REIMBURSEMENT_STAGING_DIR: /app/staging

@@ -12,7 +12,8 @@ from app.core.errors import ApiError
 from app.core.request_id import request_id_for
 from app.database.session import get_db
 from app.integrations.dingtalk.client import DingTalkOpenAPIError
-from app.schemas.common import success
+from app.schemas.common import json_responses, success
+from app.schemas.responses import DepartmentDirectoryData
 from app.services.department_directory import DepartmentDirectory
 from app.services.dingtalk import DingTalkService
 from app.services.reimbursement_delegation_policy import normalize_directory_id
@@ -42,7 +43,10 @@ async def _directory_response(
     return success({"items": items})
 
 
-@router.get("/departments")
+@router.get(
+    "/departments", response_model=None,
+    responses=json_responses(200, DepartmentDirectoryData, 401, 403),
+)
 async def list_departments(
     request: Request,
     response: Response,
@@ -54,7 +58,13 @@ async def list_departments(
     return success(directory.status(database, current.record.corp_id))
 
 
-@router.post("/departments/sync")
+@router.post(
+    "/departments/sync", response_model=None,
+    responses={
+        **json_responses(200, DepartmentDirectoryData, 401, 403, 422),
+        **json_responses(202, DepartmentDirectoryData),
+    },
+)
 async def sync_departments(
     payload: DepartmentSyncRequest,
     request: Request,

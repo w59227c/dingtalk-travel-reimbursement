@@ -93,10 +93,12 @@ from app.services.reimbursement_drafts import (
     apply_ocr_evidence,
     complete_expense_items,
     express_description,
+    require_confirmed_subsidy_edits,
     require_owned_draft,
     validate_and_calculate_input,
     validate_draft_file_references,
 )
+from app.services.reimbursement_file_errors import attachment_read_error
 from app.services.reimbursement_ocr_state import recover_stale_running_ocr
 from app.services.reimbursement_staging import (
     ReimbursementStaging,
@@ -105,6 +107,9 @@ from app.services.reimbursement_staging import (
 from app.services.subsidy_calculation import (
     merge_overlapping_subsidy_trips,
     request_trips,
+    require_expense_date_overlap,
+    require_legacy_trip_coverage,
+    require_travel_dates,
     subsidy_purpose_for_travel_type,
 )
 from app.services.subsidy_description import (
@@ -719,12 +724,8 @@ def collect_snapshot_source(
                 expected_sha256=original.sha256,
             ):
                 pass
-    except (OSError, ReimbursementStagingError):
-        raise ApiError(
-            "REIMBURSEMENT_DRAFT_FILE_CHANGED",
-            "附件文件已丢失或内容发生变化，请删除后重新上传",
-            409,
-        ) from None
+    except (OSError, ReimbursementStagingError) as exc:
+        raise attachment_read_error(exc, context="draft") from None
     return SnapshotSource(
         draft_id=draft.id,
         draft_revision=draft.revision,
@@ -765,6 +766,19 @@ def build_snapshot(source: SnapshotSource) -> ReimbursementSnapshot:
 
     if source.catalog.is_general:
         return _build_general_snapshot(source)
+    require_confirmed_subsidy_edits(source.draft_input)
+    if not source.draft_input.trip and not source.draft_input.trips:
+        require_expense_date_overlap(
+            ((row.start_date, row.end_date) for row in source.related_approvals),
+            (item.date for item in source.draft_input.items),
+        )
+    require_legacy_trip_coverage(
+        source.draft_input.trip,
+        (
+            (row.process_instance_id, row.start_date, row.end_date)
+            for row in source.related_approvals
+        ),
+    )
     if source.oa_initiator and not all(
         key in source.catalog.reimbursement.mappings for key in _OA_IDENTITY_KEYS
     ):
@@ -1384,11 +1398,11 @@ def _validate_related_sources(
     if len(travel_type_options) != 1 or len(travel_type_identities) != 1:
         raise _snapshot_error("关联的出差审批类别不一致，请重新选择")
     periods = [(item.start_date, item.end_date) for item in related]
-    approval_start = min(start for start, _end in periods)
-    approval_end = max(end for _start, end in periods)
-    subsidy_trips = draft_input.trips or (
-        [draft_input.trip] if draft_input.trip is not None else []
+    require_legacy_trip_coverage(
+        draft_input.trip,
+        ((row.process_instance_id, row.start_date, row.end_date) for row in related),
     )
+    subsidy_trips = request_trips(trip=draft_input.trip, trips=draft_input.trips)
     selected_travel_type = next(iter(travel_type_options.values()))
     expected_purpose = subsidy_purpose_for_travel_type(
         selected_travel_type.label, related[0].source_travel_type_value
@@ -1410,28 +1424,7 @@ def _validate_related_sources(
                 or trip.end_date != related_item.end_date
             ):
                 raise _snapshot_error("补助项与关联出差审批不一致，请重新确认")
-    if subsidy_trips:
-        reimbursement_start = min(item.start_date for item in subsidy_trips)
-        reimbursement_end = max(item.end_date for item in subsidy_trips)
-        if approval_start > reimbursement_start or approval_end < reimbursement_end:
-            raise ApiError(
-                "REIMBURSEMENT_TRAVEL_DATE_MISMATCH",
-                "所选出差审批日期必须完整覆盖出差补助日期",
-                409,
-            )
-    elif draft_input.items:
-        reimbursement_start = min(item.date for item in draft_input.items)
-        reimbursement_end = max(item.date for item in draft_input.items)
-    else:
-        return
-    if not subsidy_trips and (
-        approval_end < reimbursement_start or approval_start > reimbursement_end
-    ):
-        raise ApiError(
-            "REIMBURSEMENT_TRAVEL_DATE_MISMATCH",
-            "所选出差审批日期与本次报销费用日期不重叠，请重新选择",
-            409,
-        )
+    require_travel_dates(periods, subsidy_trips, (item.date for item in draft_input.items))
 
 
 def _snapshot_template(catalog: OaTemplateCatalogContract) -> SnapshotTemplate:
@@ -2239,6 +2232,8 @@ def _validate_business_snapshot(snapshot: ReimbursementSnapshot) -> None:
     else:
         reimbursement_start = start_date
         reimbursement_end = end_date
+    # Previously frozen expense-only submissions used the full OA date span.
+    # Apply today's per-approval overlap rule only before creating a new snapshot.
     if end_date < reimbursement_start or start_date > reimbursement_end:
         raise ValueError("related approval date mismatch")
     profiles = {item.profile_key: item for item in snapshot.template.travel_profiles}

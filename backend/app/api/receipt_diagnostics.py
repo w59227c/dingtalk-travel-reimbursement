@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, Request, Response
 from app.core.errors import ApiError
 from app.core.ocr_stages import capture_ocr_stages
 from app.core.request_id import request_id_for
-from app.schemas.common import success
+from app.schemas.common import single_file_upload, success
 from app.services.file_coordination import FileOperationBusy, SessionFilesRetired, UploadBusy
 from app.services.multipart_uploads import parse_upload_files
 from app.services.receipt_keywords import load_receipt_keyword_rules
@@ -29,7 +29,7 @@ from app.services.temp_files import (
 router = APIRouter(tags=["receipt-diagnostics"])
 
 
-@router.post("/admin/receipts/diagnose")
+@router.post("/admin/receipts/diagnose", openapi_extra=single_file_upload())
 async def diagnose_receipt(
     request: Request,
     response: Response,
@@ -57,6 +57,9 @@ async def diagnose_receipt(
             await revalidate()
             budget = new_upload_budget(settings, session_id, 1)
             uploads = await parse_upload_files(request.headers, request.stream(), settings, budget)
+            # The parser already charged this file. Recount under the same upload
+            # lease so only a disk-backed spool also consumes space during the copy.
+            budget = new_upload_budget(settings, session_id, 1)
             stored = await store_upload(
                 uploads[0], settings, session_id, budget, state.file_validation_runner
             )

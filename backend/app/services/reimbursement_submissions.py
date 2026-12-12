@@ -879,6 +879,7 @@ def find_owned_submission_for_draft(
 def claim_due_submission(
     database: Session,
     *,
+    corp_id: str,
     worker_id: str,
     lease_seconds: int,
     now: datetime | None = None,
@@ -893,12 +894,15 @@ def claim_due_submission(
     normalized_worker = _required_text(worker_id, maximum=128)
     _require_positive_integer(lease_seconds, name="lease_seconds")
     claimed_at = _naive_utc(now) if now is not None else utc_now()
-    recover_expired_submission_leases(database, now=claimed_at, diagnostics=diagnostics)
+    recover_expired_submission_leases(
+        database, corp_id=corp_id, now=claimed_at, diagnostics=diagnostics
+    )
 
     for _ in range(32):
         candidate = database.scalar(
             select(ReimbursementSubmission)
             .where(
+                ReimbursementSubmission.corp_id == corp_id,
                 ReimbursementSubmission.status.in_(_CLAIMABLE_STATUSES),
                 or_(
                     ReimbursementSubmission.next_attempt_at.is_(None),
@@ -1972,9 +1976,27 @@ def remove_discarded_generated_upload(
     return True
 
 
+def _linked_release_ready() -> ColumnElement[bool]:
+    # SUBMITTED validates the frozen attachment mode and makes its manifest
+    # immutable in SQLite. Historical VERIFYING rows can already have LINKED files.
+    sibling = aliased(ReimbursementUpload)
+    return and_(
+        ReimbursementSubmission.status == ReimbursementSubmissionStatus.SUBMITTED.value,
+        ReimbursementSubmission.process_instance_id.is_not(None),
+        ReimbursementUpload.upload_status == ReimbursementUploadStatus.LINKED.value,
+        ~exists(
+            select(sibling.id).where(
+                sibling.submission_id == ReimbursementSubmission.id,
+                sibling.upload_status != ReimbursementUploadStatus.LINKED.value,
+            )
+        ),
+    )
+
+
 def list_due_linked_local_release_candidates(
     database: Session,
     *,
+    corp_id: str,
     limit: int = 100,
     now: datetime | None = None,
     after_id: str | None = None,
@@ -2001,11 +2023,10 @@ def list_due_linked_local_release_candidates(
             ReimbursementDraft.id == ReimbursementSubmission.draft_id,
         )
         .where(
+            ReimbursementSubmission.corp_id == corp_id,
+            ReimbursementDraft.corp_id == corp_id,
             or_(
-                and_(
-                    ReimbursementSubmission.process_instance_id.is_not(None),
-                    ReimbursementUpload.upload_status == ReimbursementUploadStatus.LINKED.value,
-                ),
+                _linked_release_ready(),
                 and_(
                     ReimbursementSubmission.process_instance_id.is_(None),
                     ReimbursementSubmission.status.in_(
@@ -2101,10 +2122,7 @@ def finalize_local_upload_release(
             ReimbursementSubmission.corp_id == normalized_corp,
             ReimbursementSubmission.originator_user_id == normalized_user,
             or_(
-                and_(
-                    ReimbursementSubmission.process_instance_id.is_not(None),
-                    ReimbursementUpload.upload_status == ReimbursementUploadStatus.LINKED.value,
-                ),
+                _linked_release_ready(),
                 and_(
                     ReimbursementSubmission.process_instance_id.is_(None),
                     ReimbursementSubmission.status.in_(
@@ -2152,10 +2170,7 @@ def finalize_local_upload_release(
                 ReimbursementSubmission.corp_id == normalized_corp,
                 ReimbursementSubmission.originator_user_id == normalized_user,
                 or_(
-                    and_(
-                        ReimbursementSubmission.process_instance_id.is_not(None),
-                        ReimbursementUpload.upload_status == ReimbursementUploadStatus.LINKED.value,
-                    ),
+                    _linked_release_ready(),
                     and_(
                         ReimbursementSubmission.process_instance_id.is_(None),
                         ReimbursementSubmission.status.in_(
@@ -2367,13 +2382,16 @@ def _bundled_source_release_query(release_at: datetime):
 
 
 def list_due_bundled_source_release_candidates(
-    database: Session, *, limit: int = 100, now: datetime | None = None,
+    database: Session, *, corp_id: str, limit: int = 100, now: datetime | None = None,
     after_id: str | None = None,
 ) -> tuple[tuple[BundledSourceReleaseCandidate, ...], str | None]:
     _require_positive_integer(limit, name="limit")
     if limit > 1000:
         raise ValueError("limit must not exceed 1000")
-    query = _bundled_source_release_query(_naive_utc(now) if now is not None else utc_now())
+    release_at = _naive_utc(now) if now is not None else utc_now()
+    query = _bundled_source_release_query(release_at).where(
+        ReimbursementSubmission.corp_id == corp_id, ReimbursementDraft.corp_id == corp_id,
+    )
     if after_id is not None:
         query = query.where(ReimbursementDraftFile.id > after_id)
     rows = database.execute(query.order_by(ReimbursementDraftFile.id).limit(limit)).all()
@@ -2458,6 +2476,7 @@ def _record_recovered_transition(
 def recover_expired_submission_leases(
     database: Session,
     *,
+    corp_id: str,
     now: datetime | None = None,
     diagnostics: RequestDiagnostics | None = None,
 ) -> SubmissionRecoveryResult:
@@ -2476,6 +2495,7 @@ def recover_expired_submission_leases(
     candidates = database.scalars(
         select(ReimbursementSubmission)
         .where(
+            ReimbursementSubmission.corp_id == corp_id,
             ReimbursementSubmission.status.in_(
                 {
                     ReimbursementSubmissionStatus.UPLOADING.value,

@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import shutil
 import stat
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -212,50 +213,63 @@ async def validate_new_file(
     return int(result.get("pageCount", 1))
 
 
-def _directory_usage(directory: Path, *, recursive: bool = False) -> RetainedUsage:
-    files = 0
-    retained_bytes = 0
-    try:
-        entries = list(os.scandir(directory))
-    except FileNotFoundError:
-        return RetainedUsage(files=0, bytes=0)
-    for entry in entries:
+def _temp_entries(settings: Settings) -> Iterator[tuple[Path, int | None]]:
+    """One item per directory entry, including non-files for bounded probes."""
+    root, spool = settings.temp_dir, spool_directory(settings)
+    pending = [root]
+    while pending:
+        directory = pending.pop()
         try:
-            entry_stat = entry.stat(follow_symlinks=False)
+            descriptor = os.open(directory, os.O_RDONLY | _DIRECTORY | _NOFOLLOW)
         except FileNotFoundError:
             continue
-        if stat.S_ISREG(entry_stat.st_mode):
-            files += 1
-            retained_bytes += entry_stat.st_size
-        elif recursive and stat.S_ISDIR(entry_stat.st_mode):
-            nested = _directory_usage(Path(entry.path), recursive=True)
-            files += nested.files
-            retained_bytes += nested.bytes
-    return RetainedUsage(files=files, bytes=retained_bytes)
+        try:
+            # Session files live directly in their directory. Only .spool
+            # contains nested working directories (e.g. workbook previews).
+            descend = directory == root or directory.is_relative_to(spool)
+            with os.scandir(descriptor) as entries:
+                for entry in entries:
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except FileNotFoundError:
+                        yield directory, None
+                        continue
+                    if descend and stat.S_ISDIR(info.st_mode):
+                        pending.append(directory / entry.name)
+                    yield directory, info.st_size if stat.S_ISREG(info.st_mode) else None
+        finally:
+            os.close(descriptor)
 
 
 def retained_usage(settings: Settings, session_id_hash: str) -> tuple[RetainedUsage, int]:
     """Count final, partial and managed-spool files without following links."""
 
-    root = settings.temp_dir
-    session = _directory_usage(session_directory(settings, session_id_hash))
-    global_bytes = 0
-    spool = spool_directory(settings)
-    try:
-        root_entries = list(os.scandir(root))
-    except FileNotFoundError:
-        return session, 0
-    for root_entry in root_entries:
-        try:
-            root_stat = root_entry.stat(follow_symlinks=False)
-        except FileNotFoundError:
+    session = session_directory(settings, session_id_hash)
+    files = session_bytes = global_bytes = 0
+    for directory, size in _temp_entries(settings):
+        if size is None:
             continue
-        if stat.S_ISREG(root_stat.st_mode):
-            global_bytes += root_stat.st_size
-        elif stat.S_ISDIR(root_stat.st_mode):
-            directory = Path(root_entry.path)
-            global_bytes += _directory_usage(directory, recursive=directory == spool).bytes
-    return session, global_bytes
+        global_bytes += size
+        if directory == session:
+            files += 1
+            session_bytes += size
+    return RetainedUsage(files, session_bytes), global_bytes
+
+
+def temp_storage_has_capacity(settings: Settings) -> bool:
+    minimum = settings.temp_storage_reserve_bytes + settings.upload_max_file_bytes
+    return shutil.disk_usage(settings.temp_dir).free >= minimum
+
+
+def temp_storage_quota_status(settings: Settings, *, max_entries: int) -> str:
+    total = 0
+    for index, (_, size) in enumerate(_temp_entries(settings)):
+        if index >= max_entries:
+            return "unknown"
+        total += size or 0
+        if total >= settings.temp_storage_max_bytes:
+            return "busy"
+    return "ok"
 
 
 def new_upload_budget(
@@ -272,7 +286,9 @@ def new_upload_budget(
         )
     if session.bytes >= settings.session_max_bytes:
         raise ApiError("SESSION_STORAGE_LIMIT", "当前会话临时文件总量已达上限", 413)
-    if global_bytes >= settings.temp_storage_max_bytes:
+    if global_bytes >= settings.temp_storage_max_bytes or (
+        settings.temp_dir.exists() and not temp_storage_has_capacity(settings)
+    ):
         raise ApiError("TEMP_STORAGE_FULL", "服务器临时空间繁忙，请稍后重试", 503)
     return UploadBudget(
         session_files=session.files,
@@ -421,6 +437,7 @@ def cleanup_expired_temp_files(
     settings: Settings,
     coordinator: SessionFileCoordinator | None = None,
 ) -> int:
+    settings.validate_database_location()
     root = settings.temp_dir
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     if root.is_symlink():
@@ -431,14 +448,9 @@ def cleanup_expired_temp_files(
     for entry in list(root.iterdir()):
         try:
             entry_stat = entry.lstat()
-            if stat.S_ISLNK(entry_stat.st_mode):
-                entry.unlink(missing_ok=True)
-                removed += 1
-                continue
+            # Only the spool and session namespaces contain owned cache files.
+            # An old file at the root may be a persistent database or backup.
             if not stat.S_ISDIR(entry_stat.st_mode):
-                if datetime.fromtimestamp(entry_stat.st_mtime, UTC) <= cutoff:
-                    entry.unlink(missing_ok=True)
-                    removed += 1
                 continue
             if entry.name == ".spool":
                 with coordinator.try_upload_cleanup_lease() as acquired:

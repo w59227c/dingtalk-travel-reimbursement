@@ -22,13 +22,14 @@ PATH = "/api/admin/receipts/diagnose"
 TEXT = "电子发票\n开票日期：2026-09-03\n价税合计：12.30\n合成文具"
 
 
-def setup(client_factory):
+def setup(client_factory, **overrides):
     client = client_factory(
         auth_mock_enabled=True,
         auth_mock_user_id="diagnostic-admin",
         admin_user_ids="diagnostic-admin",
         ocr_enabled=True,
         ocr_engine=FakeOcrEngine({"*": [OcrLine(line, 1) for line in TEXT.splitlines()]}),
+        **overrides,
     )
     return client, str(mock_login(client)["csrfToken"])
 
@@ -45,6 +46,34 @@ def post(client, token, **kwargs):
 def no_uploads(client):
     assert not list(client.app.state.settings.temp_dir.rglob("*.png"))
     assert not list(client.app.state.settings.temp_dir.rglob("*.pdf"))
+    assert not list(client.app.state.settings.temp_dir.rglob("*.part"))
+    assert not list((client.app.state.settings.temp_dir / ".spool").glob("*.spool"))
+
+
+@pytest.mark.parametrize("rolled", [False, True])
+def test_diagnosis_charges_one_session_file_but_counts_both_disk_copies(
+    client_factory, rolled,
+):
+    size = len(_image_bytes())
+    client, token = setup(
+        client_factory, upload_max_file_bytes=size, session_max_bytes=size,
+        session_max_files=1, upload_spool_memory_bytes=1 if rolled else size,
+        temp_storage_max_bytes=size * (2 if rolled else 1),
+    )
+    if rolled:
+        other = client.app.state.settings.temp_dir / ".spool" / "other.spool"
+        other.write_bytes(b"x")
+        response = post(client, token)
+        assert response.status_code == 503, response.text
+        assert response.json()["error"]["code"] == "TEMP_STORAGE_FULL"
+        assert other.read_bytes() == b"x"
+        other.unlink()
+        no_uploads(client)
+    for _ in range(2):
+        response = post(client, token)
+        assert response.status_code == 200, response.text
+        assert response.json()["data"]["recognition"]["amount"] == "12.30"
+        no_uploads(client)
 
 
 def test_requires_session_live_admin_and_csrf(client_factory):

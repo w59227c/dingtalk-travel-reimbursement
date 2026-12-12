@@ -580,6 +580,19 @@ def test_builds_all_ten_oa_fields_and_round_trips_exact_request() -> None:
     )
 
 
+def test_new_snapshot_rejects_a_legacy_trip_across_an_approval_gap() -> None:
+    source = _source()
+    first = source.related_approvals[0]
+    second = replace(
+        first, sort_order=1, process_instance_id="travel-instance-2", start_date=first.end_date
+    )
+    with pytest.raises(ApiError, match="补助日期"):
+        shortened = replace(first, end_date=first.start_date)
+        build_snapshot(replace(source, related_approvals=(shortened, second)))
+    adjacent = replace(first, end_date=date(2026, 9, 2))
+    assert build_snapshot(replace(source, related_approvals=(adjacent, second))).subsidy
+
+
 def test_snapshot_counts_discontinuous_days_and_merges_overlapping_subsidies() -> None:
     base = _source()
     raw_input = _draft_input(trip=False).model_dump(mode="json", by_alias=True)
@@ -697,6 +710,44 @@ def test_snapshot_allows_expenses_in_discontinuous_approval_periods(second_depar
     assert snapshot.travel_period.end_date == date(2026, 9, 3)
     assert snapshot.travel_period.duration_days == 10
     assert snapshot.totals.subsidy_total == Decimal("0.00")
+
+
+def test_expense_range_intersects_an_actual_approval_for_new_snapshots_only():
+    base = _source()
+    draft_input = _draft_input(trip=False)
+    # Expenses on the 1st and 3rd span an approval on the 2nd, even though
+    # neither expense is itself dated within an approved interval.
+    first = replace(
+        base.related_approvals[0], start_date=date(2026, 8, 31), end_date=date(2026, 8, 31),
+    )
+    middle = replace(
+        first, sort_order=1, process_instance_id="travel-instance-2",
+        start_date=date(2026, 9, 2), end_date=date(2026, 9, 2),
+    )
+    last = replace(
+        first, sort_order=2, process_instance_id="travel-instance-3",
+        start_date=date(2026, 9, 4), end_date=date(2026, 9, 4),
+    )
+    source = replace(
+        base, draft_input=draft_input, related_approvals=(first, middle, last),
+        totals_data=calculate_expense_totals(draft_input.items, None).as_api_dict(),
+    )
+    snapshot = build_snapshot(source)
+    assert snapshot.travel_period.duration_days == 5
+    gap = replace(middle, start_date=last.start_date, end_date=last.end_date)
+    with pytest.raises(ApiError) as caught:
+        build_snapshot(replace(source, related_approvals=(first, gap, last)))
+    assert caught.value.code == "REIMBURSEMENT_TRAVEL_DATE_MISMATCH"
+
+    # Synthetic historical snapshots used the overall range, including gaps.
+    old_middle = snapshot.related_approvals[1].model_copy(update={
+        "start_date": gap.start_date, "end_date": gap.end_date,
+    })
+    historical = snapshot.model_copy(update={"related_approvals": (
+        snapshot.related_approvals[0], old_middle, snapshot.related_approvals[2],
+    )})
+    raw = serialize_snapshot(historical)
+    assert serialize_snapshot(parse_snapshot(raw)) == raw
 
 
 def test_create_command_parser_rejects_noncanonical_and_tampered_request() -> None:
@@ -1047,6 +1098,7 @@ def test_collect_snapshot_source_reads_review_ready_state_without_locking_draft(
                 ocr_timeout_seconds=client.app.state.settings.ocr_operation_timeout_seconds,
             )
         assert changed.value.code == "REIMBURSEMENT_DRAFT_FILE_CHANGED"
+        assert "联系管理员" in changed.value.message and "删除" not in changed.value.message
         database.refresh(draft)
         assert draft.status == ReimbursementDraftStatus.REVIEW_READY.value
         assert draft.locked_at is None

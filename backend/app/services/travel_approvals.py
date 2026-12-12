@@ -340,7 +340,7 @@ async def reverify_travel_approval_selection(
         seen_ids.add(instance_id)
         selections_by_window.setdefault(selection.query_window, []).append(selection)
 
-    proven: list[ListedTravelApproval] = []
+    proven: dict[str, ListedTravelApproval] = {}
     for query_window, window_selections in selections_by_window.items():
         listed = await _list_approval_references(
             workflow,
@@ -356,10 +356,13 @@ async def reverify_travel_approval_selection(
                     "所选出差审批已不在当前用户可关联的审批列表中，请重新选择",
                     409,
                 )
-            proven.append(reference)
+            proven[selection.process_instance_id] = reference
 
     resolved = await _resolve_details(
-        workflow, tuple(proven), catalog, required_cc_user_id=required_cc_user_id
+        workflow,
+        tuple(proven[item.process_instance_id] for item in selections),
+        catalog,
+        required_cc_user_id=required_cc_user_id,
     )
     for candidate, reason in resolved:
         if candidate is None:

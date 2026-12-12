@@ -2,14 +2,23 @@
 
 本参考涵盖报销服务接口和钉钉外部调用。工作区一致性、快照、任务恢复及清理规则见[技术参考](TECHNICAL_REFERENCE.md)。
 
-- 本系统接口。[身份](#身份) · [模板目录](#模板目录) · [自动保存和持久文件](#自动保存和持久文件) · [票据分类关键词](#费用类别与票据分类关键词) · [节假日与调休](#节假日与调休) · [正式提交和恢复](#正式提交和恢复) · [日志与排查](#日志与排查)
+- 本系统接口。[身份](#身份和设置) · [模板目录](#模板目录) · [自动保存和持久文件](#自动保存和持久文件) · [票据分类关键词](#费用类别与票据分类关键词) · [节假日与调休](#节假日与调休) · [正式提交和恢复](#正式提交和恢复) · [日志与排查](#日志与排查)
 - 外部调用。[钉钉接口调用清单](#钉钉接口调用清单) · [调用诊断与恢复](#调用诊断与恢复)
 
 ## 本系统 API
 
 以下业务路径均带 `/api` 前缀。健康检查、公共配置和建立 Session 的登录入口可在登录前访问。其他业务接口校验有效 Session，写操作还校验当前 CSRF token。钉钉原生 Excel 下载通过签名凭证校验所绑定的有效 Session。管理员接口额外校验管理员权限，日志查询等 POST 读取接口也校验 CSRF。开发 OpenAPI 记录核心登录、草稿、材料及提交的成功信封，参数校验失败返回 `success/error/requestId` 信封。文件内容、PDF 单页 PNG 与 Excel 预览使用对应的二进制响应类型。
 
-### 身份
+### 健康检查
+
+| 方法与路径 | 用途 |
+|---|---|
+| `GET /api/health` | 无需登录。存活检查返回 `status=ok` |
+| `GET /api/ready` | 无需登录。就绪检查返回 `status` 和各项 `checks`，未就绪返回 HTTP 503 |
+
+`checks.tempStorage` 的 `ok` 表示目录与容量检查通过，`busy` 表示已达到逻辑总量上限，`full` 表示磁盘可用空间不足，`unknown` 表示本次检查达到扫描上限。后三种状态保留其他业务入口，上传时独立核算并在容量不足时返回 `503 / TEMP_STORAGE_FULL`。目录不可用返回 `not_ready`，整个就绪检查返回 503。
+
+### 身份和设置
 
 | 方法与路径 | 用途 |
 |---|---|
@@ -22,7 +31,8 @@
 | `POST /api/me/department/for-general-reimbursement` | 普通费用首次填写时，校验本人当前有效部门并更新 Session 的办理部门。已有其他部门的当前单时，使用原单部门更正接口 |
 | `POST /api/me/department/from-travel-approval` | 从已核验出差审批和报销人有效部门解析本次报销部门。首次关联可传 `openFirstDraft`。工作区为空且部门已自动匹配或手选确认时，建立草稿并返回 `reservedDraftId`。代报时更新办理上下文 |
 | `GET/PUT /api/admin/reimbursement-delegation` | 读取或按 revision 写入企业的员工及直接部门代报授权 |
-| `GET/PUT /api/admin/settings` | 读取或按 revision 保存系统设置、额外管理员员工和直接部门 |
+| `GET /api/settings` | 登录员工读取报销计算设置 |
+| `GET/PUT /api/admin/settings` | 读取或按 revision 保存系统设置、当前企业的额外管理员员工和直接部门 |
 | `GET /api/admin/directory/departments` | 系统管理员读取企业的部门目录和同步状态，无成功目录时 `items` 为 `null` |
 | `POST /api/admin/directory/departments/sync` | 系统管理员发起全量同步。首次打开用 `onlyIfMissing` 避免重复发起，手动同步可重新读取。有同步任务进行时返回 HTTP 202，后台完成或失败记录归入发起请求的排查编号 |
 | `GET /api/admin/directory/employees?q=` | 系统管理员按姓名或准确 userId 查找员工 |
@@ -46,11 +56,17 @@
 | `POST /api/admin/oa/templates/catalog/inspect` | 读取候选报销/出差模板 Schema，展示字段供映射 |
 | `GET /api/admin/oa/templates/catalog` | 读取当前确认配置和兼容状态 |
 | `PUT /api/admin/oa/templates/catalog` | 按配置版本确认整个模板目录 |
+| `GET /api/admin/oa/templates/general` | 管理员读取普通费用报销模板，尚未确认时返回 `data=null` |
+| `POST /api/admin/oa/templates/general/inspect` | 管理员带 CSRF 传 `processCode`，读取并校验模板，返回绑定字段及 `schemaFingerprint` |
+| `PUT /api/admin/oa/templates/general` | 管理员传 `processCode`、`expectedConfigVersion` 和 `schemaFingerprint`，重新核验后确认模板。版本或指纹不符返回 409 |
+| `GET /api/admin/general-approval-query-policy` | 管理员读取当前企业和应用的普通费用审批查询排除规则及版本 |
+| `POST /api/admin/general-approval-query-templates` | 管理员带 CSRF 读取可选模板，查询参数 `refresh=true` 要求刷新 |
+| `PUT /api/admin/general-approval-query-policy` | 管理员按 `expectedRevision` 保存 `excludedProcessCodes`，新增排除项须经过目录核验 |
 | `GET /api/oa/reimbursements/options` | 返回员工可选的公司、预算和出差模板信息 |
 | `GET /api/oa/travel-approvals?from=&to=&q=` | 查询当前报销人已通过的出差审批，同时返回同次核验的 `reimbursementOptions`；代报时只返回抄送给实际经办人的候选 |
 | `GET /api/oa/general-approvals` | 普通费用查询本人可见审批。未传 `processCode` 时返回可见类别。查询选中类别可传 `from/to`，未指定时用 `days`（1–30，默认 30），支持 `q`、`cursor` 和 `refresh` |
 | `POST /api/admin/oa/travel-approvals/diagnose` | 管理员带 CSRF 输入员工及审批标识，只读复现查询并查看逐步诊断 |
-| `POST /api/admin/receipts/diagnose` | 管理员单票据诊断，查看识别文字、解析器及关键词分类依据，禁止缓存 |
+| `POST /api/admin/receipts/diagnose` | 管理员带 CSRF，通过 multipart 字段 `files[]` 上传单张票据，查看识别文字、解析器及关键词分类依据，禁止缓存 |
 
 ### 自动保存和持久文件
 
@@ -58,6 +74,7 @@
 
 | 方法与路径 | 用途 |
 |---|---|
+| `POST /api/calculate/totals` | 带 CSRF 传 `items` 和可选的 `trip` 或 `trips`，由服务端计算费用、补助和合计，不保存草稿 |
 | `POST /api/reimbursements/drafts` | 首次准备或 `reuseExisting` 恢复当前报销；确认新开须传 `replacesDraftId` 与 `replacesDraftRevision`，原 `expectedRevision=0` 保留 |
 | `GET /api/reimbursements/workspace` | 按报销类型跨部门读取当前记录；多笔旧稿返回待选择候选 |
 | `POST /api/reimbursements/workspace/open` | 使用 `draftId`、`workspaceVersion` 和所选单的 `expectedRevision` 确认完整候选集合，恢复所选当前单的办理上下文并退出其他旧工作区 |
@@ -68,22 +85,29 @@
 | `GET /api/reimbursements/drafts/{draftId}` | 恢复填写内容、计算结果和已关联审批 |
 | `PUT /api/reimbursements/drafts/{draftId}` | 按 `expectedRevision` 自动保存完整或未完成的输入 |
 | `DELETE /api/reimbursements/drafts/{draftId}?expectedRevision=` | 删除未锁定草稿及其本地文件 |
-| `PUT /api/reimbursements/drafts/{draftId}/related-approvals` | 远端复核并原子替换关联审批 |
+| `PUT /api/reimbursements/drafts/{draftId}/related-approvals` | 按查询窗口复核，按请求顺序原子替换并返回关联审批。`selections: []` 配合 `expectedRevision` 整组清空，保留原部门 |
+| `GET /api/reimbursements/drafts/{draftId}/general-approvals` | 读取已关联的普通费用审批摘要。重复传 `instanceId` 可指定子集，部分失败时信封附带 `failures` 和 `requestId` |
+| `PUT /api/reimbursements/drafts/{draftId}/general-approvals` | 传 `expectedRevision` 和 `instanceIds`，复核后替换普通费用关联审批 |
 | `POST /api/reimbursements/drafts/{draftId}/review` | 检查完整性，实时复核普通费用关联审批的归属和可读取性，通过后标记 `REVIEW_READY` |
 | `GET /api/reimbursements/drafts/{draftId}/files` | 读取持久附件清单 |
 | `GET /api/reimbursements/drafts/{draftId}/files/{fileId}/content` | 返回图片或 PDF 原件 |
 | `GET /api/reimbursements/drafts/{draftId}/files/{fileId}/preview/layout` | PDF 兼容预览，按页序返回 `[{width,height}]`，单位为 PDF 点 |
 | `GET /api/reimbursements/drafts/{draftId}/files/{fileId}/preview/pages/{pageNumber}` | PDF 兼容预览，返回一页受限尺寸 PNG，`pageNumber` 可取 1–30 |
 | `POST /api/reimbursements/drafts/{draftId}/files?expectedRevision=&role=&attachmentKind=&autoClassify=` | 单文件上传，使用 multipart 字段 `files[]`。默认为 `EXPENSE_SOURCE/other/false`，统一入口用 `ATTACHMENT_ONLY/other/true`，明确付款凭证用 `ATTACHMENT_ONLY/payment_proof/false`。可另传 `manualItineraryAssociation` 和 `uploadOperationId` |
-| `PATCH /api/reimbursements/drafts/{draftId}/files/{fileId}` | 按 revision 修改文件名、角色、`attachmentKind` 或 `materialEdits`。显式传角色或用途（含同值）即人工确认。改为费用来源须核验原件并通过单页检查。原件丢失或损坏时返回 `REIMBURSEMENT_DRAFT_FILE_CHANGED`（409），提示重新上传 |
-| `DELETE /api/reimbursements/drafts/{draftId}/files/{fileId}?expectedRevision=` | 删除一份未锁定草稿文件 |
+| `PATCH /api/reimbursements/drafts/{draftId}/files/{fileId}` | 按 revision 修改文件名、角色、`attachmentKind` 或 `materialEdits`。显式传角色或用途（含同值）即人工确认。改为费用来源须核验原件并通过单页检查。原件丢失或损坏时返回 `REIMBURSEMENT_DRAFT_FILE_CHANGED`（409）。缺失时先删除可编辑单的文件记录再上传，完整性异常请管理员核对原件 |
+| `DELETE /api/reimbursements/drafts/{draftId}/files/{fileId}?expectedRevision=` | 删除一份未锁定草稿文件。原件校验不一致时返回 `409 / REIMBURSEMENT_DRAFT_FILE_CHANGED`，保留 `DELETING` 和配额，恢复原件后重试 |
+| `POST /api/reimbursements/drafts/{draftId}/files/clear` | 按确认范围对应的 `expectedRevision` 清空草稿文件及来源费用，保留手工费用。成功返回 `draftId`、`revision` 和 `deletedFileIds`。遇到版本冲突须重新读取并确认范围。完整性异常与单文件删除相同，须回读清单确认剩余文件 |
 | `POST /api/reimbursements/drafts/{draftId}/files/{fileId}/ocr` | 仅 `pending/needs_confirmation` 重新分类；`classified/confirmed` 的费用来源、行程单、住宿明细和运单明细沿用既定用途识别，其他材料和付款凭证拒绝单独 OCR 请求 |
 | `POST /api/reimbursements/drafts/{draftId}/attachment-preview/{kind}` | 使用有效 Session、CSRF 和已保存的 `expectedRevision`。`excel` 返回报销单打印版式 PDF，`bundle` 返回票据汇总 PDF。两种预览均复核可编辑普通费用的 OA 模板选项和可编辑代报草稿的审批抄送，锁定单沿用冻结快照。生成槽忙时返回 429，生成超时返回 504，客户端断开会取消生成并在收尾后释放槽位 |
 | `POST /api/reimbursements/drafts/{draftId}/excel-preview` | 传保存后的 `expectedRevision`，返回原格式 `.xlsx`。从报销记录下载时传查询参数 `history=true` |
 | `GET /api/reimbursements/drafts/{draftId}/excel-preview?expectedRevision=` | 使用当前登录 Session，按指定 revision 返回原格式 `.xlsx`，保持票据识别状态 |
-| `POST /api/reimbursements/drafts/{draftId}/excel-preview-ticket` | 校验归属、状态、版本和材料后签发 60 秒有效的原生下载凭证。从报销记录打开时传查询参数 `history=true` |
+| `POST /api/reimbursements/drafts/{draftId}/excel-preview-ticket` | 校验归属、状态、版本、关联材料及适用的补助快照，签发 60 秒有效的原生下载凭证。识别终态及来源票据用途在实际下载时复核。从报销记录打开时传查询参数 `history=true` |
 | `GET /api/reimbursements/drafts/{draftId}/excel-preview/native` | 用 `X-Reimbursement-Download-Token` 校验凭证与绑定的 Session，按凭证记录的版本及历史范围返回原格式 `.xlsx`，保持票据识别状态 |
 | `GET /api/reimbursements/drafts/{draftId}/excel-preview/native-failure` | 用当前登录 Session 和原签名凭证读取本次原生下载的业务错误及请求编号，无记录时返回空 |
+
+差旅可编辑草稿的 `input.editingState` 可含严格布尔值 `legacySubsidyReviewRequired`，为 `false` 时省略。其 `trip` 和 `trips[]` 可含 `pendingAttendanceDates`，最多 3,660 个日期，空时省略。申请补助且仍需核对旧稿或出勤时，预览、复核和新提交返回 `409 / REIMBURSEMENT_DRAFT_NOT_READY`。确认没有出勤的 `attendanceDates: []` 仍须保留。
+
+上传和票据诊断的 multipart 缺少结束边界时返回 `400 / MALFORMED_MULTIPART`。原件缺失或完整性异常时，识别响应可能仍为 HTTP 200，须检查 `ocrStatus=FAILED` 及 `ocrResult` 或 `materialClassification` 的 `REIMBURSEMENT_DRAFT_FILE_CHANGED`。提交前校验发现同类问题时返回 409。缺失的可编辑原件可先删除记录再上传，校验不一致或已锁定时由管理员核对备份。存储暂时不可用时按 `503 / REIMBURSEMENT_STAGING_UNAVAILABLE` 处理。
 
 上传要求有效会话、草稿归属、可编辑状态、revision 和 CSRF，按企业、报销人及实际经办人校验归属。请求体上限默认 25 MiB。`attachmentKind` 可用 `other`、`itinerary`、`hotel_bill`、`payment_proof` 和 `waybill`，费用来源仅用 `other`。原件、页面尺寸和单页预览统一校验归属、文件状态、有效期、大小与 SHA-256，响应禁止缓存。[材料限额](PRODUCT_CONTRACT.md#文件解析和资源防护)
 
@@ -104,7 +128,7 @@ OCR 请求体可传严格布尔值 `allowUploadOverlap: true`，仅供本批新�
 
 `reason` 和 `pageCount` 可为 `null`。可选的 `reasonCode` 区分需上传单页票据的 `single_page_required` 和未读全、可重试的 `incomplete_read`。状态转换与重识别规则见[文件角色、预览和保存位置](TECHNICAL_REFERENCE.md#文件角色预览和保存位置)。识别失败保存原请求编号，普通 OCR 从 `ocrResult.error.requestId` 回读，分类失败从 `materialClassification.error.requestId` 回读。已进入执行的请求中断时沿用同一编号。
 
-活动文件待分类、待确认、正在识别，或有来源票据尚未归入费用且尚未确认保留为材料时，预览、复核和提交返回 `409 / REIMBURSEMENT_DRAFT_NOT_READY`。已上传的运单明细须关联到有活动来源票据或手工发票原件的快递费用，否则返回同一错误。下载及凭证签发共用预览状态校验，生成后再次核对版本与登录会话。原生凭证在使用时重新核验对应报销。[预览与冻结输入](TECHNICAL_REFERENCE.md#excel-预览与最终-excel)
+活动文件待分类、待确认、正在识别，或有来源票据尚未归入费用且尚未确认保留为材料时，预览、复核和提交返回 `409 / REIMBURSEMENT_DRAFT_NOT_READY`。已上传的运单明细须关联到有活动来源票据或手工发票原件的快递费用，否则返回同一错误。签发凭证返回 200 仅表示凭证已生成。识别仍在运行时可能签发成功，实际下载仍会因材料未就绪返回 409。请先处理材料并按最新版本重新申请凭证。文件生成后再次核对版本与登录会话。可编辑单的生成依据发生变化时，Excel 下载和打印预览返回 `409 / REIMBURSEMENT_PREVIEW_CHANGED`，请按最新内容重新预览。可编辑差旅的分段补助与当前审批数量、标识或日期不符时，签发、下载、页内预览及复核均返回 `409 / REIMBURSEMENT_SUBSIDY_APPROVAL_MISMATCH`，需按当前审批核对补助并保存。旧市内单段须对应唯一一张日期一致的审批，已有标识必须匹配。无补助且已关联审批时，缺少费用日期返回 `409 / REIMBURSEMENT_DRAFT_NOT_READY`，最早至最晚费用日与每一张实际审批的日期范围都错开时（包括只落在审批空档），返回 `409 / REIMBURSEMENT_TRAVEL_DATE_MISMATCH`。[预览与冻结输入](TECHNICAL_REFERENCE.md#excel-预览与最终-excel)
 
 材料 PATCH 支持 `materialEdits`。上传或编辑的响应丢失时，读取当前草稿和文件确认结果。对比实际文件修改和费用引用，发现真实冲突时要求重新核对。服务端按当前或同时更新的材料用途校验字段，并沿用草稿 revision 检查。人工编辑保存在 OCR JSON 的独立内部键中，文件响应以 `materialEdits` 返回，OCR 重新识别和中断恢复保留同用途下的修正。改用途清理旧用途字段。明确清空的字段用 `null` 表示，空明细集合可清除已识别的逐条数据。人工元数据用于展示和核对，费用计算和最终材料仍使用已保存的费用字段及原件，自动匹配继续依据原始识别证据。运单识别输出独立的 `waybillDetails`，包含可选抬头字段及逐条运单，有原生文字的续页可沿用已确认的运单表格信息。明确用途的运单未提取到字段时保留识别失败状态，原件仍可关联。
 

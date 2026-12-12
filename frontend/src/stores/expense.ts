@@ -28,7 +28,7 @@ import { inputSignature } from '@/utils/reimbursementInput'
 import { TRIP_PERIOD_TIME, tripPeriodFromTime } from '@/utils/tripPeriod'
 import { groupOverlappingSubsidyTrips } from '@/utils/subsidyTripGroups'
 import { adjustmentPayload, adjustmentValidationError } from '@/utils/subsidyAdjustments'
-import { attendanceInputError, defaultAttendanceDates, missingAttendanceYears } from '@/utils/attendanceDates'
+import { attendanceInputError, missingAttendanceYears, syncCityAttendance } from '@/utils/attendanceDates'
 import { subsidyWindow } from '@/utils/subsidyWindow'
 import { useReimbursementDraftStore } from '@/stores/reimbursementDraft'
 
@@ -107,6 +107,7 @@ export const useExpenseStore = defineStore('expense', () => {
   const attendanceCalendar = ref<AttendanceCalendar>()
   const manualProjectText = ref('')
   const trip = reactive({
+    relatedApprovalId: undefined as string | undefined,
     tripType: 'business' as TripType,
     startDate: '',
     startTime: '09:00',
@@ -119,6 +120,7 @@ export const useExpenseStore = defineStore('expense', () => {
     excludedPeriods: [] as ExcludedPeriodInput[],
   })
   const subsidyTrips = ref<TripInput[]>([])
+  const legacySubsidyReviewRequired = ref(false)
   const items = ref<ExpenseItem[]>([])
   const dismissedOcrFileIds = ref<string[]>([])
   const includeSubsidy = ref(false)
@@ -154,6 +156,7 @@ export const useExpenseStore = defineStore('expense', () => {
   })
   const excludedPeriodInputError = computed(() => {
     if (!includeSubsidy.value) return ''
+    if (legacySubsidyReviewRequired.value) return '请先核对旧稿补助，按当前审批重新填写'
     const groups = groupOverlappingSubsidyTrips(subsidyTrips.value.length ? subsidyTrips.value : [trip])
     for (const [groupIndex, group] of groups.entries()) {
       const error = trip.tripType === 'same_city_project' ? attendanceInputError(group, attendanceCalendar.value) : adjustmentValidationError(group)
@@ -329,9 +332,21 @@ export const useExpenseStore = defineStore('expense', () => {
     return [payload]
   }
 
-  function syncSubsidyApprovals(
-    approvals: readonly { processInstanceId: string; startDate: string; endDate: string }[],
-  ): void {
+  type SubsidyApproval = { processInstanceId: string; startDate: string; endDate: string }
+
+  function restartLegacySubsidy(approvals: readonly SubsidyApproval[], type: TripType): void {
+    if (snapshotLocked.value || !legacySubsidyReviewRequired.value || !approvals.length) return
+    legacySubsidyReviewRequired.value = false
+    Object.assign(trip, {
+      relatedApprovalId: undefined, startTime: '09:00', endTime: '18:00',
+      attendanceDates: undefined, excludedPeriods: [],
+    })
+    setTripType(type)
+    syncSubsidyApprovals(approvals, false)
+  }
+
+  function syncSubsidyApprovals(approvals: readonly SubsidyApproval[], defaultNewAttendance = true): void {
+    if (legacySubsidyReviewRequired.value) return
     const previous = new Map(subsidyTrips.value.map((item) => [item.relatedApprovalId, item]))
     const ordered = [...approvals].sort((left, right) =>
       left.startDate.localeCompare(right.startDate)
@@ -348,12 +363,15 @@ export const useExpenseStore = defineStore('expense', () => {
         endDate: approval.endDate,
         endTime: current?.endTime ?? (index === lastIndex ? trip.endTime : '18:00'),
         policyConfirmed: current?.policyConfirmed ?? false,
-        ...(current?.attendanceDates !== undefined ? { attendanceDates: [...current.attendanceDates] }
-          : !current && trip.tripType === 'same_city_project' && !missingAttendanceYears(approval.startDate, approval.endDate, attendanceCalendar.value).length ? { attendanceDates: defaultAttendanceDates(approval.startDate, approval.endDate, attendanceCalendar.value) } : {}),
+        ...(current?.attendanceDates !== undefined ? { attendanceDates: [...current.attendanceDates] } : {}),
+        ...(current?.pendingAttendanceDates?.length ? { pendingAttendanceDates: [...current.pendingAttendanceDates] } : {}),
         ...(current?.excludedPeriods?.length
           ? { excludedPeriods: current.excludedPeriods.map((item) => ({ ...item })) } : {}),
       }
     })
+    if (defaultNewAttendance && trip.tripType === 'same_city_project') {
+      syncCityAttendance(subsidyTrips.value, nextTrips, attendanceCalendar.value)
+    }
     const changed = JSON.stringify(nextTrips) !== JSON.stringify(subsidyTrips.value)
     if (changed) subsidyTrips.value = nextTrips
     if (!nextTrips.length) {
@@ -585,7 +603,7 @@ export const useExpenseStore = defineStore('expense', () => {
     const project = draft.input.project
     manualProjectText.value = project?.mode === 'manual' ? project.text : ''
 
-    const persistedTrips = draft.input.editingState?.trips?.length
+    let persistedTrips = draft.input.editingState?.trips?.length
       ? draft.input.editingState.trips
       : (draft.input.trips?.length ? draft.input.trips : [])
     const persistedTrip = draft.input.editingState?.trip ?? draft.input.trip ?? persistedTrips[0]
@@ -603,9 +621,33 @@ export const useExpenseStore = defineStore('expense', () => {
       noSubsidyException: persistedTrip?.noSubsidyException ?? false,
       excludedPeriods: (persistedTrip?.excludedPeriods ?? []).map((item) => ({ ...item })),
     })
+    // Seed a matching saved approval before sync can treat it as a new selection.
+    // In particular, no attendance, unconfirmed attendance and default workdays differ.
+    const approval = draft.relatedApprovals?.length === 1 ? draft.relatedApprovals[0] : undefined
+    const single = !snapshotLocked.value && !persistedTrips.length
+    const matches = (item: TripInput) => approval
+      && (!item.relatedApprovalId || item.relatedApprovalId === approval.processInstanceId)
+      && item.startDate === approval.startDate && item.endDate === approval.endDate
+    const pendingReview = draft.input.editingState?.legacySubsidyReviewRequired
+    if (single && !pendingReview && persistedTrip && approval && matches(persistedTrip)
+      && (!draft.input.trip || matches(draft.input.trip))) {
+      persistedTrips = [{ ...persistedTrip, relatedApprovalId: approval.processInstanceId }]
+    }
+    const hasOldInput = draft.input.trip || persistedTrip?.startDate || persistedTrip?.endDate
+      || persistedTrip?.attendanceDates !== undefined || persistedTrip?.excludedPeriods?.length
+    // An empty approval list can also be the result of clearing a legacy draft.
+    // Re-linking a matching date range must not silently confirm the old input.
+    legacySubsidyReviewRequired.value = Boolean(single && !persistedTrips.length && (pendingReview
+      || persistedTrip?.relatedApprovalId || draft.input.trip?.relatedApprovalId
+      || (hasOldInput && (draft.relatedApprovals?.length || persistedTrip?.tripType === 'same_city_project'))))
+    // Keep the original link even if the old editing copy omitted it. Otherwise
+    // the next read can silently assign these dates to a different approval.
+    trip.relatedApprovalId = legacySubsidyReviewRequired.value
+      ? persistedTrip?.relatedApprovalId ?? draft.input.trip?.relatedApprovalId ?? undefined : undefined
     subsidyTrips.value = persistedTrips.map((item) => ({
       ...item,
       ...(item.attendanceDates !== undefined ? { attendanceDates: [...item.attendanceDates] } : {}),
+      ...(item.pendingAttendanceDates?.length ? { pendingAttendanceDates: [...item.pendingAttendanceDates] } : {}),
       ...(item.excludedPeriods?.length
         ? { excludedPeriods: item.excludedPeriods.map((excluded) => ({ ...excluded })) } : {}),
     }))
@@ -875,10 +917,15 @@ export const useExpenseStore = defineStore('expense', () => {
     if (value !== 'same_city_project') trip.attendanceDates = undefined
     subsidyTrips.value = subsidyTrips.value.map((item) => {
       const next = { ...item, tripType: value, policyConfirmed: false, confirmedEffectiveDays: undefined, noSubsidyException: undefined }
-      if (value === 'same_city_project' && previousType !== value) next.attendanceDates = defaultAttendanceDates(item.startDate, item.endDate, attendanceCalendar.value)
-      if (value !== 'same_city_project') delete next.attendanceDates
+      if (value !== 'same_city_project' || previousType !== value) {
+        delete next.attendanceDates
+        delete next.pendingAttendanceDates
+      }
       return next
     })
+    if (value === 'same_city_project' && previousType !== value) {
+      syncCityAttendance([], subsidyTrips.value, attendanceCalendar.value)
+    }
     invalidateCalculations()
   }
 
@@ -901,8 +948,10 @@ export const useExpenseStore = defineStore('expense', () => {
   function reset(): void {
     hydratedDraftId = null
     snapshotLocked.value = false
+    legacySubsidyReviewRequired.value = false
     manualProjectText.value = ''
     Object.assign(trip, {
+      relatedApprovalId: undefined,
       tripType: 'business' as TripType,
       startDate: '',
       startTime: '09:00',
@@ -965,6 +1014,8 @@ export const useExpenseStore = defineStore('expense', () => {
     tripPayload,
     tripPayloads,
     syncSubsidyApprovals,
+    legacySubsidyReviewRequired,
+    restartLegacySubsidy,
     loadCategories,
     upsertManualItem,
     changeItemCategory,

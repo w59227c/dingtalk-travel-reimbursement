@@ -243,40 +243,68 @@ def _ordered_lines(
     return lines
 
 
+def _description_half_units(char: str) -> int:
+    # Calc's fallback fonts can fit only about 20 capital letters across
+    # the template's 29 usable units. Count identifiers at 1.5 units each.
+    if char in "WMwm" or unicodedata.east_asian_width(char) in {"W", "F"}:
+        return 4
+    return 3 if char.isalnum() else 2
+
+
 def _description_height(text: str, width: float) -> float:
-    wrapped_lines = sum(
-        max(
-            1,
-            math.ceil(
-                sum(
-                    2 if unicodedata.east_asian_width(char) in {"W", "F"} else 1
-                    for char in paragraph
-                )
-                / max(1, width - 2)
-            ),
-        )
-        for paragraph in text.split("\n")
-    )
+    capacity = max(1, int((width - 2) * 2))
+    wrapped_lines = 0
+    for paragraph in text.split("\n"):
+        wrapped_lines += 1
+        used = 0
+        for token in re.findall(r"\S+|\s+", paragraph):
+            token_width = sum(_description_half_units(char) for char in token)
+            # Calc moves a word that does not fit to the next line, leaving
+            # unused space. Long identifiers may then span several lines.
+            if used and not token.isspace() and used + token_width > capacity:
+                wrapped_lines += 1
+                used = 0
+            extra, offset = divmod(used + token_width - 1, capacity)
+            wrapped_lines += extra
+            used = offset + 1
     return max(30, wrapped_lines * 18 + 6)
 
 
-def _expand_subsidy_descriptions(lines: list[OutputLine], width: float) -> list[OutputLine]:
-    """Keep an adjustment summary in one cell; continue only past Excel's height limit."""
+def _expense_description_chunks(text: str, width: float) -> list[str]:
+    """Use Excel line breaks before measuring or splitting a description."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    chunks = []
+    while _description_height(text, width) > _MAX_ROW_HEIGHT:
+        low, high = 1, len(text)
+        while low + 1 < high:
+            middle = (low + high) // 2
+            if _description_height(text[:middle], width) <= _MAX_ROW_HEIGHT:
+                low = middle
+            else:
+                high = middle
+        chunks.append(text[:low])
+        text = text[low:]
+    chunks.append(text)
+    return chunks
+
+
+def _expand_descriptions(lines: list[OutputLine], width: float) -> list[OutputLine]:
+    """Keep subsidy detail lines together and ordinary text intact across rows."""
     output = []
     for line in lines:
-        if not line.detail_lines:
+        if line.subsidy and not line.detail_lines:
             output.append(line)
             continue
-        chunks: list[str] = []
-        current = line.description
-        for detail in line.detail_lines:
-            combined = f"{current}\n{detail}"
-            if _description_height(combined, width) > _MAX_ROW_HEIGHT:
-                chunks.append(current)
-                current = detail
-            else:
-                current = combined
-        chunks.append(current)
+        if line.subsidy:
+            chunks = [line.description]
+            for detail in line.detail_lines:
+                combined = f"{chunks[-1]}\n{detail}"
+                if _description_height(combined, width) > _MAX_ROW_HEIGHT:
+                    chunks.append(detail)
+                else:
+                    chunks[-1] = combined
+        else:
+            chunks = _expense_description_chunks(line.description, width)
         output.append(replace(line, description=chunks[0]))
         output.extend(
             replace(
@@ -422,7 +450,7 @@ def generate_expense_workbook(
         )
 
         description_width = sum(worksheet.column_dimensions[key].width for key in ("D", "E", "F"))
-        lines = _expand_subsidy_descriptions(
+        lines = _expand_descriptions(
             _ordered_lines(
                 items,
                 trip,
@@ -438,25 +466,27 @@ def generate_expense_workbook(
         )
         layout = _prepare_output_layout(worksheet, len(lines))
         if subject_labels:
-            if len(expense_labels) != len(lines) or not set(expense_labels).issubset(
+            if len(expense_labels) != len(items) or not set(expense_labels).issubset(
                 subject_labels
             ):
                 raise ValueError("expense rows must use the selected reimbursement subjects")
             worksheet.data_validations.dataValidation[0].formula1 = (
                 expense_category_list_formula(subject_labels)
             )
+        labels = iter(expense_labels)
         for offset, line in enumerate(lines):
             row = EXCEL_TEMPLATE.detail_start_row + offset
-            if line.subsidy and detailed_subsidies and (line.continuation or line.detail_lines):
+            height = _description_height(line.description, description_width)
+            if (not line.subsidy and (height > 30 or line.continuation)) or (
+                line.subsidy and detailed_subsidies and (line.continuation or line.detail_lines)
+            ):
                 description_cell = worksheet[f"{EXCEL_TEMPLATE.description_column}{row}"]
                 alignment = copy(description_cell.alignment)
                 alignment.wrap_text = True
                 alignment.horizontal = "left"
                 alignment.vertical = "top"
                 description_cell.alignment = alignment
-                worksheet.row_dimensions[row].height = min(
-                    _MAX_ROW_HEIGHT, _description_height(line.description, description_width)
-                )
+                worksheet.row_dimensions[row].height = min(_MAX_ROW_HEIGHT, height)
             if line.continuation:
                 for column in (
                     EXCEL_TEMPLATE.category_column,
@@ -474,7 +504,9 @@ def generate_expense_workbook(
                 worksheet.row_dimensions[row].hidden = False
                 continue
             category_name = (
-                expense_labels[offset] if expense_labels else CATEGORY_BY_ID[line.category].name
+                next(labels)
+                if expense_labels and not line.subsidy
+                else CATEGORY_BY_ID[line.category].name
             )
             write_safe_text(
                 worksheet[f"{EXCEL_TEMPLATE.category_column}{row}"],

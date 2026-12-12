@@ -81,6 +81,8 @@ for service, image in zip(("backend", "web"), sys.argv[1:]):
                     with archive:
                         for member in archive:
                             path = PurePosixPath(member.name)
+                            if path.match("*.private.json") or path.match("production-oa-*.json"):
+                                raise SystemExit("Private export found in an image layer")
                             if path.name == ".env" or path.name.startswith(".env."):
                                 if str(path.parent) in {".", "app", "app/frontend", "usr/share/nginx/html"}:
                                     raise SystemExit("Environment file found in an image layer")
@@ -163,21 +165,41 @@ from io import BytesIO
 from pathlib import Path
 from pypdf import PdfReader
 from app.domain.expenses import calculate_expense_totals
+from app.schemas.reimbursements import ReimbursementDraftInput
 from app.services.document_preview import render_workbook_pdf
 from app.services.excel_generator import ResolvedProject, generate_expense_workbook
+from app.services.reimbursement_drafts import complete_expense_items
 
+# Exercise word wrapping, hard line breaks and currency width using the image fonts.
+spaced = [
+    ("A" * size + " ") * (480 // (size + 1)) + f"FIN{size}" for size in (15, 16, 17)
+] + [("发票编号ABC0" + "1" * 23 + " ") * 15 + "完成标记"]
+descriptions = ["W" * 497 + "END", "x\r" * 44 + "FINISH", *spaced]
+draft = ReimbursementDraftInput.model_validate({"items": [
+    dict(category="other", date="2026-06-30", displayDate="2026-06-30",
+         description=description, amount="1.00" if index else "999999999994.99", receiptCount=1)
+    for index, description in enumerate(descriptions)
+]})
+items = complete_expense_items(draft)
 workbook = generate_expense_workbook(
     template_path=Path("app/templates/expense_template.xlsx"),
     employee_name="合成员工",
     department_name="合成部门",
     project=ResolvedProject("合成报销预览", "合成预算"),
     trip=None,
-    items=(),
+    items=items,
     subsidy=None,
-    totals=calculate_expense_totals((), None),
+    totals=calculate_expense_totals(items, None),
 )
 pdf = asyncio.run(render_workbook_pdf(workbook.content, Path("/tmp/expense")))
-assert "合成报销预览" in PdfReader(BytesIO(pdf)).pages[0].extract_text()
+pages = PdfReader(BytesIO(pdf)).pages
+assert "合成报销预览" in pages[0].extract_text()
+text = "".join("".join(page.extract_text().split()) for page in pages).replace(",", "")
+assert text.count("W") == 497 and "END" in text, "Wide description truncated"
+assert text.count("x") == 44 and "FINISH" in text, "Multiline description truncated"
+assert text.count("A") == sum(value.count("A") for value in spaced), "Long word truncated"
+assert all(marker in text for marker in ("FIN15", "FIN16", "FIN17", "完成标记")), "Tail missing"
+assert "###" not in text and text.count("999999999994.99") == text.count("999999999999.99") == 1
 '
 
 echo 'Checking real OCR initialization and inference with networking disabled'

@@ -17,11 +17,11 @@
 缓存、`frontend/dist` 及仓库根目录的 `node_modules`。业务数据、模型、`backend/.venv` 和
 `frontend/node_modules` 留在原路径。
 临时导出的企业模板或诊断数据必须使用 `*.private.json` 或 `production-oa-*.json` 文件名，
-这两类文件会在全仓库范围内被 Git 忽略。
+这两类文件会在全仓库范围内被 Git 忽略，并从前后端 Docker 构建上下文排除。私密文件请放在源码和静态资源目录之外。Vite 开发服务额外拒绝这两种命名，构建不整目录复制 `public/`，只保留 `/project-icon.png`。新增静态资源优先从源码显式导入。
 
 ## 依赖与版本
 
-- 前端提交 npm v3 `package-lock.json`，本地安装与容器构建统一使用 `npm ci`，构建阶段禁止改写锁文件。
+- 前端提交 npm v3 `package-lock.json`，本地安装、CI 与容器构建统一使用 `npm ci --ignore-scripts`，构建阶段禁止改写锁文件。
 - 前端使用 TypeScript 官方的 7/6 并行过渡方案：`@typescript/native` 提供 TypeScript 7 原生 `tsc`，`typescript` 别名指向 TypeScript 6 API，供尚未兼容原生编译器 API 的 `vue-tsc` 和 `typescript-eslint` 使用。`npm run typecheck` 会同时运行两条检查链，不能删除其中任一依赖后只验证另一条。
 - 本地开发和 CI 按 [.node-version](../.node-version) 选择 Node.js。Python 版本见 [.python-version](../backend/.python-version)，本地由 uv 管理，CI 读取同一文件。前端和后端的容器基础镜像见对应的 Dockerfile，两种语言的版本与开发和 CI 对齐。[前端 Dockerfile](../frontend/Dockerfile) · [后端 Dockerfile](../backend/Dockerfile)
 - 后端业务请求使用 `httpx`，Starlette `TestClient` 使用测试依赖 `httpx2`。锁定版本见 [uv.lock](../backend/uv.lock)。
@@ -74,7 +74,7 @@ make browser-smoke
 同时运行常规验证与浏览器回归时，使用 `make verify browser-smoke` 共用一次前端构建。构建包含两条类型检查链。
 后端全量测试默认使用 4 个进程。需要串行排查时可用 `make backend-test BACKEND_TEST_WORKERS=0`。
 
-该命令面向 macOS／Linux。`make browser-smoke` 先构建当前前端，执行请求守卫和进程清理检查，
+该命令面向 macOS／Linux。`make browser-smoke` 先构建当前前端，执行公开资源、请求守卫和进程清理检查，
 再使用锁定的 Playwright 和 Chromium 并行运行桌面组和手机组。桌面组使用 1440 px，手机组依次覆盖 390 px 和 320 px。浏览器安装独立于 `npm ci`；Playwright 版本变化后按
 [官方浏览器安装说明](https://playwright.dev/docs/browsers)重新安装。也可通过
 `BROWSER_SMOKE_EXECUTABLE_PATH` 显式指定已经安装的 Chrome／Chromium 可执行文件。
@@ -110,7 +110,7 @@ Apple Silicon 可用锁定的 macOS arm64 CPU 依赖做本地测试。按普通�
 `SESSION_COOKIE_SECURE=false`；只有确保所有用户入口都是 HTTPS 时才设为 `true`。生产环境仍需配置至少 32 字符的随机
 `SESSION_SECRET`。
 
-联调按公开配置、免登码换取 Session、读取当前身份的顺序检查。身份、CSRF、代报及草稿接口见 API 参考。[身份接口](API_REFERENCE.md#身份) · [草稿接口](API_REFERENCE.md#自动保存和持久文件)
+联调按公开配置、免登码换取 Session、读取当前身份的顺序检查。身份、CSRF、代报及草稿接口见 API 参考。[身份接口](API_REFERENCE.md#身份和设置) · [草稿接口](API_REFERENCE.md#自动保存和持久文件)
 
 ### 从钉钉测试真实 dev 免登
 

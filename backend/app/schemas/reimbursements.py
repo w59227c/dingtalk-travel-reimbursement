@@ -69,6 +69,12 @@ class ReimbursementEditingTripInput(BaseModel):
         max_length=MAX_ATTENDANCE_DATES,
         exclude_if=lambda value: value is None,
     )
+    pending_attendance_dates: list[Annotated[str, StringConstraints(max_length=10)]] = Field(
+        default_factory=list,
+        alias="pendingAttendanceDates",
+        max_length=MAX_ATTENDANCE_DATES,
+        exclude_if=lambda value: not value,
+    )
     excluded_periods: list[ReimbursementEditingExcludedPeriodInput] = Field(
         default_factory=list,
         alias="excludedPeriods",
@@ -89,6 +95,10 @@ class ReimbursementEditingStateInput(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     include_subsidy: bool = Field(alias="includeSubsidy")
+    legacy_subsidy_review_required: bool = Field(
+        default=False, alias="legacySubsidyReviewRequired", strict=True,
+        exclude_if=lambda value: not value,
+    )
     trip: ReimbursementEditingTripInput
     trips: list[ReimbursementEditingTripInput] = Field(default_factory=list, max_length=20)
 

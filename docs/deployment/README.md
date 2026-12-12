@@ -20,7 +20,7 @@
 根目录的 `.env.production.16c32g.example` 复制为同目录 `.env`。该配置为后端限制 12 核、16 GiB，
 OCR 单槽使用 8 个 CPU 线程并限制为 8 GiB，Web 限制 1 核、256 MiB，持久材料逻辑上限为
 30 GiB；剩余资源保留给宿主系统、Docker、页缓存、备份和突发任务。当前程序只允许一个 OCR
-执行槽，不要把 `OCR_CONCURRENCY` 改成大于 1。低资源测试服务器可参考 `compose.dev.yaml`。
+执行槽，不要把 `OCR_CONCURRENCY` 改成大于 1。测试服务器可单独使用 `compose.dev.yaml` 和 `.env.production.example`，补齐相同的必填配置，并按需限制监听地址。此组合默认给后端 3 GiB 和 128 个进程，Web 128 MiB 和 64 个进程。复用 16C 样例会覆盖这些限制。
 
 启动前，在私密 `.env` 中填写同一个钉钉企业内部应用的 `DINGTALK_CLIENT_ID`、`DINGTALK_CLIENT_SECRET`、`DINGTALK_CORP_ID` 和 `DINGTALK_AGENT_ID`，配置至少一个初始管理员 `ADMIN_USER_IDS`，并用 `openssl rand -hex 32` 生成 `SESSION_SECRET`。首次部署保持 `DINGTALK_OA_WORKER_ENABLED=false`。[权限和应用配置](../TECHNICAL_REFERENCE.md#权限和应用配置)
 
@@ -55,6 +55,10 @@ IMAGE_TAG="$release_tag" docker compose up -d --force-recreate --pull never --no
 在实际入口读取 `/api/config/public`，确认 `data.oaSubmissionEnabled` 为 `true`，再进行正式 OA 联调或接单。
 
 ## 更新
+
+**升级前核对管理员名单。** 旧版按员工追加的管理员名单没有企业标识。请先用原企业的管理员账号在受控环境核对授权，确认至少一个配置在 `ADMIN_USER_IDS` 中的初始管理员能登录。升级后由初始管理员在设置中按当前企业重新选择这些员工并保存，核实其权限。已有按部门的授权继续有效。旧全局记录保留在数据库中，不能直接复制到新企业。回滚到旧版本前也须复核旧名单，避免已撤销的权限重新生效。
+
+每个企业使用独立的数据库和暂存卷。恢复时核对企业配置与备份来源，切勿只更改企业凭据继续使用另一企业的卷。
 
 从目标成功发布的 `release.json` 取得 `image_tag`。先停止接单与后台处理（停止 `web`、`backend`），备份同一时点的 `sqlite_data` 和 `reimbursement_staging`。在现有备份记录里保存当前部署的 `image_tag`、两份镜像 digest 和私密配置，或随备份保留当前部署的发布清单。备份完成后执行以下命令。容器启动会自动迁移数据库。
 
@@ -175,7 +179,7 @@ docker compose up -d --pull never --no-build --wait --wait-timeout 300
 10. 确认附件恰好为票据汇总 PDF、最终 Excel，并逐个预览/下载；检查汇总页数、发票与关联材料顺序、图像完整性和实际打印可读性；
 11. 使用同一键、不同键、刷新页面和另一浏览器只做读取恢复，确认都返回同一 `submissionId/processInstanceId`，钉钉只有一张 OA；
 12. 确认服务器本地副本随后被安全清理，OA 中远端附件仍可正常访问；
-13. 记录审批业务编号、实例 ID、模板指纹、测试时间和检查结果，不记录 Secret 或票据敏感正文。
+13. 在受控业务界面核对审批业务编号和实例 ID。验收记录只保留版本、测试时间和脱敏的检查结果，排查时用请求编号关联。日志和验收记录不得包含审批标识、凭据、员工信息、生产材料哈希或票据正文。
 
 只有这一项综合验收和全部代码门禁都通过后，才能把当前集成标记为可投入生产使用。
 

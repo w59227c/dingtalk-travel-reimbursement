@@ -687,6 +687,16 @@ def _persist_submission_for_mock_user(client, *, valid_snapshot: bool = False) -
         return draft.id, result.submission_id
 
 
+def test_worker_skips_jobs_queued_by_another_company(client_factory):
+    owner = client_factory(auth_mock_enabled=True)
+    _, submission_id = _persist_submission_for_mock_user(owner)
+    other = client_factory(auth_mock_enabled=True, dingtalk_corp_id="corp-other")
+    assert not other.portal.call(other.app.state.oa_reimbursement_worker.run_once)
+    with owner.app.state.database_session_factory() as database:
+        saved = database.get(ReimbursementSubmission, submission_id)
+        assert (saved.status, saved.attempt_count, saved.lease_token) == ("QUEUED", 0, None)
+
+
 def test_submission_can_be_recovered_with_worker_disabled_without_mutation(
     client_factory,
 ) -> None:

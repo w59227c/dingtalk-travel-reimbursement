@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import RequestErrorMessage from '@/components/RequestErrorMessage.vue'
+import { ElMessageBox } from 'element-plus'
 import { computed, ref, useId, type DirectiveBinding } from 'vue'
 
 import ActionableAlert from '@/components/ActionableAlert.vue'
@@ -11,7 +12,7 @@ import { adjustmentType, INCOMPLETE_SUBSIDY_PERIOD, subsidyHalfDayIndex } from '
 import { resetSubsidyWindow, subsidyAbsenceIssue, subsidyWindow, updateSubsidyWindow, updateSubsidyWindowRange } from '@/utils/subsidyWindow'
 import { groupOverlappingSubsidyTrips, type SubsidyTripGroup } from '@/utils/subsidyTripGroups'
 import { TRIP_PERIOD_TIME, tripPeriodFromTime, type TripDayPeriod } from '@/utils/tripPeriod'
-import { groupAttendanceDates, setGroupAttendanceDates } from '@/utils/attendanceDates'
+import { groupAttendanceDates, pendingWorkdays, setGroupAttendanceDates } from '@/utils/attendanceDates'
 import { restoreFocusAfterRowRemoval } from '@/utils/visibleAction'
 import AttendanceDatesPicker from './AttendanceDatesPicker.vue'
 
@@ -133,6 +134,23 @@ const subsidyInputNotice = computed(() => {
 function attendanceMode(group: SubsidyTripGroup): boolean {
   return props.approvalTripType === 'same_city_project'
     && (!props.readonly || group.trips.every((trip) => trip.attendanceDates !== undefined))
+}
+
+async function restartLegacySubsidy(): Promise<void> {
+  const draft = drafts.currentDraft
+  const approvals = props.approvals
+  const type = props.approvalTripType
+  if (props.readonly || !type || !expense.legacySubsidyReviewRequired) return
+  try {
+    await ElMessageBox.confirm(
+      '将清除旧稿中的出勤日期和非补助时段。请按当前审批逐项核对并填写补助。',
+      '重新填写补助？',
+      { confirmButtonText: '重新填写', cancelButtonText: '取消', type: 'warning' },
+    )
+  } catch { return }
+  if (props.readonly || draft !== drafts.currentDraft || type !== props.approvalTripType
+    || approvals !== props.approvals || !expense.includeSubsidy) return
+  expense.restartLegacySubsidy(approvals, type)
 }
 
 function updateAttendance(group: SubsidyTripGroup, dates: string[]): void {
@@ -340,6 +358,37 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
         :closable="false"
       />
 
+      <div v-else-if="expense.legacySubsidyReviewRequired">
+        <el-alert
+          title="请先核对旧稿补助"
+          description="旧行程无法对应到一张审批。请核对原记录后，按当前审批重新填写。"
+          type="warning"
+          :closable="false"
+        />
+        <p>原行程为 {{ expense.trip.startDate }} 至 {{ expense.trip.endDate }}</p>
+        <details>
+          <summary>查看原出勤日期和非补助时段</summary>
+          <p>{{ expense.trip.attendanceDates?.join('、') ?? '尚未填写出勤日期' }}</p>
+          <p v-if="expense.trip.attendanceDates?.length === 0">
+            未选择任何出勤日
+          </p>
+          <p
+            v-for="(absence, index) in expense.trip.excludedPeriods"
+            :key="index"
+          >
+            {{ absence.startDate }} {{ absence.startTime }} 至 {{ absence.endDate }} {{ absence.endTime }}
+          </p>
+        </details>
+        <el-button
+          type="primary"
+          plain
+          data-testid="restart-legacy-subsidy"
+          @click="restartLegacySubsidy"
+        >
+          按当前审批重新填写
+        </el-button>
+      </div>
+
       <template v-else>
         <el-form-item label="补助规则">
           <el-input
@@ -432,6 +481,7 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
           <AttendanceDatesPicker
             v-if="attendanceMode(group)"
             :model-value="groupAttendanceDates(group)"
+            :pending-workdays="props.readonly ? undefined : pendingWorkdays(group, expense.attendanceCalendar)"
             :calendar="props.readonly ? undefined : expense.attendanceCalendar"
             :start-date="subsidyWindow(group).startDate"
             :end-date="subsidyWindow(group).endDate"

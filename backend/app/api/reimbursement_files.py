@@ -19,7 +19,7 @@ from app.core.request_id import request_id_for
 from app.database.session import get_db
 from app.models.reimbursement import ReimbursementAttachmentKind, ReimbursementDraftFileRole
 from app.models.session import UserSession, utc_now
-from app.schemas.common import binary_responses, json_responses, success
+from app.schemas.common import binary_responses, json_responses, single_file_upload, success
 from app.schemas.material_details import MaterialEdits
 from app.schemas.reimbursements import DraftRevisionRequest, ReimbursementDraftInput
 from app.schemas.responses import DraftFileListData, DraftFileMutationData
@@ -168,6 +168,7 @@ def get_files(
 @router.post(
     "/reimbursements/drafts/{draft_id}/files",
     status_code=status.HTTP_201_CREATED,
+    openapi_extra=single_file_upload(),
     response_model=None,
     responses=json_responses(201, DraftFileMutationData, 401, 403, 404, 409, 413, 422),
 )

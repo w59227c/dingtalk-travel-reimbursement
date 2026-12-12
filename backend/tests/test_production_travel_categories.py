@@ -274,7 +274,8 @@ async def test_worker_rejects_changed_source_even_when_target_is_same(monkeypatc
         uploads=(),
     )
     materializer = SnapshotSubmissionMaterializer(
-        workflow=Workflow(), staging=None, excel_template_path="unused-in-test.xlsx"
+        workflow=Workflow(), staging=None, excel_template_path="unused-in-test.xlsx",
+        file_worker_limits={},
     )
 
     async def heartbeat():

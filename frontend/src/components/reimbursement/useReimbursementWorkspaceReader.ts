@@ -5,7 +5,7 @@ import {
   openReimbursementWorkspace,
   type ReimbursementRequestOptions,
 } from '@/api/reimbursements'
-import { readConsistentDraft, type useReimbursementDraftStore } from '@/stores/reimbursementDraft'
+import { readConsistentDraft, type DraftRead, type useReimbursementDraftStore } from '@/stores/reimbursementDraft'
 import type { AuthSession } from '@/types/auth'
 import type {
   ReimbursementDraft, ReimbursementDraftInput, ReimbursementDraftSummary, ReimbursementKind,
@@ -80,12 +80,12 @@ export function useReimbursementWorkspaceReader(options: {
 
   async function load(context: WorkspaceReadContext, draftId: string, policy: {
     source?: 'workspace' | 'saved' | 'history'
-    accept?: (draft: ReimbursementDraft) => boolean
+    accept?: (read: DraftRead) => boolean
   } = {}): Promise<DraftResult> {
     if (!accepts(context)) return { kind: 'stale' }
     const source = policy.source ?? 'workspace'
     const adopted = await options.drafts.loadDraft(draftId, true, incoming => accepts(context)
-      && (source === 'history' ? incoming.status === 'LOCKED' : source === 'saved' || !incoming.workspaceRetired)
+      && (source === 'history' ? incoming.draft.status === 'LOCKED' : source === 'saved' || !incoming.draft.workspaceRetired)
       && (!policy.accept || policy.accept(incoming)), source === 'history')
     if (!accepts(context)) return { kind: 'stale' }
     const draft = options.drafts.currentDraft

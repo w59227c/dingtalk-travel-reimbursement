@@ -9,8 +9,8 @@ from pathlib import Path
 import pytest
 
 
-@pytest.mark.parametrize("invalid_spool", [False, True])
-def test_entrypoint_prepares_private_sqlite_temp_before_migration(tmp_path, invalid_spool):
+@pytest.mark.parametrize("invalid", [None, "spool_link", "database_inside_temp"])
+def test_entrypoint_prepares_private_sqlite_temp_before_migration(tmp_path, invalid):
     backend = Path(__file__).parents[1]
     commands = tmp_path / "commands"
     commands.mkdir()
@@ -29,19 +29,20 @@ def test_entrypoint_prepares_private_sqlite_temp_before_migration(tmp_path, inva
     )
     fake_alembic.chmod(0o700)
     temp = tmp_path / "runtime-temp"
-    if invalid_spool:
+    if invalid == "spool_link":
         temp.mkdir()
         target = tmp_path / "unrelated"
         target.mkdir(mode=0o755)
         original_mode = stat.S_IMODE(target.stat().st_mode)
         (temp / ".spool").symlink_to(target, target_is_directory=True)
+    database_dir = temp if invalid == "database_inside_temp" else tmp_path
     env = {
         **os.environ,
         "APP_ENV": "test",
         "TEMP_DIR": str(temp),
         "TMPDIR": str(temp / ".spool"),
         "SQLITE_TMPDIR": str(tmp_path / "missing"),
-        "DATABASE_URL": f"sqlite:///{tmp_path / 'unused.db'}",
+        "DATABASE_URL": f"sqlite:///{database_dir / 'unused.db'}",
         "PATH": str(commands) + os.pathsep + os.environ.get("PATH", ""),
     }
     result = subprocess.run(
@@ -58,10 +59,14 @@ def test_entrypoint_prepares_private_sqlite_temp_before_migration(tmp_path, inva
         text=True,
         timeout=15,
     )
-    if invalid_spool:
+    if invalid:
         assert result.returncode != 0
         assert not marker.exists()
-        assert stat.S_IMODE(target.stat().st_mode) == original_mode
+        if invalid == "spool_link":
+            assert stat.S_IMODE(target.stat().st_mode) == original_mode
+        else:
+            assert "DATABASE_URL" in result.stderr
+            assert not temp.exists()
     else:
         assert result.returncode == 0, result.stderr
         assert json.loads(marker.read_text()) == {

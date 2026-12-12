@@ -8,10 +8,11 @@ import sys
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import quote, unquote, urlencode, urlsplit
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import make_url
 
 
 class Settings(BaseSettings):
@@ -119,6 +120,21 @@ class Settings(BaseSettings):
         if not value.startswith("sqlite:///"):
             raise ValueError("V1 DATABASE_URL must use SQLite")
         return value
+
+    def validate_database_location(self) -> None:
+        url = make_url(self.database_url)
+        # Use the same relative path and URI semantics as the database engine.
+        arguments, options = url.get_dialect()().create_connect_args(url)
+        filename = arguments[0]
+        if not filename or filename == ":memory:":
+            return
+        if options.get("uri") and filename.startswith("file:"):
+            filename = unquote(urlsplit(filename).path)
+        path = Path(filename)
+        temp = self.temp_dir.resolve()
+        # Both the link and its target must survive cache cleanup.
+        if path.parent.resolve().is_relative_to(temp) or path.resolve().is_relative_to(temp):
+            raise ValueError("DATABASE_URL must be outside TEMP_DIR")
 
     @field_validator("reimbursement_staging_dir")
     @classmethod
@@ -438,6 +454,7 @@ class Settings(BaseSettings):
                 )
         if self.ocr_concurrency != 1:
             raise ValueError("V1 OCR_CONCURRENCY must be exactly 1")
+        self.validate_database_location()
         if self.file_worker_memory_limit_bytes < 256 * 1024 * 1024:
             raise ValueError("FILE_WORKER_MEMORY_LIMIT_BYTES must be at least 256 MiB")
         if self.ocr_worker_memory_limit_bytes < self.file_worker_memory_limit_bytes:

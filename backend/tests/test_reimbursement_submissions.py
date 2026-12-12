@@ -167,6 +167,7 @@ def _claim_to_uploading(database: Session, draft: ReimbursementDraft, *, now):
     result = _create(database, draft, now=now)
     claim = claim_due_submission(
         database,
+        corp_id=_ACTOR.corp_id,
         worker_id="worker-1",
         lease_seconds=120,
         now=now,
@@ -379,6 +380,7 @@ def test_claim_lease_uses_status_version_and_counts_attempts(database: Session) 
 
     claim = claim_due_submission(
         database,
+        corp_id=_ACTOR.corp_id,
         worker_id="worker-1",
         lease_seconds=30,
         now=now,
@@ -394,6 +396,7 @@ def test_claim_lease_uses_status_version_and_counts_attempts(database: Session) 
     assert (
         claim_due_submission(
             database,
+            corp_id=_ACTOR.corp_id,
             worker_id="worker-2",
             lease_seconds=30,
             now=now,
@@ -425,6 +428,7 @@ def test_retryable_failure_restores_exact_resume_status_when_due(database: Sessi
     _create(database, draft, now=now)
     claim = claim_due_submission(
         database,
+        corp_id=_ACTOR.corp_id,
         worker_id="worker-1",
         lease_seconds=60,
         now=now,
@@ -452,6 +456,7 @@ def test_retryable_failure_restores_exact_resume_status_when_due(database: Sessi
     assert (
         claim_due_submission(
             database,
+            corp_id=_ACTOR.corp_id,
             worker_id="worker-2",
             lease_seconds=60,
             now=retry_at - timedelta(seconds=1),
@@ -460,6 +465,7 @@ def test_retryable_failure_restores_exact_resume_status_when_due(database: Sessi
     )
     resumed = claim_due_submission(
         database,
+        corp_id=_ACTOR.corp_id,
         worker_id="worker-2",
         lease_seconds=60,
         now=retry_at,
@@ -586,6 +592,7 @@ def test_put_done_can_restart_with_a_fresh_process_local_ticket(database: Sessio
     )
     resumed = claim_due_submission(
         database,
+        corp_id=_ACTOR.corp_id,
         worker_id="worker-2",
         lease_seconds=60,
         now=retry_at,
@@ -689,8 +696,14 @@ def test_expired_oa_create_lease_moves_to_reconciliation_never_create_retry(
     assert generated.file_id is not None
 
     diagnostics = RequestDiagnostics(None)
+    foreign = recover_expired_submission_leases(
+        database, corp_id="corp-other", now=now + timedelta(seconds=121),
+    )
+    assert foreign.oa_create_reconciliations == 0
+    assert database.get(ReimbursementSubmission, submission.id).status == "OA_CREATING"
     recovered = recover_expired_submission_leases(
         database,
+        corp_id=_ACTOR.corp_id,
         now=now + timedelta(seconds=121),
         diagnostics=diagnostics,
     )
@@ -708,6 +721,7 @@ def test_expired_oa_create_lease_moves_to_reconciliation_never_create_retry(
     diagnostics.close()
     reclaimed = claim_due_submission(
         database,
+        corp_id=_ACTOR.corp_id,
         worker_id="worker-2",
         lease_seconds=60,
         now=now + timedelta(seconds=121),
@@ -738,6 +752,7 @@ def test_expired_commit_checkpoint_stops_in_manual_review(database: Session) -> 
     diagnostics = RequestDiagnostics(None)
     recovered = recover_expired_submission_leases(
         database,
+        corp_id=_ACTOR.corp_id,
         now=now + timedelta(seconds=121),
         diagnostics=diagnostics,
     )
@@ -860,6 +875,18 @@ def test_verified_submission_links_attachments_atomically_and_resumes_partial_li
         return [(row.upload_status, row.linked_at, row.status_version) for row in rows]
 
     before = upload_state()
+    # Even a fully linked historical upload set must wait for verified success.
+    assert list_due_linked_local_release_candidates(database, corp_id=_ACTOR.corp_id)[0] == ()
+    if already_linked:
+        with pytest.raises(ReimbursementSubmissionConflict):
+            finalize_local_upload_release(
+                database,
+                corp_id=submission.corp_id,
+                user_id=submission.originator_user_id,
+                submission_id=submission_id,
+                upload_id=original.id,
+                expected_status_version=original.status_version,
+            )
 
     def finish(process_instance_id: str = "oa-instance-1"):
         return complete_verified_submission(
@@ -903,6 +930,14 @@ def test_verified_submission_links_attachments_atomically_and_resumes_partial_li
     assert persisted.business_id == "business-1"
     assert persisted.lease_token is None
     assert persisted.approval_url == "dingtalk://oa-instance-1"
+    assert list_due_linked_local_release_candidates(database, corp_id="corp-other")[0] == ()
+    candidates, _ = list_due_linked_local_release_candidates(database, corp_id=_ACTOR.corp_id)
+    assert {item.upload_id for item in candidates} == set(upload_ids)
+    # Once SUBMITTED, the database prevents loss of a frozen manifest entry.
+    with pytest.raises(IntegrityError, match="cannot lose uploads"):
+        database.delete(database.get(ReimbursementUpload, generated.id))
+        database.flush()
+    database.rollback()
 
 
 def test_discarded_generated_excel_can_be_removed_under_generation_lease(
@@ -913,6 +948,7 @@ def test_discarded_generated_excel_can_be_removed_under_generation_lease(
     result = _create(database, draft, now=now)
     claim = claim_due_submission(
         database,
+        corp_id=_ACTOR.corp_id,
         worker_id="worker-1",
         lease_seconds=60,
         now=now,
@@ -1004,7 +1040,9 @@ def test_explicit_oa_rejection_can_enter_and_complete_orphan_cleanup(
     assert database.get(ReimbursementSubmission, submission.id).status == (
         ReimbursementSubmissionStatus.FAILED_FINAL.value
     )
-    cleanup_candidates, _ = list_due_linked_local_release_candidates(database)
+    cleanup_candidates, _ = list_due_linked_local_release_candidates(
+        database, corp_id=_ACTOR.corp_id,
+    )
     assert {item.upload_id for item in cleanup_candidates} == {original.id, generated.id}
     for candidate in cleanup_candidates:
         finalize_local_upload_release(

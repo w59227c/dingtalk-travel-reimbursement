@@ -91,11 +91,18 @@ from app.services.oa_template_profiles import (
     validate_template_mapping,
     validate_travel_template_mapping,
 )
+from app.services.process_jobs import (
+    KillableProcessRunner,
+    ProcessJobResourceLimit,
+    ProcessJobTimeout,
+)
 from app.services.receipt_bundle import (
-    ReceiptBundleSource,
-    generate_receipt_bundle,
+    BUNDLE_TIMEOUT_SECONDS,
+    ReceiptBundleEntry,
+    render_receipt_bundle,
 )
 from app.services.reimbursement_drafts import validate_draft_file_references
+from app.services.reimbursement_file_errors import attachment_read_error
 from app.services.reimbursement_quota import (
     ReimbursementQuotaCoordinator,
     ReimbursementQuotaError,
@@ -103,14 +110,7 @@ from app.services.reimbursement_quota import (
 from app.services.reimbursement_quota import (
     SubmissionLease as QuotaSubmissionLease,
 )
-from app.services.reimbursement_staging import (
-    InvalidStorageKey,
-    ReimbursementStaging,
-    ReimbursementStagingError,
-    StagingIntegrityError,
-    StagingLayoutError,
-    StagingObjectNotFound,
-)
+from app.services.reimbursement_staging import ReimbursementStaging, ReimbursementStagingError
 from app.services.reimbursement_submissions import (
     ReimbursementSubmissionConflict,
     UploadCheckpoint,
@@ -461,11 +461,13 @@ class SnapshotSubmissionMaterializer:
         workflow: DingTalkWorkflowClient,
         staging: ReimbursementStaging,
         excel_template_path: Path,
+        file_worker_limits: dict[str, int],
         approval_url_factory: Callable[[str], str] | None = None,
     ) -> None:
         self._workflow = workflow
         self._staging = staging
         self._excel_template_path = Path(excel_template_path)
+        self._file_worker_limits = file_worker_limits
         self._approval_url_factory = approval_url_factory
 
     async def validate(
@@ -733,31 +735,33 @@ class SnapshotSubmissionMaterializer:
     def generate_bundle(self, job: SubmissionJob) -> tuple[str, str, bytes]:
         snapshot = self._snapshot(job)
 
-        def sources():
-            for source in snapshot.original_files:
-                upload = SubmissionUpload(
-                    id=source.draft_file_id,
-                    status_version=1,
-                    status=ReimbursementUploadStatus.PENDING,
-                    file_name=source.file_name,
-                    file_type=source.file_type,
-                    media_type=source.media_type,
-                    size_bytes=source.size_bytes,
-                    sha256=source.sha256,
-                    local_storage_key=source.storage_key,
-                )
-                yield ReceiptBundleSource(
-                    source.file_name, source.file_type, self.read_upload(job, upload)
-                )
-
-        content = generate_receipt_bundle(sources(), max_bytes=self._staging.max_object_bytes)
+        manifest = [ReceiptBundleEntry.from_snapshot(item) for item in snapshot.original_files]
+        # The serial submission worker calls this synchronous step in a dedicated
+        # thread. Its one-shot runner reaps the child before any quota is reserved.
+        runner = KillableProcessRunner(max_waiters=0)
+        try:
+            content = asyncio.run(runner.run(
+                render_receipt_bundle, manifest, self._staging, self._file_worker_limits,
+                timeout_seconds=BUNDLE_TIMEOUT_SECONDS,
+            ))
+        except ProcessJobTimeout as exc:
+            raise ApiError(
+                "REIMBURSEMENT_BUNDLE_TIMEOUT", "票据汇总超时，请压缩较大的材料后重试", 422,
+            ) from exc
+        except ProcessJobResourceLimit as exc:
+            raise ApiError(
+                "REIMBURSEMENT_BUNDLE_RESOURCE_LIMIT",
+                "票据汇总超过处理资源限制，请压缩较大的材料后重试", 422,
+            ) from exc
+        if not isinstance(content, bytes):
+            raise ApiError(*content)
         return snapshot_document_filename(snapshot, pdf=True), "application/pdf", content
 
     def read_upload(self, _job: SubmissionJob, upload: SubmissionUpload) -> bytes:
         if not upload.local_storage_key:
             raise ApiError(
                 "REIMBURSEMENT_LOCAL_FILE_MISSING",
-                "待提交附件存储信息不完整",
+                "待提交附件存储信息不完整，请联系管理员核对备份",
                 500,
             )
         if upload.size_bytes is None or upload.sha256 is None:
@@ -772,24 +776,8 @@ class SnapshotSubmissionMaterializer:
                 expected_size=upload.size_bytes,
                 expected_sha256=upload.sha256,
             )
-        except StagingObjectNotFound:
-            raise ApiError(
-                "REIMBURSEMENT_LOCAL_FILE_MISSING",
-                "锁定的待提交附件已不存在",
-                409,
-            ) from None
-        except (InvalidStorageKey, StagingIntegrityError, StagingLayoutError):
-            raise ApiError(
-                "REIMBURSEMENT_LOCAL_FILE_CHANGED",
-                "锁定的待提交附件已损坏或发生变化",
-                409,
-            ) from None
-        except ReimbursementStagingError:
-            raise ApiError(
-                "REIMBURSEMENT_STAGING_UNAVAILABLE",
-                "报销附件暂存服务暂时不可用",
-                503,
-            ) from None
+        except (ReimbursementStagingError, OSError) as exc:
+            raise attachment_read_error(exc, context="submission") from None
 
     def build_create_command(
         self,
@@ -963,6 +951,7 @@ class DatabaseSubmissionState:
     def __init__(
         self,
         *,
+        corp_id: str,
         session_factory: sessionmaker[Session],
         worker_id: str,
         quota: ReimbursementQuotaCoordinator,
@@ -975,6 +964,7 @@ class DatabaseSubmissionState:
             raise ValueError("worker_id must not be blank")
         if generated_reservation_seconds < 30:
             raise ValueError("generated_reservation_seconds must be at least thirty")
+        self._corp_id = corp_id
         self._session_factory = session_factory
         self._worker_id = worker_id
         self._quota = quota
@@ -995,6 +985,7 @@ class DatabaseSubmissionState:
         with self._session_factory() as database:
             claim = claim_due_submission(
                 database,
+                corp_id=self._corp_id,
                 worker_id=worker_id,
                 lease_seconds=lease_seconds,
                 now=now,
@@ -1585,25 +1576,34 @@ class LinkedLocalFileMaintenance:
     def __init__(
         self,
         *,
+        corp_id: str,
         session_factory: sessionmaker[Session],
         staging: ReimbursementStaging,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
+        self._corp_id = corp_id
         self._session_factory = session_factory
         self._staging = staging
         self._clock = clock or _utc_now
         self._upload_cursor: str | None = None
         self._source_cursor: str | None = None
 
+    async def _database_call(self, operation: Callable[..., _T], **kwargs: object) -> _T:
+        def run() -> _T:
+            with self._session_factory() as database:
+                return operation(database, **kwargs)
+
+        return await asyncio.to_thread(run)
+
     async def release_linked_local_files(self, *, limit: int) -> int:
         release_at = self._clock()
-        with self._session_factory() as database:
-            candidates, self._upload_cursor = list_due_linked_local_release_candidates(
-                database,
-                limit=limit,
-                now=release_at,
-                after_id=self._upload_cursor,
-            )
+        candidates, self._upload_cursor = await self._database_call(
+            list_due_linked_local_release_candidates,
+            corp_id=self._corp_id,
+            limit=limit,
+            now=release_at,
+            after_id=self._upload_cursor,
+        )
         released = 0
         for candidate in candidates:
             try:
@@ -1614,16 +1614,15 @@ class LinkedLocalFileMaintenance:
                     expected_sha256=candidate.sha256,
                     missing_ok=True,
                 )
-                with self._session_factory() as database:
-                    finalize_local_upload_release(
-                        database,
-                        corp_id=candidate.corp_id,
-                        user_id=candidate.user_id,
-                        submission_id=candidate.submission_id,
-                        upload_id=candidate.upload_id,
-                        expected_status_version=candidate.upload_status_version,
-                        now=release_at,
-                    )
+                await self._database_call(
+                    finalize_local_upload_release,
+                    corp_id=candidate.corp_id,
+                    user_id=candidate.user_id,
+                    submission_id=candidate.submission_id,
+                    upload_id=candidate.upload_id,
+                    expected_status_version=candidate.upload_status_version,
+                    now=release_at,
+                )
                 released += 1
             except ReimbursementSubmissionConflict:
                 continue
@@ -1636,13 +1635,13 @@ class LinkedLocalFileMaintenance:
                         "exception_type": type(exc).__name__,
                     },
                 )
-        with self._session_factory() as database:
-            source_candidates, self._source_cursor = list_due_bundled_source_release_candidates(
-                database,
-                limit=limit,
-                now=release_at,
-                after_id=self._source_cursor,
-            )
+        source_candidates, self._source_cursor = await self._database_call(
+            list_due_bundled_source_release_candidates,
+            corp_id=self._corp_id,
+            limit=limit,
+            now=release_at,
+            after_id=self._source_cursor,
+        )
         for candidate in source_candidates:
             try:
                 await asyncio.to_thread(
@@ -1652,8 +1651,9 @@ class LinkedLocalFileMaintenance:
                     expected_sha256=candidate.sha256,
                     missing_ok=True,
                 )
-                with self._session_factory() as database:
-                    finalize_bundled_source_release(database, candidate=candidate, now=release_at)
+                await self._database_call(
+                    finalize_bundled_source_release, candidate=candidate, now=release_at
+                )
                 released += 1
             except ReimbursementSubmissionConflict:
                 continue
@@ -2899,10 +2899,11 @@ def _relate_field_matches(expected_raw: str, actual: WorkflowFormValue) -> bool:
             or len(expected) != len(set(expected))
         ):
             return False
-        if actual.value is not None and _strict_json_value(actual.value) == expected:
-            return True
+        display = _strict_json_value(actual.value) if actual.value is not None else None
         if actual.ext_value is None:
-            return False
+            # Older responses can echo IDs directly. An explicit relation list
+            # is authoritative whenever present, even if the display matches.
+            return display == expected
         ext_value = _strict_json_value(actual.ext_value)
         if not isinstance(ext_value, dict) or set(ext_value) != {"list"}:
             return False

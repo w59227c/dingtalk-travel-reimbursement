@@ -1,4 +1,4 @@
-import ElementPlus from 'element-plus'
+import ElementPlus, { ElMessageBox } from 'element-plus'
 import { createPinia, setActivePinia } from 'pinia'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -43,6 +43,29 @@ describe('TripSubsidyCard', () => {
       global: { plugins: [ElementPlus] },
     })
   }
+
+  it.each([false, true])('asks before rebuilding ambiguous legacy attendance, mobile=%s', async (mobile) => {
+    const expense = useExpenseStore()
+    expense.legacySubsidyReviewRequired = true
+    Object.assign(expense.trip, {
+      startDate: '2026-09-01', endDate: '2026-09-05', attendanceDates: ['2026-09-03'],
+    })
+    const wrapper = mountCard('same_city_project', approvals, false, mobile)
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValueOnce('cancel').mockResolvedValueOnce('confirm' as never)
+    try {
+      expect(wrapper.text()).toContain('2026-09-03')
+      const action = wrapper.get('[data-testid="restart-legacy-subsidy"]')
+      await action.trigger('click')
+      await flushPromises()
+      expect(expense.trip.attendanceDates).toEqual(['2026-09-03'])
+      expect(expense.subsidyTrips).toEqual([])
+      await action.trigger('click')
+      await flushPromises()
+      expect(wrapper.findAll('.subsidy-item')).toHaveLength(2)
+      expect(expense.subsidyTrips.map(item => item.attendanceDates)).toEqual([undefined, undefined])
+      expect(expense.policyInputError).toContain('核对并选择')
+    } finally { confirm.mockRestore() }
+  })
 
   it('creates one subsidy editor for every non-overlapping approval', () => {
     const wrapper = mountCard()

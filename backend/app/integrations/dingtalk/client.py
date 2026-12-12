@@ -580,17 +580,16 @@ def _payload_error(
 def normalize_workflow_identifier(
     value: object, *, max_length: int = MAX_WORKFLOW_IDENTIFIER_LENGTH,
 ) -> str | None:
-    if not isinstance(value, str):
-        return None
-    normalized = value.strip()
-    if not 1 <= len(normalized) <= max_length:
+    # Check the wire value first. strip() also removes tabs and line breaks,
+    # which must never turn an invalid create response into a usable ID.
+    if not isinstance(value, str) or not 1 <= len(value) <= max_length:
         return None
     if any(
-        ord(character) < 32 or ord(character) == 127 or 0xD800 <= ord(character) <= 0xDFFF
-        for character in normalized
+        ord(char) < 32 or 127 <= ord(char) <= 159 or 0xD800 <= ord(char) <= 0xDFFF
+        for char in value
     ):
         return None
-    return normalized
+    return value.strip() or None
 
 
 def _legacy_timeout(payload: dict[str, Any]) -> bool:

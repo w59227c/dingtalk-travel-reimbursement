@@ -438,7 +438,7 @@ class DingTalkWorkflowClient:
         )
 
     async def _read_process_instance_payload(self, process_instance_id: str) -> dict[str, Any]:
-        instance_id = _required_identifier(
+        instance_id = _read_approval_id(
             process_instance_id,
             field_name="process_instance_id",
         )
@@ -532,7 +532,7 @@ def normalize_instance_id_page(
     seen: set[str] = set()
     try:
         for raw_id in raw_ids:
-            instance_id = _required_identifier(raw_id, field_name="process_instance_id")
+            instance_id = _read_approval_id(raw_id, field_name="process_instance_id")
             if instance_id in seen:
                 raise ValueError
             seen.add(instance_id)
@@ -558,11 +558,16 @@ def normalize_process_instance_summary(
     if not isinstance(result, dict):
         raise _instance_detail_error()
     try:
+        instance_id = _read_approval_id(process_instance_id, field_name="process_instance_id")
+        # Some detail responses omit the ID. Every echo that is present must agree.
+        for key in ("processInstanceId", "instanceId"):
+            if key in result and _read_approval_id(result[key], field_name=key) != instance_id:
+                raise ValueError
         approval_result = _optional_bounded_text(result.get("result"), max_length=64)
         return WorkflowApprovalSummary(
-            instance_id=_required_identifier(process_instance_id, field_name="process_instance_id"),
+            instance_id=instance_id,
             title=_required_bounded_text(result.get("title"), max_length=1024),
-            business_id=_required_identifier(result.get("businessId"), field_name="business_id"),
+            business_id=_read_approval_id(result.get("businessId"), field_name="business_id"),
             originator_user_id=_required_identifier(
                 result.get("originatorUserId"), field_name="originator_user_id"
             ),
@@ -1265,6 +1270,15 @@ def _required_identifier(value: object, *, field_name: str) -> str:
     normalized = normalize_workflow_identifier(value)
     if normalized is None:
         raise ValueError(f"{field_name} is invalid")
+    return normalized
+
+
+def _read_approval_id(value: object, *, field_name: str) -> str:
+    # A matching candidate may be readable but too long to bind. Keep the
+    # original evidence for manual review, even when trimming would make it fit.
+    normalized = _required_identifier(value, field_name=field_name)
+    if isinstance(value, str) and len(value) > MAX_OA_PROCESS_INSTANCE_ID_LENGTH:
+        return value
     return normalized
 
 

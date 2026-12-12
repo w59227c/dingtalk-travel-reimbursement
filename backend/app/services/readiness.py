@@ -10,10 +10,13 @@ from uuid import uuid4
 
 from sqlalchemy import Engine, inspect, text
 
+import app.models  # noqa: F401  -- register every mapped table before inspecting metadata
 from app.core.config import Settings
+from app.database.base import Base
 from app.ocr.model_artifacts import model_directory_ready
 from app.services.excel_generator import load_validated_template
 from app.services.reimbursement_staging import StagingArea
+from app.services.temp_files import temp_storage_has_capacity, temp_storage_quota_status
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,154 +27,8 @@ class ReadinessReport:
 
 _EXPECTED_ALEMBIC_REVISION = "20261203_0033"
 _REQUIRED_COLUMNS = {
-    "oa_template_profiles": {
-        "profile_key",
-        "process_code",
-        "template_name",
-        "schema_fingerprint",
-        "confirmed_schema_fingerprint",
-        "schema_json",
-        "mapping_json",
-        "config_version",
-        "draft_binding_version",
-        "allowed_travel_process_codes_json",
-        "travel_profiles_json",
-        "compatibility_status",
-        "confirmed_by_user_id",
-        "last_checked_at",
-        "confirmed_at",
-        "created_at",
-        "updated_at",
-    },
-    "settings": {"key", "value"},
-    "receipt_keyword_mappings": {
-        "id",
-        "keyword",
-        "normalized_keyword",
-        "category_id",
-        "transport_type",
-        "welfare_type",
-    },
-    "sessions": {
-        "session_id_hash",
-        "dingtalk_user_id",
-        "dingtalk_union_id",
-        "name",
-        "corp_id",
-        "departments_json",
-        "current_department_id",
-        "current_department_name",
-        "csrf_token_hash",
-        "is_admin",
-        "created_at",
-        "expires_at",
-        "last_seen_at",
-    },
-    "reimbursement_drafts": {
-        "id",
-        "corp_id",
-        "owner_user_id",
-        "operator_user_id",
-        "kind",
-        "status",
-        "revision",
-        "template_process_code",
-        "template_config_version",
-        "schema_fingerprint",
-        "expires_at",
-        "locked_at",
-        "recovery_source_draft_id",
-        "recovery_pending",
-        "workspace_retired",
-    },
-    "reimbursement_draft_files": {
-        "id",
-        "draft_id",
-        "upload_operation_id",
-        "processing_role",
-        "attachment_kind",
-        "file_status",
-        "storage_key",
-        "part_storage_key",
-        "reserved_bytes",
-        "reservation_expires_at",
-        "size_bytes",
-        "sha256",
-        "ocr_status",
-    },
-    "reimbursement_draft_related_approvals": {
-        "originator_department_id",
-        "source_travel_type_value",
-        "id",
-        "draft_id",
-        "corp_id",
-        "owner_user_id",
-        "sort_order",
-        "process_instance_id",
-        "travel_profile_key",
-        "process_code",
-        "catalog_config_version",
-        "travel_schema_fingerprint",
-        "listed_from_ms",
-        "listed_to_ms",
-        "travel_start_date",
-        "travel_end_date",
-        "title",
-        "business_id",
-        "instance_created_at",
-        "verified_at",
-        "created_at",
-        "updated_at",
-    },
-    "reimbursement_submissions": {
-        "id",
-        "draft_id",
-        "corp_id",
-        "originator_user_id",
-        "operator_user_id",
-        "idempotency_key_hash",
-        "status",
-        "resume_status",
-        "status_version",
-        "snapshot_version",
-        "oa_create_started_at",
-        "oa_request_json",
-        "oa_request_hash",
-        "process_instance_id",
-        "business_id",
-        "approval_url",
-        "submitted_at",
-    },
-    "reimbursement_submission_recovery_audits": {
-        "id",
-        "submission_id",
-        "corp_id",
-        "admin_user_id",
-        "action",
-        "verification_note",
-        "process_instance_id",
-        "status_before",
-        "status_after",
-        "status_version_before",
-        "created_at",
-    },
-    "reimbursement_uploads": {
-        "id",
-        "submission_id",
-        "draft_id",
-        "source_draft_file_id",
-        "role",
-        "local_storage_key",
-        "local_part_storage_key",
-        "local_status",
-        "upload_status",
-        "status_version",
-        "space_id",
-        "file_id",
-        "linked_at",
-        "cleaned_at",
-        "local_deleted_at",
-    },
+    table.name: frozenset(column.name for column in table.columns)
+    for table in Base.metadata.tables.values()
 }
 
 
@@ -234,14 +91,22 @@ def _template_ready(template_path: Path) -> bool:
     )
 
 
-def _temp_storage_ready(temp_dir: Path) -> bool:
+_TEMP_PROBE_ENTRY_LIMIT = 1024
+
+
+def _temp_storage_status(settings: Settings) -> str:
+    temp_dir = settings.temp_dir
     try:
         directory_stat = temp_dir.lstat()
+        if stat.S_ISLNK(directory_stat.st_mode) or not stat.S_ISDIR(directory_stat.st_mode):
+            return "not_ready"
+        if not os.access(temp_dir, os.R_OK | os.W_OK | os.X_OK):
+            return "not_ready"
+        if not temp_storage_has_capacity(settings):
+            return "full"
+        return temp_storage_quota_status(settings, max_entries=_TEMP_PROBE_ENTRY_LIMIT)
     except OSError:
-        return False
-    if stat.S_ISLNK(directory_stat.st_mode) or not stat.S_ISDIR(directory_stat.st_mode):
-        return False
-    return os.access(temp_dir, os.W_OK | os.X_OK)
+        return "not_ready"
 
 
 def _open_directory_no_follow(directory: Path) -> int:
@@ -382,14 +247,16 @@ def check_readiness(settings: Settings, engine: Engine) -> ReadinessReport:
 
     database_ok = _database_ready(engine)
     template_ok = _template_ready(settings.excel_template_path)
-    temp_ok = _temp_storage_ready(settings.temp_dir)
+    temp_status = _temp_storage_status(settings)
+    # Transient upload pressure must not take draft reads and recovery offline.
+    temp_ok = temp_status != "not_ready"
     staging_ok = _reimbursement_staging_ready(settings)
     ocr_ok, ocr_status = _ocr_readiness(settings)
     dingtalk_ok, dingtalk_status = _dingtalk_configuration_readiness(settings)
     checks = {
         "database": "ok" if database_ok else "not_ready",
         "excelTemplate": "ok" if template_ok else "not_ready",
-        "tempStorage": "ok" if temp_ok else "not_ready",
+        "tempStorage": temp_status,
         "reimbursementStaging": "ok" if staging_ok else "not_ready",
         "ocr": ocr_status,
         "dingtalkConfiguration": dingtalk_status,

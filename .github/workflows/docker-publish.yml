@@ -57,7 +57,7 @@ jobs:
   frontend:
     name: Frontend tests, lint and config checks
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -75,6 +75,18 @@ jobs:
         run: sh scripts/check-nginx-policy.sh
       - name: Validate server Compose variants
         run: make compose-config-release
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version-file: backend/.python-version
+      - name: Prepare local browser smoke dependencies
+        run: |
+          python -m pip install uv==0.12.9
+          uv sync --project backend --locked --extra dev --extra ocr
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libreoffice-calc fonts-noto-cjk
+          npm --prefix frontend run test:browser:install -- --with-deps
+      - name: Test desktop and mobile against disposable local services
+        run: make browser-smoke
 
   pull-request-images:
     name: Verify PR images without registry credentials
@@ -89,10 +101,15 @@ jobs:
         with:
           persist-credentials: false
       - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
-      - name: Add excluded environment canaries
+      - name: Add synthetic environment and private export canaries
         run: |
           for directory in . backend frontend; do
             printf '%s\n' 'EXPENSE_CI_ENV_CANARY=never-bake-runtime-credentials-9c02e28f' > "$directory/.env.ci-canary"
+          done
+          for directory in backend/app frontend/public; do
+            for file in ci.private.json production-oa-ci.json; do
+              printf '%s\n' '{"synthetic":"never-bake-runtime-credentials-9c02e28f"}' > "$directory/$file"
+            done
           done
       - name: Build final images in parallel
         uses: docker/bake-action@82490499d2e5613fcead7e128237ef0b0ea210f7 # v7.0.0
@@ -141,10 +158,15 @@ jobs:
             exit 1
           fi
       - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
-      - name: Add excluded environment canaries
+      - name: Add synthetic environment and private export canaries
         run: |
           for directory in . backend frontend; do
             printf '%s\n' 'EXPENSE_CI_ENV_CANARY=never-bake-runtime-credentials-9c02e28f' > "$directory/.env.ci-canary"
+          done
+          for directory in backend/app frontend/public; do
+            for file in ci.private.json production-oa-ci.json; do
+              printf '%s\n' '{"synthetic":"never-bake-runtime-credentials-9c02e28f"}' > "$directory/$file"
+            done
           done
       - name: Build final images in parallel
         uses: docker/bake-action@82490499d2e5613fcead7e128237ef0b0ea210f7 # v7.0.0

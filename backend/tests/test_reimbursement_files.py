@@ -34,6 +34,7 @@ from app.models.reimbursement import (
 from app.models.session import UserSession
 from app.ocr.engine import FakeOcrEngine
 from app.ocr.types import OcrLine
+from app.schemas.reimbursements import ReimbursementDraftInput
 from app.services import reimbursement_files
 from app.services.dingtalk import DepartmentIdentity, DingTalkIdentity
 from app.services.file_coordination import SessionFilesRetired, UploadBusy
@@ -102,11 +103,15 @@ def _insert_draft(
     *,
     revision: int = 1,
     amount: str = "44.89",
+    legacy_subsidy: bool = False,
     owner_user_id: str = "mock-user",
     operator_user_id: str | None = None,
     department_id: str = "100",
     department_name: str = "测试部门",
 ) -> str:
+    data = _draft_input(amount=amount)
+    if not legacy_subsidy:
+        data.pop("trip")
     with client.app.state.database_session_factory() as database:
         draft = ReimbursementDraft(
             corp_id="corp-fixed",
@@ -120,7 +125,7 @@ def _insert_draft(
             template_config_version=1,
             schema_fingerprint="a" * 64,
             input_json=json.dumps(
-                _draft_input(amount=amount),
+                data,
                 ensure_ascii=False,
                 separators=(",", ":"),
                 sort_keys=True,
@@ -418,6 +423,49 @@ def test_locked_draft_lists_only_purged_file_metadata_referenced_by_submitted_in
     files = listed.json()["data"]["items"]
     assert [item["id"] for item in files] == [source_id, itinerary_id]
     assert [item["status"] for item in files] == ["PURGED", "PURGED"]
+
+
+@pytest.mark.parametrize("diagnostic", [False, True])
+def test_unfinished_upload_preserves_earlier_material_and_allows_retry(
+    client_factory, diagnostic,
+):
+    client = client_factory(
+        auth_mock_enabled=True, admin_user_ids="mock-user", upload_spool_memory_bytes=1,
+    )
+    csrf = str(mock_login(client)["csrfToken"])
+    draft_id = _insert_draft(client)
+    first = _upload(client, csrf, draft_id, revision=1)
+    assert first.status_code == 201
+    files = f"/api/reimbursements/drafts/{draft_id}/files"
+    saved = client.get(files).json()["data"]
+    usage = client.app.state.reimbursement_quota.usage()
+    image = _image_bytes(color="red")
+    path = (
+        "/api/admin/receipts/diagnose"
+        if diagnostic else f"{files}?expectedRevision=2&role=EXPENSE_SOURCE"
+    )
+    failed = client.post(
+        path,
+        headers={
+            "X-CSRF-Token": csrf,
+            "Content-Type": "multipart/form-data; boundary=broken",
+        },
+        content=(
+            b'--broken\r\nContent-Disposition: form-data; name="files[]"; '
+            b'filename="second.png"\r\nContent-Type: image/png\r\n\r\n'
+            + image + b"\r\n--broken\r\n"
+        ),
+    )
+    assert failed.status_code == 400
+    assert failed.json()["error"]["code"] == "MALFORMED_MULTIPART"
+    assert not list((client.app.state.settings.temp_dir / ".spool").glob("*.spool"))
+    assert client.get(files).json()["data"] == saved
+    assert client.app.state.reimbursement_quota.usage() == usage
+    retried = _upload(client, csrf, draft_id, revision=2, name="second.png", content=image)
+    assert retried.status_code == 201, retried.text
+    assert client.get(files).json()["data"]["items"] == [
+        first.json()["data"]["file"], retried.json()["data"]["file"],
+    ]
 
 
 def test_upload_releases_sync_session_before_reading_multipart(
@@ -1156,16 +1204,52 @@ def test_expense_source_conversion_reports_missing_or_changed_original(
     )
 
     assert response.status_code == 409, response.text
-    assert response.json()["error"] == {
-        "code": "REIMBURSEMENT_DRAFT_FILE_CHANGED",
-        "message": "附件已丢失或内容发生变化，请重新上传",
-    }
+    detail = response.json()["error"]
+    assert detail["code"] == "REIMBURSEMENT_DRAFT_FILE_CHANGED"
+    assert ("先删除" if damage == "missing" else "联系管理员") in detail["message"]
     with client.app.state.database_session_factory() as database:
         assert database.get(ReimbursementDraft, draft_id).revision == 2
         stored_file = database.get(ReimbursementDraftFile, file_id)
         assert stored_file.processing_role == "ATTACHMENT_ONLY"
         assert stored_file.attachment_kind == "hotel_bill"
     assert not list((client.app.state.settings.temp_dir / ".spool").glob("ocr-*"))
+
+
+@pytest.mark.parametrize("bulk", [False, True])
+def test_changed_original_retains_quota_and_reports_recovery_until_restored(client_factory, bulk):
+    client = client_factory(auth_mock_enabled=True)
+    csrf = str(mock_login(client)["csrfToken"])
+    headers = {"X-CSRF-Token": csrf}
+    draft_id = _insert_draft(client)
+    uploaded = _upload(client, csrf, draft_id, revision=1, role="ATTACHMENT_ONLY")
+    file_id = uploaded.json()["data"]["file"]["id"]
+    with client.app.state.database_session_factory() as database:
+        file = database.get(ReimbursementDraftFile, file_id)
+        path = client.app.state.reimbursement_staging.root / file.storage_key
+    original = path.read_bytes()
+    damaged = original[:-1] + bytes([original[-1] ^ 1])
+    path.write_bytes(damaged)
+    base = f"/api/reimbursements/drafts/{draft_id}/files"
+    failed = (
+        client.post(f"{base}/clear", json={"expectedRevision": 2}, headers=headers)
+        if bulk else client.delete(f"{base}/{file_id}?expectedRevision=2", headers=headers)
+    )
+    assert failed.status_code == 409
+    detail = failed.json()["error"]
+    assert detail["code"] == "REIMBURSEMENT_DRAFT_FILE_CHANGED"
+    assert "联系管理员" in detail["message"] and "重试删除" in detail["message"]
+    assert path.read_bytes() == damaged
+    assert client.app.state.reimbursement_quota.usage().reserved_bytes == len(original)
+    pending = client.get(base).json()["data"]
+    assert pending["items"][0]["status"] == "DELETING"
+
+    path.write_bytes(original)
+    retry = client.delete(
+        f"{base}/{file_id}", params={"expectedRevision": pending["revision"]}, headers=headers,
+    )
+    assert retry.status_code == 200, retry.text
+    assert not path.exists()
+    assert client.app.state.reimbursement_quota.usage().reserved_bytes == 0
 
 
 def test_hotel_date_edits_validate_combined_fields_and_allow_clearing(client_factory) -> None:
@@ -1636,14 +1720,19 @@ def test_ocr_completion_requires_the_original_live_session(
 
 
 @pytest.mark.parametrize("auto_classify", [False, True])
-def test_ocr_failure_and_symlink_are_persisted_without_content_or_path_leak(
+@pytest.mark.parametrize("damage", ["symlink", "missing", "hash_mismatch"])
+def test_ocr_original_failure_is_actionable_and_persisted_without_content_or_path_leak(
     client_factory,
     tmp_path: Path,
     auto_classify: bool,
+    damage: str,
 ) -> None:
     client = client_factory(
         auth_mock_enabled=True, admin_user_ids="mock-user",
-        ocr_enabled=True, ocr_engine=FakeOcrEngine(),
+        ocr_enabled=True, ocr_engine=FakeOcrEngine({"*": [
+            OcrLine("铁路电子客票 G123", 1), OcrLine("乘车日期 2026年6月30日", 1),
+            OcrLine("票价 ￥454.00", 1),
+        ]}),
     )
     csrf = str(mock_login(client)["csrfToken"])
     draft_id = _insert_draft(client)
@@ -1657,10 +1746,22 @@ def test_ocr_failure_and_symlink_are_persisted_without_content_or_path_leak(
         file = database.get(ReimbursementDraftFile, file_id)
         assert file is not None
         storage_path = client.app.state.reimbursement_staging.root / file.storage_key
-    storage_path.unlink()
-    secret = tmp_path / "do-not-read.txt"
-    secret.write_text("VERY-SECRET-RECEIPT-CONTENT")
-    storage_path.symlink_to(secret)
+        draft = database.get(ReimbursementDraft, draft_id)
+        if not auto_classify:
+            form = _draft_input()
+            form["items"][0]["sourceFileId"] = file_id
+            draft.input_json = json.dumps(form)
+            database.commit()
+        before = draft.input_json
+    original = storage_path.read_bytes()
+    if damage == "hash_mismatch":
+        storage_path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+    else:
+        storage_path.unlink()
+        if damage == "symlink":
+            secret = tmp_path / "do-not-read.txt"
+            secret.write_text("VERY-SECRET-RECEIPT-CONTENT")
+            storage_path.symlink_to(secret)
 
     response = client.post(
         f"/api/reimbursements/drafts/{draft_id}/files/{file_id}/ocr",
@@ -1673,7 +1774,10 @@ def test_ocr_failure_and_symlink_are_persisted_without_content_or_path_leak(
     assert file_data["ocrStatus"] == "FAILED"
     result_key = "materialClassification" if auto_classify else "ocrResult"
     error = file_data[result_key]["error"]
-    assert error["code"] == "OCR_FAILED"
+    assert error["code"] == "REIMBURSEMENT_DRAFT_FILE_CHANGED"
+    assert ("先删除" if damage == "missing" else "联系管理员") in error["message"]
+    assert "手工填写" not in error["message"]
+    assert ("删除" in error["message"]) == (damage == "missing")
     assert error["requestId"] == response.headers["X-Request-ID"]
     if auto_classify:
         assert file_data["ocrResult"] is None
@@ -1685,7 +1789,7 @@ def test_ocr_failure_and_symlink_are_persisted_without_content_or_path_leak(
     assert events.status_code == 200
     latest = events.json()["data"]["latest"]
     assert latest["status"] == 200
-    assert latest["errorCode"] == "OCR_FAILED"
+    assert latest["errorCode"] == "REIMBURSEMENT_DRAFT_FILE_CHANGED"
     stage, = latest["ocrStages"]
     assert stage == {
         "stage": "read_file", "outcome": "failed", "durationMs": stage["durationMs"],
@@ -1698,28 +1802,89 @@ def test_ocr_failure_and_symlink_are_persisted_without_content_or_path_leak(
     assert "VERY-SECRET" not in response.text
     assert str(client.app.state.reimbursement_staging.root) not in response.text
     assert not list((client.app.state.settings.temp_dir / ".spool").glob("ocr-*"))
+    assert client.app.state.reimbursement_quota.usage().reserved_bytes == len(original)
+    with client.app.state.database_session_factory() as database:
+        assert database.get(ReimbursementDraft, draft_id).input_json == before
+    assert listed[0]["status"] == "ACTIVE" and listed[0]["ocrStatus"] == "FAILED"
+
+    if damage == "symlink":
+        assert storage_path.is_symlink()
+        return
+    url = f"/api/reimbursements/drafts/{draft_id}/files/{file_id}"
+    headers = {"X-CSRF-Token": csrf}
+    if damage == "missing":
+        assert client.delete(url, headers=headers, params={"expectedRevision": 3}).is_success
+        assert client.app.state.reimbursement_quota.usage().reserved_bytes == 0
+        assert _upload(client, csrf, draft_id, revision=4, content=original).is_success
+    else:
+        storage_path.write_bytes(original)
+        stale = client.post(f"{url}/ocr", headers=headers, json={"expectedRevision": 2})
+        assert stale.status_code == 409
+        retry = client.post(f"{url}/ocr", headers=headers, json={"expectedRevision": 3})
+        assert retry.status_code == 200, retry.text
+        assert retry.json()["data"]["file"]["ocrStatus"] == "COMPLETE"
+        with client.app.state.database_session_factory() as database:
+            after = database.get(ReimbursementDraft, draft_id).input_json
+            assert ReimbursementDraftInput.model_validate_json(after) == (
+                ReimbursementDraftInput.model_validate_json(before)
+            )
 
 
-def test_excel_preview_recalculates_from_saved_draft_without_submission_side_effects(
+def test_legacy_subsidy_needs_approval_before_excel_preview_and_recalculates_after_linking(
     client_factory,
     monkeypatch,
-    synthetic_preview_catalog,
 ) -> None:
-    from test_reimbursement_drafts import _catalog
+    from test_reimbursement_drafts import FakeTravelWorkflow, _catalog_with_travel, _selection
 
-    from app.services import reimbursement_files
+    from app.core.security import token_hash
+    from app.services import reimbursement_drafts
+    from app.services.excel_preview_tickets import issue_excel_preview_ticket
 
-    monkeypatch.setattr(
-        reimbursement_files, "require_submission_ready_catalog", lambda _: _catalog()
-    )
+    catalog = _catalog_with_travel()
+    catalog.config_version = 1
+
+    async def fresh_catalog(*args, **kwargs):
+        return catalog
+
+    monkeypatch.setattr(reimbursement_files_api, "load_fresh_submission_catalog", fresh_catalog)
+    monkeypatch.setattr(reimbursement_files, "require_submission_ready_catalog", lambda _: catalog)
+    monkeypatch.setattr(reimbursement_drafts, "require_submission_ready_catalog", lambda _: catalog)
     client = client_factory(auth_mock_enabled=True)
-    csrf = str(mock_login(client)["csrfToken"])
-    draft_id = _insert_draft(client, amount="44.89")
+    headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
+    draft_id = _insert_draft(client, legacy_subsidy=True)
+    base = f"/api/reimbursements/drafts/{draft_id}"
+    revision = {"expectedRevision": 1}
+    settings = client.app.state.settings
+    # A native ticket from the old version must not bypass the download check.
+    credential = issue_excel_preview_ticket(
+        draft_id=draft_id, expected_revision=1,
+        session_id_hash=token_hash(
+            client.cookies[settings.session_cookie_name], settings.session_secret,
+        ),
+        secret=settings.session_secret,
+    )
+    for blocked in (
+        client.post(f"{base}/excel-preview-ticket", headers=headers, json=revision),
+        client.get(f"{base}/excel-preview", params=revision),
+        client.get(
+            f"{base}/excel-preview/native", headers={"X-Reimbursement-Download-Token": credential},
+        ),
+        client.post(f"{base}/excel-preview", headers=headers, json=revision),
+        client.post(f"{base}/attachment-preview/excel", headers=headers, json=revision),
+        client.post(f"{base}/review", headers=headers, json=revision),
+    ):
+        assert blocked.status_code == 409, blocked.request.url.path
+        assert blocked.json()["error"]["code"] == "REIMBURSEMENT_DRAFT_NOT_READY"
+        assert "审批" in blocked.json()["error"]["message"]
 
+    client.app.state.dingtalk_workflow = FakeTravelWorkflow()
+    linked = client.put(
+        f"{base}/related-approvals", headers=headers,
+        json={**revision, "selections": [_selection()]},
+    )
+    assert linked.status_code == 200, linked.text
     response = client.post(
-        f"/api/reimbursements/drafts/{draft_id}/excel-preview",
-        headers={"X-CSRF-Token": csrf},
-        json={"expectedRevision": 1},
+        f"{base}/excel-preview", headers=headers, json={"expectedRevision": 2},
     )
 
     assert response.status_code == 200, response.text

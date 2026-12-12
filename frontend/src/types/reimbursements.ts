@@ -82,7 +82,12 @@ export interface ReimbursementDraftInput extends Omit<ExcelGeneratePayload, 'ite
   generalApprovalIds?: string[]
   generalApprovalSummaries?: GeneralApproval[]
   project?: ExcelProjectInput | null
-  editingState?: { includeSubsidy: boolean; trip: TripInput; trips?: TripInput[] }
+  editingState?: {
+    includeSubsidy: boolean
+    legacySubsidyReviewRequired?: boolean
+    trip: TripInput
+    trips?: TripInput[]
+  }
   ocrDispositionVersion: 1
   companyValue: string
   accountingSourceVerified?: boolean

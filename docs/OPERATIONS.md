@@ -11,12 +11,14 @@
 ### 存活与就绪
 
 - `GET /api/health` 只表示 FastAPI 进程存活，不访问依赖。
-- `GET /api/ready` 检查 SQLite、迁移版本和关键表字段、Excel 模板、临时目录及持久暂存权限和空间、钉钉基础配置，以及已启用 OCR 的模型和依赖。响应只给出组件状态。模板和模型的内容校验可复用文件未变化时的结果，实际模型初始化和推理由启动自检完成。
+- `GET /api/ready` 检查 SQLite、迁移版本和全部 ORM 映射表及列名、Excel 模板、临时目录及持久暂存权限和空间、钉钉基础配置，以及已启用 OCR 的模型和依赖。响应只给出组件状态。模板和模型的内容校验可复用文件未变化时的结果，实际模型初始化和推理由启动自检完成。
 - OCR 默认启用并纳入就绪检查；模型、固定 SHA 或锁定的 OCR 运行依赖不完整时返回 503，
-  不会把缺少识别能力的实例标记为就绪。仅诊断或聚焦测试可显式设置 `OCR_ENABLED=false`。
+  不会把缺少识别能力的实例标记为就绪。仅诊断或聚焦测试可显式设置 `OCR_ENABLED=false`。文件预览仍依赖 `pypdfium2`，基础安装已包含该依赖。
 - 生产启动会在独立受限子进程中完成一次真实模型初始化和空白图片推理；自检失败时 FastAPI 不接受流量。
 - Compose 后端 healthcheck 使用 readiness，Web 容器等到后端可接单才启动，并同时检查首页和经代理访问的 `/api/ready`。
   Nginx 通过 Compose 网络的 Docker DNS 更新后端地址，单独重建后端后无需重启 Web。镜像以固定非 root 用户运行，后端没有宿主端口。
+
+监控时单独检查 `checks.tempStorage`。达到逻辑总量上限时为 `busy`，可用磁盘小于预留量加单文件上限时为 `full`，扫描超过 1,024 项时为 `unknown`。这些状态保留已有单据的读取和恢复，上传仍做完整容量检查。检查临时目录的占用和定期回收是否正常，避免删除正在使用的材料。目录本身不可用时就绪探针返回 503。
 
 ### 入口与运行配置
 
@@ -43,6 +45,8 @@ Web 容器以非 root、只读根文件系统、全部 capability drop、no-new-
 根目录的源码 Compose 要求提供 `APP_ENV`，缺值时配置展开失败。`.env.example` 设为
 `development`，`.env.production.example` 设为 `production`。服务器发布镜像的 Compose
 在容器环境中直接固定 `APP_ENV=production`。生产启动仍会拒绝 Mock、占位凭据或过短的 Secret。
+
+SQLite 必须放在临时目录之外。容器内的数据库默认位于 `/app/data/app.db`，源码和发布版 Compose 都把 `TEMP_DIR` 固定为 `/tmp/expense`。直接启动后端时，如遇 `DATABASE_URL must be outside TEMP_DIR`，先停止服务并核实数据库、WAL 和暂存卷的实际位置，完成一致性备份后更正临时目录。不要删除原目录或让新建空库替代业务库。
 
 Compose 将上传缓存保留在 `/tmp/expense` 的 tmpfs，同时把报销原件、票据汇总 PDF 和待提交 Excel
 保存在独立的 `reimbursement_staging` named volume（容器内固定为 `/app/staging`）。两者不能
@@ -97,6 +101,8 @@ Compose 将上传缓存保留在 `/tmp/expense` 的 tmpfs，同时把报销原�
 
 - SQLite 持久卷保存配置、Session、自动保存内容、附件元数据、模板目录、不可变提交快照、任务状态和远端操作检查点。原件、汇总 PDF 和 Excel 保存在独立 `reimbursement_staging` 持久卷。两个持久卷必须做一致性备份和恢复；只恢复一份会造成数据库哈希与文件不匹配，系统应停止提交而不是继续使用错误文件。短期 `sessions` 不作为业务恢复来源。
 - 完整恢复演练应在隔离环境恢复同一时点的 SQLite 和 `reimbursement_staging`，执行当前 migration，运行 `/api/ready`，并核对草稿文件 SHA-256、提交快照和远端检查点。只恢复项目和设置的初始化演练不等于业务数据恢复。
+
+遇到 `REIMBURSEMENT_DRAFT_FILE_CHANGED` 时，按请求编号核对业务和文件状态。可编辑报销原件缺失时，员工可先删除记录再上传。若内容校验不一致，暂停受影响的写入和清理，保全当前数据库和材料，在隔离环境核验同一时点的备份。只有确认归属、存储位置、长度和 SHA-256 均与记录匹配，才按恢复流程恢复正确原件，复核后再让员工重试删除。不要改写数据库哈希、手工清理 `DELETING` 记录或在工单中贴出原件、哈希和审批标识。无法核实时保留证据，仅未提交的新业务可另开报销。已锁定或提交结果不明的单据须先核对已有 OA 任务，避免重复报销。
 
 ## 本地 OCR 制品上架步骤
 

@@ -1,11 +1,36 @@
 from __future__ import annotations
 
+import re
+from pathlib import Path
+
 from test_reimbursement_files import _upload
 from test_reimbursement_workspaces import setup
 
 from app.schemas.common import ApiErrorEnvelope, ApiSuccess
 from app.schemas.responses import AuthSessionData, DraftData, DraftFileMutationData
 from app.services.excel_generator import XLSX_MEDIA_TYPE
+
+
+def test_api_reference_lists_each_openapi_operation(client_factory):
+    reference = (Path(__file__).parents[2] / "docs/API_REFERENCE.md").read_text()
+    system_api = reference.split("## 本系统 API", 1)[1].split("\n## ", 1)[0]
+
+    def route(path):
+        return re.sub(r"\{[^}]+\}", "{}", path.partition("?")[0])
+
+    documented = {
+        (method, route(path))
+        for methods, path in re.findall(r"^\| `([A-Z/]+) (/api/[^`]+)`", system_api, re.M)
+        for method in methods.split("/")
+    }
+    schema = client_factory().app.openapi()
+    operations = {
+        (method.upper(), route(path))
+        for path, methods in schema["paths"].items()
+        for method in methods
+        if method in {"get", "post", "put", "delete", "patch"}
+    }
+    assert operations == documented
 
 
 def test_openapi_describes_reimbursement_responses_and_protocol_metadata(client_factory):
@@ -20,6 +45,16 @@ def test_openapi_describes_reimbursement_responses_and_protocol_metadata(client_
     def json_schema(path, method, status):
         response = paths[path][method]["responses"][str(status)]
         return response["content"]["application/json"]["schema"]
+
+    for url in (f"{root}/{{draft_id}}/files", "/api/admin/receipts/diagnose"):
+        body = paths[url]["post"]["requestBody"]
+        assert body["required"]
+        multipart = body["content"]["multipart/form-data"]["schema"]
+        assert multipart["required"] == ["files[]"]
+        assert multipart["properties"]["files[]"] == {"type": "string", "format": "binary"}
+        assert multipart["additionalProperties"] is False
+    sync = "/api/admin/directory/departments/sync"
+    assert json_schema(sync, "post", 202) == json_schema(sync, "post", 200)
 
     models = spec["components"]["schemas"]
     assert "HTTPValidationError" not in models

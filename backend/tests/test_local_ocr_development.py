@@ -24,6 +24,8 @@ def _load_runtime_checker():
 def test_ocr_extra_is_locked_for_linux_production_and_macos_arm_development() -> None:
     project = tomllib.loads((REPOSITORY_ROOT / "backend" / "pyproject.toml").read_text())
 
+    # Previewing uploaded PDFs still requires PDFium with OCR disabled.
+    assert "pypdfium2==5.13.0" in project["project"]["dependencies"]
     dependencies = project["project"]["optional-dependencies"]["ocr"]
     platform_marker = (
         "(sys_platform == 'linux' and platform_machine == 'x86_64') or "
@@ -34,7 +36,6 @@ def test_ocr_extra_is_locked_for_linux_production_and_macos_arm_development() ->
         f"opencv-contrib-python==4.10.0.84; {platform_marker}",
         f"paddleocr==3.7.0; {platform_marker}",
         f"onnxruntime==1.23.2; {platform_marker}",
-        f"pypdfium2==5.13.0; {platform_marker}",
     ]
 
 

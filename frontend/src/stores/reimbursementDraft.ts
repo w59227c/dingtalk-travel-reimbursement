@@ -68,7 +68,7 @@ interface DraftReadGuard {
   stateGeneration: number
 }
 
-interface DraftRead {
+export interface DraftRead {
   draft: ReimbursementDraft
   files: ReimbursementDraftFile[]
   pendingUploads: ReimbursementPendingUpload[]
@@ -87,12 +87,25 @@ interface UnconfirmedSave {
   intent: number
   baseline: string
   attempted: string
-  approvals: string
+  scope: string
+  department: ReimbursementDraftDepartment
+}
+
+export function saveScope(draft: ReimbursementDraft, files: ReimbursementDraftFile[], pending: ReimbursementPendingUpload[]): string {
+  return JSON.stringify([draft.kind, draft.template,
+    draft.relatedApprovals, files, pending])
+}
+
+// Reusing a revision for a future write also requires the original department.
+// Readback of an already committed input can show the new department to the
+// employee, who must confirm it again before submission.
+export function sameDepartment(a: ReimbursementDraftDepartment, b: ReimbursementDraftDepartment): boolean {
+  return a.id === b.id && a.name === b.name
 }
 
 interface MutationOptions<T extends RevisionedResult> {
   reloadAfterFailure?: boolean
-  retryRevisionConflictOnce?: boolean
+  retryRevisionConflictOnce?: 'input' | 'ocr'
   reconcileApprovalReadback?: boolean
   removingFileIds?: readonly string[]
   detachedFileAfterReadback?: () => string | undefined
@@ -670,7 +683,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
   async function loadDraft(
     draftId: string,
     keepCurrent = false,
-    shouldAdopt?: (draft: ReimbursementDraft) => boolean,
+    shouldAdopt?: (read: DraftRead) => boolean,
     history = false,
   ): Promise<boolean> {
     if (filePipeline) cancelFilePipeline(filePipeline.id)
@@ -699,7 +712,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
       const result = await readConsistentDraft(draftId, { signal: context.controller.signal, ...(history ? { history } : {}) })
       if (requestVersion !== detailRequestVersion || !acceptsDraftRead(context, guard)
         || result.draft.id !== draftId) return false
-      if (shouldAdopt && !shouldAdopt(result.draft)) return false
+      if (shouldAdopt && !shouldAdopt(result)) return false
       return adoptDraftRead(result, context, guard)
     } catch (error) {
       const canHandleFailure = (
@@ -883,7 +896,8 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     let target = requireCurrentDraft()
     const draftId = target.id
     let expectedRevision = target.revision
-    let canRetryRevisionConflict = options.retryRevisionConflictOnce === true
+    let canRetryRevisionConflict = options.retryRevisionConflictOnce !== undefined
+    const retryScope = options.retryRevisionConflictOnce === 'input' ? saveScope(target, files.value, pendingUploads.value) : null
     const intentVersion = currentIntentVersion
     advanceDraftState(draftId)
     const refreshGuard = draftReadGuard(draftId, intentVersion)
@@ -946,12 +960,14 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
             if (reconciled) return reconciled
           }
           if (
-            conflict
+            errorCode === 'REIMBURSEMENT_DRAFT_REVISION_CONFLICT'
             && refreshed
             && !inputChanged
             && canRetryRevisionConflict
-            && refreshedRevision !== null
-            && refreshedRevision !== expectedRevision
+            && readback && refreshedRevision !== null
+            && refreshedRevision > expectedRevision
+            && (retryScope === null || (sameDepartment(readback.department, target.department)
+              && retryScope === saveScope(readback, files.value, pendingUploads.value)))
             && accepts(context)
             && intentVersion === currentIntentVersion
           ) {
@@ -1040,7 +1056,9 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     const previous = unconfirmedSave
     if (!previous || previous.draftId !== draftId || previous.epoch !== lifecycleEpoch
       || previous.intent !== currentIntentVersion) return null
-    const readback = await getReimbursementDraft(draftId, { signal: context.controller.signal })
+    const { draft: readback, files: currentFiles, pendingUploads: pending } = await readConsistentDraft(
+      draftId, { signal: context.controller.signal },
+    )
     if (!accepts(context) || previous.epoch !== lifecycleEpoch
       || previous.intent !== currentIntentVersion || currentDraft.value?.id !== draftId
       || (pipeline && !isFilePipelineActive(pipeline.id))) {
@@ -1049,9 +1067,12 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     const signature = inputSignature(readback.input)
     if (readback.id !== draftId || !['DRAFT', 'REVIEW_READY'].includes(readback.status)
       || readback.workspaceRetired || readback.recoveryPending
-      || JSON.stringify(readback.relatedApprovals) !== previous.approvals
+      || !sameDepartment(readback.department, previous.department)
       || (signature !== previous.attempted && signature !== previous.baseline)) {
       throw new UnconfirmedSaveConflict('报销内容已发生变化，请核对最新报销内容')
+    }
+    if (saveScope(readback, currentFiles, pending) !== previous.scope) {
+      throw new UnconfirmedSaveConflict('材料信息已变化，请核对最新报销内容')
     }
     if (!adoptDraft(readback, context, draftId)) {
       throw new DOMException('Save context changed', 'AbortError')
@@ -1086,7 +1107,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
         const previous = unconfirmedSave
         const attempt: UnconfirmedSave = {
           draftId, epoch, intent, baseline: inputSignature(baseline.input), attempted: desired,
-          approvals: JSON.stringify(baseline.relatedApprovals),
+          scope: saveScope(baseline, files.value, pendingUploads.value), department: { ...baseline.department },
         }
         try {
           const result = await updateReimbursementDraft(draftId, revision, payload, { signal })
@@ -1097,19 +1118,20 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
             || (axios.isAxiosError(error) && (error.response?.status ?? 0) >= 500))
           if (!uncertain || !acceptsSave()) throw error
           unconfirmedSave = attempt
-          let readback: ReimbursementDraft | null = null
-          try { readback = await getReimbursementDraft(draftId, { signal }) } catch { /* Retry reconciles before another write. */ }
-          if (readback && acceptsSave() && editable(readback)
-            && JSON.stringify(readback.relatedApprovals) === attempt.approvals
-            && inputSignature(readback.input) === desired) {
+          let readback: DraftRead | null = null
+          try { readback = await readConsistentDraft(draftId, { signal }) } catch { /* Retry reconciles before another write. */ }
+          if (readback && acceptsSave() && editable(readback.draft)
+            && saveScope(readback.draft, readback.files, readback.pendingUploads) === attempt.scope
+            && inputSignature(readback.draft.input) === desired) {
             if (unconfirmedSave === attempt) unconfirmedSave = null
-            return readback
+            return readback.draft
           }
           throw error
         }
       },
       applyDraftMutation,
       '报销内容保存失败，请重试',
+      { retryRevisionConflictOnce: 'input' },
     )
   }
 
@@ -1176,14 +1198,21 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
 
   async function saveRelatedApprovals(
     selections: ReimbursementRelatedApprovalSelection[],
+    confirmedRevision?: number,
   ): Promise<ReimbursementDraft> {
+    const confirmed = requireCurrentDraft()
     return mutateCurrent(
-      (draftId, revision, signal) => replaceReimbursementRelatedApprovals(
-        draftId,
-        revision,
-        selections,
-        { signal },
-      ),
+      async (draftId, revision, signal) => {
+        if (confirmedRevision !== undefined) {
+          const latest = await getReimbursementDraft(draftId, { signal })
+          if (draftId !== confirmed.id || latest.id !== draftId
+            || revision !== confirmedRevision || latest.revision !== confirmedRevision
+            || JSON.stringify(latest.relatedApprovals) !== JSON.stringify(confirmed.relatedApprovals)) {
+            throw new UnconfirmedSaveConflict('审批已变化，请重新确认清空范围')
+          }
+        }
+        return replaceReimbursementRelatedApprovals(draftId, revision, selections, { signal })
+      },
       applyDraftMutation,
       '关联出差审批保存失败，请重试',
       { reloadAfterFailure: true, reconcileApprovalReadback: true },
@@ -1345,9 +1374,12 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     )
   }
 
-  async function clearFiles(): Promise<Awaited<ReturnType<typeof clearReimbursementDraftFiles>>> {
+  async function clearFiles(confirmedRevision: number): Promise<Awaited<ReturnType<typeof clearReimbursementDraftFiles>>> {
     return mutateCurrent(
-      (draftId, revision, signal) => clearReimbursementDraftFiles(draftId, revision, { signal }),
+      (draftId, revision, signal) => {
+        if (revision !== confirmedRevision) throw new UnconfirmedSaveConflict('材料已变化，请重新确认清空范围')
+        return clearReimbursementDraftFiles(draftId, confirmedRevision, { signal })
+      },
       (result, draftId, context) => {
         if (result.draftId !== draftId) return
         if (adoptFileRevision(draftId, result.revision, context)) {
@@ -1399,7 +1431,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
         '票据识别失败，请重试或手工填写',
         pipeline ? { pipeline, reportFailureInFileRow: true } : {
           reloadAfterFailure: true,
-          retryRevisionConflictOnce: true,
+          retryRevisionConflictOnce: 'ocr',
           reconcileReadback: (draft, error) => {
             if (!attempt || draft.revision !== attempt.revision + 1
               || (axios.isAxiosError(error) && error.response && error.response.status < 500)) return

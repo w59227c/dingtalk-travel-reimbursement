@@ -22,6 +22,18 @@ class DepartmentData(TypedDict):
     name: str
 
 
+class DirectoryDepartment(DepartmentData):
+    parentId: str
+
+
+class DepartmentDirectoryData(TypedDict):
+    items: list[DirectoryDepartment] | None
+    version: str | None
+    syncing: bool
+    error: str | None
+    requestId: str | None
+
+
 class SessionUserData(TypedDict):
     userId: str
     name: str

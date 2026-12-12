@@ -8,9 +8,10 @@ from fastapi.testclient import TestClient
 from sqlalchemy import inspect as sqlalchemy_inspect
 from sqlalchemy import text
 
+from app.core.errors import ApiError
 from app.database.session import create_database_engine
 from app.main import create_app
-from app.services import readiness
+from app.services import readiness, temp_files
 from app.services.reimbursement_staging import ReimbursementStaging
 
 
@@ -183,10 +184,14 @@ def test_ready_allows_explicit_development_mock_without_real_dingtalk_config(
     assert response.json()["data"]["checks"]["dingtalkConfiguration"] == "development_mock"
 
 
-def test_ready_rejects_database_without_union_id_column(client_factory) -> None:
+@pytest.mark.parametrize("drop_column", [
+    "ALTER TABLE sessions DROP COLUMN dingtalk_union_id",
+    "ALTER TABLE reimbursement_drafts DROP COLUMN input_json",
+])
+def test_ready_rejects_database_without_required_model_column(client_factory, drop_column) -> None:
     client = client_factory()
     with client.app.state.database_engine.begin() as connection:
-        connection.execute(text("ALTER TABLE sessions DROP COLUMN dingtalk_union_id"))
+        connection.execute(text(drop_column))
 
     response = client.get("/api/ready")
 
@@ -347,6 +352,60 @@ def test_temp_storage_check_rejects_symlink(settings_factory, tmp_path: Path) ->
 
     assert report.ready is False
     assert report.checks["tempStorage"] == "not_ready"
+
+
+@pytest.mark.parametrize("condition", ["busy", "full"])
+def test_ready_reports_temporary_upload_exhaustion_and_recovers(
+    client_factory, monkeypatch, condition,
+):
+    client = client_factory(
+        upload_max_file_bytes=512, session_max_bytes=1024, temp_storage_max_bytes=1024,
+    )
+    settings = client.app.state.settings
+    cache = settings.temp_dir / ".spool" / "workbook-preview-synthetic"
+    cache.mkdir()
+    working_file = cache / "input.xlsx"
+    minimum = settings.temp_storage_reserve_bytes + settings.upload_max_file_bytes
+    if condition == "busy":
+        working_file.write_bytes(b"x" * settings.temp_storage_max_bytes)
+    else:
+        disk = temp_files.shutil.disk_usage(settings.temp_dir)
+        available = minimum - 1
+        monkeypatch.setattr(
+            temp_files.shutil, "disk_usage", lambda path: disk._replace(free=available),
+        )
+
+    report = client.get("/api/ready")
+    assert report.status_code == 200
+    assert report.json()["data"]["checks"]["tempStorage"] == condition
+    assert str(settings.temp_dir) not in report.text
+    with pytest.raises(ApiError) as rejected:
+        temp_files.new_upload_budget(settings, "a" * 64, 1)
+    assert rejected.value.code == "TEMP_STORAGE_FULL" and rejected.value.status_code == 503
+
+    working_file.unlink(missing_ok=True)
+    available = minimum
+    assert client.get("/api/ready").json()["data"]["checks"]["tempStorage"] == "ok"
+    assert temp_files.new_upload_budget(settings, "a" * 64, 1).global_bytes == 0
+
+
+def test_temp_storage_probe_bounds_directory_walk_without_weakening_admission(
+    client_factory, monkeypatch,
+):
+    client = client_factory(
+        upload_max_file_bytes=512, session_max_bytes=1024, temp_storage_max_bytes=1024,
+    )
+    settings = client.app.state.settings
+    monkeypatch.setattr(readiness, "_TEMP_PROBE_ENTRY_LIMIT", 2)
+    spool = settings.temp_dir / ".spool"
+    for index in range(4):
+        (spool / f"{index}.spool").write_bytes(b"x" * 256)
+    report = client.get("/api/ready")
+    assert report.status_code == 200
+    assert report.json()["data"]["checks"]["tempStorage"] == "unknown"
+    with pytest.raises(ApiError) as rejected:
+        temp_files.new_upload_budget(settings, "b" * 64, 1)
+    assert rejected.value.code == "TEMP_STORAGE_FULL"
 
 
 def test_reimbursement_staging_check_rejects_symlink(

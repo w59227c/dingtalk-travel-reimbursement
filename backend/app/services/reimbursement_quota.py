@@ -183,6 +183,7 @@ class ReimbursementQuotaCoordinator:
         staging: ReimbursementStaging,
         *,
         max_bytes: int,
+        cleanup_corp_id: str,
     ) -> None:
         if engine.dialect.name != "sqlite":
             raise ValueError("reimbursement quota currently requires SQLite")
@@ -193,6 +194,9 @@ class ReimbursementQuotaCoordinator:
         self._engine = engine
         self._staging = staging
         self._max_bytes = max_bytes
+        # Space usage is global to the volume. Recovery and deletion are
+        # restricted to records owned by the running company.
+        self._cleanup_corp_id = cleanup_corp_id
 
     def usage(self) -> QuotaUsage:
         with self._engine.connect() as connection:
@@ -710,10 +714,10 @@ class ReimbursementQuotaCoordinator:
         """Release local reservations that cannot survive an application restart.
 
         This method is intentionally called only during startup, before requests
-        and workers begin. At that point every RESERVED/WRITING row belongs to a
-        process that no longer exists, even when its normal reservation TTL has
-        not elapsed yet. Recovery copies retain durable reservations until draft
-        expiry; only their interrupted leases are released so copying can resume.
+        and workers begin. Only the current company's RESERVED/WRITING rows
+        can be treated as interrupted before their normal TTL has elapsed.
+        Recovery copies retain durable reservations until draft expiry. Release
+        only their interrupted leases so copying can resume.
         """
 
         schema = inspect(self._engine)
@@ -733,6 +737,7 @@ class ReimbursementQuotaCoordinator:
         with self._write_session() as database:
             recoveries = database.scalars(
                 select(ReimbursementDraft).where(
+                    ReimbursementDraft.corp_id == self._cleanup_corp_id,
                     ReimbursementDraft.recovery_pending.is_(True),
                     ReimbursementDraft.status.in_(_ACTIVE_DRAFT_STATUSES),
                     ReimbursementDraft.locked_at.is_(None),
@@ -746,6 +751,7 @@ class ReimbursementQuotaCoordinator:
                 select(ReimbursementDraftFile)
                 .join(ReimbursementDraft, ReimbursementDraft.id == ReimbursementDraftFile.draft_id)
                 .where(
+                    ReimbursementDraft.corp_id == self._cleanup_corp_id,
                     ReimbursementDraftFile.file_status.in_(
                         {
                             ReimbursementDraftFileStatus.RESERVED.value,
@@ -788,6 +794,7 @@ class ReimbursementQuotaCoordinator:
                     ReimbursementSubmission.id == ReimbursementUpload.submission_id,
                 )
                 .where(
+                    ReimbursementSubmission.corp_id == self._cleanup_corp_id,
                     ReimbursementUpload.role.in_(_GENERATED_ROLES),
                     ReimbursementUpload.local_status.in_(
                         {
@@ -860,6 +867,7 @@ class ReimbursementQuotaCoordinator:
         )
         candidate_file = aliased(ReimbursementDraftFile)
         statement = select(ReimbursementDraft).where(
+            ReimbursementDraft.corp_id == self._cleanup_corp_id,
             *_retired_draft_cleanup_conditions(),
             idle,
             select(candidate_file.id)
@@ -891,6 +899,7 @@ class ReimbursementQuotaCoordinator:
                     with self._write_session() as database:
                         draft = database.scalar(
                             select(ReimbursementDraft).where(
+                                ReimbursementDraft.corp_id == self._cleanup_corp_id,
                                 ReimbursementDraft.id == candidate,
                                 *_retired_draft_cleanup_conditions(),
                                 idle,
@@ -985,6 +994,7 @@ class ReimbursementQuotaCoordinator:
                 )
                 for draft in database.scalars(
                     select(ReimbursementDraft).where(
+                        ReimbursementDraft.corp_id == self._cleanup_corp_id,
                         ReimbursementDraft.status.in_(
                             {
                                 *_ACTIVE_DRAFT_STATUSES,
@@ -1026,6 +1036,7 @@ class ReimbursementQuotaCoordinator:
                 select(ReimbursementDraftFile)
                 .join(ReimbursementDraft, ReimbursementDraft.id == ReimbursementDraftFile.draft_id)
                 .where(
+                    ReimbursementDraft.corp_id == self._cleanup_corp_id,
                     ReimbursementDraftFile.file_status.in_(
                         {
                             ReimbursementDraftFileStatus.RESERVED.value,
@@ -1071,6 +1082,7 @@ class ReimbursementQuotaCoordinator:
                     ReimbursementSubmission.id == ReimbursementUpload.submission_id,
                 )
                 .where(
+                    ReimbursementSubmission.corp_id == self._cleanup_corp_id,
                     ReimbursementUpload.role.in_(_GENERATED_ROLES),
                     ReimbursementUpload.local_status.in_(
                         {
@@ -1143,6 +1155,7 @@ class ReimbursementQuotaCoordinator:
                 select(ReimbursementDraftFile, ReimbursementDraft)
                 .join(ReimbursementDraft, ReimbursementDraft.id == ReimbursementDraftFile.draft_id)
                 .where(
+                    ReimbursementDraft.corp_id == self._cleanup_corp_id,
                     ReimbursementDraftFile.file_status
                     == ReimbursementDraftFileStatus.DELETING.value,
                     ReimbursementDraftFile.size_bytes.is_not(None),

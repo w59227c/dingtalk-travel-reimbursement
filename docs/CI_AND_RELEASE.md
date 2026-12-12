@@ -6,13 +6,17 @@
 
 | 事件 | 执行动作 |
 | --- | --- |
-| Pull request | 后端与前端测试、Lint、生产构建、Nginx 检查、两份 Docker 镜像构建及冒烟验证；不推送镜像 |
+| Pull request | 后端与前端测试、Lint、生产构建、桌面及移动浏览器回归、Nginx 检查、两份 Docker 镜像构建及冒烟验证；不推送镜像 |
 | `main` push | 完成相同门禁后，向 GHCR 推送两份带本次发布标签的镜像。两份均校验通过后更新 `main` |
 | 受保护的 `v*` tag | 校验本次发布的两份镜像后更新同名版本标签。未受保护的版本标签会失败 |
 
-仅修改 Markdown 文件的分支推送或 PR 跳过该工作流。生产 Compose 及低内存覆盖文件也参与 CI，使用样例变量运行 `make compose-config-release` 执行纯配置检查。
+仅修改 Markdown 文件的分支推送或 PR 跳过该工作流。`make compose-config-release` 用 16C / 32 GiB 样例检查生产 Compose 和低内存覆盖配置，另用最小样例检查 `compose.dev.yaml` 的后端 3 GiB、128 进程和 Web 128 MiB、64 进程默认限制。
 
 PR 使用 `pull_request` 事件，不使用 `pull_request_target`；第三方 Actions 固定到完整 commit SHA，前后端构建使用独立缓存范围。
+
+## 前端与双端回归
+
+前端任务安装锁定的前后端依赖和 Chromium，准备 LibreOffice Calc 和中文字体，执行 `make browser-smoke`。测试构建前端并使用临时数据库和合成服务，覆盖桌面 1440 px、移动 390 px 和 320 px。任一组失败都会阻止后续镜像任务。安装与本地复现见[开发文档](DEVELOPMENT.md)。
 
 ## 后端测试分片
 
@@ -53,7 +57,7 @@ ghcr.io/<owner>/<repository>-web
 
 ## 镜像验证
 
-工作流加载最终的 `linux/amd64` 镜像，运行[镜像冒烟脚本](../scripts/smoke-images.sh)验证镜像权限、凭据隔离、空库和旧库迁移、离线 OCR、内存及 Web 代理。代理检查包含后端地址变化后恢复。脚本还在断网的只读后端容器中用 LibreOffice Calc 将合成中文报销单转换为 PDF，并核对生成的中文文本。标准和低内存 OCR 的核对步骤见[运行与运维](OPERATIONS.md#本地-ocr-制品上架步骤)。冒烟通过后才登录 GHCR 并推送镜像，再核对远端 digest。
+两条镜像流水线都写入合成的环境文件和私密导出样例，检查它们未进入成品。工作流加载最终的 `linux/amd64` 镜像，运行[镜像冒烟脚本](../scripts/smoke-images.sh)验证镜像权限、凭据隔离、空库和旧库迁移、离线 OCR、内存及 Web 代理。代理检查包含后端地址变化后恢复。脚本还在断网的只读后端容器中用 LibreOffice Calc 将合成中文报销单转换为 PDF，并核对中文标题、宽字符和回车分行说明的字符数与末尾标记，以及接近上限的明细金额与合计。标准和低内存 OCR 的核对步骤见[运行与运维](OPERATIONS.md#本地-ocr-制品上架步骤)。冒烟通过后才登录 GHCR 并推送镜像，再核对远端 digest。
 
 冒烟日志中的 `Nginx reconnect timing` 分别记录新网段创建、Web 接入、替代后端开始监听和代理等待的秒数，以及探测次数和恢复结果。替代后端的监听时间在代理探测结束后读取，计时与原有恢复断言分开。
 

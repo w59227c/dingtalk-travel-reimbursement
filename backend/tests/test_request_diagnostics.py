@@ -23,7 +23,7 @@ from app.core.request_diagnostics import (
 from app.core.request_id import submission_request_id
 from app.models.reimbursement import ReimbursementSubmissionStatus, utc_now
 from app.models.setting import Setting
-from app.services.application_settings import ADMIN_USER_IDS_KEY, _admin_department_key
+from app.services.application_settings import _admin_department_key, _admin_user_key
 from app.services.dingtalk import DepartmentIdentity, DingTalkIdentity
 from app.services.reimbursement_submissions import _record_recovered_transition
 from app.services.sessions import create_session, get_current_session
@@ -354,7 +354,9 @@ def test_existing_administrators_can_query_logs_without_additional_grants(
             key=_admin_department_key(settings.dingtalk_corp_id), value='["100"]',
         ))
         if grant == "employee":
-            database.merge(Setting(key=ADMIN_USER_IDS_KEY, value='["synthetic-admin"]'))
+            database.merge(Setting(
+                key=_admin_user_key(settings.dingtalk_corp_id), value='["synthetic-admin"]',
+            ))
         database.commit()
     csrf = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
     identity = DingTalkIdentity(
@@ -761,14 +763,15 @@ def test_employee_lookup_rechecks_admin_after_directory_search(client_factory, m
     user_id = "fixture-granted-admin"
     client = client_factory(auth_mock_enabled=True, auth_mock_user_id=user_id, admin_user_ids="")
     state = client.app.state
+    key = _admin_user_key(state.settings.dingtalk_corp_id)
     with state.database_session_factory() as database:
-        database.merge(Setting(key=ADMIN_USER_IDS_KEY, value='["fixture-granted-admin"]'))
+        database.merge(Setting(key=key, value='["fixture-granted-admin"]'))
         database.commit()
     csrf = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
 
     async def during_search(_query):
         with state.database_session_factory() as database:
-            database.merge(Setting(key=ADMIN_USER_IDS_KEY, value="[]"))
+            database.merge(Setting(key=key, value="[]"))
             database.commit()
         return [{"userId": "fixture-directory-only", "name": "合成员工", "departmentNames": []}]
 

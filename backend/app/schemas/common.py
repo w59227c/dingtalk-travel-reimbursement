@@ -32,6 +32,19 @@ def error_responses(*statuses: int) -> dict:
     return {status: {"model": ApiErrorEnvelope} for status in statuses}
 
 
+def single_file_upload() -> dict:
+    """Document the streaming parser without buffering the body in FastAPI."""
+    return {"requestBody": {
+        "required": True,
+        "content": {"multipart/form-data": {"schema": {
+            "type": "object",
+            "required": ["files[]"],
+            "properties": {"files[]": {"type": "string", "format": "binary"}},
+            "additionalProperties": False,
+        }}},
+    }}
+
+
 def binary_responses(*media_types: str) -> dict:
     return {
         200: {"content": {

@@ -4,18 +4,18 @@ import io
 import math
 from collections.abc import Iterable
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from PIL import Image, ImageOps
 from pypdf import PdfReader, PdfWriter, Transformation
 
-from app.core.errors import ApiError
+from app.core.exceptions import ApiError
 from app.ocr.worker_limits import apply_worker_limits
-from app.services.reimbursement_staging import (
-    ReimbursementStaging,
-    StagingIntegrityError,
-    StagingLayoutError,
-    StagingObjectNotFound,
-)
+from app.services.reimbursement_file_errors import AttachmentContext, attachment_read_error
+from app.services.reimbursement_staging import ReimbursementStaging, ReimbursementStagingError
+
+if TYPE_CHECKING:
+    from app.services.oa_reimbursement_payload import SnapshotOriginalFile
 
 _A4 = (595.2756, 841.8898)
 _MARGIN = 18.0
@@ -29,25 +29,66 @@ class ReceiptBundleSource:
     content: bytes
 
 
-def render_receipt_bundle_preview(
-    manifest: list[tuple[str, str, str, int, str]],
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ReceiptBundleEntry:
+    file_name: str
+    file_type: str
+    storage_key: str
+    size_bytes: int
+    sha256: str
+
+    @classmethod
+    def from_snapshot(cls, source: SnapshotOriginalFile) -> ReceiptBundleEntry:
+        return cls(
+            file_name=source.file_name,
+            file_type=source.file_type,
+            storage_key=source.storage_key,
+            size_bytes=source.size_bytes,
+            sha256=source.sha256,
+        )
+
+
+BUNDLE_TIMEOUT_SECONDS = 25
+
+
+def render_receipt_bundle(
+    manifest: list[ReceiptBundleEntry],
     staging: ReimbursementStaging,
     worker_limits: dict[str, int],
-) -> bytes | tuple[str, str, int] | None:
-    """Render in a file worker. Missing or changed staged material returns None."""
+    context: AttachmentContext = "submission",
+) -> bytes | tuple[str, str, int]:
+    """Verify every staged source in the isolated preview or submission worker."""
 
     def sources():
-        for name, file_type, key, size, digest in manifest:
-            content = staging.read_bytes(key, expected_size=size, expected_sha256=digest)
-            yield ReceiptBundleSource(name, file_type, content)
+        for entry in manifest:
+            content = staging.read_bytes(
+                entry.storage_key, expected_size=entry.size_bytes, expected_sha256=entry.sha256
+            )
+            yield ReceiptBundleSource(entry.file_name, entry.file_type, content)
 
     try:
         apply_worker_limits(worker_limits)
         return generate_receipt_bundle(sources(), max_bytes=staging.max_object_bytes)
-    except (StagingIntegrityError, StagingObjectNotFound, StagingLayoutError, OSError):
-        return None
+    except (ReimbursementStagingError, OSError) as exc:
+        error = attachment_read_error(exc, context=context)
+        return error.code, error.message, error.status_code
     except ApiError as exc:
         return exc.code, exc.message, exc.status_code
+
+
+class _BundleOutput(io.BytesIO):
+    def __init__(self, max_bytes: int) -> None:
+        super().__init__()
+        self._max_bytes = max_bytes
+
+    def write(self, data: bytes, /) -> int:
+        if self.tell() + len(data) > self._max_bytes:
+            raise ApiError(
+                "REIMBURSEMENT_BUNDLE_TOO_LARGE",
+                "票据汇总 PDF 超过附件大小限制，请压缩上传图片后重试",
+                413,
+            )
+        return super().write(data)
 
 
 def generate_receipt_bundle(sources: Iterable[ReceiptBundleSource], *, max_bytes: int) -> bytes:
@@ -92,14 +133,8 @@ def generate_receipt_bundle(sources: Iterable[ReceiptBundleSource], *, max_bytes
                 ) from exc
         if not writer.pages:
             raise ApiError("REIMBURSEMENT_BUNDLE_EMPTY", "请先上传票据或证明材料", 422)
-        output = io.BytesIO()
+        output = _BundleOutput(max_bytes)
         writer.write(output)
-        if output.tell() > max_bytes:
-            raise ApiError(
-                "REIMBURSEMENT_BUNDLE_TOO_LARGE",
-                "票据汇总 PDF 超过附件大小限制，请压缩上传图片后重试",
-                413,
-            )
         return output.getvalue()
     except MemoryError as exc:
         raise ApiError(
@@ -113,13 +148,13 @@ def generate_receipt_bundle(sources: Iterable[ReceiptBundleSource], *, max_bytes
 
 def _append_image(writer: PdfWriter, content: bytes) -> None:
     with Image.open(io.BytesIO(content)) as original:
-        oriented = ImageOps.exif_transpose(original)
-        if oriented.mode in {"RGBA", "LA"} or "transparency" in oriented.info:
-            rgba = oriented.convert("RGBA")
+        ImageOps.exif_transpose(original, in_place=True)
+        if original.mode in {"RGBA", "LA"} or "transparency" in original.info:
+            rgba = original if original.mode == "RGBA" else original.convert("RGBA")
             image = Image.new("RGB", rgba.size, "white")
-            image.paste(rgba, mask=rgba.getchannel("A"))
+            image.paste(rgba, mask=rgba)
         else:
-            image = oriented.convert("RGB")
+            image = original if original.mode == "RGB" else original.convert("RGB")
         image_pdf = io.BytesIO()
         image.save(image_pdf, format="PDF", resolution=144.0, quality=95, subsampling=0)
         reader = PdfReader(io.BytesIO(image_pdf.getvalue()))

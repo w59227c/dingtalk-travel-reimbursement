@@ -19,6 +19,7 @@ from test_oa_reimbursement_integration import (
 )
 
 from app.core.errors import ApiError
+from app.excel.template_contract import EXCEL_TEMPLATE
 from app.models.reimbursement import (
     ReimbursementDraft,
     ReimbursementDraftFile,
@@ -26,6 +27,7 @@ from app.models.reimbursement import (
     utc_now,
 )
 from app.models.session import UserSession
+from app.models.setting import Setting
 from app.schemas.reimbursements import ReimbursementDraftInput
 from app.services.oa_reimbursement_payload import parse_snapshot
 from app.services.reimbursement_drafts import validate_draft_file_references
@@ -448,6 +450,76 @@ def test_all_excel_preview_paths_enforce_current_state(
         assert response.status_code == (409 if error_code else 200), response.text
         if error_code:
             assert response.json()["error"]["code"] == error_code
+
+
+@pytest.mark.parametrize("route", ["post", "get", "native", "pdf", "locked-history"])
+def test_excel_rechecks_subsidy_rates_after_rendering_unless_frozen(
+    enabled_manual_worker_client, monkeypatch, route,
+):
+    from app.services import reimbursement_files
+
+    client = enabled_manual_worker_client
+    identifier, headers = ready_form(client)
+    base = f"/api/reimbursements/drafts/{identifier}"
+    payload = {"expectedRevision": 4}
+    if route == "locked-history":
+        submitted = client.post(
+            f"/api/oa/reimbursements/{identifier}/submit", json=payload,
+            headers={**headers, "Idempotency-Key": str(uuid4())},
+        )
+        assert submitted.status_code == 202, submitted.text
+        change_preview_state(client, identifier, route)
+        with client.app.state.database_session_factory() as database:
+            payload["expectedRevision"] = database.get(ReimbursementDraft, identifier).revision
+    if route == "native":
+        issued = client.post(f"{base}/excel-preview-ticket", headers=headers, json=payload)
+        assert issued.status_code == 200, issued.text
+        ticket = issued.json()["data"]
+        client.cookies.clear()
+
+    def download():
+        if route == "native":
+            return client.get(ticket["downloadUrl"], headers={
+                "X-Reimbursement-Download-Token": ticket["downloadToken"],
+            })
+        if route == "get":
+            return client.get(f"{base}/excel-preview", params=payload)
+        action = "attachment-preview/excel" if route == "pdf" else "excel-preview"
+        return client.post(f"{base}/{action}", headers=headers, json=payload)
+
+    generate = reimbursement_files.generate_expense_workbook
+    rendered = []
+
+    def change_rate_after_generation(**kwargs):
+        workbook = generate(**kwargs)
+        book = load_workbook(io.BytesIO(workbook.content), data_only=True)
+        try:
+            rendered.append(book.active[EXCEL_TEMPLATE.total_amount_cell].value)
+        finally:
+            book.close()
+        if len(rendered) == 1:
+            with client.app.state.database_session_factory() as database:
+                database.merge(Setting(key="subsidy_short_term_project_per_day", value="150.00"))
+                database.commit()
+        return workbook
+
+    async def convert(*_args):
+        return b"%PDF-synthetic"
+
+    monkeypatch.setattr(
+        reimbursement_files, "generate_expense_workbook", change_rate_after_generation,
+    )
+    monkeypatch.setattr(reimbursement_files, "render_workbook_pdf", convert)
+    first = download()
+    assert rendered == [818.39]
+    if route == "locked-history":
+        assert first.status_code == 200, first.text
+    else:
+        assert first.status_code == 409, route
+        assert first.json()["error"]["code"] == "REIMBURSEMENT_PREVIEW_CHANGED"
+    retry = download()
+    assert retry.status_code == 200, retry.text
+    assert rendered == [818.39, 818.39 if route == "locked-history" else 968.39]
 
 
 @pytest.mark.parametrize("state", ["pending", "retired", "expired"])

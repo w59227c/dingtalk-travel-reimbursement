@@ -5,3 +5,6 @@ coverage
 .env
 .env.*
 .git
+# Local template exports and diagnostics follow the repository private naming rules.
+**/*.private.json
+**/production-oa-*.json

@@ -4,13 +4,14 @@ import asyncio
 import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from datetime import timedelta
+from datetime import date, timedelta
 from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
 from conftest import mock_login
 
+from app.api import reimbursement_files as file_routes
 from app.core.errors import ApiError
 from app.integrations.dingtalk.workflow import (
     FormOption,
@@ -33,7 +34,7 @@ from app.models.reimbursement import (
 )
 from app.models.setting import Setting
 from app.schemas.reimbursements import ReimbursementDraftInput, RelatedApprovalSelectionInput
-from app.services import reimbursement_drafts
+from app.services import reimbursement_drafts, reimbursement_files, travel_approvals
 from app.services.reimbursement_files import list_draft_files, require_previewable_draft_file
 from app.services.reimbursement_recovery import workspace_reimbursements
 from app.services.reimbursement_submissions import find_owned_submission_for_draft
@@ -2210,9 +2211,6 @@ def test_review_rejects_related_approval_with_disjoint_trip_dates(
 
     assert reviewed.status_code == 409
     assert reviewed.json()["error"]["code"] == "REIMBURSEMENT_TRAVEL_DATE_MISMATCH"
-    unchanged = client.get(f"/api/reimbursements/drafts/{draft_id}").json()["data"]
-    assert unchanged["status"] == "DRAFT"
-    assert unchanged["revision"] == 2
 
 
 def test_review_requires_selected_approvals_to_cover_the_subsidy_period(
@@ -2252,9 +2250,194 @@ def test_review_requires_selected_approvals_to_cover_the_subsidy_period(
     assert "补助日期" in reviewed.json()["error"]["message"]
 
 
+def test_related_approval_order_survives_grouped_window_lookup(client_factory, monkeypatch) -> None:
+    catalog = _catalog_with_travel()
+    monkeypatch.setattr(reimbursement_drafts, "require_submission_ready_catalog", lambda _: catalog)
+    client = client_factory(auth_mock_enabled=True)
+    headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
+    client.app.state.dingtalk_workflow = FakeTravelWorkflow(("A", "B", "C"))
+    draft_id = _create(client, headers, _input()).json()["data"]["id"]
+    base = f"/api/reimbursements/drafts/{draft_id}"
+    second = dict(_selection("B"), queryWindow={"from": "2026-08-01", "to": "2026-08-22"})
+    response = client.put(
+        f"{base}/related-approvals",
+        json={"expectedRevision": 1, "selections": [_selection("A"), second, _selection("C")]},
+        headers=headers,
+    )
+    assert response.status_code == 200, response.text
+    for result in (response, client.get(base)):
+        rows = result.json()["data"]["relatedApprovals"]
+        assert [row["processInstanceId"] for row in rows] == ["A", "B", "C"]
+
+
+def test_expired_approval_group_can_be_cleared_atomically(client_factory, monkeypatch) -> None:
+    catalog = _catalog_with_travel()
+    monkeypatch.setattr(reimbursement_drafts, "require_submission_ready_catalog", lambda _: catalog)
+    today = date(2027, 7, 29)
+    validate = travel_approvals.validate_live_query_window
+    monkeypatch.setattr(
+        travel_approvals, "validate_live_query_window", lambda w: validate(w, today=today)
+    )
+    client = client_factory(auth_mock_enabled=True)
+    headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
+    client.app.state.dingtalk_workflow = FakeTravelWorkflow(("A", "B"))
+    draft_id = _create(client, headers, _input()).json()["data"]["id"]
+    base = f"/api/reimbursements/drafts/{draft_id}"
+
+    def save(revision, ids):
+        return client.put(
+            f"{base}/related-approvals",
+            json={"expectedRevision": revision, "selections": [_selection(key) for key in ids]},
+            headers=headers,
+        )
+
+    assert save(1, ["A", "B"]).status_code == 200
+    today += timedelta(days=1)
+    assert save(2, ["A"]).status_code == 422
+    assert save(2, ["B"]).status_code == 422
+    assert save(1, []).status_code == 409
+    cleared = save(2, [])
+    assert cleared.status_code == 200
+    assert cleared.json()["data"]["relatedApprovals"] == []
+    assert client.get(base).json()["data"]["revision"] == 3
+
+
+def test_unlinked_city_attendance_cannot_be_previewed(client_factory, monkeypatch):
+    from test_attendance_subsidy import install_calendar
+
+    catalog = _catalog_with_travel(travel_type="境内市内项目出差（长/短期）")
+    monkeypatch.setattr(reimbursement_drafts, "require_submission_ready_catalog", lambda _: catalog)
+    client = client_factory(auth_mock_enabled=True)
+    install_calendar(client)
+    headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
+    data = _input()
+    data["items"] = []
+    data["trip"].update(tripType="same_city_project", attendanceDates=["2026-09-01"])
+    draft_id = _create(client, headers, data).json()["data"]["id"]
+    base = f"/api/reimbursements/drafts/{draft_id}"
+    for action in ("excel-preview-ticket", "excel-preview", "review"):
+        response = client.post(f"{base}/{action}", json={"expectedRevision": 1}, headers=headers)
+        assert response.status_code == 409, action
+        assert response.json()["error"]["code"] == "REIMBURSEMENT_DRAFT_NOT_READY"
+
+
+def test_ambiguous_legacy_city_attendance_requires_per_approval_review(client_factory, monkeypatch):
+    from test_attendance_subsidy import install_calendar
+
+    catalog = _catalog_with_travel(travel_type="境内市内项目出差（长/短期）")
+    monkeypatch.setattr(reimbursement_drafts, "require_submission_ready_catalog", lambda _: catalog)
+    client = client_factory(auth_mock_enabled=True)
+    install_calendar(client)
+    headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
+    client.app.state.dingtalk_workflow = FakeTravelWorkflow(("A", "B"))
+    data = _input()
+    data["items"] = []
+    data["trip"].update(tripType="same_city_project", attendanceDates=["2026-09-01"])
+    draft_id = _create(client, headers, data).json()["data"]["id"]
+    base = f"/api/reimbursements/drafts/{draft_id}"
+    linked = client.put(
+        f"{base}/related-approvals",
+        json={"expectedRevision": 1, "selections": [_selection("A"), _selection("B")]},
+        headers=headers,
+    )
+    assert linked.status_code == 200, linked.text
+    for action in ("excel-preview-ticket", "review"):
+        response = client.post(f"{base}/{action}", json={"expectedRevision": 2}, headers=headers)
+        assert response.status_code == 409, action
+        assert response.json()["error"]["code"] == "REIMBURSEMENT_SUBSIDY_APPROVAL_MISMATCH"
+    trip = data.pop("trip")
+    data["trips"] = [
+        dict(trip, relatedApprovalId="A"),
+        dict(trip, relatedApprovalId="B", attendanceDates=[]),
+    ]
+    saved = client.put(base, headers=headers, json={"expectedRevision": 2, "input": data})
+    assert saved.status_code == 200, saved.text
+    reviewed = client.post(f"{base}/review", json={"expectedRevision": 3}, headers=headers)
+    assert reviewed.status_code == 200, reviewed.text
+    assert reviewed.json()["data"]["totals"]["subsidyTotal"] == "50.00"
+
+
+def test_replaced_approval_blocks_stale_subsidy_in_preview_and_review(
+    client_factory, monkeypatch,
+) -> None:
+    catalog = _catalog_with_travel()
+    monkeypatch.setattr(reimbursement_drafts, "require_submission_ready_catalog", lambda _: catalog)
+    client = client_factory(auth_mock_enabled=True)
+    headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
+    client.app.state.dingtalk_workflow = FakeTravelWorkflow(("travel-1", "travel-2"))
+
+    async def fresh_catalog(*args, **kwargs):
+        return catalog
+
+    monkeypatch.setattr(file_routes, "load_fresh_submission_catalog", fresh_catalog)
+    monkeypatch.setattr(reimbursement_files, "require_submission_ready_catalog", lambda _: catalog)
+    data = _input()
+    data["trips"] = [dict(data.pop("trip"), relatedApprovalId="travel-1")]
+    data["items"] = []
+    draft_id = _create(client, headers, data).json()["data"]["id"]
+    base = f"/api/reimbursements/drafts/{draft_id}"
+    for revision, approval in enumerate(("travel-1", "travel-2"), start=1):
+        linked = client.put(
+            f"{base}/related-approvals",
+            json={"expectedRevision": revision, "selections": [_selection(approval)]},
+            headers=headers,
+        )
+        assert linked.status_code == 200, linked.text
+    for action in ("excel-preview", "excel-preview-ticket", "attachment-preview/bundle", "review"):
+        response = client.post(f"{base}/{action}", json={"expectedRevision": 3}, headers=headers)
+        assert response.status_code == 409, action
+        assert response.json()["error"]["code"] == "REIMBURSEMENT_SUBSIDY_APPROVAL_MISMATCH"
+    assert client.get(f"{base}/excel-preview?expectedRevision=3").status_code == 409
+    assert client.get(base).json()["data"]["revision"] == 3
+    data["trips"][0]["relatedApprovalId"] = "travel-2"
+    saved = client.put(base, headers=headers, json={"expectedRevision": 3, "input": data})
+    assert saved.status_code == 200, saved.text
+    for action in ("excel-preview", "excel-preview-ticket", "review"):
+        response = client.post(f"{base}/{action}", json={"expectedRevision": 4}, headers=headers)
+        assert response.status_code == 200, action
+
+
+def test_legacy_subsidy_cannot_bridge_an_unapproved_day(client_factory, monkeypatch) -> None:
+    class SeparateDays(FakeTravelWorkflow):
+        async def get_process_instance(self, instance_id: str):
+            day = "2026-09-01" if instance_id == "travel-1" else "2026-09-03"
+            return _travel_instance(instance_id, start_date=day, end_date=day)
+
+    catalog = _catalog_with_travel()
+    monkeypatch.setattr(reimbursement_drafts, "require_submission_ready_catalog", lambda _: catalog)
+    client = client_factory(auth_mock_enabled=True)
+    headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
+    data = _input()
+    data["trip"]["endDate"] = "2026-09-03"
+    draft_id = _create(client, headers, data).json()["data"]["id"]
+    client.app.state.dingtalk_workflow = SeparateDays(("travel-1", "travel-2"))
+    base = f"/api/reimbursements/drafts/{draft_id}"
+    linked = client.put(
+        f"{base}/related-approvals",
+        json={"expectedRevision": 1, "selections": [_selection(), _selection("travel-2")]},
+        headers=headers,
+    )
+    assert linked.status_code == 200, linked.text
+    _add_active_file(client, draft_id)
+    for action in ("review", "excel-preview", "attachment-preview/bundle"):
+        response = client.post(f"{base}/{action}", json={"expectedRevision": 2}, headers=headers)
+        assert response.status_code == 409, action
+        assert response.json()["error"]["code"] == "REIMBURSEMENT_TRAVEL_DATE_MISMATCH"
+    assert client.get(base).json()["data"]["status"] == "DRAFT"
+
+
+@pytest.mark.parametrize(
+    ("date", "error"),
+    [
+        ("2026-09-01", "REIMBURSEMENT_TRAVEL_DATE_MISMATCH"),
+        (None, "REIMBURSEMENT_DRAFT_NOT_READY"),
+    ],
+)
 def test_review_uses_expense_item_dates_when_the_draft_has_no_trip(
     client_factory,
     monkeypatch,
+    date,
+    error,
 ) -> None:
     catalog = _catalog_with_travel()
     monkeypatch.setattr(
@@ -2267,6 +2450,7 @@ def test_review_uses_expense_item_dates_when_the_draft_has_no_trip(
     headers = {"X-CSRF-Token": login["csrfToken"]}
     draft_input = _input()
     draft_input["trip"] = None
+    draft_input["items"][0].update(date=date, displayDate=date or "")
     draft_id = _create(client, headers, draft_input).json()["data"]["id"]
     client.app.state.dingtalk_workflow = FakeTravelWorkflow(
         start_date="2026-08-10",
@@ -2280,14 +2464,17 @@ def test_review_uses_expense_item_dates_when_the_draft_has_no_trip(
     assert related.status_code == 200, related.text
     _add_active_file(client, draft_id)
 
-    reviewed = client.post(
-        f"/api/reimbursements/drafts/{draft_id}/review",
-        json={"expectedRevision": 2},
-        headers=headers,
-    )
-
-    assert reviewed.status_code == 409
-    assert reviewed.json()["error"]["code"] == "REIMBURSEMENT_TRAVEL_DATE_MISMATCH"
+    for action in ("excel-preview-ticket", "excel-preview", "attachment-preview/bundle", "review"):
+        response = client.post(
+            f"/api/reimbursements/drafts/{draft_id}/{action}",
+            json={"expectedRevision": 2},
+            headers=headers,
+        )
+        assert response.status_code == 409, action
+        assert response.json()["error"]["code"] == error
+    unchanged = client.get(f"/api/reimbursements/drafts/{draft_id}").json()["data"]
+    assert unchanged["status"] == "DRAFT"
+    assert unchanged["revision"] == 2
 
 
 def test_review_recovers_stale_running_ocr_and_keeps_linked_material(
