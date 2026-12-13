@@ -186,7 +186,7 @@ watch([materialChecklistGroups, props.sessionScope, () => drafts.currentDraft?.i
 .material-checklist { display: grid; gap: 8px; margin-top: 16px; }
 .material-checklist-group :deep(.el-alert__title) { font-weight: 600; }
 .material-checklist-detail { display: block; color: var(--expense-warning-text-color); font-weight: 400; }
-.material-checklist-group :deep(.el-alert__icon) { align-self: start; margin-block-start: 3px; }
+.material-checklist-group :deep(.el-alert__icon) { align-self: start; }
 .material-checklist-list { display: grid; gap: 4px; margin-block-start: 4px; }
 .material-checklist-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; }
 .material-checklist-detail-part { display: inline-block; max-inline-size: 100%; }
