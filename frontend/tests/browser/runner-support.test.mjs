@@ -70,21 +70,34 @@ async function startSmokeRunner(testContext, workerSource) {
   return { child, finished, output: () => stdout }
 }
 
-test('a failing smoke worker fails the command and waits for the other worker', { timeout: 10_000 }, async t => {
-  const run = await startSmokeRunner(t, `
-    import { setTimeout as delay } from 'node:timers/promises'
-    if (process.argv[2] === 'desktop') process.exitCode = 1
-    else {
-      await delay(100)
-      console.log('mobile finished')
-    }
-  `)
-  assert.deepEqual(await run.finished, [1, null])
-  assert.match(run.output(), /mobile finished/)
-  assert.doesNotMatch(run.output(), /PASS/)
+const modes = ['desktop', 'mobile', 'narrow']
+
+test('each viewport group runs exactly once', { timeout: 10_000 }, async t => {
+  const run = await startSmokeRunner(t, `console.log('started ' + process.argv[2])`)
+  assert.deepEqual(await run.finished, [0, null])
+  assert.deepEqual(run.output().split('\n').filter(line => line.startsWith('started ')).sort(),
+    modes.map(mode => 'started ' + mode))
 })
 
-test('terminating browser smoke forwards the signal to both workers', { timeout: 10_000 }, async t => {
+for (const failed of modes) {
+  test(`${failed} failure fails the command after the other workers finish`, { timeout: 10_000 }, async t => {
+    const run = await startSmokeRunner(t, `
+      import { setTimeout as delay } from 'node:timers/promises'
+      if (process.argv[2] === '${failed}') process.exitCode = 1
+      else {
+        await delay(100)
+        console.log(process.argv[2] + ' finished')
+      }
+    `)
+    assert.deepEqual(await run.finished, [1, null])
+    for (const mode of modes) {
+      if (mode !== failed) assert(run.output().includes(mode + ' finished'))
+    }
+    assert.doesNotMatch(run.output(), /PASS/)
+  })
+}
+
+test('terminating browser smoke forwards the signal to all workers', { timeout: 10_000 }, async t => {
   const run = await startSmokeRunner(t, `
     const mode = process.argv[2]
     const deadline = setTimeout(() => process.exit(2), 5000)
@@ -95,13 +108,11 @@ test('terminating browser smoke forwards the signal to both workers', { timeout:
     console.log('started ' + mode)
   `)
   for (let attempt = 0; attempt < 100; attempt++) {
-    if (run.output().includes('started desktop') && run.output().includes('started mobile')) break
+    if (modes.every(mode => run.output().includes('started ' + mode))) break
     await delay(20)
   }
-  assert.match(run.output(), /started desktop/)
-  assert.match(run.output(), /started mobile/)
+  for (const mode of modes) assert(run.output().includes('started ' + mode))
   run.child.kill('SIGTERM')
   assert.deepEqual(await run.finished, [143, null])
-  assert.match(run.output(), /stopped desktop/)
-  assert.match(run.output(), /stopped mobile/)
+  for (const mode of modes) assert(run.output().includes('stopped ' + mode))
 })

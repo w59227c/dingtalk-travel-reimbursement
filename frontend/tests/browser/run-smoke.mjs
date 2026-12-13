@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
 const script = fileURLToPath(new URL('./smoke.mjs', import.meta.url))
-const workers = ['desktop', 'mobile'].map(mode => {
+const workers = ['desktop', 'mobile', 'narrow'].map(mode => {
   // Forward terminal signals once so each worker can close its own server and browser.
   const child = spawn(process.execPath, [script, mode], {
     detached: true,

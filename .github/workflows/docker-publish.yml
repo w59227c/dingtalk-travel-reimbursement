@@ -69,12 +69,30 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci --ignore-scripts --no-audit --no-fund
         working-directory: frontend
-      - run: npm test && npm run lint
+      - run: npm test
+        working-directory: frontend
+      - run: npm run lint
         working-directory: frontend
       - name: Check Nginx policy
         run: sh scripts/check-nginx-policy.sh
       - name: Validate server Compose variants
         run: make compose-config-release
+
+  browser:
+    name: Browser tests and production build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+        working-directory: frontend
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version-file: backend/.python-version
@@ -84,14 +102,14 @@ jobs:
           uv sync --project backend --locked --extra dev --extra ocr
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libreoffice-calc fonts-noto-cjk
-          npm --prefix frontend run test:browser:install -- --with-deps
+          npm --prefix frontend run test:browser:install -- --with-deps --only-shell
       - name: Test desktop and mobile against disposable local services
         run: make browser-smoke
 
   pull-request-images:
     name: Verify PR images without registry credentials
     if: github.event_name == 'pull_request'
-    needs: [backend, frontend]
+    needs: [backend, frontend, browser]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -128,7 +146,7 @@ jobs:
   images:
     name: Verify and publish the same final images
     if: github.event_name == 'push'
-    needs: [backend, frontend]
+    needs: [backend, frontend, browser]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:

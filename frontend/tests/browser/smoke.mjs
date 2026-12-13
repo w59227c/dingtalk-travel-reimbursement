@@ -10,8 +10,14 @@ import { chromium } from 'playwright'
 import { localRoute, ownedProcess } from './runner-support.mjs'
 
 const mode = process.argv[2]
-if (mode !== 'desktop' && mode !== 'mobile') throw new Error('Expected a desktop or mobile smoke worker')
-const mobile = mode === 'mobile'
+const profiles = {
+  desktop: { viewport: { width: 1440, height: 1100 }, kind: 'travel' },
+  mobile: { viewport: { width: 390, height: 844 }, kind: 'general' },
+  narrow: { viewport: { width: 320, height: 568 }, kind: 'travel' },
+}
+if (!Object.hasOwn(profiles, mode)) throw new Error('Expected a desktop, mobile or narrow smoke worker')
+const { viewport: initialViewport, kind: previewKind } = profiles[mode]
+const mobile = mode !== 'desktop'
 
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 const backend = join(repository, 'backend')
@@ -648,7 +654,6 @@ async function reviewSourceReceipt(page, mobile) {
     await failure.getByText('合成行程单.png', { exact: true }).waitFor()
     await failure.getByText(requestId, { exact: true }).waitFor()
     await dialog.locator('.itinerary-upload-trigger:focus').waitFor()
-    await page.context().grantPermissions(['clipboard-read', 'clipboard-write'])
     await failure.getByRole('button', { name: '复制请求编号' }).click()
     assert.equal(await page.evaluate(() => navigator.clipboard.readText()), requestId)
     const retry = failure.getByRole('button', { name: '重试上传', exact: true })
@@ -1307,166 +1312,165 @@ async function retryWorkbookPreviewInDingTalk(page) {
   }
 }
 
+async function prepareGeneratedAttachments(context, fixture, headers, kind) {
+  const { path, proofId } = fixture.drafts[kind]
+  const saved = await data(await context.request.get(path))
+  const files = await data(await context.request.get(`${path}/files`))
+  const input = structuredClone(saved.input)
+  let revision = saved.revision
+  const sourceId = input.items.find(item => item.sourceFileId)?.sourceFileId
+  if (files.items.find(file => file.id === sourceId)?.ocrStatus === 'NOT_REQUESTED') {
+    const recognized = await data(await context.request.post(`${path}/files/${sourceId}/ocr`, {
+      headers, data: { expectedRevision: revision },
+    }))
+    revision = recognized.revision
+  }
+  input.items[0].paymentProofFileIds = [proofId]
+  if (kind === 'travel') {
+    const [approval] = saved.relatedApprovals
+    assert(approval?.startDate && approval.endDate)
+    // The synthetic approval and today's expense date can be in different months.
+    const after = new Date(approval.endDate)
+    after.setUTCDate(after.getUTCDate() + 1)
+    const outside = after.toISOString().slice(0, 10)
+    const dated = date => input.items.map(item => ({ ...item, date, displayDate: date }))
+    const mismatch = await data(await context.request.put(path, {
+      headers, data: { expectedRevision: revision, input: { ...input, items: dated(outside) } },
+    }))
+    revision = mismatch.revision
+    const rejected = await context.request.post(`${path}/attachment-preview/bundle`, {
+      headers, data: { expectedRevision: revision },
+    })
+    assert.equal(rejected.status(), 409)
+    assert.equal((await rejected.json()).error.code, 'REIMBURSEMENT_TRAVEL_DATE_MISMATCH')
+    input.items = dated(approval.startDate)
+  }
+  const { category, date, subjectValue } = input.items[0]
+  input.items.push(...Array.from({ length: 66 }, (_, index) => ({
+    category, date, displayDate: date, description: `合成费用明细 ${index + 1}`, amount: '1.00', receiptCount: 1,
+    ...(subjectValue ? { subjectValue } : {}),
+  })))
+  await data(await context.request.put(path, { headers, data: { expectedRevision: revision, input } }))
+}
+
 async function previewGeneratedAttachments(context, fixture, csrfToken) {
   const headers = { 'X-CSRF-Token': csrfToken }
-  const viewports = mobile ? [[390, 844, 'general'], [320, 568, 'travel']] : [[1440, 1100, 'travel']]
-  for (const kind of new Set(viewports.map(([, , kind]) => kind))) {
-    const { path, proofId } = fixture.drafts[kind]
-    const saved = await data(await context.request.get(path))
-    const files = await data(await context.request.get(`${path}/files`))
-    const input = structuredClone(saved.input)
-    let revision = saved.revision
-    const sourceId = input.items.find(item => item.sourceFileId)?.sourceFileId
-    if (files.items.find(file => file.id === sourceId)?.ocrStatus === 'NOT_REQUESTED') {
-      const recognized = await data(await context.request.post(`${path}/files/${sourceId}/ocr`, {
-        headers, data: { expectedRevision: revision },
-      }))
-      revision = recognized.revision
-    }
-    input.items[0].paymentProofFileIds = [proofId]
-    if (kind === 'travel') {
-      const [approval] = saved.relatedApprovals
-      assert(approval?.startDate && approval.endDate)
-      // The synthetic approval and today's expense date can be in different months.
-      const after = new Date(approval.endDate)
-      after.setUTCDate(after.getUTCDate() + 1)
-      const outside = after.toISOString().slice(0, 10)
-      const dated = date => input.items.map(item => ({ ...item, date, displayDate: date }))
-      const mismatch = await data(await context.request.put(path, {
-        headers, data: { expectedRevision: revision, input: { ...input, items: dated(outside) } },
-      }))
-      revision = mismatch.revision
-      const rejected = await context.request.post(`${path}/attachment-preview/bundle`, {
-        headers, data: { expectedRevision: revision },
-      })
-      assert.equal(rejected.status(), 409)
-      assert.equal((await rejected.json()).error.code, 'REIMBURSEMENT_TRAVEL_DATE_MISMATCH')
-      input.items = dated(approval.startDate)
-    }
-    const { category, date, subjectValue } = input.items[0]
-    input.items.push(...Array.from({ length: 66 }, (_, index) => ({
-      category, date, displayDate: date, description: `合成费用明细 ${index + 1}`, amount: '1.00', receiptCount: 1,
-      ...(subjectValue ? { subjectValue } : {}),
-    })))
-    await data(await context.request.put(path, { headers, data: { expectedRevision: revision, input } }))
-  }
-
+  await prepareGeneratedAttachments(context, fixture, headers, previewKind)
+  const { width } = initialViewport
   const page = await context.newPage()
   try {
-    for (const [width, height, kind] of viewports) {
-      currentCase = `generated-attachments-${width}`
-      await page.setViewportSize({ width, height })
-      await page.goto(mobile ? '/m' : '/')
-      await openKind(page, kind, mobile)
-      if (mobile) await page.locator('.mobile-step-nav').getByRole('button', { name: /核对提交/ }).click()
-      const attachments = page.getByTestId('submission-attachments')
-      for (const [name, targetPage] of [['票据汇总.pdf', 12], ['报销单.xlsx', 2]]) {
-        const failPageInfo = width === 320 && targetPage === 12
-        if (failPageInfo) {
-          await page.evaluate(number => {
-            const postMessage = Worker.prototype.postMessage
-            Worker.prototype.postMessage = function (message, ...args) {
-              if (message?.action === 'GetPage' && message.data.pageIndex === number - 1) {
-                Worker.prototype.postMessage = postMessage
-                message = { ...message, data: { ...message.data, pageIndex: -1 } }
-              }
-              return postMessage.call(this, message, ...args)
+    currentCase = `generated-attachments-${width}`
+    await page.setViewportSize(initialViewport)
+    await page.goto(mobile ? '/m' : '/')
+    await openKind(page, previewKind, mobile)
+    if (mobile) await page.locator('.mobile-step-nav').getByRole('button', { name: /核对提交/ }).click()
+    const attachments = page.getByTestId('submission-attachments')
+    for (const [name, targetPage] of [['票据汇总.pdf', 12], ['报销单.xlsx', 2]]) {
+      const failPageInfo = width === 320 && targetPage === 12
+      if (failPageInfo) {
+        await page.evaluate(number => {
+          const postMessage = Worker.prototype.postMessage
+          Worker.prototype.postMessage = function (message, ...args) {
+            if (message?.action === 'GetPage' && message.data.pageIndex === number - 1) {
+              Worker.prototype.postMessage = postMessage
+              message = { ...message, data: { ...message.data, pageIndex: -1 } }
             }
-          }, targetPage)
-        }
-        const trigger = attachments.getByRole('button', { name, exact: true })
-        const workbook = name.endsWith('.xlsx')
-        const checkDingTalk = workbook && width !== 320
-        let workbookPosition
-        let automaticDownloads = 0
-        const recordDownload = request => { if (isWorkbookDownload(request)) automaticDownloads++ }
-        if (checkDingTalk) {
-          await emulateDingTalk(page, mobile)
-          page.on('request', recordDownload)
-          await trigger.scrollIntoViewIfNeeded()
-          workbookPosition = await workbookReadingPosition(trigger)
-          await trigger.press('Enter')
-        } else {
-          await trigger.click()
-        }
-        const dialog = page.getByRole('dialog', { name, exact: true })
-        const reader = dialog.getByTestId('client-pdf-preview')
-        await reader.locator('[data-preview-page="1"] canvas').waitFor()
-        const target = reader.locator(`[data-preview-page="${targetPage}"]`)
-        await target.waitFor({ state: 'attached' })
-        if (targetPage === 12) assert.equal(await target.locator('canvas').count(), 0)
-        const download = dialog.getByRole('button', { name: '下载', exact: true })
-        await assertPreviewToolbar(dialog, download)
-        const before = await reader.evaluate((element, number) => {
-          element.scrollTop = element.querySelector(`[data-preview-page="${number}"]`).offsetTop + 8
-          return element.scrollTop
+            return postMessage.call(this, message, ...args)
+          }
         }, targetPage)
-        if (failPageInfo) {
-          const retry = target.getByRole('button', { name: `重试第 ${targetPage} 页`, exact: true })
-          await retry.press('Enter')
-          await retry.waitFor({ state: 'detached' })
-          await reader.and(dialog.locator(':focus')).waitFor()
-        }
-        await target.locator('canvas').waitFor()
-        assert(before > 0)
-        assertStablePosition(await reader.evaluate(element => element.scrollTop), before, 'Document scroll during rendering')
-        if (width === 320) {
-          await page.evaluate(number => {
-            const getContext = HTMLCanvasElement.prototype.getContext
-            HTMLCanvasElement.prototype.getContext = function (...args) {
-              if (this.getAttribute('aria-label') === `PDF 第 ${number} 页`) {
-                HTMLCanvasElement.prototype.getContext = getContext
-                return null
-              }
-              return getContext.apply(this, args)
-            }
-          }, targetPage)
-          await dialog.getByRole('button', { name: '放大预览', exact: true }).press('Enter')
-          const retry = target.getByRole('button', { name: `重试第 ${targetPage} 页`, exact: true })
-          await retry.waitFor()
-          const cursor = await reader.evaluate(element => element.scrollTop)
-          await assertPreviewToolbar(dialog, download)
-          await retry.press('Enter')
-          await retry.waitFor({ state: 'detached' })
-          await reader.and(dialog.locator(':focus')).waitFor()
-          assert.equal(await dialog.getByText('125%', { exact: true }).count(), 1)
-          assertStablePosition(await reader.evaluate(element => element.scrollTop), cursor, 'Document scroll after retry')
-        }
-        if (checkDingTalk) page.off('request', recordDownload)
-        assert.equal(automaticDownloads, 0, 'Opening the workbook preview must not request the original file')
-        const [file] = await Promise.all([page.waitForEvent('download'), download.click()])
-        assert(file.suggestedFilename().endsWith(workbook ? '.xlsx' : '.pdf'))
-        const downloaded = await readFile(await file.path())
-        assert.equal(downloaded.subarray(0, workbook ? 2 : 5).toString(), workbook ? 'PK' : '%PDF-')
-        await dialog.locator('.el-dialog__headerbtn').click()
-        await dialog.waitFor({ state: 'hidden' })
-        await trigger.and(page.locator(':focus')).waitFor()
-        if (workbookPosition) {
-          const after = await workbookReadingPosition(trigger)
-          assertStablePosition(after.top, workbookPosition.top, 'Workbook entrance after closing the preview')
-          assertStablePosition(after.scroll, workbookPosition.scroll, 'Review scroll after closing the workbook preview')
-          await page.evaluate(() => { delete navigator.userAgent })
-        }
       }
-      console.log(`PASS ${currentCase}`)
+      const trigger = attachments.getByRole('button', { name, exact: true })
+      const workbook = name.endsWith('.xlsx')
+      const checkDingTalk = workbook && width !== 320
+      let workbookPosition
+      let automaticDownloads = 0
+      const recordDownload = request => { if (isWorkbookDownload(request)) automaticDownloads++ }
+      if (checkDingTalk) {
+        await emulateDingTalk(page, mobile)
+        page.on('request', recordDownload)
+        await trigger.scrollIntoViewIfNeeded()
+        workbookPosition = await workbookReadingPosition(trigger)
+        await trigger.press('Enter')
+      } else {
+        await trigger.click()
+      }
+      const dialog = page.getByRole('dialog', { name, exact: true })
+      const reader = dialog.getByTestId('client-pdf-preview')
+      await reader.locator('[data-preview-page="1"] canvas').waitFor()
+      const target = reader.locator(`[data-preview-page="${targetPage}"]`)
+      await target.waitFor({ state: 'attached' })
+      if (targetPage === 12) assert.equal(await target.locator('canvas').count(), 0)
+      const download = dialog.getByRole('button', { name: '下载', exact: true })
+      await assertPreviewToolbar(dialog, download)
+      const before = await reader.evaluate((element, number) => {
+        element.scrollTop = element.querySelector(`[data-preview-page="${number}"]`).offsetTop + 8
+        return element.scrollTop
+      }, targetPage)
+      if (failPageInfo) {
+        const retry = target.getByRole('button', { name: `重试第 ${targetPage} 页`, exact: true })
+        await retry.press('Enter')
+        await retry.waitFor({ state: 'detached' })
+        await reader.and(dialog.locator(':focus')).waitFor()
+      }
+      await target.locator('canvas').waitFor()
+      assert(before > 0)
+      assertStablePosition(await reader.evaluate(element => element.scrollTop), before, 'Document scroll during rendering')
       if (width === 320) {
-        await retryWorkbookPreviewInDingTalk(page)
-        currentCase = 'attachment-revision-conflict-320'
-        const { path } = fixture.drafts[kind]
-        const saved = await data(await context.request.get(path))
-        const input = structuredClone(saved.input)
-        input.items[0].description = '另一页面已保存的合成费用说明'
-        await data(await context.request.put(path, { headers, data: { expectedRevision: saved.revision, input } }))
-        await attachments.getByRole('button', { name: '报销单.xlsx', exact: true }).press('Enter')
-        await page.getByRole('dialog', { name: '报销单.xlsx', exact: true }).waitFor({ state: 'hidden' })
-        const recovery = page.getByRole('button', { name: '核对最新报销内容', exact: true })
-        await recovery.and(page.locator(':focus')).waitFor()
-        assert(await recovery.evaluate(element => {
-          const rect = element.getBoundingClientRect()
-          return rect.top >= 0 && rect.bottom <= window.innerHeight
-        }), 'Focused conflict recovery must be visible at 320 px')
-        console.log(`PASS ${currentCase}`)
+        await page.evaluate(number => {
+          const getContext = HTMLCanvasElement.prototype.getContext
+          HTMLCanvasElement.prototype.getContext = function (...args) {
+            if (this.getAttribute('aria-label') === `PDF 第 ${number} 页`) {
+              HTMLCanvasElement.prototype.getContext = getContext
+              return null
+            }
+            return getContext.apply(this, args)
+          }
+        }, targetPage)
+        await dialog.getByRole('button', { name: '放大预览', exact: true }).press('Enter')
+        const retry = target.getByRole('button', { name: `重试第 ${targetPage} 页`, exact: true })
+        await retry.waitFor()
+        const cursor = await reader.evaluate(element => element.scrollTop)
+        await assertPreviewToolbar(dialog, download)
+        await retry.press('Enter')
+        await retry.waitFor({ state: 'detached' })
+        await reader.and(dialog.locator(':focus')).waitFor()
+        assert.equal(await dialog.getByText('125%', { exact: true }).count(), 1)
+        assertStablePosition(await reader.evaluate(element => element.scrollTop), cursor, 'Document scroll after retry')
       }
+      if (checkDingTalk) page.off('request', recordDownload)
+      assert.equal(automaticDownloads, 0, 'Opening the workbook preview must not request the original file')
+      const [file] = await Promise.all([page.waitForEvent('download'), download.click()])
+      assert(file.suggestedFilename().endsWith(workbook ? '.xlsx' : '.pdf'))
+      const downloaded = await readFile(await file.path())
+      assert.equal(downloaded.subarray(0, workbook ? 2 : 5).toString(), workbook ? 'PK' : '%PDF-')
+      await dialog.locator('.el-dialog__headerbtn').click()
+      await dialog.waitFor({ state: 'hidden' })
+      await trigger.and(page.locator(':focus')).waitFor()
+      if (workbookPosition) {
+        const after = await workbookReadingPosition(trigger)
+        assertStablePosition(after.top, workbookPosition.top, 'Workbook entrance after closing the preview')
+        assertStablePosition(after.scroll, workbookPosition.scroll, 'Review scroll after closing the workbook preview')
+        await page.evaluate(() => { delete navigator.userAgent })
+      }
+    }
+    console.log(`PASS ${currentCase}`)
+    if (width === 320) {
+      await retryWorkbookPreviewInDingTalk(page)
+      currentCase = 'attachment-revision-conflict-320'
+      const { path } = fixture.drafts[previewKind]
+      const saved = await data(await context.request.get(path))
+      const input = structuredClone(saved.input)
+      input.items[0].description = '另一页面已保存的合成费用说明'
+      await data(await context.request.put(path, { headers, data: { expectedRevision: saved.revision, input } }))
+      await attachments.getByRole('button', { name: '报销单.xlsx', exact: true }).press('Enter')
+      await page.getByRole('dialog', { name: '报销单.xlsx', exact: true }).waitFor({ state: 'hidden' })
+      const recovery = page.getByRole('button', { name: '核对最新报销内容', exact: true })
+      await recovery.and(page.locator(':focus')).waitFor()
+      assert(await recovery.evaluate(element => {
+        const rect = element.getBoundingClientRect()
+        return rect.top >= 0 && rect.bottom <= window.innerHeight
+      }), 'Focused conflict recovery must be visible at 320 px')
+      console.log(`PASS ${currentCase}`)
     }
   } catch (error) {
     await page.screenshot({ path: join(root, `${currentCase}.private.png`) }).catch(() => {})
@@ -2834,7 +2838,6 @@ async function settingsNavigation(page, mobile) {
   await inspect.click()
   const templateError = generalTemplate.locator('.actionable-alert').filter({ hasText: '合成模板读取超时' })
   await templateError.getByRole('button', { name: '复制请求编号' }).waitFor()
-  await page.context().grantPermissions(['clipboard-read', 'clipboard-write'])
   await templateError.getByRole('button', { name: '复制请求编号' }).click()
   assert.equal(await page.evaluate(() => navigator.clipboard.readText()), 'browser-template-timeout')
   await inspect.click()
@@ -3513,7 +3516,6 @@ async function requestDiagnostics(page, context, mobile, csrfToken) {
     const pane = node.closest('.el-tabs__content').getBoundingClientRect()
     return box.left >= pane.left && box.right <= pane.right
   }))
-  await page.context().grantPermissions(['clipboard-read', 'clipboard-write'])
   await card.getByRole('button', { name: '复制排查摘要' }).click()
   await card.getByRole('button', { name: '复制排查摘要' }).and(card.locator('[title="已复制排查摘要"]')).waitFor()
   assert.match(await page.evaluate(() => navigator.clipboard.readText()), /审批查询未完成 · HTTP 200/u)
@@ -3812,7 +3814,6 @@ async function switchFromLongTimeline(page, mobile) {
     await lower.getByText('正在更新…', { exact: true }).waitFor()
     finishRefresh()
     await lower.getByText('模拟详情更新失败', { exact: true }).waitFor()
-    await page.context().grantPermissions(['clipboard-read', 'clipboard-write'])
     await lower.getByRole('button', { name: '复制排查摘要' }).click()
     await lower.getByRole('button', { name: '复制排查摘要' }).and(lower.locator('[title="已复制排查摘要"]')).waitFor()
     const summary = await page.evaluate(() => navigator.clipboard.readText())
@@ -4070,7 +4071,6 @@ async function submissionNotices(page, mobile, draft) {
     for (const reference of await notice.locator('.request-reference').all()) {
       await assertColor(reference, 'color', 'rgb(140, 141, 148)')
     }
-    await page.context().grantPermissions(['clipboard-read', 'clipboard-write'])
     await notice.locator('.request-reference').filter({ hasText: requestId }).getByRole('button').click()
     assert.equal(await page.evaluate(() => navigator.clipboard.readText()), requestId)
     assert.equal(discoveryReads, 2)
@@ -4803,7 +4803,6 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
     const feedback = button.closest('.material-association-feedback')
     return button.getBoundingClientRect().bottom <= feedback.getBoundingClientRect().bottom + 1
   }))
-  await context.grantPermissions(['clipboard-read', 'clipboard-write'])
   await failure.getByRole('button', { name: '复制请求编号' }).click()
   await assertUploadPosition('after upload failure')
   assert.equal(await page.evaluate(() => navigator.clipboard.readText()), 'browser-proof-timeout')
@@ -5318,6 +5317,79 @@ async function restoredSubsidyFieldErrors(page, path, csrfToken) {
   console.log(`PASS ${currentCase}`)
 }
 
+async function runSettingsCases(page, context, csrfToken) {
+  await settingsReloadPosition(page, mobile)
+  await loadVisibleRequestRecords(page, mobile)
+  await settingsErrors(page, mobile)
+  await requestDiagnostics(page, context, mobile, csrfToken)
+  await switchFromLongTimeline(page, mobile)
+  await openTimelineNeighborWhileLoading(page, mobile)
+  await attendanceSyncControls(page, mobile)
+  await calendarDateAlignment(page, mobile)
+  await departmentPickerLayout(page, mobile)
+  await stableTemplatePicker(page, mobile)
+}
+
+async function runStandardCases(page, context, fixture, session) {
+  await unknownRoute(page, mobile)
+  await settingsEntryRecovery(page, mobile)
+  await stableReimbursementHeader(page, mobile, fixture.drafts.travel.path)
+  await stableDelegationOnReload(page)
+  if (!mobile) await concurrentWorkspaceNotices(page, fixture.drafts.travel.path)
+  await stableReturnToPersonal(page, mobile)
+  await inlineReimbursementFeedback(page, mobile, fixture.png)
+  for (const kind of ['travel', 'general']) await previewMaterials(page, mobile, kind, fixture.png)
+  await reviewSourceReceipt(page, mobile)
+  await railwayPaymentProof(page, mobile)
+  await resizeItineraryEditor(page, context, mobile, fixture.drafts.travel, session.csrfToken, fixture.png)
+  await approvalSelection(page, mobile)
+  if (!mobile) await travelApprovalClickKeepsScroll(page)
+  await travelApprovalFiltering(page, mobile)
+  await settingsNavigation(page, mobile)
+  await runSettingsCases(page, context, session.csrfToken)
+  await templateExclusions(page, context, mobile, fixture, session.csrfToken)
+  for (const kind of ['travel', 'general']) {
+    await associatePaymentProof(page, context, mobile, kind, fixture.drafts[kind], session.csrfToken)
+    await saveBeforeLeaving(page, context, mobile, kind, fixture.drafts[kind])
+  }
+  await retiredBudgetRecovery(page, context, mobile, fixture.drafts.general, session.csrfToken)
+  await focusUploadIssue(page, mobile, fixture.png)
+  await longApprovalSummary(page, mobile)
+  await paymentProofCap(page, context, mobile, fixture.drafts.travel)
+  await associatePendingWaybill(page, context, mobile, fixture.drafts.travel, session.csrfToken)
+  await submissionNotices(page, mobile, fixture.drafts.travel)
+}
+
+async function runNarrowCases(page, context, fixture, session) {
+  await unknownRoute(page, true)
+  await groupedMaterialActionsRemainVisible(page, fixture.drafts.travel)
+  await restoredSubsidyFieldErrors(page, fixture.drafts.travel.path, session.csrfToken)
+  await stableReimbursementHeader(page, true, fixture.drafts.travel.path)
+  await inlineReimbursementFeedback(page, true, fixture.png)
+  await railwayPaymentProof(page, true)
+  await delegationSearchAndSwitchFailure(page, true)
+  await concurrentWorkspaceNotices(page, fixture.drafts.travel.path, true)
+  await page.setViewportSize({ width: 320, height: 844 })
+  await stableDelegationOnReload(page)
+  await stableReturnToPersonal(page, true)
+  await runSettingsCases(page, context, session.csrfToken)
+  await page.setViewportSize({ width: 320, height: 568 })
+  await page.goto('/m')
+  await associatePaymentProof(page, context, true, 'travel', fixture.drafts.travel, session.csrfToken)
+  await proofRetryKeyboardRecovery(page, fixture.drafts.travel, fixture.png)
+  await manualRetryKeepsReadingPosition(page, fixture.drafts.travel, fixture.png, session.csrfToken)
+  await focusUploadIssue(page, true, fixture.png)
+  await page.setViewportSize({ width: 320, height: 844 })
+  await longApprovalSummary(page, true)
+  await paymentProofCap(page, context, true, fixture.drafts.travel)
+  await page.setViewportSize({ width: 320, height: 568 })
+  await focusAfterLastUploadRetry(page, fixture.png, fixture.drafts.travel, session.csrfToken)
+  await associatePendingWaybill(page, context, true, fixture.drafts.travel, session.csrfToken)
+  await retiredBudgetRecovery(page, context, true, fixture.drafts.general, session.csrfToken, true)
+  await page.setViewportSize({ width: 320, height: 844 })
+  await submissionNotices(page, true, fixture.drafts.travel)
+}
+
 async function run(signal) {
   const { origin, date } = await originWhenReady(signal)
   signal.throwIfAborted()
@@ -5328,8 +5400,8 @@ async function run(signal) {
   const bootstrap = await browser.newContext({ baseURL: origin })
   let fixture
   try { fixture = await seed(bootstrap, date) } finally { await bootstrap.close() }
-  const context = await browser.newContext({ baseURL: origin, serviceWorkers: 'block',
-    viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 1100 } })
+  const context = await browser.newContext({ baseURL: origin, serviceWorkers: 'block', viewport: initialViewport })
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin })
   await context.route('**/*', route => {
     const url = new URL(route.request().url())
     if (!['http:', 'https:'].includes(url.protocol)) return route.continue()
@@ -5338,97 +5410,17 @@ async function run(signal) {
     return route.abort('blockedbyclient')
   })
   const page = await context.newPage()
-  let screenshotPage = page
-  page.setDefaultTimeout(15_000)
+  if (mode !== 'narrow') page.setDefaultTimeout(15_000)
   const errors = []
   page.on('pageerror', error => errors.push(error.message))
   try {
     const session = await data(await context.request.post('/api/auth/mock'))
-    await unknownRoute(page, mobile)
-    await settingsEntryRecovery(page, mobile)
-    await stableReimbursementHeader(page, mobile, fixture.drafts.travel.path)
-    await stableDelegationOnReload(page)
-    if (!mobile) await concurrentWorkspaceNotices(page, fixture.drafts.travel.path)
-    await stableReturnToPersonal(page, mobile)
-    await inlineReimbursementFeedback(page, mobile, fixture.png)
-    for (const kind of ['travel', 'general']) await previewMaterials(page, mobile, kind, fixture.png)
-    await reviewSourceReceipt(page, mobile)
-    await railwayPaymentProof(page, mobile)
-    await resizeItineraryEditor(page, context, mobile, fixture.drafts.travel, session.csrfToken, fixture.png)
-    await approvalSelection(page, mobile)
-    if (!mobile) await travelApprovalClickKeepsScroll(page)
-    await travelApprovalFiltering(page, mobile)
-    await settingsNavigation(page, mobile)
-    await settingsReloadPosition(page, mobile)
-    await loadVisibleRequestRecords(page, mobile)
-    await settingsErrors(page, mobile)
-    await requestDiagnostics(page, context, mobile, session.csrfToken)
-    await switchFromLongTimeline(page, mobile)
-    await openTimelineNeighborWhileLoading(page, mobile)
-    await attendanceSyncControls(page, mobile)
-    await calendarDateAlignment(page, mobile)
-    await departmentPickerLayout(page, mobile)
-    await stableTemplatePicker(page, mobile)
-    await templateExclusions(page, context, mobile, fixture, session.csrfToken)
-    for (const kind of ['travel', 'general']) {
-      await associatePaymentProof(page, context, mobile, kind, fixture.drafts[kind], session.csrfToken)
-      await saveBeforeLeaving(page, context, mobile, kind, fixture.drafts[kind])
-    }
-    await retiredBudgetRecovery(page, context, mobile, fixture.drafts.general, session.csrfToken)
-    await focusUploadIssue(page, mobile, fixture.png)
-    await longApprovalSummary(page, mobile)
-    await paymentProofCap(page, context, mobile, fixture.drafts.travel)
-    await associatePendingWaybill(page, context, mobile, fixture.drafts.travel, session.csrfToken)
-    await submissionNotices(page, mobile, fixture.drafts.travel)
-    if (mobile) {
-      const narrow = await context.newPage()
-      screenshotPage = narrow
-      narrow.on('pageerror', error => errors.push(error.message))
-      await narrow.setViewportSize({ width: 320, height: 568 })
-      await unknownRoute(narrow, true)
-      await groupedMaterialActionsRemainVisible(narrow, fixture.drafts.travel)
-      await restoredSubsidyFieldErrors(narrow, fixture.drafts.travel.path, session.csrfToken)
-      await stableReimbursementHeader(narrow, true, fixture.drafts.travel.path)
-      await inlineReimbursementFeedback(narrow, true, fixture.png)
-      await railwayPaymentProof(narrow, true)
-      await delegationSearchAndSwitchFailure(narrow, true)
-      await concurrentWorkspaceNotices(narrow, fixture.drafts.travel.path, true)
-      await narrow.setViewportSize({ width: 320, height: 844 })
-      await stableDelegationOnReload(narrow)
-      await stableReturnToPersonal(narrow, true)
-      await settingsReloadPosition(narrow, true)
-      await loadVisibleRequestRecords(narrow, true)
-      await settingsErrors(narrow, true)
-      await requestDiagnostics(narrow, context, true, session.csrfToken)
-      await switchFromLongTimeline(narrow, true)
-      await openTimelineNeighborWhileLoading(narrow, true)
-      await attendanceSyncControls(narrow, true)
-      await calendarDateAlignment(narrow, true)
-      await departmentPickerLayout(narrow, true)
-      await stableTemplatePicker(narrow, true)
-      await narrow.setViewportSize({ width: 320, height: 568 })
-      await narrow.goto('/m')
-      await associatePaymentProof(narrow, context, true, 'travel', fixture.drafts.travel, session.csrfToken)
-      await proofRetryKeyboardRecovery(narrow, fixture.drafts.travel, fixture.png)
-      await manualRetryKeepsReadingPosition(narrow, fixture.drafts.travel, fixture.png, session.csrfToken)
-      await focusUploadIssue(narrow, true, fixture.png)
-      await narrow.setViewportSize({ width: 320, height: 844 })
-      await longApprovalSummary(narrow, true)
-      await paymentProofCap(narrow, context, true, fixture.drafts.travel)
-      await narrow.setViewportSize({ width: 320, height: 568 })
-      await focusAfterLastUploadRetry(narrow, fixture.png, fixture.drafts.travel, session.csrfToken)
-      await associatePendingWaybill(narrow, context, true, fixture.drafts.travel, session.csrfToken)
-      await retiredBudgetRecovery(narrow, context, true, fixture.drafts.general, session.csrfToken, true)
-      await narrow.setViewportSize({ width: 320, height: 844 })
-      await submissionNotices(narrow, true, fixture.drafts.travel)
-      assert.equal(await narrow.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
-      await narrow.close()
-      screenshotPage = page
-    }
+    if (mode === 'narrow') await runNarrowCases(page, context, fixture, session)
+    else await runStandardCases(page, context, fixture, session)
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
     assert.deepEqual(errors, [])
   } catch (error) {
-    await screenshotPage.screenshot({ path: join(root, `${currentCase}.private.png`), animations: 'disabled' }).catch(() => {})
+    await page.screenshot({ path: join(root, `${currentCase}.private.png`), animations: 'disabled' }).catch(() => {})
     throw error
   } finally { await context.close() }
   const attachmentContext = await browser.newContext({ baseURL: origin, serviceWorkers: 'block' })
