@@ -3285,10 +3285,17 @@ async function settingsErrors(page, mobile) {
   console.log(`PASS ${currentCase}`)
 }
 
+async function prepareLogAction(page, button) {
+  // Finish the filter transition and Playwright's own scrolling before
+  // measuring. A button at the viewport edge can scroll again on click.
+  await page.locator('.el-select__popper:visible').first().waitFor({ state: 'hidden' })
+  await button.evaluate(el => el.scrollIntoView({ block: 'center', behavior: 'instant' }))
+  await button.click({ trial: true })
+}
+
 async function assertStableLogRefresh(page, card, list, endpoint) {
   const button = card.getByRole('button', { name: '刷新列表', exact: true })
-  await button.scrollIntoViewIfNeeded()
-  const originalY = await page.evaluate(() => window.scrollY)
+  await prepareLogAction(page, button)
   const path = new URL(`/api/admin/diagnostics/request-logs/${endpoint}`, page.url()).href
   let release, received, routed
   let started = false
@@ -3307,17 +3314,19 @@ async function assertStableLogRefresh(page, card, list, endpoint) {
   }
   await page.route(path, handler)
   try {
+    const originalY = await page.evaluate(() => window.scrollY)
     await button.click()
     await requestStarted
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
     assert(await list.isVisible(), 'Current rows remain visible during refresh')
-    assert(Math.abs(await page.evaluate(() => window.scrollY) - originalY) <= 2)
+    const pendingY = await page.evaluate(() => window.scrollY)
+    assert(Math.abs(pendingY - originalY) <= 2, `${endpoint} refresh scrolled from ${originalY} to ${pendingY}`)
   } finally {
     release()
     if (started) await routeFinished
     await page.unroute(path, handler)
   }
-  await card.locator('.diagnostic-browser__refresh[aria-busy="true"]').waitFor({ state: 'hidden' })
+  await button.and(card.locator('[aria-busy="true"]')).waitFor({ state: 'hidden' })
 }
 
 async function settingsReloadPosition(page, mobile) {
@@ -3487,7 +3496,7 @@ async function requestDiagnostics(page, context, mobile, csrfToken) {
   await card.locator('.el-select:visible').filter({ has: page.getByRole('combobox', { name: '业务', exact: true }) }).click()
   await page.getByRole('option', { name: '审批查询', exact: true }).click()
   const inspect = record.getByRole('button', { name: '查看时间线' })
-  await inspect.scrollIntoViewIfNeeded()
+  await prepareLogAction(page, inspect)
   const beforeInspect = await page.evaluate(() => window.scrollY)
   await inspect.click()
   const timeline = card.getByRole('list', { name: '处理时间线' })
@@ -3512,7 +3521,7 @@ async function requestDiagnostics(page, context, mobile, csrfToken) {
   const newerRow = requestList.locator(`[data-request-id="${newerId}"]`)
   await newerRow.getByRole('button', { name: '查看时间线' }).click()
   await newerRow.getByText('错误码 VALIDATION_ERROR', { exact: true }).waitFor()
-  await inspect.scrollIntoViewIfNeeded()
+  await prepareLogAction(page, inspect)
   const priorTop = (await inspect.boundingBox()).y
   await inspect.click()
   await record.getByRole('list', { name: '处理时间线' }).waitFor()
@@ -3543,11 +3552,7 @@ async function requestDiagnostics(page, context, mobile, csrfToken) {
     const viewport = page.viewportSize()
     if (viewport.width === 320) await page.setViewportSize({ ...viewport, height: 568 })
     const refresh = card.getByRole('button', { name: '刷新列表', exact: true })
-    // Finish the select transition and viewport change before measuring. A
-    // fractional pixel at the viewport edge can make click() scroll again.
-    await page.locator('.el-select__popper:visible').first().waitFor({ state: 'hidden' })
-    await refresh.evaluate(button => button.scrollIntoView({ block: 'center', behavior: 'instant' }))
-    await refresh.click({ trial: true })
+    await prepareLogAction(page, refresh)
     const status = card.locator('.diagnostic-browser__feedback')
     const idle = await status.boundingBox()
     const idleText = await status.getByRole('status').boundingBox()
@@ -3671,7 +3676,11 @@ async function requestDiagnostics(page, context, mobile, csrfToken) {
     document.documentElement.scrollHeight - (el.getBoundingClientRect().bottom + window.scrollY))
   assert(Math.abs(pageEndGap - 80) <= 1, `Expected 80 px below the settings card, got ${pageEndGap}`)
   await card.locator('.el-select:visible').filter({ has: page.getByRole('combobox', { name: '时间范围', exact: true }) }).click()
+  const hourFilter = page.waitForResponse(response =>
+    response.url().endsWith('/api/admin/diagnostics/request-logs/system-events')
+      && response.request().postDataJSON()?.hours === 1)
   await page.getByRole('option', { name: '最近 1 小时', exact: true }).click()
+  assert.equal((await hourFilter).status(), 200)
   await calendar.waitFor()
   await assertStableLogRefresh(page, card, systemList, 'system-events')
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
