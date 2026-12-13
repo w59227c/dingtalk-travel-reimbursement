@@ -128,23 +128,29 @@ async function openPreview(event: MouseEvent, kind: 'excel' | 'bundle' = 'excel'
 
 <template>
   <el-card
-    v-loading="expense.calculating"
     shadow="never"
     class="content-card summary-card"
     :class="{ 'summary-card--preview-only': props.previewOnly }"
   >
     <div
       v-if="!props.previewOnly"
-      class="totals-grid"
-      :class="{ 'totals-grid--general': expense.generalMode, 'totals-grid--mobile': props.mobile }"
+      v-loading="expense.calculating"
+      role="group"
+      aria-label="费用汇总"
+      :aria-busy="expense.calculating"
     >
-      <div><span>票据金额</span><strong>{{ expense.displayExpenseTotal === null ? '超出上限' : `¥${expense.displayExpenseTotal}` }}</strong></div>
-      <div v-if="!expense.generalMode">
-        <span>出差补助</span><strong>{{ expense.pendingTotalLabel || `¥${expense.displaySubsidyTotal}` }}</strong>
-      </div>
-      <div><span>票据张数</span><strong>{{ expense.displayReceiptCount }} 张</strong></div>
-      <div class="grand-total">
-        <span>合计</span><strong>{{ expense.displayTotalLabel }}</strong>
+      <div
+        class="totals-grid"
+        :class="{ 'totals-grid--general': expense.generalMode, 'totals-grid--mobile': props.mobile }"
+      >
+        <div><span>票据金额</span><strong>{{ expense.displayExpenseTotal === null ? '超出上限' : `¥${expense.displayExpenseTotal}` }}</strong></div>
+        <div v-if="!expense.generalMode">
+          <span>出差补助</span><strong>{{ expense.pendingTotalLabel || `¥${expense.displaySubsidyTotal}` }}</strong>
+        </div>
+        <div><span>票据张数</span><strong>{{ expense.displayReceiptCount }} 张</strong></div>
+        <div class="grand-total">
+          <span>合计</span><strong>{{ expense.displayTotalLabel }}</strong>
+        </div>
       </div>
     </div>
     <ActionableAlert

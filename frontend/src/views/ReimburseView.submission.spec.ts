@@ -291,6 +291,7 @@ describe('ReimburseView single-form OA flow', () => {
     [false, true].map(newManual => ({ mobile, kind, newManual })))))(
     'retries a failed manual-row proof after department correction, kind=$kind mobile=$mobile new=$newManual',
     async ({ mobile, kind, newManual }) => {
+      vi.useFakeTimers()
       const target = { id: '200', name: '第二部门' }
       const input = canonicalNoSubsidyInput()
       input.accountingSourceVerified = false
@@ -334,7 +335,8 @@ describe('ReimburseView single-form OA flow', () => {
             displayDate: '2026-09-01', amount: '600.00', receiptCount: 1,
             subjectValue: kind === 'general' ? 'synthetic-local' : undefined })
           await nextTick()
-          await vi.waitFor(() => expect(server.draft.input.items).toHaveLength(1), { timeout: 2000 })
+          await vi.advanceTimersByTimeAsync(650)
+          expect(server.draft.input.items).toHaveLength(1)
         }
         const originalId = expense.items[0]!.id
         await visibleButton(wrapper, '关联付款凭证').trigger('click')
@@ -687,6 +689,7 @@ describe('ReimburseView single-form OA flow', () => {
 
   it.each([false, true].flatMap(mobile => (['travel', 'general'] as const).flatMap(kind => ['remove', 'retry'].map(resolution => ({ mobile, kind, resolution })))))(
     'blocks incomplete local uploads until $resolution without losing existing material, mobile=$mobile kind=$kind', async ({ mobile, kind, resolution }) => {
+      vi.useFakeTimers()
       const proof = { ...activeFile, id: 'existing-payment', name: '已有付款凭证.pdf', role: 'ATTACHMENT_ONLY' as const, attachmentKind: 'payment_proof' as const, ocrStatus: 'NOT_REQUESTED' as const }
       const input = canonicalNoSubsidyInput()
       input.accountingSourceVerified = true
@@ -734,10 +737,12 @@ describe('ReimburseView single-form OA flow', () => {
           await row.findAll('button').find(button => button.text() === '重试上传')!.trigger('click'); await flushPromises()
           expect(server.draft.input.items[0]?.paymentProofFileIds).toEqual([proof.id])
           await selectPaymentProofs(wrapper, [proof.id, 'retried-payment'])
-          await vi.waitFor(() => expect(server.draft.input.items[0]?.paymentProofFileIds).toEqual([proof.id, 'retried-payment']))
+          await vi.advanceTimersByTimeAsync(650)
+          expect(server.draft.input.items[0]?.paymentProofFileIds).toEqual([proof.id, 'retried-payment'])
         }
         await openReviewStep(wrapper, mobile)
-        await vi.waitFor(() => expect(wrapper.findComponent(ExpenseSummaryCardStub).props('previewDisabledReason')).toBe(''))
+        if (resolution === 'remove') await vi.advanceTimersByTimeAsync(650)
+        expect(wrapper.findComponent(ExpenseSummaryCardStub).props('previewDisabledReason')).toBe('')
         expect(drafts.files.some(file => file.id === proof.id)).toBe(true)
         expect(drafts.currentDraft?.id).toBe('draft-1')
         expect(markReimbursementDraftReviewReady).not.toHaveBeenCalled(); expect(submitOaReimbursement).not.toHaveBeenCalled()

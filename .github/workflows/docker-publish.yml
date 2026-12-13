@@ -91,20 +91,11 @@ jobs:
           node-version-file: .node-version
           cache: npm
           cache-dependency-path: frontend/package-lock.json
-      - run: npm ci --ignore-scripts --no-audit --no-fund
-        working-directory: frontend
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version-file: backend/.python-version
-      - name: Prepare local browser smoke dependencies
-        run: |
-          python -m pip install uv==0.12.9
-          uv sync --project backend --locked --extra dev --extra ocr
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libreoffice-calc fonts-noto-cjk
-          npm --prefix frontend run test:browser:install -- --with-deps --only-shell
-      - name: Test desktop and mobile against disposable local services
-        run: make browser-smoke
+      - name: Build and test desktop and mobile against disposable local services
+        run: make -f .github/browser-smoke.mk -j3 browser-smoke
 
   pull-request-images:
     name: Verify PR images without registry credentials
@@ -242,11 +233,10 @@ jobs:
           import hashlib
           import json
           import os
-          import re
           import subprocess
           from pathlib import Path
 
-          from scripts.push_tested_image import push_tested_image
+          from scripts.push_tested_image import push_tested_images
 
           def inspect_remote(reference):
               raw = subprocess.check_output([
@@ -288,11 +278,6 @@ jobs:
           }
           tested_path = Path(os.environ["RUNNER_TEMP"]) / "tested-images.json"
           tested = json.loads(tested_path.read_text(encoding="utf-8"))
-          services = ("backend", "web")
-          for service in services:
-              for field in ("id", "config_digest"):
-                  if not re.fullmatch(r"sha256:[0-9a-f]{64}", tested[service][field]):
-                      raise SystemExit(f"Invalid tested image {field} for {service}")
           # Runs for main and tags may build the same commit independently.
           # Keep each attempt's tested pair addressable after later promotions.
           release_tag = (
@@ -300,16 +285,11 @@ jobs:
               f"-{os.environ['GITHUB_RUN_ATTEMPT']}"
           )
           release["image_tag"] = release_tag
-          for service in services:
-              image = tested[service]
-              repository = os.environ[f"{service.upper()}_REPOSITORY"]
-              reference = f"{repository}:{release_tag}"
-              subprocess.run(["docker", "tag", image["id"], reference], check=True)
-              push_tested_image(reference)
-              digest, config_digest = inspect_remote(reference)
-              if config_digest != image["config_digest"]:
-                  raise SystemExit(f"Pushed {reference} differs from the tested image")
-              release[f"{service}_image"] = f"{repository}@{digest}"
+          repositories = {
+              "backend": os.environ["BACKEND_REPOSITORY"],
+              "web": os.environ["WEB_REPOSITORY"],
+          }
+          release.update(push_tested_images(tested, repositories, release_tag, inspect_remote))
 
           Path("release.json").write_text(json.dumps(release, indent=2) + "\n", encoding="utf-8")
           PY

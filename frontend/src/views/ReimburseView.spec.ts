@@ -2619,6 +2619,7 @@ describe('ReimburseView single-form OA flow', () => {
   )
 
   it('automatically saves incomplete subsidy dates and unfinished OCR amounts', async () => {
+    vi.useFakeTimers()
     const { wrapper, expense } = await mountView()
     vi.mocked(updateReimbursementDraft).mockClear()
     expense.includeSubsidy = true
@@ -2626,7 +2627,8 @@ describe('ReimburseView single-form OA flow', () => {
     expense.trip.endDate = ''
     expense.items[0]!.amount = ''
     await nextTick()
-    await vi.waitFor(() => expect(updateReimbursementDraft).toHaveBeenCalledOnce(), { timeout: 2000 })
+    await vi.advanceTimersByTimeAsync(650)
+    expect(updateReimbursementDraft).toHaveBeenCalledOnce()
     const sent = vi.mocked(updateReimbursementDraft).mock.calls[0]![2]
     expect(sent.trip).toBeNull()
     expect(sent.editingState).toEqual(expect.objectContaining({

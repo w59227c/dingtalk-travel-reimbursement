@@ -74,6 +74,29 @@ describe('ExpenseSummaryCard', () => {
     wrapper.unmount()
   })
 
+  it.each([false, true])('keeps the calculation mask off review actions, mobile=%s', async mobile => {
+    const expense = useExpenseStore()
+    useReimbursementDraftStore().currentDraft = draft()
+    const wrapper = mount(ExpenseSummaryCard, {
+      props: { mobile },
+      slots: { submission: '<button>票据汇总.pdf</button>' },
+      global: { plugins: [ElementPlus] },
+    })
+    try {
+      expense.calculating = true
+      await nextTick()
+      const totals = wrapper.get('[role="group"][aria-label="费用汇总"]')
+      expect(totals.attributes('aria-busy')).toBe('true')
+      expect(totals.find('.el-loading-mask').exists()).toBe(true)
+      expect(totals.text()).toContain('票据金额')
+      expect(wrapper.text()).toContain('票据汇总.pdf')
+      expect(totals.find('button').exists()).toBe(false)
+      expense.calculating = false
+      await nextTick()
+      expect(totals.attributes('aria-busy')).toBe('false')
+    } finally { wrapper.unmount() }
+  })
+
   it.each([false, true])('lays out the three general reimbursement metrics, mobile=%s', (mobile) => {
     useReimbursementDraftStore().reimbursementKind = 'general'
     const wrapper = mount(ExpenseSummaryCard, { props: { mobile }, global: { plugins: [ElementPlus] } })

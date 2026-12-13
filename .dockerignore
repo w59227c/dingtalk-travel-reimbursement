@@ -9,6 +9,8 @@ frontend/node_modules
 frontend/dist
 frontend/coverage
 frontend/.vite
+# Browser and manual harnesses are not inputs to the production Web build.
+frontend/tests
 **/.env
 **/.env.*
 **/.git

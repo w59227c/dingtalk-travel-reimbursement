@@ -1390,12 +1390,19 @@ async function previewGeneratedAttachments(context, fixture, csrfToken) {
         page.on('request', recordDownload)
         await trigger.scrollIntoViewIfNeeded()
         workbookPosition = await workbookReadingPosition(trigger)
-        await trigger.press('Enter')
-      } else {
-        await trigger.click()
       }
+      // A totals recalculation must not intercept the click. Check delivery before rendering.
+      const path = fixture.drafts[previewKind].path + '/attachment-preview/' + (workbook ? 'excel' : 'bundle')
+      const [preview] = await Promise.all([
+        page.waitForResponse(response => response.url().endsWith(path) && response.request().method() === 'POST'),
+        checkDingTalk ? trigger.press('Enter') : trigger.click(),
+      ])
+      assert.equal(preview.status(), 200, `Generate ${name} preview at ${width}px`)
+      assert.match(preview.headers()['content-type'] ?? '', /^application\/pdf\b/)
       const dialog = page.getByRole('dialog', { name, exact: true })
+      await dialog.waitFor()
       const reader = dialog.getByTestId('client-pdf-preview')
+      await reader.waitFor()
       await reader.locator('[data-preview-page="1"] canvas').waitFor()
       const target = reader.locator(`[data-preview-page="${targetPage}"]`)
       await target.waitFor({ state: 'attached' })
@@ -1512,7 +1519,6 @@ async function groupedMaterialActionsRemainVisible(page, draft) {
     const checklist = page.getByTestId('material-checklist')
     const materialAction = index => checklist.getByRole('button', { name: `去处理 ${names[index]}`, exact: true })
     await materialAction(3).waitFor()
-    await page.locator('.summary-card .el-loading-mask').waitFor({ state: 'hidden' })
     const actions = await checklist.getByRole('button', { name: /^(去补齐|去处理) / }).all()
     assert(actions.length >= 5)
     const assertReadableAction = async action => {

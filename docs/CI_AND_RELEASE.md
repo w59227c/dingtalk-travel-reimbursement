@@ -20,7 +20,7 @@ PR 使用 `pull_request` 事件，不使用 `pull_request_target`；第三方 Ac
 
 ## 前端与双端回归
 
-前端检查在两台 Ubuntu runner 上并行执行。前端任务运行完整的 Vitest、ESLint、Nginx 策略和 Compose 配置检查。浏览器任务安装锁定的前后端依赖、Chromium Headless Shell、LibreOffice Calc 和中文字体，执行 `make browser-smoke`。
+前端检查在两台 Ubuntu runner 上并行执行。前端任务运行完整的 Vitest、ESLint、Nginx 策略和 Compose 配置检查。浏览器任务用 [CI 专用 Makefile](../.github/browser-smoke.mk) 并行安装锁定的前后端依赖。前端依赖就绪后，生产构建与 Chromium Headless Shell、LibreOffice Calc 和中文字体的安装可同时进行。所有准备步骤成功后才运行 `browser-smoke` 的测试。Web 镜像构建排除 `frontend/tests` 下的浏览器脚本和手动测试页，单独修改这些文件可复用构建缓存。
 
 浏览器任务共用一次类型检查和生产构建。运行脚本自测后，1440 px 桌面、390 px 手机和 320 px 窄屏手机三组同时启动。每组使用独立的临时数据库和合成服务。任一组失败都会阻止后续镜像任务。[本地复现步骤](DEVELOPMENT.md#组合浏览器回归)
 
@@ -34,7 +34,7 @@ CI 的后端测试在两台 Ubuntu runner 上并行执行，每台使用四个 p
 
 ## 发布标签和清单
 
-冒烟验证按不可变的本地镜像 ID 执行，并从检查镜像层的同一次导出中取得配置摘要。通过验证后，工作流按记录的 ID 以 `sha-<完整 commit SHA>-<run ID>-<attempt>` 推送，并逐一核对远端镜像的配置摘要。同一 commit 重新发布或重跑会使用新的发布标签。两份镜像校验通过后，按各自的 digest 更新 `main` 或版本标签，再核对标签所指向的 digest。
+冒烟验证按不可变的本地镜像 ID 执行，并从检查镜像层的同一次导出中取得配置摘要。通过验证后，工作流按记录的 ID 以 `sha-<完整 commit SHA>-<run ID>-<attempt>` 并行推送后端与 Web 镜像，分别核对远端镜像的配置摘要。同一 commit 重新发布或重跑会使用新的发布标签。两份镜像校验通过后，按各自的 digest 更新 `main` 或版本标签，再核对标签所指向的 digest。
 
 单个镜像推送收到 `unknown blob` 时，对同一镜像和本次发布标签最多再推两次，两次分别等待 5 秒和 15 秒。其他推送错误或重试耗尽会终止发布。推送成功后仍须通过远端摘要校验。
 
