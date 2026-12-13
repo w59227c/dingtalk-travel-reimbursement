@@ -12,10 +12,8 @@ from app.models.reimbursement import ReimbursementDraft, ReimbursementDraftFile
 from app.ocr.hotel_bills import hotel_bill_details
 from app.ocr.materials import classify_material
 from app.schemas.reimbursements import ReimbursementDraftInput
-from app.services.reimbursement_drafts import (
-    detach_draft_files_from_input,
-    validate_draft_file_references,
-)
+from app.services.reimbursement_drafts import detach_draft_files_from_input
+from app.services.reimbursement_evidence import validate_draft_file_references
 
 HOTEL = (
     "测试酒店\n序号 房型 单价 姓名 入住时间 离店时间 间夜 价格\n"

@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { calculateTotals, getExpenseCategories } from '@/api/expenses'
 import { useExpenseStore } from '@/stores/expense'
 import { useReimbursementDraftStore } from '@/stores/reimbursementDraft'
-import { reimbursementDraftFixture, reimbursementFileFixture } from '@/tests/fixtures/reimbursements'
+import { reimbursementDraftFixture, reimbursementFileFixture, type CalculatedDraftFixture } from '@/tests/fixtures/reimbursements'
 import { expenseReviewWarnings } from '@/utils/expenseReview'
 import { inputSignature } from '@/utils/reimbursementInput'
 import type { OcrReceiptCandidate } from '@/types/receipts'
@@ -21,7 +21,7 @@ const MANUAL_CATEGORIES = [
 function durableDraft(
   items: ReimbursementDraft['input']['items'],
   dismissedOcrFileIds: string[] = [],
-): ReimbursementDraft {
+): CalculatedDraftFixture {
   return {
     id: 'draft-1',
     status: 'DRAFT',

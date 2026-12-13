@@ -1,6 +1,6 @@
 import type { ExcludedPeriodInput } from '@/types/expenses'
 import { adjustmentType, adjustmentValidationError, subsidyHalfDayIndex } from '@/utils/subsidyAdjustments'
-import type { SubsidyTripGroup } from '@/utils/subsidyTripGroups'
+import { applyTripBoundary, type SubsidyTripGroup } from '@/utils/subsidyTripGroups'
 import { tripPeriodFromTime } from '@/utils/tripPeriod'
 
 type WindowField = 'startDate' | 'startTime' | 'endDate' | 'endTime'
@@ -97,8 +97,8 @@ function updateWindow(group: SubsidyTripGroup, fields: Partial<ReturnType<typeof
   if (error && !error.startsWith('请补齐')) return error
   for (const trip of group.trips) {
     trip.excludedPeriods = (trip.excludedPeriods ?? []).filter((item) => adjustmentType(item) === 'temporary_absence')
-    if (trip.startDate === group.startDate) trip.startTime = startTime
-    if (trip.endDate === group.endDate) trip.endTime = endTime
+    if (trip.startDate === group.startDate) applyTripBoundary(trip, group, 'startTime', startTime)
+    if (trip.endDate === group.endDate) applyTripBoundary(trip, group, 'endTime', endTime)
   }
   for (const edge of edges) {
     const owner = group.trips.find((trip) => trip.excludedPeriods!.length < 100)!

@@ -277,6 +277,40 @@ with urllib.request.urlopen("http://web:8080/api/ready", timeout=5) as response:
 done
 [[ "$web_ready" == true ]] || { echo 'Web integration check failed' >&2; exit 1; }
 
+# Exercise the largest bundle of each type in the final image, including the
+# separate PDF worker. Vite's build-time size estimates do not verify HTTP.
+assets=$(docker exec "$web_container" ls -S /usr/share/nginx/html/assets)
+docker exec "$backend_container" python -c '
+import gzip, sys, urllib.error, urllib.request
+
+def fetch(path, encoding):
+    request = urllib.request.Request("http://web:8080" + path, headers={"Accept-Encoding": encoding})
+    with urllib.request.urlopen(request, timeout=5) as response:
+        assert response.status == 200
+        return response.headers, response.read()
+
+for ext in ("js", "mjs", "css"):
+    name = next(name for name in sys.argv[1].splitlines() if name.endswith("." + ext))
+    path = "/assets/" + name
+    plain_headers, plain = fetch(path, "identity")
+    headers, encoded = fetch(path, "gzip")
+    assert not plain_headers.get("Content-Encoding")
+    assert headers.get("Content-Encoding") == "gzip", f"Missing gzip for {ext}"
+    assert int(headers["Content-Length"]) == len(encoded), "Expected a precompressed static file"
+    assert "accept-encoding" in headers.get("Vary", "").lower()
+    assert headers.get_content_type() == ("text/css" if ext == "css" else "application/javascript")
+    assert gzip.decompress(encoded) == plain and len(encoded) < len(plain)
+    try:
+        fetch(path + ".gz", "identity")
+    except urllib.error.HTTPError as error:
+        assert error.code == 404
+    else:
+        raise AssertionError("Compressed copies must only be served via content negotiation")
+    print(f"Nginx {ext} bytes identity={len(plain)} gzip={len(encoded)}")
+headers, _ = fetch("/api/ready", "gzip")
+assert not headers.get("Content-Encoding"), "API responses must stay uncompressed"
+' "$assets"
+
 # Error logs normally append the original request and upstream URL. Exercise an
 # actual proxy failure, rather than checking only a successful request's logs.
 docker stop "$backend_container" >/dev/null
@@ -321,8 +355,10 @@ class Ready(BaseHTTPRequestHandler):
         self.send_response(200)
         self.end_headers()
         self.wfile.write(b"synthetic-replacement-ready")
+        print("smoke-replacement-served", time.monotonic() - listening, flush=True)
 
 server = HTTPServer(("0.0.0.0", 8000), Ready)
+listening = time.monotonic()
 print("smoke-replacement-listening", time.time(), flush=True)
 server.serve_forever()
 ' >/dev/null
@@ -335,25 +371,28 @@ for replacement_attempt in {1..20}; do
   sleep 1
 done
 record_reconnect_time reconnect_probe_finished_at
-# Read the socket-bind marker after polling so the measurement adds no readiness wait.
-replacement_listening_at=$(docker logs "$replacement_container" 2>/dev/null |
-  awk '$1 == "smoke-replacement-listening" { print $2 }' || true)
+# Measure the deadline on the replacement's monotonic clock. Host/container
+# clock skew and time spent creating the network must not change the verdict.
+replacement_timings=$(docker logs "$replacement_container" 2>/dev/null)
 python3 - "$reconnect_started_at" "$replacement_network_created_at" "$web_connected_at" \
-  "$replacement_listening_at" "$reconnect_probe_finished_at" "$replacement_attempt" "$replacement_ready" <<'PY' || true
+  "$replacement_timings" "$reconnect_probe_finished_at" "$replacement_attempt" "$replacement_ready" <<'PY'
 import sys
 
-start, network, web, listening, end, attempts, recovered = sys.argv[1:]
+start, network, web, timings, end, attempts, recovered = sys.argv[1:]
 start, network, web, end = map(float, (start, network, web, end))
-backend_ready = proxy_wait = "n/a"
-if listening and web <= float(listening) <= end:
-    backend_ready = f"{float(listening) - web:.3f}"
-    proxy_wait = f"{end - float(listening):.3f}"
+markers = dict(line.split() for line in timings.splitlines() if line.startswith("smoke-replacement-"))
+listening = float(markers.get("smoke-replacement-listening", "nan"))
+elapsed = float(markers.get("smoke-replacement-served", "nan"))
+backend_ready = f"{listening - web:.3f}" if web <= listening <= end else "n/a"
+proxy_wait = f"{elapsed:.3f}" if elapsed >= 0 else "n/a"
 print(
     f"Nginx reconnect timing (s) network_create={network - start:.3f} "
     f"web_connect={web - network:.3f} backend_ready={backend_ready} "
     f"proxy_wait={proxy_wait} total={end - start:.3f} "
     f"attempts={attempts} recovered={recovered}"
 )
+if recovered == "true" and not 0 <= elapsed < 10:
+    raise SystemExit("Expected the replacement backend to serve a proxied request within 10 seconds")
 PY
 [[ "$replacement_ready" == true ]] || { echo 'Nginx did not recover after the backend address changed' >&2; exit 1; }
 echo 'Nginx resumed proxying to the replacement backend without restarting'

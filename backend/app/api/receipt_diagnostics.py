@@ -10,6 +10,7 @@ from app.core.ocr_stages import capture_ocr_stages
 from app.core.request_id import request_id_for
 from app.schemas.common import single_file_upload, success
 from app.services.file_coordination import FileOperationBusy, SessionFilesRetired, UploadBusy
+from app.services.material_deadline import material_deadline
 from app.services.multipart_uploads import parse_upload_files
 from app.services.receipt_keywords import load_receipt_keyword_rules
 from app.services.sessions import (
@@ -53,41 +54,44 @@ async def diagnose_receipt(
     uploads = []
     stored = None
     try:
-        async with state.file_coordinator.async_upload_lease(session_id):
-            await revalidate()
-            budget = new_upload_budget(settings, session_id, 1)
-            uploads = await parse_upload_files(request.headers, request.stream(), settings, budget)
-            # The parser already charged this file. Recount under the same upload
-            # lease so only a disk-backed spool also consumes space during the copy.
-            budget = new_upload_budget(settings, session_id, 1)
-            stored = await store_upload(
-                uploads[0], settings, session_id, budget, state.file_validation_runner
-            )
-        async with state.file_coordinator.async_session_lease(session_id):
-            await revalidate()
-            with capture_ocr_stages() as stages:
-                request.state.ocr_stages = stages
-                payload = await state.ocr_service.recognize_material_file(
-                    stored,
-                    reference_year=None,
-                    keyword_rules=rules,
-                    diagnostics=True,
+        async with material_deadline("diagnosis"):
+            async with state.file_coordinator.async_upload_lease(session_id):
+                await revalidate()
+                budget = new_upload_budget(settings, session_id, 1)
+                uploads = await parse_upload_files(
+                    request.headers, request.stream(), settings, budget
                 )
-            await revalidate()
-            if not isinstance(payload.get("diagnostic"), dict):
-                raise ApiError(
-                    "RECEIPT_DIAGNOSIS_INCOMPLETE", "本次诊断未取得完整识别依据，请重试", 503
+                # The parser already charged this file. Recount under the same upload
+                # lease so only a disk-backed spool also consumes space during the copy.
+                budget = new_upload_budget(settings, session_id, 1)
+                stored = await store_upload(
+                    uploads[0], settings, session_id, budget, state.file_validation_runner
                 )
-            payload.pop("fileId", None)
-            response.headers["Cache-Control"] = "no-store"
-            return success(
-                {
-                    "requestId": request_id_for(request),
-                    "checkedAt": datetime.now(UTC).isoformat(),
-                    "keywordRuleCount": len(rules),
-                    "recognition": payload,
-                }
-            )
+            async with state.file_coordinator.async_session_lease(session_id):
+                await revalidate()
+                with capture_ocr_stages() as stages:
+                    request.state.ocr_stages = stages
+                    payload = await state.ocr_service.recognize_material_file(
+                        stored,
+                        reference_year=None,
+                        keyword_rules=rules,
+                        diagnostics=True,
+                    )
+                await revalidate()
+                if not isinstance(payload.get("diagnostic"), dict):
+                    raise ApiError(
+                        "RECEIPT_DIAGNOSIS_INCOMPLETE", "本次诊断未取得完整识别依据，请重试", 503
+                    )
+                payload.pop("fileId", None)
+                response.headers["Cache-Control"] = "no-store"
+                return success(
+                    {
+                        "requestId": request_id_for(request),
+                        "checkedAt": datetime.now(UTC).isoformat(),
+                        "keywordRuleCount": len(rules),
+                        "recognition": payload,
+                    }
+                )
     except SessionFilesRetired:
         raise ApiError("UNAUTHORIZED", "登录状态已失效，请重新进入", 401) from None
     except (FileOperationBusy, UploadBusy):

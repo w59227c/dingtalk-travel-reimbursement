@@ -1,4 +1,4 @@
-import { http } from '@/api/http'
+import { http, MATERIAL_REQUEST_TIMEOUT_MS } from '@/api/http'
 import type { ApiEnvelope } from '@/types/auth'
 
 export interface ReceiptDiagnostic {
@@ -47,7 +47,7 @@ export async function diagnoseReceipt(file: File, signal?: AbortSignal): Promise
   const form = new FormData()
   form.append('files[]', file)
   const response = await http.post<ApiEnvelope<ReceiptDiagnostic>>('/admin/receipts/diagnose', form, {
-    signal, timeout: 330_000,
+    signal, timeout: MATERIAL_REQUEST_TIMEOUT_MS,
   })
   return response.data.data
 }

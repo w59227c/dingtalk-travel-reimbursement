@@ -9,7 +9,10 @@ from pathlib import Path
 import pytest
 
 
-@pytest.mark.parametrize("invalid", [None, "spool_link", "database_inside_temp"])
+@pytest.mark.parametrize(
+    "invalid", [None, "spool_link", "database_inside_temp", "outside_volume", "database_link",
+                "uri_outside_volume", "memory"],
+)
 def test_entrypoint_prepares_private_sqlite_temp_before_migration(tmp_path, invalid):
     backend = Path(__file__).parents[1]
     commands = tmp_path / "commands"
@@ -35,14 +38,24 @@ def test_entrypoint_prepares_private_sqlite_temp_before_migration(tmp_path, inva
         target.mkdir(mode=0o755)
         original_mode = stat.S_IMODE(target.stat().st_mode)
         (temp / ".spool").symlink_to(target, target_is_directory=True)
-    database_dir = temp if invalid == "database_inside_temp" else tmp_path
+    volume = tmp_path / "data"
+    volume.mkdir()
+    if invalid == "database_link":
+        (volume / "unused.db").symlink_to(tmp_path / "temporary.db")
+    filename = {
+        "database_inside_temp": str(temp / "unused.db"),
+        "outside_volume": "/var/tmp/app.db",
+        "uri_outside_volume": f"file:{volume}/%2e%2e/unused.db?uri=true",
+        "memory": f"file:{volume}/unused.db?mode=memory&uri=true",
+    }.get(invalid, str(volume / "unused.db"))
     env = {
         **os.environ,
         "APP_ENV": "test",
         "TEMP_DIR": str(temp),
         "TMPDIR": str(temp / ".spool"),
         "SQLITE_TMPDIR": str(tmp_path / "missing"),
-        "DATABASE_URL": f"sqlite:///{database_dir / 'unused.db'}",
+        "DATABASE_VOLUME_DIR": str(volume),
+        "DATABASE_URL": f"sqlite:///{filename}",
         "PATH": str(commands) + os.pathsep + os.environ.get("PATH", ""),
     }
     result = subprocess.run(

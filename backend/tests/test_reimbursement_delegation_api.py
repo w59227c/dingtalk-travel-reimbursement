@@ -12,8 +12,9 @@ from zoneinfo import ZoneInfo
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from test_general_reimbursement import TRAVEL_PROCESS_CODE, GeneralWorkflow, configure_profiles
 
-from app.api import reimbursement_files, reimbursement_submissions
+from app.api import reimbursement_files, reimbursement_submissions, reimbursements
 from app.integrations.dingtalk.workflow import FormOption
 from app.services import (
     dingtalk,
@@ -166,6 +167,27 @@ def _write_grants(
     )
 
 
+@pytest.mark.parametrize("path", ["/api/oa/reimbursements/options", TRAVEL])
+def test_options_recheck_reimbursement_grants_after_refresh(delegation_api, monkeypatch, path):
+    admin, admin_session = delegation_api.connect(ADMIN)
+    operator, session = delegation_api.connect(OPERATOR)
+    assert _write_grants(admin, admin_session, employees=(OPERATOR,)).status_code == 200
+    delegated = _context(operator, session, EMPLOYEE).json()["data"]
+    workflow = GeneralWorkflow()
+    asyncio.run(configure_profiles(operator.app, workflow))
+    get_schema = workflow.get_form_schema
+
+    async def revoke(code):
+        if code == TRAVEL_PROCESS_CODE:
+            response = await asyncio.to_thread(_write_grants, admin, admin_session)
+            assert response.status_code == 200
+        return await get_schema(code)
+
+    monkeypatch.setattr(workflow, "get_form_schema", revoke)
+    response = operator.get(path, headers={CONTEXT_HEADER: delegated["reimbursementContext"]})
+    _assert_error(response, 403, "REIMBURSEMENT_DELEGATION_FORBIDDEN")
+
+
 def _assert_error(response: httpx.Response, status: int, code: str) -> None:
     assert response.status_code == status, response.text
     assert response.json()["error"]["code"] == code
@@ -273,6 +295,37 @@ def test_grant_uses_actual_operator_and_can_be_revoked(delegation_api, employees
     _assert_error(
         operator.get("/api/me", headers=context), 403, "REIMBURSEMENT_DELEGATION_FORBIDDEN"
     )
+
+
+def test_delegated_save_rechecks_grant_after_login_before_writing(delegation_api, monkeypatch):
+    admin, admin_session = delegation_api.connect(ADMIN)
+    operator, session = delegation_api.connect(OPERATOR)
+    assert _write_grants(admin, admin_session, employees=(OPERATOR,)).status_code == 200
+    context = _context(operator, session, EMPLOYEE).json()["data"]
+    headers = {CSRF_HEADER: session["csrfToken"], CONTEXT_HEADER: context["reimbursementContext"]}
+    catalog = _travel_catalog()
+    monkeypatch.setattr(reimbursement_drafts, "require_submission_ready_catalog", lambda _: catalog)
+    created = operator.post(
+        "/api/reimbursements/drafts", headers=headers,
+        json={"expectedRevision": 0, "input": {"items": []}},
+    )
+    assert created.status_code == 201
+    draft = created.json()["data"]
+    path = f"/api/reimbursements/drafts/{draft['id']}"
+    write = reimbursements.update_reimbursement_draft
+
+    def revoke_then_save(*args, **kwargs):
+        assert _write_grants(admin, admin_session).status_code == 200
+        return write(*args, **kwargs)
+
+    monkeypatch.setattr(reimbursements, "update_reimbursement_draft", revoke_then_save)
+    response = operator.put(
+        path, headers=headers,
+        json={"expectedRevision": draft["revision"], "input": draft["input"]},
+    )
+    _assert_error(response, 403, "REIMBURSEMENT_DELEGATION_FORBIDDEN")
+    assert _write_grants(admin, admin_session, employees=(OPERATOR,)).status_code == 200
+    assert operator.get(path, headers=headers).json()["data"]["revision"] == draft["revision"]
 
 
 def test_context_requires_csrf_and_is_bound_to_the_exact_session(delegation_api):

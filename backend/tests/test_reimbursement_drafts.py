@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 from conftest import mock_login
+from test_receipt_bundle import pdf_bytes
 
 from app.api import reimbursement_files as file_routes
 from app.core.errors import ApiError
@@ -32,12 +33,16 @@ from app.models.reimbursement import (
     ReimbursementUpload,
     utc_now,
 )
+from app.models.session import UserSession
 from app.models.setting import Setting
 from app.schemas.reimbursements import ReimbursementDraftInput, RelatedApprovalSelectionInput
-from app.services import reimbursement_drafts, reimbursement_files, travel_approvals
+from app.services import reimbursement_drafts, reimbursement_preview, travel_approvals
+from app.services.reimbursement_evidence import validate_draft_file_references
 from app.services.reimbursement_files import list_draft_files, require_previewable_draft_file
 from app.services.reimbursement_recovery import workspace_reimbursements
+from app.services.reimbursement_staging import StagingArea
 from app.services.reimbursement_submissions import find_owned_submission_for_draft
+from app.services.sessions import SessionIdentity
 
 
 def _catalog():
@@ -144,11 +149,13 @@ def _without_accounting(value):
     }
 
 
-def _install_catalog(monkeypatch) -> None:
+def _install_catalog(monkeypatch, catalog=None) -> None:
+    async def fresh_catalog(_factory, _workflow):
+        return catalog or _catalog()
+
+    monkeypatch.setattr(reimbursement_drafts, "load_fresh_submission_catalog", fresh_catalog)
     monkeypatch.setattr(
-        reimbursement_drafts,
-        "require_submission_ready_catalog",
-        lambda _database: _catalog(),
+        reimbursement_drafts, "require_submission_ready_catalog", lambda _: catalog or _catalog(),
     )
 
 
@@ -156,7 +163,7 @@ def _assert_unresolved_provenance(client, draft_id: str) -> None:
     with client.app.state.database_session_factory() as database:
         draft = database.get(ReimbursementDraft, draft_id)
         with pytest.raises(ApiError, match="请确认每张已识别票据"):
-            reimbursement_drafts.validate_draft_file_references(
+            validate_draft_file_references(
                 database,
                 draft_id=draft_id,
                 draft_input=ReimbursementDraftInput.model_validate_json(draft.input_json),
@@ -279,20 +286,26 @@ def _add_active_file(
             .filter(ReimbursementDraftFile.draft_id == draft_id)
             .count()
         )
+        staging = client.app.state.reimbursement_staging
+        content = pdf_bytes(f"Invoice {sort_order}")
+        reservation = staging.new_reservation(
+            StagingArea.DRAFTS, draft_id, "pdf", reserved_bytes=len(content),
+        )
+        staged = staging.write_bytes(reservation, content)
         file = ReimbursementDraftFile(
             draft_id=draft_id,
             sort_order=sort_order,
             processing_role=processing_role,
             file_status=ReimbursementDraftFileStatus.ACTIVE.value,
-            storage_key=f"drafts/{draft_id}/receipt-{sort_order}.pdf",
+            storage_key=staged.storage_key,
             part_storage_key=None,
-            reserved_bytes=100,
+            reserved_bytes=staged.size_bytes,
             reservation_expires_at=None,
             original_name="发票.pdf",
             extension=".pdf",
             media_type="application/pdf",
-            size_bytes=100,
-            sha256="f" * 64,
+            size_bytes=staged.size_bytes,
+            sha256=staged.sha256,
             ocr_status=ocr_status,
             ocr_result_json=None,
         )
@@ -901,7 +914,6 @@ def test_submission_history_caps_personal_successes_across_departments(
     assert stale_create.json()["error"]["code"] == "REIMBURSEMENT_WORKSPACE_SELECTION_REQUIRED"
 
     with client.app.state.database_session_factory() as database:
-        from app.models.session import UserSession
 
         current = database.query(UserSession).one()
         current.current_department_id = None
@@ -1612,6 +1624,35 @@ def test_draft_can_be_read_after_application_restart(client_factory, monkeypatch
     assert response.json()["data"]["revision"] == 1
 
 
+def test_travel_selection_rechecks_login_after_remote_verification(
+    client_factory, monkeypatch,
+) -> None:
+    _install_catalog(monkeypatch, _catalog_with_travel())
+    client = client_factory(auth_mock_enabled=True)
+    headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
+    draft_id = _create(client, headers).json()["data"]["id"]
+
+    class LogoutDuringLookup(FakeTravelWorkflow):
+        async def get_process_instance(self, instance_id):
+            result = await super().get_process_instance(instance_id)
+            logout = await asyncio.to_thread(client.post, "/api/auth/logout", headers=headers)
+            assert logout.status_code == 200
+            return result
+
+    client.app.state.dingtalk_workflow = LogoutDuringLookup()
+    path = f"/api/reimbursements/drafts/{draft_id}"
+    response = client.put(
+        path + "/related-approvals", headers=headers,
+        json={"expectedRevision": 1, "selections": [_selection()]},
+    )
+    assert response.status_code == 401
+    assert "data" not in response.json()
+    mock_login(client)
+    saved = client.get(path).json()["data"]
+    assert saved["revision"] == 1
+    assert saved["relatedApprovals"] == []
+
+
 def test_related_approvals_are_reverified_and_atomically_replace_the_snapshot(
     client_factory,
     monkeypatch,
@@ -1906,6 +1947,7 @@ async def test_related_reverification_runs_without_an_open_database_transaction(
             database,
             TransactionCheckingWorkflow(),
             actor=actor,
+            login=SessionIdentity.from_record(database.query(UserSession).one()),
             draft_id=draft_id,
             expected_revision=1,
             selections=[RelatedApprovalSelectionInput.model_validate(_selection())],
@@ -1947,6 +1989,7 @@ async def test_related_approval_accepts_another_department_without_changing_save
                 database,
                 FakeTravelWorkflow(department_id="200"),
                 actor=actor,
+            login=SessionIdentity.from_record(database.query(UserSession).one()),
                 draft_id=draft_id,
                 expected_revision=1,
                 selections=[RelatedApprovalSelectionInput.model_validate(_selection())],
@@ -1989,6 +2032,7 @@ async def test_related_approval_allows_and_records_a_historical_department(
             database,
             FakeTravelWorkflow(department_id="historical-department"),
             actor=actor,
+            login=SessionIdentity.from_record(database.query(UserSession).one()),
             draft_id=draft_id,
             expected_revision=1,
             selections=[RelatedApprovalSelectionInput.model_validate(_selection())],
@@ -2006,11 +2050,7 @@ def test_review_requires_verified_approval_and_active_file_then_marks_ready(
     monkeypatch,
 ) -> None:
     catalog = _catalog_with_travel()
-    monkeypatch.setattr(
-        reimbursement_drafts,
-        "require_submission_ready_catalog",
-        lambda _database: catalog,
-    )
+    _install_catalog(monkeypatch, catalog)
     client = client_factory(auth_mock_enabled=True)
     login = mock_login(client)
     headers = {"X-CSRF-Token": login["csrfToken"]}
@@ -2076,11 +2116,7 @@ def test_review_requires_an_exact_disposition_for_each_terminal_ocr_file(
     terminal_status: str,
 ) -> None:
     catalog = _catalog_with_travel()
-    monkeypatch.setattr(
-        reimbursement_drafts,
-        "require_submission_ready_catalog",
-        lambda _database: catalog,
-    )
+    _install_catalog(monkeypatch, catalog)
     client = client_factory(auth_mock_enabled=True)
     login = mock_login(client)
     headers = {"X-CSRF-Token": login["csrfToken"]}
@@ -2130,11 +2166,7 @@ def test_review_blocks_unrecognized_expense_source_but_not_plain_attachment(
     monkeypatch,
 ) -> None:
     catalog = _catalog_with_travel()
-    monkeypatch.setattr(
-        reimbursement_drafts,
-        "require_submission_ready_catalog",
-        lambda _database: catalog,
-    )
+    _install_catalog(monkeypatch, catalog)
     client = client_factory(auth_mock_enabled=True)
     login = mock_login(client)
     headers = {"X-CSRF-Token": login["csrfToken"]}
@@ -2179,11 +2211,7 @@ def test_review_rejects_related_approval_with_disjoint_trip_dates(
     monkeypatch,
 ) -> None:
     catalog = _catalog_with_travel()
-    monkeypatch.setattr(
-        reimbursement_drafts,
-        "require_submission_ready_catalog",
-        lambda _database: catalog,
-    )
+    _install_catalog(monkeypatch, catalog)
     client = client_factory(auth_mock_enabled=True)
     login = mock_login(client)
     headers = {"X-CSRF-Token": login["csrfToken"]}
@@ -2218,11 +2246,7 @@ def test_review_requires_selected_approvals_to_cover_the_subsidy_period(
     monkeypatch,
 ) -> None:
     catalog = _catalog_with_travel()
-    monkeypatch.setattr(
-        reimbursement_drafts,
-        "require_submission_ready_catalog",
-        lambda _database: catalog,
-    )
+    _install_catalog(monkeypatch, catalog)
     client = client_factory(auth_mock_enabled=True)
     login = mock_login(client)
     headers = {"X-CSRF-Token": login["csrfToken"]}
@@ -2252,7 +2276,7 @@ def test_review_requires_selected_approvals_to_cover_the_subsidy_period(
 
 def test_related_approval_order_survives_grouped_window_lookup(client_factory, monkeypatch) -> None:
     catalog = _catalog_with_travel()
-    monkeypatch.setattr(reimbursement_drafts, "require_submission_ready_catalog", lambda _: catalog)
+    _install_catalog(monkeypatch, catalog)
     client = client_factory(auth_mock_enabled=True)
     headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
     client.app.state.dingtalk_workflow = FakeTravelWorkflow(("A", "B", "C"))
@@ -2272,7 +2296,7 @@ def test_related_approval_order_survives_grouped_window_lookup(client_factory, m
 
 def test_expired_approval_group_can_be_cleared_atomically(client_factory, monkeypatch) -> None:
     catalog = _catalog_with_travel()
-    monkeypatch.setattr(reimbursement_drafts, "require_submission_ready_catalog", lambda _: catalog)
+    _install_catalog(monkeypatch, catalog)
     today = date(2027, 7, 29)
     validate = travel_approvals.validate_live_query_window
     monkeypatch.setattr(
@@ -2306,7 +2330,7 @@ def test_unlinked_city_attendance_cannot_be_previewed(client_factory, monkeypatc
     from test_attendance_subsidy import install_calendar
 
     catalog = _catalog_with_travel(travel_type="境内市内项目出差（长/短期）")
-    monkeypatch.setattr(reimbursement_drafts, "require_submission_ready_catalog", lambda _: catalog)
+    _install_catalog(monkeypatch, catalog)
     client = client_factory(auth_mock_enabled=True)
     install_calendar(client)
     headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
@@ -2325,7 +2349,7 @@ def test_ambiguous_legacy_city_attendance_requires_per_approval_review(client_fa
     from test_attendance_subsidy import install_calendar
 
     catalog = _catalog_with_travel(travel_type="境内市内项目出差（长/短期）")
-    monkeypatch.setattr(reimbursement_drafts, "require_submission_ready_catalog", lambda _: catalog)
+    _install_catalog(monkeypatch, catalog)
     client = client_factory(auth_mock_enabled=True)
     install_calendar(client)
     headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
@@ -2357,11 +2381,65 @@ def test_ambiguous_legacy_city_attendance_requires_per_approval_review(client_fa
     assert reviewed.json()["data"]["totals"]["subsidyTotal"] == "50.00"
 
 
+def test_dynamic_approval_label_controls_subsidy_preview_and_review(client_factory, monkeypatch):
+    catalog = _catalog_with_travel(travel_type="境内市外项目出差（长期）")
+    profile = catalog.travel_profiles[0]
+    source = FormOption("市外项目出差（短期）", "市外项目出差（长期）", "key")
+    profile.travel_type_component_id = "source-type"
+    profile.travel_type_mappings = {source.value: profile.travel_type_option}
+    profile.schema.components = (
+        SimpleNamespace(component_id="source-type", options=(source,)),
+    )
+    _install_catalog(monkeypatch, catalog)
+
+    class Workflow(FakeTravelWorkflow):
+        async def get_process_instance(self, instance_id):
+            instance = await super().get_process_instance(instance_id)
+            field = WorkflowFormValue(
+                "source-type", "类别", "DDSelectField", source.label, None, None
+            )
+            return replace(instance, form_values=(*instance.form_values, field))
+
+    async def fresh_catalog(*args, **kwargs):
+        return catalog
+
+    monkeypatch.setattr(file_routes, "load_fresh_submission_catalog", fresh_catalog)
+    monkeypatch.setattr(
+        reimbursement_preview, "require_submission_ready_catalog", lambda _: catalog
+    )
+    client = client_factory(auth_mock_enabled=True)
+    headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
+    client.app.state.dingtalk_workflow = Workflow()
+    data = _input()
+    data["trip"]["tripType"] = "short_term_project"
+    data["items"] = []
+    draft_id = _create(client, headers, data).json()["data"]["id"]
+    base = f"/api/reimbursements/drafts/{draft_id}"
+    linked = client.put(
+        f"{base}/related-approvals",
+        json={"expectedRevision": 1, "selections": [_selection()]},
+        headers=headers,
+    )
+    assert linked.status_code == 200, linked.text
+    assert linked.json()["data"]["relatedApprovals"][0]["sourceTravelTypeValue"] == source.value
+    for action in ("excel-preview", "review"):
+        response = client.post(f"{base}/{action}", json={"expectedRevision": 2}, headers=headers)
+        assert response.status_code == 409
+        assert response.json()["error"]["code"] == "REIMBURSEMENT_SUBSIDY_TRAVEL_TYPE_MISMATCH"
+    data["trip"]["tripType"] = "long_term_project"
+    saved = client.put(base, headers=headers, json={"expectedRevision": 2, "input": data})
+    assert saved.status_code == 200, saved.text
+    for action in ("excel-preview", "review"):
+        response = client.post(f"{base}/{action}", json={"expectedRevision": 3}, headers=headers)
+        assert response.status_code == 200, response.text
+    assert response.json()["data"]["totals"]["subsidyTotal"] == "300.00"
+
+
 def test_replaced_approval_blocks_stale_subsidy_in_preview_and_review(
     client_factory, monkeypatch,
 ) -> None:
     catalog = _catalog_with_travel()
-    monkeypatch.setattr(reimbursement_drafts, "require_submission_ready_catalog", lambda _: catalog)
+    _install_catalog(monkeypatch, catalog)
     client = client_factory(auth_mock_enabled=True)
     headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
     client.app.state.dingtalk_workflow = FakeTravelWorkflow(("travel-1", "travel-2"))
@@ -2370,7 +2448,9 @@ def test_replaced_approval_blocks_stale_subsidy_in_preview_and_review(
         return catalog
 
     monkeypatch.setattr(file_routes, "load_fresh_submission_catalog", fresh_catalog)
-    monkeypatch.setattr(reimbursement_files, "require_submission_ready_catalog", lambda _: catalog)
+    monkeypatch.setattr(
+        reimbursement_preview, "require_submission_ready_catalog", lambda _: catalog,
+    )
     data = _input()
     data["trips"] = [dict(data.pop("trip"), relatedApprovalId="travel-1")]
     data["items"] = []
@@ -2404,7 +2484,7 @@ def test_legacy_subsidy_cannot_bridge_an_unapproved_day(client_factory, monkeypa
             return _travel_instance(instance_id, start_date=day, end_date=day)
 
     catalog = _catalog_with_travel()
-    monkeypatch.setattr(reimbursement_drafts, "require_submission_ready_catalog", lambda _: catalog)
+    _install_catalog(monkeypatch, catalog)
     client = client_factory(auth_mock_enabled=True)
     headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
     data = _input()
@@ -2440,11 +2520,7 @@ def test_review_uses_expense_item_dates_when_the_draft_has_no_trip(
     error,
 ) -> None:
     catalog = _catalog_with_travel()
-    monkeypatch.setattr(
-        reimbursement_drafts,
-        "require_submission_ready_catalog",
-        lambda _database: catalog,
-    )
+    _install_catalog(monkeypatch, catalog)
     client = client_factory(auth_mock_enabled=True)
     login = mock_login(client)
     headers = {"X-CSRF-Token": login["csrfToken"]}
@@ -2482,11 +2558,7 @@ def test_review_recovers_stale_running_ocr_and_keeps_linked_material(
     monkeypatch,
 ) -> None:
     catalog = _catalog_with_travel()
-    monkeypatch.setattr(
-        reimbursement_drafts,
-        "require_submission_ready_catalog",
-        lambda _database: catalog,
-    )
+    _install_catalog(monkeypatch, catalog)
     client = client_factory(auth_mock_enabled=True)
     login = mock_login(client)
     headers = {"X-CSRF-Token": login["csrfToken"]}
@@ -2542,11 +2614,7 @@ def test_review_rejects_running_file_work_and_catalog_relation_drift_atomically(
     monkeypatch,
 ) -> None:
     catalog = _catalog_with_travel()
-    monkeypatch.setattr(
-        reimbursement_drafts,
-        "require_submission_ready_catalog",
-        lambda _database: catalog,
-    )
+    _install_catalog(monkeypatch, catalog)
     client = client_factory(auth_mock_enabled=True)
     login = mock_login(client)
     headers = {"X-CSRF-Token": login["csrfToken"]}

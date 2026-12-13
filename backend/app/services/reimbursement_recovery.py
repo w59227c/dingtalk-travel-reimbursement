@@ -39,6 +39,11 @@ from app.services.reimbursement_drafts import (
     require_resolved_workspace,
     workspace_candidate_version,
 )
+from app.services.reimbursement_evidence import (
+    DraftOriginal,
+    active_draft_originals,
+    verify_draft_originals,
+)
 from app.services.reimbursement_quota import ReimbursementQuotaCoordinator
 from app.services.reimbursement_staging import (
     ReimbursementStaging,
@@ -58,6 +63,14 @@ class _RecoveryCopy:
     file_id: str
     destination: StagingReservation
     original: SnapshotOriginalFile
+
+
+def _unavailable_recovery_copy() -> ApiError:
+    return ApiError(
+        "REIMBURSEMENT_RECOVERY_FILES_UNAVAILABLE",
+        "恢复的材料不完整，请联系管理员恢复副本后重试，或新开报销并补传材料",
+        409,
+    )
 
 
 def _can_copy_failed_submission(
@@ -155,7 +168,7 @@ def workspace_reimbursements(
     kind: str = "travel",
 ) -> dict[str, object]:
     """Return the one current reimbursement, independently of task progress."""
-    actor.require_current_delegation(database)
+    actor.require_current_access(database)
     workspace = _workspace_drafts(actor, kind=kind)
     drafts = database.scalars(
         workspace.order_by(
@@ -209,9 +222,10 @@ def recover_failed_reimbursement(
     quota: ReimbursementQuotaCoordinator,
 ) -> dict[str, object]:
     """Persist reservations first; resume the same copy after retries or lost responses."""
-    now = utc_now()
     with session_factory() as database:
         database.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        # A cleanup scan may have crossed the source TTL while we waited to write.
+        now = utc_now()
         source = require_owned_draft(database, draft_id=source_id, actor=actor)
         if source.revision != expected_revision:
             raise ApiError(
@@ -239,7 +253,7 @@ def recover_failed_reimbursement(
             if _recovery_materials_expired(source, target, now):
                 raise ApiError("REIMBURSEMENT_DRAFT_EXPIRED", "保留的材料已过期，请新开报销", 409)
             if not target.recovery_pending or target.updated_at > now - _LEASE:
-                return draft_data(database, target)
+                return draft_data(database, target, read_for_correction=True)
             target.revision += 1
             target.updated_at = now
         else:
@@ -374,12 +388,22 @@ def recover_failed_reimbursement(
                 database.add(ReimbursementDraftRelatedApproval(draft_id=target.id, **copied))
         database.flush()
         originals = {file.sort_order: file for file in snapshot.original_files}
+        destinations = []
         copies = []
-        for file in database.scalars(
+        target_files = database.scalars(
             select(ReimbursementDraftFile)
             .where(ReimbursementDraftFile.draft_id == target.id)
             .order_by(ReimbursementDraftFile.sort_order)
-        ).all():
+        ).all()
+        if len(target_files) != len(originals):
+            raise _unavailable_recovery_copy()
+        for file in target_files:
+            original = originals.get(file.sort_order)
+            if original is None or not file.storage_key.startswith(f"drafts/{target.id}/"):
+                raise _unavailable_recovery_copy()
+            destinations.append(DraftOriginal(
+                file.id, file.storage_key, original.size_bytes, original.sha256,
+            ))
             if file.file_status == "ACTIVE":
                 continue
             # Each lease owns a distinct partial name. Unlinking the previous
@@ -395,7 +419,8 @@ def recover_failed_reimbursement(
                 file.storage_key, reserved_bytes=file.reserved_bytes
             )
             file.part_storage_key = reservation.part_storage_key
-            copies.append(_RecoveryCopy(file.id, reservation, originals[file.sort_order]))
+            copies.append(_RecoveryCopy(file.id, reservation, original))
+        expected_originals = tuple(destinations)
         target_id, generation = target.id, target.revision
         database.commit()
 
@@ -474,8 +499,20 @@ def recover_failed_reimbursement(
         # the database commit that publishes recovery completion.
         try:
             with staging.recovery_guard(target_id, exclusive=True), session_factory() as database:
+                _require_current_recovery(database, target_id, actor, generation)
+                database.rollback()
+                # An ACTIVE destination from a prior attempt may have changed while
+                # recovery was interrupted. Verify all bytes before taking the write lock.
+                try:
+                    verify_draft_originals(staging, expected_originals)
+                except ApiError as error:
+                    if error.code == "REIMBURSEMENT_DRAFT_FILE_CHANGED":
+                        raise _unavailable_recovery_copy() from None
+                    raise
                 database.connection().exec_driver_sql("BEGIN IMMEDIATE")
                 target = _require_current_recovery(database, target_id, actor, generation)
+                if active_draft_originals(database, target_id) != expected_originals:
+                    raise _unavailable_recovery_copy()
                 value = json.loads(target.input_json)
                 value = ReimbursementDraftInput.model_validate(value)
                 target.input_json = json.dumps(
@@ -487,13 +524,13 @@ def recover_failed_reimbursement(
                 target.recovery_pending = False
                 target.revision += 1
                 target.updated_at = utc_now()
-                return commit_draft_snapshot(database, target)
+                return commit_draft_snapshot(database, target, read_for_correction=True)
         except StagingRecoveryBusy:
             with session_factory() as database:
                 database.connection().exec_driver_sql("BEGIN IMMEDIATE")
                 target = _require_current_recovery(database, target_id, actor, generation)
                 target.updated_at = utc_now() - _LEASE - timedelta(seconds=1)
-                return commit_draft_snapshot(database, target)
+                return commit_draft_snapshot(database, target, read_for_correction=True)
     except BaseException as error:
         with session_factory() as database:
             database.execute(

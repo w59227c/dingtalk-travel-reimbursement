@@ -1,19 +1,24 @@
 from __future__ import annotations
 
+import asyncio
 import json
+from datetime import date
 
 import pytest
 from conftest import mock_login
 from test_reimbursement_drafts import _input
-from test_reimbursement_files import _image_bytes, _insert_draft
+from test_reimbursement_files import _image_bytes, _insert_draft, _upload
 from test_reimbursement_intake import _proof_setup
 
 from app.core.errors import ApiError
+from app.domain.categories import ExpenseCategory
 from app.models.reimbursement import ReimbursementDraft, ReimbursementDraftFile
 from app.ocr.engine import FakeOcrEngine
-from app.ocr.types import OcrLine
+from app.ocr.types import OcrLine, ParsedExpense
 from app.schemas.reimbursements import ReimbursementDraftInput
-from app.services.reimbursement_drafts import apply_ocr_evidence, validate_draft_file_references
+from app.services.reimbursement_evidence import apply_ocr_evidence, validate_draft_file_references
+
+pytest_plugins = ["test_oa_reimbursement_integration"]
 
 
 @pytest.mark.parametrize("disabled", [True, False])
@@ -521,6 +526,133 @@ def test_review_submit_and_snapshot_order_enforce_new_payment_rule(
             "hotel_bill" if stay_details else "itinerary",
             "payment_proof",
         ]
+
+
+@pytest.mark.parametrize("kind", ["travel", "general"])
+@pytest.mark.parametrize("intermediate_kind", [None, "other", "hotel_bill"])
+def test_failed_rerecognition_preserves_source_evidence_for_review_and_lock(
+    enabled_manual_worker_client, monkeypatch, kind, intermediate_kind,
+):
+    from test_general_reimbursement import GeneralWorkflow, configure_profiles
+    from test_oa_reimbursement_integration import (
+        LocalWorkflowBoundary,
+        _persist_ready_draft,
+        _schemas,
+    )
+
+    client = enabled_manual_worker_client
+    headers = {"X-CSRF-Token": str(mock_login(client)["csrfToken"])}
+    root = "/api/reimbursements/drafts"
+    if kind == "travel":
+        reimbursement, travel, travel_type = _schemas()
+        draft_id, sources = _persist_ready_draft(
+            client, LocalWorkflowBoundary(reimbursement, travel), travel_type,
+        )
+        source_id = sources[0]
+        draft = client.get(f"{root}/{draft_id}").json()["data"]
+        value, revision = draft["input"], draft["revision"]
+        value["items"][0].update(category="rail_fare", transportType="rail", amount="660.00")
+    else:
+        asyncio.run(configure_profiles(client.app, GeneralWorkflow()))
+        draft = client.post(
+            root, headers=headers,
+            json={"kind": "general", "expectedRevision": 0, "input": {"items": []}},
+        ).json()["data"]
+        draft_id = draft["id"]
+        uploaded = _upload(
+            client, headers["X-CSRF-Token"], draft_id, revision=draft["revision"],
+        ).json()["data"]
+        source_id, revision = uploaded["file"]["id"], uploaded["revision"]
+        value = {
+            "companyValue": "synthetic-company",
+            "budgetCodeValue": "synthetic-budget",
+            "items": [{
+                "category": "local_transport", "subjectValue": "synthetic-subject-1",
+                "date": "2026-09-01", "displayDate": "9月1日", "description": "合成车票",
+                "amount": "660.00", "transportType": "rail", "receiptCount": 1,
+                "sourceFileId": source_id,
+            }],
+        }
+
+    async def recognize(*_args, **_kwargs):
+        if candidate is None:
+            raise ApiError("OCR_TIMEOUT", "识别超时", 504)
+        return candidate
+
+    monkeypatch.setattr(client.app.state.ocr_service, "recognize_file", recognize)
+    path = f"{root}/{draft_id}"
+    ocr = f"{path}/files/{source_id}/ocr"
+    candidate = ParsedExpense(
+        "taxi", ExpenseCategory.LOCAL_TRANSPORT, date(2026, 9, 1), None, None, 0.98,
+        ("MISSING_AMOUNT",), transport_type="taxi",
+    )
+    first = client.post(ocr, headers=headers, json={"expectedRevision": revision})
+    assert first.json()["data"]["file"]["ocrResult"]["categoryId"] == "local_transport"
+    revision = first.json()["data"]["revision"]
+    if intermediate_kind:
+        file_path = f"{path}/files/{source_id}"
+        changed = client.patch(file_path, headers=headers, json={
+            "expectedRevision": revision, "role": "ATTACHMENT_ONLY",
+            "attachmentKind": intermediate_kind,
+        })
+        assert changed.status_code == 200, changed.text
+        revision = changed.json()["data"]["revision"]
+        if intermediate_kind == "hotel_bill":
+            async def recognize_bill(*_args, **_kwargs):
+                return {"hotelBillDetails": {"warnings": []}}
+
+            monkeypatch.setattr(
+                client.app.state.ocr_service, "recognize_material_file", recognize_bill
+            )
+            bill = client.post(ocr, headers=headers, json={"expectedRevision": revision})
+            assert bill.status_code == 200, bill.text
+            assert bill.json()["data"]["file"]["ocrResult"] is None
+            revision = bill.json()["data"]["revision"]
+        restored = client.patch(file_path, headers=headers, json={
+            "expectedRevision": revision, "role": "EXPENSE_SOURCE", "attachmentKind": "other",
+        })
+        assert restored.status_code == 200, restored.text
+        assert restored.json()["data"]["file"]["ocrStatus"] == "NOT_REQUESTED"
+        revision = restored.json()["data"]["revision"]
+    saved = client.put(
+        path, headers=headers, json={"expectedRevision": revision, "input": value},
+    )
+    assert saved.status_code == 200, saved.text
+    revision = saved.json()["data"]["revision"]
+    candidate = None
+    for attempt in range(2):
+        failed = client.post(ocr, headers=headers, json={"expectedRevision": revision + attempt})
+        file = failed.json()["data"]["file"]
+        assert file["ocrStatus"] == "FAILED"
+        assert file["ocrResult"]["error"]["code"] == "OCR_TIMEOUT"
+        assert file["ocrResult"]["categoryId"] == "local_transport"
+    revision += 2
+    reviewed = client.post(path + "/review", headers=headers, json={"expectedRevision": revision})
+    assert reviewed.status_code == 409, reviewed.text
+    assert "付款凭证" in reviewed.json()["error"]["message"]
+
+    # A previously reviewed row still has to pass the independent lock-time check.
+    with client.app.state.database_session_factory() as database:
+        database.get(ReimbursementDraft, draft_id).status = "REVIEW_READY"
+        database.commit()
+    rejected = client.post(
+        f"/api/oa/reimbursements/{draft_id}/submit",
+        headers={**headers, "Idempotency-Key": "11111111-1111-4111-8111-111111111113"},
+        json={"expectedRevision": revision},
+    )
+    assert rejected.status_code == 409, rejected.text
+    assert "付款凭证" in rejected.json()["error"]["message"]
+
+    candidate = ParsedExpense(
+        "rail", ExpenseCategory.RAIL_FARE, date(2026, 9, 1), None, None, 0.99,
+        transport_type="rail",
+    )
+    corrected = client.post(ocr, headers=headers, json={"expectedRevision": revision})
+    assert corrected.json()["data"]["file"]["ocrResult"]["categoryId"] == "rail_fare"
+    reviewed = client.post(
+        path + "/review", headers=headers, json={"expectedRevision": revision + 1},
+    )
+    assert reviewed.status_code == 200, reviewed.text
 
 
 def test_travel_regular_train_can_be_reviewed_and_locked_without_payment_proof(

@@ -31,3 +31,15 @@ def attachment_read_error(
         return ApiError(code, "找不到附件原件，请先删除缺失的文件记录再上传", 409)
     message = "找不到已锁定的附件原件" if missing else "无法核验附件完整性"
     return ApiError(code, f"{message}，请联系管理员核对备份并恢复原件", 409)
+
+
+def draft_not_ready_error(message: str) -> ApiError:
+    return ApiError("REIMBURSEMENT_DRAFT_NOT_READY", message, 409)
+
+
+def file_revision_conflict_error() -> ApiError:
+    return ApiError(
+        "REIMBURSEMENT_DRAFT_REVISION_CONFLICT",
+        "报销内容已在其他操作中更新，请刷新后重试",
+        409,
+    )

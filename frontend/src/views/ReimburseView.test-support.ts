@@ -39,7 +39,6 @@ import { useExpenseStore } from '@/stores/expense'
 import { useReimbursementDraftStore } from '@/stores/reimbursementDraft'
 import { useReimbursementSubmissionStore } from '@/stores/reimbursementSubmission'
 import type {
-  ReimbursementDraft,
   ReimbursementDraftFile,
   ReimbursementRelatedApproval,
   ReimbursementRelatedApprovalSelection,
@@ -390,7 +389,7 @@ export async function saveCurrent(wrapper: VueWrapper): Promise<void> {
   await flushPromises()
 }
 
-export let server: { draft: ReimbursementDraft; files: ReimbursementDraftFile[] }
+export let server: { draft: ReturnType<typeof makeDraft>; files: ReimbursementDraftFile[] }
 export let sessions: {
   personal: ReturnType<typeof authSessionFixture>
   delegated: ReturnType<typeof authSessionFixture>

@@ -7,6 +7,7 @@ export type WelfareKeywordType = 'express' | 'other'
 
 export interface ReceiptKeywordMapping {
   id: number
+  revision: string
   keyword: string
   categoryId: ExpenseCategoryId
   categoryName: string
@@ -40,15 +41,17 @@ export async function createReceiptKeyword(
 
 export async function updateReceiptKeyword(
   id: number,
+  expectedRevision: string,
   input: ReceiptKeywordInput,
 ): Promise<ReceiptKeywordMapping> {
   const response = await http.put<ApiEnvelope<ReceiptKeywordMapping>>(
     `/admin/receipt-keywords/${id}`,
     input,
+    { params: { expectedRevision } },
   )
   return response.data.data
 }
 
-export async function deleteReceiptKeyword(id: number): Promise<void> {
-  await http.delete(`/admin/receipt-keywords/${id}`)
+export async function deleteReceiptKeyword(id: number, expectedRevision: string): Promise<void> {
+  await http.delete(`/admin/receipt-keywords/${id}`, { params: { expectedRevision } })
 }

@@ -196,6 +196,10 @@ class DingTalkOpenAPIError(ApiError):
         return error
 
 
+class DingTalkEmptyWorkflowDetail(DingTalkOpenAPIError):
+    """A successful instance GET carried no detail, distinct from a malformed instance."""
+
+
 class _RequestPacer:
     """Space request starts across every caller sharing one application client."""
 
@@ -450,6 +454,8 @@ class DingTalkOpenAPIClient:
                     else:
                         raise response_error
                 else:
+                    if operation == "workflow_instance_read" and not response.content.strip():
+                        raise DingTalkEmptyWorkflowDetail(http_status=response.status_code)
                     payload = _response_json(response)
                     subcode = _legacy_subcode(payload) if retry_oapi_error else None
                     upstream_code = _classification_code(

@@ -30,7 +30,7 @@ from app.api.request_diagnostics import router as request_diagnostics_router
 from app.api.settings import router as settings_router
 from app.core.config import Settings, get_settings
 from app.core.errors import ApiError, error_response, install_error_handlers
-from app.core.logging import configure_logging
+from app.core.logging import configure_logging, safe_lifespan_failures
 from app.core.request_diagnostics import (
     RequestDiagnostics,
     SystemIssue,
@@ -54,18 +54,19 @@ from app.services.file_coordination import SessionFileCoordinator
 from app.services.general_approval_browser import GeneralApprovalBrowser
 from app.services.multipart_uploads import prepare_spool_directory
 from app.services.oa_reimbursement import (
-    DatabaseSubmissionState,
     DurableOAReimbursementWorker,
-    LinkedLocalFileMaintenance,
     OAReimbursementProcessor,
-    SnapshotSubmissionMaterializer,
 )
+from app.services.oa_submission_materials import SnapshotSubmissionMaterializer
+from app.services.oa_submission_state import DatabaseSubmissionState
 from app.services.ocr_service import OcrService
 from app.services.process_jobs import KillableProcessRunner
+from app.services.readiness import database_schema_issue
 from app.services.reimbursement_ocr_state import install_ocr_recovery_diagnostics
 from app.services.reimbursement_options_reader import ReimbursementOptionsReader
 from app.services.reimbursement_quota import ReimbursementQuotaCoordinator
 from app.services.reimbursement_staging import ReimbursementStaging
+from app.services.reimbursement_submission_cleanup import LinkedLocalFileMaintenance
 from app.services.sessions import (
     SessionCleanupGate,
     purge_expired_sessions,
@@ -79,6 +80,14 @@ logger = logging.getLogger(__name__)
 
 def _reject_mock_dingtalk_request(_request: httpx.Request) -> httpx.Response:
     return httpx.Response(403, json={"code": "DINGTALK_MOCK_OFFLINE"})
+
+
+def _diagnostic_preview_kind(route: str, request: Request) -> str | None:
+    # Failed validation may leave arbitrary, untrusted path parameters.
+    if route != "/api/reimbursements/drafts/{draft_id}/attachment-preview/{kind}":
+        return None
+    kind = request.path_params.get("kind")
+    return kind if kind in ("excel", "bundle") else None
 
 
 def create_app(
@@ -98,7 +107,7 @@ def create_app(
     )
     database_engine = create_database_engine(runtime_settings.database_url)
     request_diagnostics = RequestDiagnostics(
-        database_engine.url.database, employee_secret=runtime_settings.session_secret,
+        runtime_settings.database_filename, employee_secret=runtime_settings.session_secret,
     )
     database_session_factory = create_session_factory(database_engine)
     install_ocr_recovery_diagnostics(database_session_factory, request_diagnostics)
@@ -316,6 +325,11 @@ def create_app(
             Path(runtime_settings.temp_dir).mkdir(parents=True, exist_ok=True, mode=0o700)
             prepare_spool_directory(runtime_settings)
             reimbursement_staging.prepare()
+            if issue := database_schema_issue(database_engine):
+                raise RuntimeError(
+                    f"Invalid database schema ({issue}). Check migrations and backup integrity "
+                    "before restarting."
+                )
             cleanup_temporary_files(startup=True)
             cleanup_interrupted_reimbursements()
             cleanup_retired_reimbursements()
@@ -375,6 +389,7 @@ def create_app(
         openapi_url="/api/openapi.json" if runtime_settings.app_env != "production" else None,
         lifespan=lifespan,
     )
+    application.add_middleware(safe_lifespan_failures)
     application.state.settings = runtime_settings
     application.state.request_diagnostics = request_diagnostics
     application.state.database_engine = database_engine
@@ -508,6 +523,7 @@ def create_app(
                             record_diagnostic(
                                 "http", operation=route, method=request.method,
                                 status=status_code, durationMs=duration, errorCode=code,
+                                _previewKind=_diagnostic_preview_kind(route, request),
                                 exceptionType=getattr(
                                     request.state, "diagnostic_exception_type", None,
                                 ),

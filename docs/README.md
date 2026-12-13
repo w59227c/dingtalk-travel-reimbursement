@@ -1,6 +1,17 @@
 # 文档索引
 
-项目介绍和启动见[项目 README](../README.md)，改动边界与检查要求见[项目协作说明](../AGENTS.md)。
+[本地启动](../README.md#本地启动) · [选择联调模式](DEVELOPMENT.md#选择本地运行模式) · [首次部署](deployment/README.md) · [协作与验证](../AGENTS.md#验证要求)
+
+## 按流程查问题
+
+| 遇到的问题 | 先看哪里 |
+| --- | --- |
+| 无法新开、打开历史或离开报销页 | [工作区操作条件](TECHNICAL_REFERENCE.md#工作区操作条件) · [离页与设置](TECHNICAL_REFERENCE.md#离页保存与设置) · [代报撤权](TECHNICAL_REFERENCE.md#代报授权失效) |
+| 保存后提示核对，或不确定上一笔是否写入 | [保存冲突与响应丢失](TECHNICAL_REFERENCE.md#保存冲突与响应丢失) · [当前单与部门](PRODUCT_CONTRACT.md#当前报销和办理部门) |
+| 某个文件上传失败、仍在识别或无法关联 | [批量上传与识别回读](TECHNICAL_REFERENCE.md#批量上传与识别回读) · [证明材料关联](PRODUCT_CONTRACT.md#证明材料关联) · [材料接口](API_REFERENCE.md#材料上传与识别) |
+| 预览与提交的校验不同，或钉钉打不开 Excel | [生成前的校验](TECHNICAL_REFERENCE.md#生成前的校验) · [附件预览与原生下载](API_REFERENCE.md#附件预览与原生下载) |
+| 配置出差日期，或审批日期与费用日期不符 | [来源模板设置](TECHNICAL_REFERENCE.md#管理员配置流程) · [报销模板字段](TECHNICAL_REFERENCE.md#报销模板固定业务字段) · [审批查询](PRODUCT_CONTRACT.md#审批查询) |
+| 已点击提交，尚不确定 OA 是否创建 | [提交状态](TECHNICAL_REFERENCE.md#提交状态) · [禁止直接重放的操作](TECHNICAL_REFERENCE.md#哪些操作绝不能直接重放) · [人工核对](OPERATIONS.md#oa-异常人工核对) |
 
 ## 业务与界面
 
@@ -13,7 +24,7 @@
 
 | 要查什么 | 文档 |
 | --- | --- |
-| 本地启动、真钉钉联调和浏览器回归 | [本地开发与联调](DEVELOPMENT.md) |
+| 本地开发、钉钉联调和浏览器回归 | [开发说明](DEVELOPMENT.md) · [组合浏览器回归](DEVELOPMENT.md#组合浏览器回归) |
 | 报销流程、工作区一致性与实现约束 | [报销与钉钉 OA 技术参考](TECHNICAL_REFERENCE.md) |
 | 提交回查、文件清理和历史兼容 | [状态机与恢复](TECHNICAL_REFERENCE.md#状态机重试和崩溃恢复) · [文件生命周期](TECHNICAL_REFERENCE.md#文件保留和清理规则) · [数据库版本](TECHNICAL_REFERENCE.md#数据库版本与历史兼容) |
 | 本系统接口、钉钉调用和计量 | [API 参考](API_REFERENCE.md) |

@@ -4,17 +4,18 @@ import asyncio
 import hashlib
 import io
 import json
+import threading
 from dataclasses import dataclass, replace
 from datetime import UTC, date, timedelta
 
 import httpx
 import pytest
-from conftest import mock_login
+from conftest import create_test_app, mock_login
 from fastapi.testclient import TestClient
 from openpyxl import load_workbook
 from pypdf import PdfReader
 from sqlalchemy import delete, event, select, update
-from test_dingtalk_storage import dentry_payload
+from test_dingtalk_storage import dentry_payload, no_sleep, upload_info_payload
 from test_receipt_bundle import image_bytes, pdf_bytes
 from test_reimbursement_submission_api import _persist_submission_for_mock_user
 
@@ -22,10 +23,10 @@ from app.api import reimbursement_submissions as submission_api
 from app.core.errors import ApiError
 from app.core.logging import JsonFormatter
 from app.core.request_id import current_request_id
-from app.database.base import Base
 from app.domain.categories import CATEGORY_BY_ID, ExpenseCategory
+from app.domain.subsidy import TripType
 from app.integrations.dingtalk.approval_summary import approval_summary_fields
-from app.integrations.dingtalk.client import DingTalkOpenAPIClient
+from app.integrations.dingtalk.client import DingTalkOpenAPIClient, DingTalkOpenAPIError
 from app.integrations.dingtalk.storage import (
     ApprovalAttachment,
     ApprovalFile,
@@ -53,7 +54,6 @@ from app.integrations.dingtalk.workflow import (
     WorkflowProcessInstance,
     schema_fingerprint,
 )
-from app.main import create_app
 from app.models.oa_template_profile import OaTemplateProfile
 from app.models.reimbursement import (
     ReimbursementDraft,
@@ -72,16 +72,19 @@ from app.models.reimbursement import (
     utc_now,
 )
 from app.models.session import UserSession
+from app.models.setting import Setting
 from app.schemas.reimbursements import ReimbursementDraftInput
-from app.services import oa_reimbursement
+from app.services import (
+    oa_submission_materials,
+    oa_submission_state,
+    reimbursement_submission_uploads,
+)
+from app.services.application_settings import RATE_KEYS
 from app.services.dingtalk import DepartmentIdentity, DingTalkIdentity
 from app.services.excel_generator import EXCEL_TEMPLATE
 from app.services.oa_reimbursement import (
-    DatabaseSubmissionState,
     DurableOAReimbursementWorker,
-    LinkedLocalFileMaintenance,
     OAReimbursementProcessor,
-    SnapshotSubmissionMaterializer,
 )
 from app.services.oa_reimbursement_payload import (
     ReimbursementSnapshot,
@@ -91,13 +94,17 @@ from app.services.oa_reimbursement_payload import (
     serialize_snapshot,
     snapshot_sha256,
 )
+from app.services.oa_submission_materials import SnapshotSubmissionMaterializer
+from app.services.oa_submission_state import DatabaseSubmissionState
 from app.services.oa_template_profiles import (
     TravelProfileConfirmation,
     confirm_template_catalog,
+    load_fresh_submission_catalog,
     require_submission_ready_catalog,
 )
 from app.services.reimbursement_drafts import DraftActor, validate_and_calculate_input
 from app.services.reimbursement_staging import StagingArea
+from app.services.reimbursement_submission_cleanup import LinkedLocalFileMaintenance
 from app.services.reimbursement_submissions import create_submission
 from app.services.travel_approvals import TravelApprovalQueryWindow
 
@@ -176,10 +183,10 @@ def _schema(process_code: str, components: tuple[FormComponent, ...]) -> FormSch
     )
 
 
-def _schemas() -> tuple[FormSchema, FormSchema, FormOption]:
+def _schemas(travel_type: FormOption | None = None) -> tuple[FormSchema, FormSchema, FormOption]:
     company = FormOption(value="北京", label="北京公司", key="company-beijing")
     budget = FormOption(value="DEMO-001 项目", label="DEMO-001 项目", key="budget-DEMO-001")
-    travel_type = FormOption(
+    travel_type = travel_type or FormOption(
         value="市外项目出差（短期）",
         label="市外项目出差（短期）",
         key="short-project",
@@ -450,7 +457,8 @@ class LocalStorageBoundary:
         assert union_id == "mock-union-id:mock-user"
         return LocalPreparedUpload(file)
 
-    async def put_prepared_upload(self, *, prepared: LocalPreparedUpload) -> None:
+    async def put_prepared_upload(self, *, prepared: LocalPreparedUpload, before_request) -> None:
+        await before_request()
         self.put_files.append(prepared.file)
         if len(self.put_files) == self.reject_put_at:
             raise DingTalkStorageUploadError(http_status=503)
@@ -553,6 +561,7 @@ def _persist_ready_draft(
     travel_type: FormOption,
     *,
     travel_instance_ids: tuple[str, ...] = (TRAVEL_INSTANCE_ID,),
+    source_type: FormOption | None = None,
     excluded_periods: list | None = None,
     subsidy_only: bool = False,
     with_materials: bool = True,
@@ -598,8 +607,11 @@ def _persist_ready_draft(
                                 "startDate": "travel-start-id",
                                 "endDate": "travel-end-id",
                             }
-                        ),
+                        ) | ({"travelType": "source-type"} if source_type else {}),
                         travel_type_option=travel_type,
+                        travel_type_mappings=(
+                            {source_type.value: travel_type} if source_type else None
+                        ),
                     )
                 ],
                 administrator_user_id="mock-user",
@@ -642,6 +654,7 @@ def _persist_ready_draft(
                     sort_order=sort_order,
                     process_instance_id=instance_id,
                     travel_profile_key="domestic",
+                    source_travel_type_value=source_type.value if source_type else None,
                     process_code=TRAVEL_PROCESS_CODE,
                     catalog_config_version=catalog.config_version,
                     travel_schema_fingerprint=travel_schema.fingerprint,
@@ -722,7 +735,7 @@ def _persist_ready_draft(
 def _worker(
     client,
     workflow: LocalWorkflowBoundary,
-    storage: LocalStorageBoundary,
+    storage: LocalStorageBoundary | DingTalkStorageClient,
     *,
     clock=None,
     lease_seconds: int = 180,
@@ -903,7 +916,7 @@ def test_queued_oa_completion_rechecks_lease_at_execution(
         wall_clock = tick + timedelta(seconds=lease_seconds + 1)
         return complete(state, lease, **kwargs)
 
-    monkeypatch.setattr(oa_reimbursement, "_utc_now", lambda: wall_clock)
+    monkeypatch.setattr(oa_submission_state, "utc_now", lambda: wall_clock)
     with monkeypatch.context() as delayed:
         delayed.setattr(DatabaseSubmissionState, "complete_submission", complete_after_queue_delay)
         assert asyncio.run(worker.run_once())
@@ -918,6 +931,13 @@ def test_queued_oa_completion_rechecks_lease_at_execution(
         assert [upload.upload_status for upload in uploads] == ["COMMITTED", "COMMITTED"]
 
     tick = wall_clock
+    assert not asyncio.run(worker.run_once())
+    with client.app.state.database_session_factory() as database:
+        waiting = database.get(ReimbursementSubmission, submission_id)
+        assert (waiting.status, waiting.resume_status) == ("FAILED_RETRYABLE", "VERIFYING")
+        assert waiting.process_instance_id == OA_INSTANCE_ID
+        assert waiting.next_attempt_at > tick
+        tick = wall_clock = waiting.next_attempt_at
     assert asyncio.run(worker.run_once())
     with client.app.state.database_session_factory() as database:
         assert database.get(ReimbursementSubmission, submission_id).status == "SUBMITTED"
@@ -1182,7 +1202,7 @@ def test_oa_reconciliation_http_attempts_respect_deadline_and_report_cause(
     "mode",
     ["personal", "delegated", "upload_retry", "response_lost", "create_rejected",
      "missing_fields", "login_ended", "same_name_departments", "map_existing_personal",
-     "map_existing_delegated"],
+     "map_existing_delegated", "renamed_operator_department", "no_eligible_department"],
 )
 def test_submit_freezes_the_beneficiary_and_the_actual_oa_initiator(
     enabled_manual_worker_client, monkeypatch, mode,
@@ -1190,7 +1210,9 @@ def test_submit_freezes_the_beneficiary_and_the_actual_oa_initiator(
     client = enabled_manual_worker_client
     is_delegate = mode not in {"personal", "map_existing_personal"}
     add_mappings_later = mode in {"map_existing_personal", "map_existing_delegated"}
-    same_name_departments = mode == "same_name_departments"
+    same_name_departments = mode in {
+        "same_name_departments", "renamed_operator_department", "no_eligible_department",
+    }
     actor = (
         DraftActor("corp-fixed", "beneficiary", "200", "费用部门", operator_user_id="mock-user")
         if is_delegate else PERSONAL_ACTOR
@@ -1211,7 +1233,15 @@ def test_submit_freezes_the_beneficiary_and_the_actual_oa_initiator(
                 DepartmentIdentity("100", "测试部门"),
                 DepartmentIdentity("101", second_department_name),
             )
-            if same_name_departments:
+            if mode in {"renamed_operator_department", "no_eligible_department"}:
+                departments = (
+                    DepartmentIdentity("100", " 其他旧组织 "),
+                    DepartmentIdentity("invalid", "新组织"),
+                    DepartmentIdentity(
+                        "101", "新组织" if mode == "renamed_operator_department" else " ",
+                    ),
+                )
+            elif same_name_departments:
                 departments = departments[::-1]
             elif mode == "delegated":
                 departments = (DepartmentIdentity("99", "其他合成部门"), *departments)
@@ -1367,6 +1397,7 @@ def test_submit_freezes_the_beneficiary_and_the_actual_oa_initiator(
     preflight_errors = {
         "missing_fields": (409, "OA_DELEGATED_FIELDS_NOT_CONFIGURED"),
         "login_ended": (401, "UNAUTHORIZED"),
+        "no_eligible_department": (409, "OA_INITIATOR_DEPARTMENT_UNAVAILABLE"),
     }
     if mode in preflight_errors:
         status, code = preflight_errors[mode]
@@ -1466,7 +1497,7 @@ def test_submit_freezes_the_beneficiary_and_the_actual_oa_initiator(
 
     command = workflow.created_command
     assert command.originator_user_id == "mock-user"
-    assert command.department_id == 100
+    assert command.department_id == (101 if mode == "renamed_operator_department" else 100)
     values = {field.component_id: field.value for field in command.form_values}
     assert values["employee-id"] == employee_name
     assert values["department-id"] == actor.department_name
@@ -1818,6 +1849,53 @@ def test_overlapping_absences_in_an_existing_draft_block_preview_review_and_subm
     assert workflow.create_calls == 0
 
 
+def test_overlapping_approval_cannot_hide_a_reversed_trip_in_a_reviewed_draft(
+    enabled_manual_worker_client,
+) -> None:
+    client = enabled_manual_worker_client
+    headers = {
+        "X-CSRF-Token": mock_login(client)["csrfToken"],
+        "Idempotency-Key": "49105325-c784-44eb-9372-55d3c81325c0",
+    }
+    reimbursement, travel, travel_type = _schemas()
+    ids = (TRAVEL_INSTANCE_ID, TRAVEL_INSTANCE_ID_2)
+    workflow = LocalWorkflowBoundary(reimbursement, travel, membership_pages=(ids,))
+    draft_id, _ = _persist_ready_draft(client, workflow, travel_type, travel_instance_ids=ids)
+    with client.app.state.database_session_factory() as database:
+        draft = database.get(ReimbursementDraft, draft_id)
+        second = database.scalar(select(ReimbursementDraftRelatedApproval).where(
+            ReimbursementDraftRelatedApproval.process_instance_id == ids[1]
+        ))
+        second.travel_start_date = second.travel_end_date = date(2026, 9, 2)
+        raw = json.loads(draft.input_json)
+        trip = raw.pop("trip")
+        raw["trips"] = [
+            dict(trip, relatedApprovalId=ids[0]),
+            dict(trip, relatedApprovalId=ids[1], startDate="2026-09-02", endDate="2026-09-02",
+                 startTime="18:00", endTime="09:00"),
+        ]
+        draft.input_json = json.dumps(raw)
+        database.commit()
+
+    base = f"/api/reimbursements/drafts/{draft_id}"
+    assert client.get(base).json()["data"]["input"]["trips"][1]["startTime"] == "18:00"
+    for trips in (raw["trips"], raw["trips"][::-1]):
+        response = client.post(
+            "/api/calculate/totals", headers=headers, json={"trips": trips, "items": []}
+        )
+        assert response.status_code == 422, response.text
+        assert response.json()["error"]["code"] == "INVALID_DATE_RANGE"
+    for url in (
+        f"{base}/excel-preview", f"{base}/review", f"/api/oa/reimbursements/{draft_id}/submit",
+    ):
+        response = client.post(url, headers=headers, json={"expectedRevision": 4})
+        assert response.status_code == 422, response.text
+        assert response.json()["error"]["code"] == "INVALID_DATE_RANGE"
+    with client.app.state.database_session_factory() as database:
+        assert database.get(ReimbursementDraft, draft_id).revision == 4
+        assert database.scalar(select(ReimbursementSubmission.id)) is None
+
+
 def test_submit_detects_live_template_drift_before_locking_draft(
     enabled_manual_worker_client,
 ) -> None:
@@ -1918,8 +1996,12 @@ def test_budget_republication_preserves_draft_preview_and_submission(
             assert database.scalar(select(ReimbursementSubmission)).form_snapshot_json == frozen
 
 
-def test_removed_selected_budget_blocks_only_the_draft_without_admin_confirmation(
-    enabled_manual_worker_client,
+@pytest.mark.parametrize(("component_id", "error"), [
+    ("budget-id", "REIMBURSEMENT_BUDGET_OPTION_INVALID"),
+    ("company-id", "REIMBURSEMENT_COMPANY_OPTION_INVALID"),
+])
+def test_removed_travel_option_allows_saving_expenses_before_reselecting_approvals(
+    enabled_manual_worker_client, component_id, error,
 ) -> None:
     reimbursement, travel, travel_type = _schemas()
     workflow = LocalWorkflowBoundary(reimbursement, travel)
@@ -1928,22 +2010,67 @@ def test_removed_selected_budget_blocks_only_the_draft_without_admin_confirmatio
     draft_id, _ = _persist_ready_draft(client, workflow, travel_type)
     components = tuple(
         replace(component, options=(FormOption("NEW-002", "NEW-002", None),))
-        if component.component_id == "budget-id" else component
+        if component.component_id == component_id else component
         for component in reimbursement.components
     )
     workflow.schemas[REIMBURSEMENT_PROCESS_CODE] = _schema(REIMBURSEMENT_PROCESS_CODE, components)
-    preview = client.post(
-        f"/api/reimbursements/drafts/{draft_id}/excel-preview",
-        json={"expectedRevision": 4}, headers=headers,
-    )
+    path = f"/api/reimbursements/drafts/{draft_id}"
+    original = client.get(path).json()["data"]["input"]
+    files = client.get(path + "/files").json()["data"]["items"]
+    preview = client.post(path + "/excel-preview", json={"expectedRevision": 4}, headers=headers)
     assert preview.status_code == 422, preview.text
-    assert preview.json()["error"]["code"] == "REIMBURSEMENT_BUDGET_OPTION_INVALID"
+    assert preview.json()["error"]["code"] == error
     assert client.get("/api/oa/reimbursements/options").status_code == 200
     with client.app.state.database_session_factory() as database:
         assert database.get(OaTemplateProfile, "reimbursement").compatibility_status == "COMPATIBLE"
         draft = database.get(ReimbursementDraft, draft_id)
         assert draft.revision == 4
         assert draft.locked_at is None
+
+    edited = dict(original, companyValue="NEW-002", budgetCodeValue="NEW-002", project=None)
+    edited["items"][0]["description"] = "已核对车费"
+    saved = client.put(path, json={"expectedRevision": 4, "input": edited}, headers=headers)
+    assert saved.status_code == 200, saved.text
+    persisted = client.get(path).json()["data"]
+    assert persisted["revision"] == 5
+    for key in ("companyValue", "budgetCodeValue", "project"):
+        assert persisted["input"][key] == original[key]
+    blocked = client.post(path + "/review", json={"expectedRevision": 5}, headers=headers)
+    assert blocked.status_code == 422 and blocked.json()["error"]["code"] == error
+    cleared = client.put(
+        path + "/related-approvals", headers=headers,
+        json={"expectedRevision": 5, "selections": []},
+    )
+    assert cleared.status_code == 200, cleared.text
+    data = cleared.json()["data"]["input"]
+    assert not data["companyValue"] and not data["budgetCodeValue"] and not data["project"]
+    assert data["items"][0]["description"] == "已核对车费"
+    assert client.get(path + "/files").json()["data"]["items"] == files
+
+
+def test_travel_review_timeout_keeps_the_same_editable_revision(
+    enabled_manual_worker_client, monkeypatch,
+):
+    client = enabled_manual_worker_client
+    headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
+    reimbursement, travel, travel_type = _schemas()
+    workflow = LocalWorkflowBoundary(reimbursement, travel)
+    draft_id, _ = _persist_ready_draft(client, workflow, travel_type)
+    url = f"/api/reimbursements/drafts/{draft_id}/review"
+
+    async def delayed_schema(_process_code):
+        await asyncio.sleep(1)
+        raise AssertionError("review did not respect its preflight deadline")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(workflow, "get_form_schema", delayed_schema)
+        patch.setattr("app.services.reimbursement_drafts.GENERAL_PREFLIGHT_TIMEOUT_SECONDS", 0)
+        response = client.post(url, headers=headers, json={"expectedRevision": 4})
+    assert response.status_code == 504, response.text
+    assert response.json()["error"]["code"] == "DINGTALK_REQUEST_TIMEOUT"
+    retried = client.post(url, headers=headers, json={"expectedRevision": 4})
+    assert retried.status_code == 200, retried.text
+    assert retried.json()["data"]["revision"] == 5
 
 
 def test_submit_auto_syncs_budget_option_label_without_reconfirming_catalog(
@@ -2093,6 +2220,124 @@ def test_locked_submission_allows_selected_option_display_changes(
     assert workflow.create_calls == 1
 
 
+class ProjectWorkflow(LocalWorkflowBoundary):
+    def __init__(self, option: FormOption, source: FormOption | None):
+        reimbursement, travel, _ = _schemas(option)
+        self.source = source
+        if source:
+            travel = _schema(TRAVEL_PROCESS_CODE, (
+                *travel.components,
+                _component("source-type", "DDSelectField", "出差类别", options=(source,)),
+            ))
+        super().__init__(reimbursement, travel)
+
+    async def get_process_instance(self, instance_id):
+        instance = await super().get_process_instance(instance_id)
+        if instance_id != TRAVEL_INSTANCE_ID or not self.source:
+            return instance
+        field = WorkflowFormValue(
+            "source-type", "出差类别", "DDSelectField", self.source.label, None, None,
+        )
+        return replace(instance, form_values=(*instance.form_values, field))
+
+
+@pytest.mark.parametrize(("source_label", "target_label", "amount"), [
+    ("市外项目出差（长/短期）", "市外项目出差（长期）", 450),
+    ("市外项目出差（长期/短期）", "市外项目出差（短期）", 300),
+])
+def test_combined_duration_uses_mapped_amount_for_preview_and_oa(
+    enabled_manual_worker_client, source_label, target_label, amount,
+):
+    client = enabled_manual_worker_client
+    option = FormOption("G1", target_label, "project")
+    source = FormOption("P", source_label, "source")
+    workflow = ProjectWorkflow(option, source)
+    headers = {
+        "X-CSRF-Token": mock_login(client)["csrfToken"],
+        "Idempotency-Key": "21212121-2121-4121-8212-212121212121",
+    }
+    draft_id, _ = _persist_ready_draft(
+        client, workflow, option, source_type=source, subsidy_only=True, with_materials=False,
+    )
+    path = f"/api/reimbursements/drafts/{draft_id}"
+    options = client.get("/api/oa/reimbursements/options").json()["data"]["travelProfiles"][0]
+    value = client.get(path).json()["data"]["input"]
+    value["trip"]["tripType"] = options["subsidyTripTypeMappings"][source.value]
+    saved = client.put(path, json={"expectedRevision": 4, "input": value}, headers=headers)
+    assert saved.status_code == 200, saved.text
+    preview = client.get(path + "/excel-preview", params={"expectedRevision": 5})
+    assert preview.status_code == 200, preview.text
+    workbook = load_workbook(io.BytesIO(preview.content))
+    assert workbook.active["G4"].value == workbook.active["G55"].value == amount
+    workbook.close()
+    reviewed = client.post(path + "/review", json={"expectedRevision": 5}, headers=headers)
+    assert reviewed.status_code == 200, reviewed.text
+    submitted = client.post(
+        f"/api/oa/reimbursements/{draft_id}/submit", headers=headers,
+        json={"expectedRevision": 6, "expectedTotalAmount": f"{amount}.00"},
+    )
+    assert submitted.status_code == 202, submitted.text
+    assert asyncio.run(_worker(client, workflow, LocalStorageBoundary()).run_once())
+    status = client.get(
+        f"/api/oa/reimbursements/submissions/{submitted.json()['data']['submissionId']}"
+    )
+    assert status.json()["data"]["status"] == "SUBMITTED"
+    fields = {item.component_id: item.value for item in workflow.created_command.form_values}
+    assert fields["amount-id"] == f"{amount}.00"
+
+
+@pytest.mark.parametrize(("source_label", "after_upload", "expect_success"), [
+    (None, False, False),
+    ("市外项目出差", True, False),
+    ("市外项目出差（长/短期）", False, False),
+    ("市外项目出差（长期/短期）", True, False),
+    ("市外项目出差（短期）", True, True),
+])
+def test_locked_submission_rechecks_effective_category_when_target_value_is_reused(
+    enabled_manual_worker_client, source_label, after_upload, expect_success,
+):
+    client = enabled_manual_worker_client
+    option = FormOption("G1", "市外项目出差（短期）", "project")
+    changed, _, _ = _schemas(replace(option, label="市外项目出差（长期）"))
+    source = FormOption("P", source_label, "source") if source_label else None
+    storage = LocalStorageBoundary()
+
+    class Workflow(ProjectWorkflow):
+        async def get_form_schema(self, process_code):
+            if process_code == REIMBURSEMENT_PROCESS_CODE and storage.committed:
+                return changed
+            return await super().get_form_schema(process_code)
+
+    workflow = Workflow(option, source)
+    headers = {
+        "X-CSRF-Token": mock_login(client)["csrfToken"],
+        "Idempotency-Key": "32323232-3232-4232-8232-323232323232",
+    }
+    draft_id, _ = _persist_ready_draft(
+        client, workflow, option, source_type=source, subsidy_only=True, with_materials=False,
+    )
+    response = client.post(
+        f"/api/oa/reimbursements/{draft_id}/submit", headers=headers,
+        json={"expectedRevision": 4, "expectedTotalAmount": "300.00"},
+    )
+    assert response.status_code == 202, response.text
+    if not after_upload:
+        workflow.schemas[REIMBURSEMENT_PROCESS_CODE] = changed
+    assert asyncio.run(_worker(client, workflow, storage).run_once())
+    result = client.get(
+        f"/api/oa/reimbursements/submissions/{response.json()['data']['submissionId']}"
+    ).json()["data"]
+    assert len(storage.committed) == int(after_upload)
+    if expect_success:
+        assert result["status"] == "SUBMITTED"
+        assert workflow.create_calls == 1
+    else:
+        assert result["status"] == "FAILED_FINAL"
+        assert result["error"]["code"] == "TRAVEL_APPROVAL_TYPE_CHANGED"
+        assert workflow.create_calls == 0
+        assert storage.recycled == storage.committed
+
+
 def test_submit_auto_syncs_travel_template_timestamp_for_existing_relation(
     enabled_manual_worker_client,
 ) -> None:
@@ -2132,7 +2377,7 @@ def test_submit_auto_syncs_travel_template_timestamp_for_existing_relation(
     assert polled.json()["data"]["status"] == ReimbursementSubmissionStatus.SUBMITTED.value
 
 
-@pytest.mark.parametrize("operation", ["submit", "desktop_excel", "native_excel"])
+@pytest.mark.parametrize("operation", ["submit", "review", "desktop_excel", "native_excel"])
 @pytest.mark.parametrize("mutation", ["logout", "expire", "identity"])
 def test_sensitive_response_rechecks_login_after_live_schema_read(
     enabled_manual_worker_client, operation, mutation,
@@ -2178,6 +2423,8 @@ def test_sensitive_response_rechecks_login_after_live_schema_read(
         response = client.post(
             f"/api/oa/reimbursements/{draft_id}/submit", json=body, headers=headers,
         )
+    elif operation == "review":
+        response = client.post(f"{draft_path}/review", json=body, headers=headers)
     elif operation == "desktop_excel":
         response = client.post(f"{draft_path}/excel-preview", json=body, headers=headers)
     else:
@@ -2197,8 +2444,9 @@ def test_sensitive_response_rechecks_login_after_live_schema_read(
 
 
 @pytest.mark.parametrize("concurrent_change", [False, True])
+@pytest.mark.parametrize("operation", ["submit", "review"])
 def test_submission_revision_checks_bracket_live_schema_reads(
-    enabled_manual_worker_client, concurrent_change,
+    enabled_manual_worker_client, concurrent_change, operation,
 ):
     client = enabled_manual_worker_client
     headers = {
@@ -2225,7 +2473,8 @@ def test_submission_revision_checks_bracket_live_schema_reads(
     if concurrent_change:
         draft_to_change = draft_id
     response = client.post(
-        f"/api/oa/reimbursements/{draft_id}/submit",
+        f"/api/oa/reimbursements/{draft_id}/submit" if operation == "submit"
+        else f"/api/reimbursements/drafts/{draft_id}/review",
         json={"expectedRevision": 4 if concurrent_change else 3},
         headers=headers,
     )
@@ -2241,6 +2490,137 @@ def test_submission_revision_checks_bracket_live_schema_reads(
         assert database.query(ReimbursementSubmission).count() == 0
         assert database.query(ReimbursementUpload).count() == 0
     assert workflow.create_calls == 0
+
+
+def _review_near_total_limit(client):
+    headers = {
+        "X-CSRF-Token": mock_login(client)["csrfToken"],
+        "Idempotency-Key": "12121212-1212-4212-8212-121212121212",
+    }
+    reimbursement, travel, travel_type = _schemas()
+    workflow = LocalWorkflowBoundary(reimbursement, travel)
+    draft_id, _ = _persist_ready_draft(client, workflow, travel_type)
+    path = f"/api/reimbursements/drafts/{draft_id}"
+    data = client.get(path).json()["data"]["input"]
+    data["items"][1]["amount"] = "999999999505.11"
+    saved = client.put(path, headers=headers, json={"expectedRevision": 4, "input": data})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["data"]["totals"]["totalAmount"] == "999999999850.00"
+    reviewed = client.post(f"{path}/review", headers=headers, json={"expectedRevision": 5})
+    assert reviewed.status_code == 200, reviewed.text
+    return headers, workflow, reviewed.json()["data"]
+
+
+def _raise_daily_rate(client):
+    with client.app.state.database_session_factory() as database:
+        database.merge(Setting(key=RATE_KEYS[TripType.SHORT_TERM_PROJECT], value="150.00"))
+        database.commit()
+
+
+def test_rate_change_allows_recovery_and_retry_before_correcting_the_excess(
+    enabled_manual_worker_client,
+):
+    client = enabled_manual_worker_client
+    headers, workflow, before = _review_near_total_limit(client)
+    source = before["id"]
+    path = f"/api/reimbursements/drafts/{source}"
+    submit = client.post(
+        f"/api/oa/reimbursements/{source}/submit", headers=headers, json={"expectedRevision": 6},
+    )
+    assert submit.status_code == 202, submit.text
+    workflow.membership_pages = ((),)
+    assert asyncio.run(_worker(client, workflow, LocalStorageBoundary()).run_once())
+    _raise_daily_rate(client)
+    locked = client.get(path).json()["data"]
+    assert locked["totals"]["totalAmount"] == "999999999850.00"
+    body = {"expectedRevision": locked["revision"]}
+    restored = client.post(path + "/recover", headers=headers, json=body)
+    assert restored.status_code == 200, restored.text
+    target = restored.json()["data"]
+    assert target["id"] != source and not target["recoveryPending"]
+    assert target["totals"]["totalExceeded"] is True
+    replay = client.post(path + "/recover", headers=headers, json=body)
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["data"] == target
+    target_path = f"/api/reimbursements/drafts/{target['id']}"
+    assert len(client.get(target_path + "/files").json()["data"]["items"]) == 2
+    save = {"expectedRevision": target["revision"], "input": target["input"]}
+    assert client.put(target_path, headers=headers, json=save).status_code == 422
+    save["input"]["items"][1]["amount"] = "999999999505.10"
+    corrected = client.put(target_path, headers=headers, json=save)
+    assert corrected.status_code == 200, corrected.text
+    assert corrected.json()["data"]["totals"]["totalAmount"] == "999999999999.99"
+    after_edit = client.post(path + "/recover", headers=headers, json=body)
+    assert after_edit.json()["data"] == corrected.json()["data"]
+    assert client.get(path).json()["data"]["totals"] == locked["totals"]
+    assert workflow.create_calls == 0
+
+
+def test_bundle_rechecks_rate_change_before_delivery_and_before_render(
+    enabled_manual_worker_client, monkeypatch,
+):
+    client = enabled_manual_worker_client
+    headers, _, before = _review_near_total_limit(client)
+    path = f"/api/reimbursements/drafts/{before['id']}/attachment-preview/bundle"
+    renders = 0
+
+    async def render(*args, **kwargs):
+        nonlocal renders
+        renders += 1
+        _raise_daily_rate(client)
+        return b"synthetic preview"
+
+    monkeypatch.setattr(client.app.state.bundle_preview_runner, "run", render)
+    for _ in range(2):
+        response = client.post(path, headers=headers, json={"expectedRevision": 6})
+        assert response.status_code == 422
+        assert response.json()["error"]["code"] == "REIMBURSEMENT_TOTAL_EXCEEDED"
+    assert renders == 1
+
+
+def test_exceeded_total_after_rate_change_keeps_draft_readable_for_correction(
+    enabled_manual_worker_client,
+):
+    client = enabled_manual_worker_client
+    headers, workflow, before = _review_near_total_limit(client)
+    draft_id = before["id"]
+    path = f"/api/reimbursements/drafts/{draft_id}"
+    data = before["input"]
+    _raise_daily_rate(client)
+    reused = client.post("/api/reimbursements/drafts", headers=headers, json={
+        "expectedRevision": 0, "reuseExisting": True, "input": {"items": []},
+    })
+    assert reused.status_code == 201, reused.text
+    assert reused.json()["data"]["id"] == draft_id
+    assert reused.json()["data"]["totals"]["totalExceeded"] is True
+
+    reopened = client.get(path)
+    assert reopened.status_code == 200, reopened.text
+    draft = reopened.json()["data"]
+    assert draft["status"] == before["status"] == "REVIEW_READY"
+    assert draft["input"] == before["input"]
+    assert draft["revision"] == before["revision"] == 6
+    totals = draft["totals"]
+    assert totals["expenseTotal"] == "999999999550.00"
+    assert totals["subsidyTotal"] == "450.00"
+    assert totals["totalExceeded"] is True
+    assert totals["totalAmount"] is None and totals["uppercaseAmount"] is None
+    revision = {"expectedRevision": 6}
+    for rejected in (
+        client.put(path, headers=headers, json={**revision, "input": data}),
+        client.get(f"{path}/excel-preview", params=revision),
+        client.post(f"{path}/review", headers=headers, json=revision),
+        client.post(f"/api/oa/reimbursements/{draft_id}/submit", headers=headers, json=revision),
+    ):
+        assert rejected.status_code == 422, rejected.text
+        assert rejected.json()["error"]["code"] == "REIMBURSEMENT_TOTAL_EXCEEDED"
+    assert workflow.create_calls == 0
+    data["items"][1]["amount"] = "999999999505.10"
+    corrected = client.put(path, headers=headers, json={**revision, "input": data})
+    assert corrected.status_code == 200, corrected.text
+    totals = corrected.json()["data"]["totals"]
+    assert totals["totalAmount"] == "999999999999.99"
+    assert totals["uppercaseAmount"] and "totalExceeded" not in totals
 
 
 @pytest.mark.parametrize("with_materials", [False, True])
@@ -2299,6 +2679,193 @@ def test_submission_requires_the_confirmed_total_when_daily_rates_change(
         assert json.loads(task.form_snapshot_json)["totals"]["totalAmount"] == "600.00"
 
 
+@pytest.mark.parametrize(
+    ("change", "error_code"),
+    [
+        ("switch", "REIMBURSEMENT_DRAFT_TEMPLATE_CHANGED"),
+        ("identity_mapping", "REIMBURSEMENT_SNAPSHOT_INVALID"),
+        ("drift", "OA_TEMPLATE_CONFIRMATION_REQUIRED"),
+        ("remove_budget", "REIMBURSEMENT_SNAPSHOT_INVALID"),
+        ("add_budget", None),
+    ],
+)
+def test_travel_submission_rechecks_catalog_after_collecting_sources(
+    enabled_manual_worker_client, monkeypatch, change, error_code,
+):
+    client = enabled_manual_worker_client
+    headers = {
+        "X-CSRF-Token": mock_login(client)["csrfToken"],
+        "Idempotency-Key": "f3856d79-eef0-4902-b1ff-341de223ac01",
+    }
+    reimbursement, travel, travel_type = _schemas()
+    if change == "identity_mapping":
+        employee = replace(_component("employee-id", "TextField", "报销人"), required=False)
+        reimbursement = _schema(
+            REIMBURSEMENT_PROCESS_CODE, (*reimbursement.components, employee),
+        )
+    workflow = LocalWorkflowBoundary(reimbursement, travel)
+    draft_id, _ = _persist_ready_draft(client, workflow, travel_type, subsidy_only=True)
+    factory = client.app.state.database_session_factory
+
+    def update_catalog_after_collection(*args, **kwargs):
+        source = collect_snapshot_source(*args, **kwargs)
+        if change in {"switch", "identity_mapping"}:
+            replacement = reimbursement
+            mappings = dict(MAPPINGS)
+            if change == "switch":
+                replacement = _schema("PROC-REIMBURSEMENT-SECOND", reimbursement.components)
+            else:
+                mappings["reimbursementEmployee"] = "employee-id"
+            workflow.schemas[replacement.process_code] = replacement
+            with factory() as admin:
+                asyncio.run(confirm_template_catalog(
+                    admin, workflow,
+                    reimbursement_process_code=replacement.process_code,
+                    expected_config_version=1,
+                    reimbursement_schema_fingerprint=replacement.fingerprint,
+                    reimbursement_mappings=mappings,
+                    travel_profiles=[TravelProfileConfirmation(
+                        profile_key="domestic", display_name="境内出差",
+                        process_code=TRAVEL_PROCESS_CODE, schema_fingerprint=travel.fingerprint,
+                        mappings={"startDate": "travel-start-id", "endDate": "travel-end-id"},
+                        travel_type_option=travel_type,
+                    )],
+                    administrator_user_id="mock-user",
+                ))
+        elif change == "drift":
+            workflow.schemas[REIMBURSEMENT_PROCESS_CODE] = replace(
+                reimbursement, fingerprint="f" * 64,
+            )
+            with pytest.raises(ApiError) as caught:
+                asyncio.run(load_fresh_submission_catalog(factory, workflow))
+            assert caught.value.code == "OA_TEMPLATE_CONFIRMATION_REQUIRED"
+        else:
+            new = FormOption("NEW-002", "NEW-002", None)
+            components = tuple(
+                replace(c, options=(new,) if change == "remove_budget" else (*c.options, new))
+                if c.component_id == "budget-id" else c
+                for c in reimbursement.components
+            )
+            workflow.schemas[REIMBURSEMENT_PROCESS_CODE] = _schema(
+                REIMBURSEMENT_PROCESS_CODE, components,
+            )
+            asyncio.run(load_fresh_submission_catalog(factory, workflow))
+        return source
+
+    url = f"/api/oa/reimbursements/{draft_id}/submit"
+    payload = {"expectedRevision": 4}
+    with monkeypatch.context() as patch:
+        patch.setattr(submission_api, "collect_snapshot_source", update_catalog_after_collection)
+        response = client.post(url, headers=headers, json=payload)
+    if error_code is None:
+        assert response.status_code == 202, response.text
+        replay = client.post(url, headers=headers, json=payload)
+        assert replay.json()["data"]["submissionId"] == response.json()["data"]["submissionId"]
+    else:
+        assert response.status_code == 409, response.text
+        assert response.json()["error"]["code"] == error_code
+        with factory() as database:
+            draft = database.get(ReimbursementDraft, draft_id)
+            assert draft.revision == 4 and draft.status == "REVIEW_READY"
+            assert draft.locked_at is None
+            assert database.scalar(select(ReimbursementSubmission.id)) is None
+        if change == "identity_mapping":
+            # The draft can still be submitted after rebuilding with the added field.
+            retried = client.post(url, headers=headers, json=payload)
+            assert retried.status_code == 202, retried.text
+            with factory() as database:
+                task = database.scalar(select(ReimbursementSubmission))
+                snapshot = parse_snapshot(
+                    task.form_snapshot_json, expected_sha256=task.snapshot_sha256,
+                )
+                assert "reimbursementEmployee" in {
+                    field.logical_key for field in snapshot.template.fields
+                }
+
+
+def test_submission_rechecks_subsidies_when_rates_change_during_preflight(
+    enabled_manual_worker_client, monkeypatch,
+):
+    client = enabled_manual_worker_client
+    headers = {
+        "X-CSRF-Token": mock_login(client)["csrfToken"],
+        "Idempotency-Key": "12121212-1212-4212-8212-121212121212",
+    }
+    reimbursement, travel, travel_type = _schemas()
+    draft_id, _ = _persist_ready_draft(
+        client, LocalWorkflowBoundary(reimbursement, travel), travel_type, subsidy_only=True,
+    )
+    url = f"/api/oa/reimbursements/{draft_id}/submit"
+    reviewed = client.get(f"/api/reimbursements/drafts/{draft_id}").json()["data"]
+    payload = {"expectedRevision": reviewed["revision"], "expectedTotalAmount": "300.00"}
+    factory = client.app.state.database_session_factory
+
+    def change_rate_after_calculation(*args, **kwargs):
+        source = collect_snapshot_source(*args, **kwargs)
+        assert source.totals_data["totalAmount"] == "300.00"
+        with factory() as admin:
+            admin.merge(Setting(key=RATE_KEYS[TripType.SHORT_TERM_PROJECT], value="200.00"))
+            admin.commit()
+        return source
+
+    with monkeypatch.context() as patch:
+        patch.setattr(submission_api, "collect_snapshot_source", change_rate_after_calculation)
+        rejected = client.post(url, headers=headers, json=payload)
+    assert rejected.status_code == 409
+    assert rejected.json()["error"]["code"] == "REIMBURSEMENT_TOTAL_CHANGED"
+    with factory() as database:
+        draft = database.get(ReimbursementDraft, draft_id)
+        assert draft.revision == reviewed["revision"] and draft.status == "REVIEW_READY"
+        assert draft.locked_at is None
+        assert database.query(ReimbursementSubmission).count() == 0
+    accepted = client.post(url, headers=headers, json={**payload, "expectedTotalAmount": "600.00"})
+    assert accepted.status_code == 202, accepted.text
+    replay = client.post(url, headers=headers, json=payload)
+    assert replay.json()["data"]["submissionId"] == accepted.json()["data"]["submissionId"]
+
+
+def test_submit_allows_other_event_loop_work_while_hashing_and_locking(
+    enabled_manual_worker_client, monkeypatch,
+):
+    client = enabled_manual_worker_client
+    headers = {
+        "X-CSRF-Token": mock_login(client)["csrfToken"],
+        "Idempotency-Key": "12121212-1212-4212-8212-121212121212",
+    }
+    reimbursement, travel, travel_type = _schemas()
+    draft_id, _ = _persist_ready_draft(
+        client, LocalWorkflowBoundary(reimbursement, travel), travel_type,
+    )
+    loop = client.portal.call(asyncio.get_running_loop)
+    progress = []
+
+    def allow_other_work():
+        completed = threading.Event()
+        loop.call_soon_threadsafe(completed.set)
+        progress.append(completed.wait(timeout=2))
+
+    def collect(*args, **kwargs):
+        allow_other_work()
+        return collect_snapshot_source(*args, **kwargs)
+
+    def before_write(_conn, _cursor, statement, *_args):
+        if statement.startswith("UPDATE reimbursement_drafts "):
+            allow_other_work()
+
+    monkeypatch.setattr(submission_api, "collect_snapshot_source", collect)
+    engine = client.app.state.database_engine
+    event.listen(engine, "before_cursor_execute", before_write)
+    try:
+        response = client.post(
+            f"/api/oa/reimbursements/{draft_id}/submit",
+            headers=headers, json={"expectedRevision": 4},
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", before_write)
+    assert response.status_code == 202, response.text
+    assert progress == [True, True]
+
+
 @pytest.fixture
 def enabled_manual_worker_client(client_factory, monkeypatch):
     async def wait_for_manual_worker(_self, stop: asyncio.Event) -> None:
@@ -2350,23 +2917,30 @@ def test_worker_rechecks_source_accounting_before_any_upload(
 
 
 @pytest.mark.parametrize(
-    ("recipients", "error", "expected_status"),
+    ("recipients", "changed_during_upload", "error", "expected_status"),
     [
-        (None, "TRAVEL_APPROVAL_CC_UNVERIFIED", "FAILED_RETRYABLE"),
-        (("mock-user", "different-operator"), "TRAVEL_APPROVAL_CC_REQUIRED", "FAILED_FINAL"),
-        (("synthetic-operator",), None, "SUBMITTED"),
+        (None, False, "TRAVEL_APPROVAL_CC_UNVERIFIED", "FAILED_RETRYABLE"),
+        (("mock-user", "different-operator"), False, "TRAVEL_APPROVAL_CC_REQUIRED", "FAILED_FINAL"),
+        (("synthetic-operator",), False, None, "SUBMITTED"),
+        ((), True, "TRAVEL_APPROVAL_CC_REQUIRED", "FAILED_FINAL"),
+        (None, True, "TRAVEL_APPROVAL_CC_UNVERIFIED", "FAILED_RETRYABLE"),
     ],
 )
-def test_worker_checks_executed_copy_for_the_delegate_before_upload(
-    enabled_manual_worker_client, recipients, error, expected_status,
+def test_worker_checks_executed_copy_for_the_delegate_before_upload_and_create(
+    enabled_manual_worker_client, recipients, changed_during_upload, error, expected_status,
 ):
     reimbursement_schema, travel_schema, travel_type = _schemas()
+    storage = LocalStorageBoundary()
 
     class CcWorkflow(LocalWorkflowBoundary):
         async def get_process_instance(self, instance_id):
             instance = await super().get_process_instance(instance_id)
             if instance_id == TRAVEL_INSTANCE_ID:
-                return replace(instance, executed_cc_user_ids=recipients)
+                current = (
+                    ("synthetic-operator",)
+                    if changed_during_upload and not storage.committed else recipients
+                )
+                return replace(instance, executed_cc_user_ids=current)
             return instance
 
     client = enabled_manual_worker_client
@@ -2405,7 +2979,6 @@ def test_worker_checks_executed_copy_for_the_delegate_before_upload(
             form_snapshot_json=serialize_snapshot(snapshot),
             snapshot_sha256=snapshot_sha256(snapshot),
         )
-    storage = LocalStorageBoundary()
     tick = [utc_now()]
     worker = _worker(client, workflow, storage, clock=lambda: tick[0])
     assert asyncio.run(worker.run_once())
@@ -2415,7 +2988,12 @@ def test_worker_checks_executed_copy_for_the_delegate_before_upload(
         assert task.last_error_code == error
         assert task.status == expected_status
     if error:
-        assert storage.put_files == []
+        if changed_during_upload:
+            assert len(storage.committed) == 2
+            expected_recycled = storage.committed if expected_status == "FAILED_FINAL" else []
+            assert storage.recycled == expected_recycled
+        else:
+            assert storage.put_files == []
         assert workflow.create_calls == 0
     else:
         assert workflow.created_command.originator_user_id == "mock-user"
@@ -2424,6 +3002,7 @@ def test_worker_checks_executed_copy_for_the_delegate_before_upload(
         tick[0] += timedelta(minutes=2)
         assert asyncio.run(worker.run_once())
         assert workflow.create_calls == 1
+        assert storage.commit_calls == 2
         with client.app.state.database_session_factory() as database:
             assert database.get(ReimbursementSubmission, result.submission_id).status == "SUBMITTED"
 
@@ -2498,6 +3077,60 @@ def test_old_mutable_accounting_requires_reconfirmation_before_lock(
     with client.app.state.database_session_factory() as database:
         assert database.get(ReimbursementDraft, draft_id).locked_at is None
         assert database.scalar(select(ReimbursementSubmission)) is None
+
+
+@pytest.mark.parametrize(("trip_type", "label"), [
+    ("same_city_project", "境内市内项目出差（长/短期）"),
+    ("short_term_overseas", "境外商务出差（短期）"),
+])
+def test_zero_subsidy_requires_expenses_to_overlap_an_approval(
+    enabled_manual_worker_client, trip_type, label,
+):
+    from test_attendance_subsidy import install_calendar
+
+    client = enabled_manual_worker_client
+    reimbursement, travel, option = _schemas(FormOption(trip_type, label, "travel"))
+    workflow = LocalWorkflowBoundary(reimbursement, travel)
+    headers = {
+        "X-CSRF-Token": mock_login(client)["csrfToken"],
+        "Idempotency-Key": "9cb26c9b-669e-43c6-abab-e628fa197b88",
+    }
+    draft_id, _ = _persist_ready_draft(client, workflow, option)
+    if trip_type == "same_city_project":
+        install_calendar(client)
+    base = f"/api/reimbursements/drafts/{draft_id}"
+    submit = f"/api/oa/reimbursements/{draft_id}/submit"
+    # A review completed before zero-value trips required expense date checks.
+    with client.app.state.database_session_factory() as database:
+        draft = database.get(ReimbursementDraft, draft_id)
+        value = json.loads(draft.input_json)
+        expense = dict(value["items"][0], date="2026-11-20", displayDate="11月20日")
+        trip = dict(value["trip"], tripType=trip_type, relatedApprovalId=TRAVEL_INSTANCE_ID)
+        if trip_type == "same_city_project":
+            trip["attendanceDates"] = []
+        value.update(trip=None, trips=[trip], items=[expense])
+        draft.input_json = json.dumps(
+            value, ensure_ascii=False, separators=(",", ":"), sort_keys=True,
+        )
+        database.commit()
+
+    revision = {"expectedRevision": 4}
+    for response in (
+        client.get(f"{base}/excel-preview", params=revision),
+        client.post(f"{base}/excel-preview-ticket", json=revision, headers=headers),
+        client.post(submit, json=revision, headers=headers),
+        client.post(f"{base}/review", json=revision, headers=headers),
+    ):
+        assert response.status_code == 409, response.request.url.path
+        assert response.json()["error"]["code"] == "REIMBURSEMENT_TRAVEL_DATE_MISMATCH"
+    assert client.get(base).json()["data"]["status"] == "REVIEW_READY"
+    expense.update(date="2026-09-02", displayDate="9月2日")
+    saved = client.put(base, json={**revision, "input": value}, headers=headers)
+    assert saved.status_code == 200, saved.text
+    reviewed = client.post(f"{base}/review", json={"expectedRevision": 5}, headers=headers)
+    assert reviewed.status_code == 200, reviewed.text
+    assert reviewed.json()["data"]["totals"]["subsidyTotal"] == "0.00"
+    assert client.post(submit, json={"expectedRevision": 6}, headers=headers).status_code == 202
 
 
 def test_expense_only_travel_rechecks_an_old_review_in_an_approval_gap_before_lock(
@@ -2576,6 +3209,184 @@ def test_expense_only_travel_rechecks_an_old_review_in_an_approval_gap_before_lo
     assert workflow.create_calls == 0
 
 
+@pytest.mark.parametrize("change", [
+    "no_longer_listed", "terminated", "temporary_error", "busy",
+    "empty_body", "empty_result", "persistent_empty", "invalid_detail",
+])
+def test_expense_only_travel_rechecks_each_approval_after_upload_retry(
+    enabled_manual_worker_client, change,
+) -> None:
+    client = enabled_manual_worker_client
+    reimbursement, travel, travel_type = _schemas()
+    approvals = (TRAVEL_INSTANCE_ID, TRAVEL_INSTANCE_ID_2)
+    storage = LocalStorageBoundary(reject_put_at=2)
+
+    def read_upstream(request):
+        if request.url.path.endswith("/token"):
+            return httpx.Response(200, json={"accessToken": "synthetic-token"})
+        assert request.method == "GET" and request.url.path.endswith("/processInstances")
+        if change == "empty_body":
+            return httpx.Response(200, content=b"")
+        if change in {"empty_result", "persistent_empty"}:
+            return httpx.Response(200, json={"success": True, "result": {}})
+        if change == "invalid_detail":
+            return httpx.Response(200, json={"success": True, "result": {"instanceId": "wrong"}})
+        return httpx.Response(200, json={"errcode": -1})
+
+    class ChangedWorkflow(LocalWorkflowBoundary):
+        async def get_process_instance(self, instance_id):
+            instance = await super().get_process_instance(instance_id)
+            if instance_id == TRAVEL_INSTANCE_ID_2 and len(storage.committed) == 2:
+                if change == "terminated":
+                    return replace(instance, status="TERMINATED", result=None)
+                if change == "temporary_error":
+                    raise DingTalkOpenAPIError(http_status=503)
+                if change in {"busy", "empty_body", "empty_result", "persistent_empty",
+                              "invalid_detail"}:
+                    api = DingTalkOpenAPIClient(
+                        client.app.state.settings, transport=httpx.MockTransport(read_upstream),
+                    )
+                    try:
+                        return await DingTalkWorkflowClient(api).get_process_instance(instance_id)
+                    finally:
+                        await api.close()
+            return instance
+
+    workflow = ChangedWorkflow(reimbursement, travel, membership_pages=(approvals,))
+    headers = {"X-CSRF-Token": str(mock_login(client)["csrfToken"])}
+    draft_id, _ = _persist_ready_draft(
+        client, workflow, travel_type, travel_instance_ids=approvals,
+    )
+    path = f"/api/reimbursements/drafts/{draft_id}"
+    value = client.get(path).json()["data"]["input"]
+    value.pop("trip")
+    assert client.put(
+        path, headers=headers, json={"expectedRevision": 4, "input": value},
+    ).status_code == 200
+    assert client.post(
+        path + "/review", headers=headers, json={"expectedRevision": 5},
+    ).status_code == 200
+    submitted = client.post(
+        f"/api/oa/reimbursements/{draft_id}/submit",
+        headers={**headers, "Idempotency-Key": "77777777-7777-4777-8777-777777777777"},
+        json={"expectedRevision": 6},
+    )
+    assert submitted.status_code == 202, submitted.text
+    status_url = f"/api/oa/reimbursements/submissions/{submitted.json()['data']['submissionId']}"
+    now = [utc_now()]
+    worker = _worker(client, workflow, storage, clock=lambda: now[0])
+    assert asyncio.run(worker.run_once())
+    assert client.get(status_url).json()["data"]["status"] == "FAILED_RETRYABLE"
+    assert len(storage.committed) == 1
+    if change == "no_longer_listed":
+        workflow.membership_pages = ((TRAVEL_INSTANCE_ID,),)
+    now[0] += timedelta(hours=1)
+    assert asyncio.run(worker.run_once())
+    assert workflow.create_calls == 0
+    assert len(storage.committed) == 2
+    status = client.get(status_url).json()["data"]
+    if change in {"temporary_error", "busy", "empty_body", "empty_result", "persistent_empty"}:
+        assert status["status"] == "FAILED_RETRYABLE"
+        assert not storage.recycled
+        if change == "persistent_empty":
+            # An empty detail can be transient. One scheduled reread is enough
+            # to distinguish it from a permanently unusable upstream response.
+            assert not asyncio.run(worker.run_once())
+            now[0] += timedelta(minutes=10)
+            assert asyncio.run(worker.run_once())
+            assert client.get(status_url).json()["data"]["status"] == "FAILED_FINAL"
+            assert workflow.create_calls == 0 and storage.commit_calls == 2
+            assert storage.recycled == storage.committed
+            return
+        if change == "busy":
+            assert status["error"]["code"] == "DINGTALK_UPSTREAM_BUSY"
+            assert not asyncio.run(worker.run_once())
+            now[0] += timedelta(minutes=10)
+            assert asyncio.run(worker.run_once())
+            assert client.get(status_url).json()["data"]["status"] == "FAILED_RETRYABLE"
+            assert workflow.create_calls == 0
+        assert not storage.recycled
+        change = "recovered"
+        now[0] += timedelta(minutes=10)
+        assert asyncio.run(worker.run_once())
+        assert client.get(status_url).json()["data"]["status"] == "SUBMITTED"
+        assert workflow.create_calls == 1
+        assert storage.commit_calls == 2
+    else:
+        assert status["status"] == "FAILED_FINAL"
+        assert status["error"]["code"] == (
+            "DINGTALK_WORKFLOW_INSTANCE_INVALID" if change == "invalid_detail"
+            else "TRAVEL_APPROVAL_MEMBERSHIP_CHANGED"
+        )
+        assert storage.recycled == storage.committed
+
+
+@pytest.mark.parametrize("phase", ["validation", "readback"])
+@pytest.mark.parametrize("recovers", [True, False])
+def test_empty_approval_detail_retries_the_original_phase_once_across_worker_restart(
+    enabled_manual_worker_client, phase, recovers,
+) -> None:
+    client = enabled_manual_worker_client
+    target = TRAVEL_INSTANCE_ID if phase == "validation" else OA_INSTANCE_ID
+    reads = []
+
+    def upstream(request):
+        if request.url.path.endswith("/token"):
+            return httpx.Response(200, json={"accessToken": "synthetic-token"})
+        assert request.method == "GET" and request.url.path.endswith("/processInstances")
+        # Alternating empty envelopes must not restart the retry budget.
+        if len(reads) == 1:
+            return httpx.Response(200, content=b" ")
+        return httpx.Response(200, json={"success": True, "result": {}})
+
+    class EmptyDetailWorkflow(LocalWorkflowBoundary):
+        async def get_process_instance(self, instance_id):
+            if instance_id == target and (not reads or not recovers):
+                reads.append(instance_id)
+                api = DingTalkOpenAPIClient(
+                    client.app.state.settings, transport=httpx.MockTransport(upstream),
+                )
+                try:
+                    return await DingTalkWorkflowClient(api).get_process_instance(instance_id)
+                finally:
+                    await api.close()
+            return await super().get_process_instance(instance_id)
+
+    reimbursement, travel, travel_type = _schemas()
+    workflow = EmptyDetailWorkflow(reimbursement, travel)
+    storage = LocalStorageBoundary()
+    csrf = mock_login(client)["csrfToken"]
+    draft_id, _ = _persist_ready_draft(
+        client, workflow, travel_type, subsidy_only=True, with_materials=False,
+    )
+    accepted = client.post(
+        f"/api/oa/reimbursements/{draft_id}/submit", json={"expectedRevision": 4},
+        headers={"X-CSRF-Token": csrf, "Idempotency-Key": "ccaaccaa-1111-4111-8111-111111111111"},
+    )
+    assert accepted.status_code == 202
+    url = f"/api/oa/reimbursements/submissions/{accepted.json()['data']['submissionId']}"
+    now = utc_now()
+    assert asyncio.run(_worker(client, workflow, storage, clock=lambda: now).run_once())
+    waiting = client.get(url).json()["data"]
+    assert waiting["status"] == "FAILED_RETRYABLE"
+    assert waiting["error"]["code"] == "DINGTALK_OA_EMPTY_DETAIL_RETRY"
+    assert waiting["processInstanceId"] == (OA_INSTANCE_ID if phase == "readback" else None)
+    assert workflow.create_calls == storage.commit_calls == int(phase == "readback")
+
+    now += timedelta(minutes=10)
+    restarted = _worker(client, workflow, storage, clock=lambda: now)
+    assert asyncio.run(restarted.run_once())
+    terminal = client.get(url).json()["data"]
+    if recovers:
+        assert terminal["status"] == "SUBMITTED"
+    else:
+        assert terminal["status"] == ("MANUAL_REVIEW" if phase == "readback" else "FAILED_FINAL")
+    assert workflow.create_calls == storage.commit_calls == int(recovers or phase == "readback")
+    assert not storage.recycled
+    now += timedelta(minutes=10)
+    assert not asyncio.run(restarted.run_once())
+
+
 def test_validation_shares_membership_pages_across_related_approvals(
     enabled_manual_worker_client,
 ) -> None:
@@ -2630,12 +3441,13 @@ def test_validation_shares_membership_pages_across_related_approvals(
     )
     assert polled.status_code == 200
     assert polled.json()["data"]["status"] == ReimbursementSubmissionStatus.SUBMITTED.value
-    assert workflow.query_calls == 2
-    assert workflow.travel_detail_calls == 2
+    # Each fresh check shares the two membership pages across both approvals.
+    assert workflow.query_calls == 4
+    assert workflow.travel_detail_calls == 4
     assert workflow.create_calls == 1
     assert asyncio.run(worker.run_once()) is False
-    assert workflow.query_calls == 2
-    assert workflow.travel_detail_calls == 2
+    assert workflow.query_calls == 4
+    assert workflow.travel_detail_calls == 4
 
 
 def test_validation_splits_a_legacy_180_day_membership_window_into_30_day_queries(
@@ -2663,7 +3475,7 @@ def test_validation_splits_a_legacy_180_day_membership_window_into_30_day_querie
             self.query_calls += 1
             self.query_ranges.append((start_time, end_time))
             return WorkflowInstanceIdPage(
-                (TRAVEL_INSTANCE_ID,) if len(self.query_ranges) == 6 else (),
+                (TRAVEL_INSTANCE_ID,) if end_time == listed_to_ms else (),
                 None,
             )
 
@@ -2701,15 +3513,17 @@ def test_validation_splits_a_legacy_180_day_membership_window_into_30_day_querie
         f"/api/oa/reimbursements/submissions/{submitted.json()['data']['submissionId']}"
     )
     assert result.json()["data"]["status"] == ReimbursementSubmissionStatus.SUBMITTED.value
-    assert workflow.query_ranges[0][0] == listed_from_ms
-    assert workflow.query_ranges[-1][1] == listed_to_ms
+    initial_ranges = workflow.query_ranges[:6]
+    assert initial_ranges[0][0] == listed_from_ms
+    assert initial_ranges[-1][1] == listed_to_ms
     assert all(
         earlier[1] + 1 == later[0]
         for earlier, later in zip(
-            workflow.query_ranges[:-1], workflow.query_ranges[1:], strict=True,
+            initial_ranges[:-1], initial_ranges[1:], strict=True,
         )
     )
-    assert len(workflow.query_ranges) == 6
+    assert len(initial_ranges) == 6
+    assert workflow.query_ranges[6:] == initial_ranges
     assert workflow.create_calls == 1
 
 
@@ -3148,6 +3962,124 @@ def test_submit_worker_readback_and_cleanup_are_one_durable_local_flow(
     assert workflow.create_calls == 1
 
 
+def test_lease_expiring_while_waiting_to_renew_prevents_put_until_restart(
+    enabled_manual_worker_client, monkeypatch,
+):
+    client = enabled_manual_worker_client
+    reimbursement, travel, travel_type = _schemas()
+    workflow = LocalWorkflowBoundary(reimbursement, travel)
+    csrf = str(mock_login(client)["csrfToken"])
+    draft_id, _ = _persist_ready_draft(
+        client, workflow, travel_type, subsidy_only=True, with_materials=False,
+    )
+    response = client.post(
+        f"/api/oa/reimbursements/{draft_id}/submit", json={"expectedRevision": 4},
+        headers={"X-CSRF-Token": csrf, "Idempotency-Key": "57575757-5757-4757-8757-575757575756"},
+    )
+    assert response.status_code == 202, response.text
+    status_url = f"/api/oa/reimbursements/submissions/{response.json()['data']['submissionId']}"
+    tick = utc_now()
+    wall_clock = tick
+    monkeypatch.setattr(oa_submission_state, "utc_now", lambda: wall_clock)
+    monkeypatch.setattr(reimbursement_submission_uploads, "utc_now", lambda: wall_clock)
+
+    class DelayedRenewal(LocalStorageBoundary):
+        async def put_prepared_upload(self, **kwargs):
+            nonlocal wall_clock
+            wall_clock = tick + timedelta(seconds=181)
+            await super().put_prepared_upload(**kwargs)
+
+    delayed = DelayedRenewal()
+    assert asyncio.run(_worker(client, workflow, delayed, clock=lambda: tick).run_once())
+    assert delayed.put_files == [] and delayed.commit_calls == 0
+    assert workflow.create_calls == 0
+    storage = LocalStorageBoundary()
+    worker = _worker(client, workflow, storage, clock=lambda: wall_clock)
+    assert not asyncio.run(worker.run_once())
+    assert client.get(status_url).json()["data"]["status"] == "FAILED_RETRYABLE"
+    wall_clock += timedelta(seconds=10)
+    assert asyncio.run(worker.run_once())
+    assert client.get(status_url).json()["data"]["status"] == "SUBMITTED"
+    assert len(storage.put_files) == storage.commit_calls == workflow.create_calls == 1
+
+
+@pytest.mark.parametrize("refresh_ticket", [False, True])
+def test_slow_signed_put_retry_renews_the_lease_before_reusing_or_replacing_the_ticket(
+    enabled_manual_worker_client, monkeypatch, refresh_ticket,
+) -> None:
+    client = enabled_manual_worker_client
+    reimbursement, travel, travel_type = _schemas()
+    workflow = LocalWorkflowBoundary(reimbursement, travel)
+    csrf = str(mock_login(client)["csrfToken"])
+    draft_id, _ = _persist_ready_draft(
+        client, workflow, travel_type, subsidy_only=True, with_materials=False,
+    )
+    submitted = client.post(
+        f"/api/oa/reimbursements/{draft_id}/submit", json={"expectedRevision": 4},
+        headers={"X-CSRF-Token": csrf, "Idempotency-Key": "57575757-5757-4757-8757-575757575757"},
+    )
+    assert submitted.status_code == 202, submitted.text
+    status_url = f"/api/oa/reimbursements/submissions/{submitted.json()['data']['submissionId']}"
+    now = utc_now()
+    elapsed = 0
+    calls = []
+
+    def clock():
+        return now + timedelta(seconds=elapsed)
+
+    def upstream(request):
+        nonlocal elapsed
+        if request.url.path.endswith("/token"):
+            return httpx.Response(200, json={"accessToken": "synthetic-token"})
+        if request.url.path.endswith("/spaces/infos/query"):
+            return httpx.Response(200, json={"success": True, "result": {"spaceId": "space-1"}})
+        if request.url.path.endswith("/files/uploadInfos/query"):
+            if calls:
+                elapsed += 65
+            calls.append("ticket")
+            return httpx.Response(200, json=upload_info_payload(
+                expiration_seconds=100 if refresh_ticket and len(calls) == 1 else 900,
+            ))
+        assert request.url.path.endswith("/files/commit")
+        calls.append("commit")
+        body = json.loads(request.content)
+        return httpx.Response(200, json=dentry_payload(
+            name=body["name"], size=body["option"]["size"],
+        ))
+
+    def put(request):
+        nonlocal elapsed
+        assert request.method == "PUT"
+        calls.append("put")
+        if calls.count("put") == 1:
+            elapsed += 120
+            raise httpx.ReadTimeout("synthetic timeout", request=request)
+        elapsed += 65
+        return httpx.Response(200)
+
+    monkeypatch.setattr(oa_submission_state, "utc_now", clock)
+    monkeypatch.setattr(reimbursement_submission_uploads, "utc_now", clock)
+    settings = client.app.state.settings
+    api = DingTalkOpenAPIClient(settings, transport=httpx.MockTransport(upstream))
+    storage = DingTalkStorageClient(
+        api, settings, upload_transport=httpx.MockTransport(put),
+        sleep=no_sleep, clock=lambda: elapsed,
+    )
+    worker = _worker(client, workflow, storage, clock=clock, lease_seconds=180)
+
+    async def process():
+        try:
+            assert await worker.run_once()
+        finally:
+            await storage.close()
+            await api.close()
+
+    asyncio.run(process())
+    assert client.get(status_url).json()["data"]["status"] == "SUBMITTED"
+    assert calls == ["ticket", "put", *(["ticket"] if refresh_ticket else []), "put", "commit"]
+    assert workflow.create_calls == 1
+
+
 def test_transient_put_failure_retries_on_a_later_worker_claim(
     enabled_manual_worker_client,
 ) -> None:
@@ -3352,7 +4284,7 @@ def test_bundle_failure_stops_before_any_remote_upload(
         damaged = database.get(ReimbursementDraftFile, _source_file_ids[1])
         assert damaged is not None
         if damage == "timeout":
-            monkeypatch.setattr("app.services.oa_reimbursement.BUNDLE_TIMEOUT_SECONDS", 0.001)
+            monkeypatch.setattr(oa_submission_materials, "BUNDLE_TIMEOUT_SECONDS", 0.001)
         elif damage == "missing":
             assert client.app.state.reimbursement_staging.delete(
                 damaged.storage_key,
@@ -3518,8 +4450,7 @@ def test_enabled_worker_lifespan_starts_and_stops_cleanly(
         dingtalk_oa_worker_enabled=True,
         dingtalk_oa_worker_poll_interval_seconds=0.1,
     )
-    application = create_app(settings)
-    Base.metadata.create_all(application.state.database_engine)
+    application = create_test_app(settings)
     lifecycle: list[str] = []
 
     async def observe_worker_lifecycle(stop: asyncio.Event) -> None:
@@ -3549,8 +4480,7 @@ def test_credentialed_lifespan_does_not_start_worker_without_explicit_opt_in(
     assert settings.dingtalk_client_id
     assert settings.dingtalk_client_secret
     assert settings.dingtalk_oa_worker_enabled is False
-    application = create_app(settings)
-    Base.metadata.create_all(application.state.database_engine)
+    application = create_test_app(settings)
     lifecycle: list[str] = []
 
     async def observe_worker_lifecycle(_stop: asyncio.Event) -> None:

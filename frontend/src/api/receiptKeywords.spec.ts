@@ -14,6 +14,7 @@ vi.mock('@/api/http', () => ({
 
 const mapping = {
   id: 1,
+  revision: 'r1',
   keyword: '文具',
   categoryId: 'office',
   categoryName: '办公费',
@@ -31,9 +32,9 @@ describe('receipt keyword API', () => {
     await expect(listReceiptKeywords()).resolves.toEqual([mapping])
     await expect(createReceiptKeyword({ keyword: '文具', categoryId: 'office' }))
       .resolves.toEqual(mapping)
-    await expect(updateReceiptKeyword(1, { keyword: '文具', categoryId: 'office' }))
+    await expect(updateReceiptKeyword(1, 'r1', { keyword: '文具', categoryId: 'office' }))
       .resolves.toEqual(mapping)
-    await expect(deleteReceiptKeyword(1)).resolves.toBeUndefined()
+    await expect(deleteReceiptKeyword(1, 'r1')).resolves.toBeUndefined()
 
     expect(http.get).toHaveBeenCalledWith('/admin/receipt-keywords')
     expect(http.post).toHaveBeenCalledWith('/admin/receipt-keywords', {
@@ -41,7 +42,7 @@ describe('receipt keyword API', () => {
     })
     expect(http.put).toHaveBeenCalledWith('/admin/receipt-keywords/1', {
       keyword: '文具', categoryId: 'office',
-    })
-    expect(http.delete).toHaveBeenCalledWith('/admin/receipt-keywords/1')
+    }, { params: { expectedRevision: 'r1' } })
+    expect(http.delete).toHaveBeenCalledWith('/admin/receipt-keywords/1', { params: { expectedRevision: 'r1' } })
   })
 })

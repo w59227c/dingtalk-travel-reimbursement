@@ -25,10 +25,31 @@ from app.models.reimbursement import ReimbursementSubmissionStatus, utc_now
 from app.models.setting import Setting
 from app.services.application_settings import _admin_department_key, _admin_user_key
 from app.services.dingtalk import DepartmentIdentity, DingTalkIdentity
-from app.services.reimbursement_submissions import _record_recovered_transition
+from app.services.reimbursement_submission_leases import record_recovered_transition
 from app.services.sessions import create_session, get_current_session
 
 SEARCH = "/api/admin/diagnostics/request-logs/search"
+
+
+@pytest.mark.parametrize("kind", ["relative", "uri", "escaped-uri"])
+def test_diagnostics_follow_sqlite_database_location(client_factory, monkeypatch, tmp_path, kind):
+    monkeypatch.chdir(tmp_path)
+    name = "synthetic app.db" if kind == "escaped-uri" else "synthetic.db"
+    database = tmp_path / name
+    filename = f"./{name}" if kind == "relative" else f"{database.as_uri()}?uri=true"
+    client = client_factory(
+        auth_mock_enabled=True, admin_user_ids="mock-user", database_url=f"sqlite:///{filename}",
+    )
+    login = mock_login(client)
+    sample = client.get("/api/settings")
+    response = client.post(
+        SEARCH, headers={"X-CSRF-Token": login["csrfToken"]},
+        json={"requestId": sample.headers["X-Request-ID"]},
+    )
+    assert response.status_code == 200
+    assert response.json()["data"]["latest"]["operation"] == "/api/settings"
+    assert database.is_file()
+    assert (tmp_path / f"{name}.request-diagnostics.db").is_file()
 
 
 def test_login_timeout_is_queryable_without_recording_the_login_code(client_factory, monkeypatch):
@@ -159,7 +180,7 @@ def test_oa_recovery_transition_treats_naive_database_times_as_utc(monkeypatch):
         with monkeypatch.context() as patch:
             patch.setenv("TZ", "Asia/Shanghai")
             tzset()
-            _record_recovered_transition(
+            record_recovered_transition(
                 logs, submission, ReimbursementSubmissionStatus.VERIFYING, observed_at=utc_now(),
             )
     finally:
@@ -607,6 +628,65 @@ def test_export_marks_limits_and_keeps_system_recovery_and_audit(client_factory,
             "ORDER BY id",
         ).fetchall()
     assert rows == [("export_requests", 3), ("export_system", 3)]
+
+
+def test_saved_general_approval_diagnostics_retain_only_safe_reasons(client_factory, monkeypatch):
+    client = client_factory(auth_mock_enabled=True, admin_user_ids="mock-user")
+    csrf = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
+    failures = [
+        {"processInstanceId": f"sensitive-id-{i}", "code": code, "message": "sensitive-message"}
+        for i, code in enumerate((
+            "DINGTALK_REQUEST_TIMEOUT", "DINGTALK_API_QUOTA_EXCEEDED",
+            "GENERAL_APPROVAL_DETAIL_READ_DEFERRED", "sensitive-unmapped-code",
+        ))
+    ]
+    monkeypatch.setattr(
+        "app.api.reimbursements.read_general_approval_summaries",
+        AsyncMock(side_effect=[([{"title": "sensitive-title"}], failures), ([], [])]),
+    )
+    url = "/api/reimbursements/drafts/sensitive-draft/general-approvals"
+    partial = client.get(url)
+    assert partial.status_code == 200
+    assert partial.json()["failures"] == failures
+    complete = client.get(url)
+    assert complete.status_code == 200
+    result = client.post(
+        LIST, headers=csrf, json={"category": "approvals", "outcome": "all"},
+    )
+    assert "sensitive-" not in result.text
+    success, warning = result.json()["data"]["items"]
+    assert success["requestId"] == complete.headers["X-Request-ID"]
+    assert success["outcome"] == "success"
+    assert "incompleteReasons" not in success
+    assert warning["requestId"] == partial.json()["requestId"]
+    assert warning["outcome"] == "warning"
+    assert warning["incompleteReasons"] == ["detail", "quota", "timeout"]
+
+
+@pytest.mark.parametrize("kind,category", [
+    ("excel", "excel"), ("bundle", "files"), ("sensitive-unknown-kind", "other"),
+])
+def test_preview_diagnostics_use_only_known_kinds_and_keep_route_template(
+    client_factory, kind, category,
+):
+    client = client_factory(auth_mock_enabled=True, admin_user_ids="mock-user")
+    csrf = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
+    preview = client.post(
+        f"/api/reimbursements/drafts/sensitive-draft/attachment-preview/{kind}",
+        headers=csrf, json={"expectedRevision": 1},
+    )
+    assert preview.status_code >= 400
+    result = client.post(
+        EXPORT, headers=csrf,
+        json={"scope": "requests", "category": category, "outcome": "failure"},
+    )
+    assert "sensitive-" not in result.text
+    record, = result.json()["data"]["requests"]
+    assert record["requestId"] == preview.headers["X-Request-ID"]
+    summary = record["summary"]
+    assert summary["category"] == category
+    assert summary["operation"] == "/api/reimbursements/drafts/{draft_id}/attachment-preview/{kind}"
+    assert "_previewKind" not in result.text
 
 
 def test_lists_latest_request_outcomes_only_for_the_current_company(client_factory):

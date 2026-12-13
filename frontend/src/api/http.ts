@@ -1,5 +1,8 @@
 import axios from 'axios'
 
+// The backend caps material processing at 345 s, reserving time for cleanup and a response.
+export const MATERIAL_REQUEST_TIMEOUT_MS = 360_000
+
 let csrfToken: string | null = null
 let reimbursementContext: string | null = null
 let authGeneration = 0

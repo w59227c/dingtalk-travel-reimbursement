@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy import Select, select
+from sqlalchemy.orm import Session, undefer
 
 from app.domain.categories import CATEGORY_BY_ID, ExpenseCategory
 from app.models.receipt_keyword import ReceiptKeywordMapping
@@ -14,8 +14,13 @@ def normalize_receipt_keyword(value: str) -> str:
     return " ".join(value.replace("\x00", " ").split()).casefold()
 
 
+def receipt_keyword_snapshot() -> Select[tuple[ReceiptKeywordMapping]]:
+    # Deferred access could read a different revision or a deleted row.
+    return select(ReceiptKeywordMapping).options(undefer(ReceiptKeywordMapping.welfare_type))
+
+
 def load_receipt_keyword_rules(database: Session) -> tuple[ReceiptKeywordRule, ...]:
-    rows = database.scalars(select(ReceiptKeywordMapping).order_by(ReceiptKeywordMapping.id)).all()
+    rows = database.scalars(receipt_keyword_snapshot().order_by(ReceiptKeywordMapping.id)).all()
     rules: list[ReceiptKeywordRule] = []
     for row in rows:
         try:

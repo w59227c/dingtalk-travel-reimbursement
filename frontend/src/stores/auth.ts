@@ -10,7 +10,7 @@ import {
   logout as logoutRequest,
   selectDepartmentFromTravelApproval as selectDepartmentFromTravelApprovalRequest,
 } from '@/api/auth'
-import { apiErrorCode, apiErrorMessage } from '@/api/errors'
+import { apiErrorMessage, isDelegationContextError } from '@/api/errors'
 import { setCsrfToken, setReimbursementContext, setUnauthorizedHandler } from '@/api/http'
 import type { AuthSession, ReimbursementDepartmentResolution } from '@/types/auth'
 import type { ReimbursementRelatedApprovalSelection } from '@/types/reimbursements'
@@ -54,24 +54,23 @@ function rememberContext(session: AuthSession | null): void {
   } catch { /* A denied storage operation affects only reload restoration. */ }
 }
 
-export function isDelegationContextError(error: unknown): boolean {
-  const code = apiErrorCode(error)
-  return code === 'REIMBURSEMENT_DELEGATION_FORBIDDEN' || code === 'REIMBURSEMENT_CONTEXT_INVALID'
-}
-
 export const useAuthStore = defineStore('auth', () => {
   const status = ref<AuthStatus>('idle')
   const session = ref<AuthSession | null>(null)
   const errorMessage = ref('')
   const appTitle = ref('智能差旅费报销申请')
   const reimbursementContextNotice = ref('')
+  const settingsEntryError = ref<{ message: string; retryTarget?: string } | null>(null)
   let bootstrapPromise: Promise<void> | null = null
   let scopeGeneration = 0
   let identityReadVersion = 0
   let departmentRequestVersion = 0
   watch(() => [status.value, actualUserId(session.value), session.value?.user.userId, session.value?.selectedDepartment?.id,
     session.value?.selectedDepartment?.name, session.value?.csrfToken, session.value?.reimbursementContext],
-  () => { scopeGeneration++ }, { flush: 'sync' })
+  () => {
+    scopeGeneration++
+    settingsEntryError.value = null
+  }, { flush: 'sync' })
 
   const initialized = computed(() => status.value !== 'idle' && status.value !== 'loading')
   const isAdmin = computed(() => session.value?.isAdmin === true)
@@ -124,7 +123,7 @@ export const useAuthStore = defineStore('auth', () => {
 
   setUnauthorizedHandler(clearAsUnauthorized)
 
-  async function refreshMe(): Promise<void> {
+  async function refreshMe(options: { protectWorkspace?: boolean } = {}): Promise<void> {
     const generation = scopeGeneration, version = ++identityReadVersion
     let value: AuthSession
     try {
@@ -132,6 +131,12 @@ export const useAuthStore = defineStore('auth', () => {
     } catch (error) {
       if (!session.value?.operator || !isDelegationContextError(error)
         || generation !== scopeGeneration || version !== identityReadVersion) throw error
+      if (options.protectWorkspace) {
+        // Navigation can yield after the leave check. Only the explicit return
+        // action may discard edits made while the permission check was pending.
+        useReimbursementDraftStore().delegationDenied = true
+        throw error
+      }
       value = await getMe(null)
       if (generation !== scopeGeneration || version !== identityReadVersion) return
       reimbursementContextNotice.value = '代报权限或办理对象已变化，已返回本人报销'
@@ -294,6 +299,7 @@ export const useAuthStore = defineStore('auth', () => {
     isAdmin,
     appTitle,
     reimbursementContextNotice,
+    settingsEntryError,
     applyReimbursementContext,
     bootstrap,
     refreshMe,

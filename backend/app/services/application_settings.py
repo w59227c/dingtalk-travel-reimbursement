@@ -7,6 +7,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 
+from sqlalchemy import select
+from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session
 
 from app.core.errors import ApiError
@@ -111,36 +113,31 @@ def ensure_expense_setting_rows(
 ) -> dict[str, Setting]:
     """Resolve missing settings, optionally persisting their defaults."""
 
-    missing: list[Setting] = []
-    rows: dict[str, Setting] = {}
+    # SQLite's legacy SELECT mode need not start a read transaction. Fetch all rates
+    # (including the legacy fallback) in a single statement, even on a read-only path.
+    legacy_key = "subsidy_internal_per_day"
+    keys = (*RATE_KEYS.values(), CALCULATION_MODE_KEY, APP_TITLE_KEY, legacy_key)
+    snapshot = (
+        select(Setting).where(Setting.key.in_(keys)).execution_options(populate_existing=True)
+    )
+    rows = {row.key: row for row in database.scalars(snapshot)}
+    legacy = rows.pop(legacy_key, None)
+    defaults = {CALCULATION_MODE_KEY: DEFAULT_CALCULATION_MODE, APP_TITLE_KEY: DEFAULT_APP_TITLE}
     for trip_type, key in RATE_KEYS.items():
-        row = database.get(Setting, key)
-        if row is None:
-            legacy = (
-                database.get(Setting, "subsidy_internal_per_day")
-                if trip_type in {TripType.SHORT_TERM_INTERNAL, TripType.LONG_TERM_INTERNAL}
-                else None
-            )
-            row = Setting(
-                key=key,
-                value=legacy.value if legacy else format(DEFAULT_RATES[trip_type], ".2f"),
-            )
-            missing.append(row)
-        rows[key] = row
-
-    mode = database.get(Setting, CALCULATION_MODE_KEY)
-    if mode is None:
-        mode = Setting(key=CALCULATION_MODE_KEY, value=DEFAULT_CALCULATION_MODE)
-        missing.append(mode)
-    rows[CALCULATION_MODE_KEY] = mode
-    title = database.get(Setting, APP_TITLE_KEY)
-    if title is None:
-        title = Setting(key=APP_TITLE_KEY, value=DEFAULT_APP_TITLE)
-        missing.append(title)
-    rows[APP_TITLE_KEY] = title
+        if legacy and trip_type in {TripType.SHORT_TERM_INTERNAL, TripType.LONG_TERM_INTERNAL}:
+            defaults[key] = legacy.value
+        else:
+            defaults[key] = format(DEFAULT_RATES[trip_type], ".2f")
+    missing = [{"key": key, "value": value} for key, value in defaults.items() if key not in rows]
     if persist_missing and missing:
-        database.add_all(missing)
+        # A concurrent reader or administrator may have populated a key since our read.
+        database.execute(
+            insert(Setting).on_conflict_do_nothing(index_elements=[Setting.key]), missing,
+        )
         database.commit()
+        return {row.key: row for row in database.scalars(snapshot) if row.key != legacy_key}
+    for item in missing:
+        rows[item["key"]] = Setting(**item)
     return rows
 
 

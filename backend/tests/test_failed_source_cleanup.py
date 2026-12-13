@@ -1,10 +1,12 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from threading import Event
 from uuid import uuid4
 
 import pytest
 from conftest import mock_login
-from sqlalchemy import select
+from sqlalchemy import event, select, update
 from test_oa_reimbursement_integration import (
     LocalStorageBoundary,
     LocalWorkflowBoundary,
@@ -12,9 +14,22 @@ from test_oa_reimbursement_integration import (
     _schemas,
     _worker,
 )
-from test_reimbursement_recovery import failed_form
+from test_reimbursement_recovery import failed_form, recover
 
-from app.models.reimbursement import ReimbursementDraft, ReimbursementDraftFile, utc_now
+from app.models.reimbursement import (
+    ReimbursementDraft,
+    ReimbursementDraftFile,
+    ReimbursementSubmission,
+    ReimbursementUpload,
+    utc_now,
+)
+from app.services import reimbursement_recovery
+from app.services.reimbursement_submission_cleanup import (
+    finalize_bundled_source_release,
+    list_due_bundled_source_release_candidates,
+    list_due_linked_local_release_candidates,
+)
+from app.services.reimbursement_submission_guards import ReimbursementSubmissionConflict
 
 pytest_plugins = ["test_oa_reimbursement_integration"]
 
@@ -55,6 +70,168 @@ def test_safe_failed_sources_expire_without_deleting_the_snapshot(enabled_manual
     )
     assert expired.status_code == 409
     assert expired.json()["error"]["code"] == "REIMBURSEMENT_DRAFT_EXPIRED"
+
+
+@pytest.mark.parametrize(
+    ("status", "mismatch"), [("CLEANED", False), ("PENDING", False), ("PENDING", True)]
+)
+def test_legacy_upload_sharing_an_original_preserves_it_through_expiry(
+    enabled_manual_worker_client, status, mismatch,
+):
+    client = enabled_manual_worker_client
+    draft_id, _, source_ids, _ = failed_form(client)
+    with client.app.state.database_session_factory() as database:
+        task = database.scalar(
+            select(ReimbursementSubmission).where(ReimbursementSubmission.draft_id == draft_id)
+        )
+        source = database.get(ReimbursementDraftFile, source_ids[0])
+        upload = ReimbursementUpload(
+            submission_id=task.id, draft_id=draft_id, source_draft_file_id=source.id,
+            role="ORIGINAL", sort_order=10, local_status="READY", upload_status=status,
+            local_storage_key=source.storage_key, reserved_bytes=source.reserved_bytes,
+            file_name=source.original_name, file_type=source.extension,
+            media_type=source.media_type, size_bytes=source.size_bytes, sha256=source.sha256,
+        )
+        if mismatch:
+            upload.sha256 = "0" * 64
+        if status == "CLEANED":
+            upload.space_id, upload.file_id = "synthetic-space", "synthetic-file"
+            upload.cleanup_started_at = upload.cleaned_at = utc_now()
+        database.add(upload)
+        database.commit()
+        upload_id = upload.id
+
+    maintenance = client.app.state.oa_reimbursement_maintenance
+    assert asyncio.run(maintenance.release_linked_local_files(limit=20)) == 0
+    assert source_states(client, source_ids) == ["ACTIVE"] * len(source_ids)
+    with client.app.state.database_session_factory() as database:
+        database.get(ReimbursementDraft, draft_id).expires_at = utc_now()
+        database.commit()
+        bundled, _ = list_due_bundled_source_release_candidates(
+            database, corp_id=client.app.state.settings.dingtalk_corp_id,
+        )
+        assert source_ids[0] not in {candidate.file_id for candidate in bundled}
+        uploads, _ = list_due_linked_local_release_candidates(
+            database, corp_id=client.app.state.settings.dingtalk_corp_id,
+        )
+        expected_uploads = set() if mismatch else {upload_id}
+        assert {candidate.upload_id for candidate in uploads} == expected_uploads
+    released = asyncio.run(maintenance.release_linked_local_files(limit=20))
+    expected_count = 1 if status == "CLEANED" else len(source_ids) - int(mismatch)
+    assert released == expected_count
+    with client.app.state.database_session_factory() as database:
+        recorded = database.get(ReimbursementUpload, upload_id)
+        original = database.get(ReimbursementDraftFile, source_ids[0])
+        assert recorded.local_status == ("READY" if mismatch else "DELETED")
+        assert original.file_status == ("ACTIVE" if mismatch else "PURGED")
+
+
+def test_source_release_checks_expiry_in_the_final_write(enabled_manual_worker_client, monkeypatch):
+    client = enabled_manual_worker_client
+    draft_id, _, source_ids, _ = failed_form(client)
+    now = utc_now()
+    with client.app.state.database_session_factory() as database:
+        database.get(ReimbursementDraft, draft_id).expires_at = now
+        database.commit()
+        candidates, _ = list_due_bundled_source_release_candidates(
+            database, corp_id=client.app.state.settings.dingtalk_corp_id, now=now,
+        )
+        assert {candidate.file_id for candidate in candidates} == set(source_ids)
+        execute = database.execute
+
+        def extend_expiry_before_write(statement, *args, **kwargs):
+            if getattr(statement, "is_update", False):
+                database.connection().execute(
+                    update(ReimbursementDraft)
+                    .where(ReimbursementDraft.id == draft_id)
+                    .values(expires_at=now + timedelta(minutes=5))
+                )
+            return execute(statement, *args, **kwargs)
+
+        monkeypatch.setattr(database, "execute", extend_expiry_before_write)
+        with pytest.raises(ReimbursementSubmissionConflict):
+            finalize_bundled_source_release(database, candidate=candidates[0], now=now)
+    assert source_states(client, source_ids) == ["ACTIVE"] * len(source_ids)
+
+
+def test_recovery_rechecks_source_ttl_after_acquiring_the_writer_lock(
+    enabled_manual_worker_client, monkeypatch,
+):
+    client = enabled_manual_worker_client
+    draft_id, revision, _, headers = failed_form(client)
+    with client.app.state.database_session_factory() as database:
+        expires_at = database.get(ReimbursementDraft, draft_id).expires_at
+        engine = database.get_bind()
+    now = expires_at - timedelta(seconds=1)
+    monkeypatch.setattr(reimbursement_recovery, "utc_now", lambda: now)
+
+    def cross_expiry(_conn, _cursor, statement, *_):
+        nonlocal now
+        if statement == "BEGIN IMMEDIATE":
+            now = expires_at
+
+    event.listen(engine, "after_cursor_execute", cross_expiry)
+    try:
+        response = recover(client, draft_id, revision, headers)
+    finally:
+        event.remove(engine, "after_cursor_execute", cross_expiry)
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "REIMBURSEMENT_DRAFT_EXPIRED"
+
+
+def test_expiry_scan_waits_for_uncommitted_recovery_before_unlinking_sources(
+    enabled_manual_worker_client, monkeypatch,
+):
+    client = enabled_manual_worker_client
+    draft_id, revision, source_ids, headers = failed_form(client)
+    with client.app.state.database_session_factory() as database:
+        expires_at = database.get(ReimbursementDraft, draft_id).expires_at
+        engine = database.get_bind()
+    maintenance = client.app.state.oa_reimbursement_maintenance
+    monkeypatch.setattr(maintenance, "_clock", lambda: expires_at)
+    staging = client.app.state.reimbursement_staging
+    reserve = staging.reserve_existing_key
+    open_verified = staging.open_verified
+    delete = staging.delete
+    scanning = Event()
+    deleted = []
+    cleanup = None
+
+    def before_query(_conn, _cursor, statement, *_):
+        if statement == "BEGIN IMMEDIATE":
+            scanning.set()
+
+    def track_delete(key, **kwargs):
+        deleted.append(key)
+        scanning.set()
+        return delete(key, **kwargs)
+
+    def scan_before_recovery_commits(*args, **kwargs):
+        nonlocal cleanup
+        if cleanup is None:
+            event.listen(engine, "before_cursor_execute", before_query)
+            cleanup = pool.submit(asyncio.run, maintenance.release_linked_local_files(limit=20))
+            assert scanning.wait(timeout=5)
+        return reserve(*args, **kwargs)
+
+    def copy_after_scan(*args, **kwargs):
+        assert cleanup.result(timeout=5) == 0
+        assert not deleted
+        return open_verified(*args, **kwargs)
+
+    monkeypatch.setattr(staging, "reserve_existing_key", scan_before_recovery_commits)
+    monkeypatch.setattr(staging, "delete", track_delete)
+    monkeypatch.setattr(staging, "open_verified", copy_after_scan)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            recovered = recover(client, draft_id, revision, headers)
+    finally:
+        if event.contains(engine, "before_cursor_execute", before_query):
+            event.remove(engine, "before_cursor_execute", before_query)
+    assert recovered.status_code == 200, recovered.text
+    assert not recovered.json()["data"]["recoveryPending"]
+    assert not deleted
+    assert source_states(client, source_ids) == ["ACTIVE"] * len(source_ids)
 
 
 def test_failed_sources_stay_available_while_their_recovery_is_pending(

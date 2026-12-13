@@ -25,8 +25,11 @@ export function subsidyTripTypeForProfile(
       ? profile.subsidyTripTypeMappings[sourceTravelTypeValue] ?? null
       : null
   }
-  return profile.subsidyTripType
-    ?? subsidyTripTypeForTravelLabel(sourceTravelTypeValue ?? '')
+  // A null policy is an explicit server decision. Only older responses omit it.
+  if (!profile.travelTypeMappings && profile.subsidyTripType !== undefined) {
+    return profile.subsidyTripType
+  }
+  return subsidyTripTypeForTravelLabel(sourceTravelTypeValue ?? '')
     ?? subsidyTripTypeForTravelLabel(
       mappedTravelTypeOption(profile, sourceTravelTypeValue)?.label ?? '',
     )
@@ -36,8 +39,10 @@ export function subsidyTripTypeForProfile(
 export function subsidyTripTypeForTravelLabel(label: string): TripType | null {
   const normalized = label.replace(/\s+/g, '')
   if (!normalized) return null
-  const longTerm = normalized.includes('长期')
-  const shortTerm = normalized.includes('短期')
+  const combined = (normalized.includes('长期') && normalized.includes('短期'))
+    || /长期?[\p{P}\p{S}及和或与暨]*短|短期?[\p{P}\p{S}及和或与暨]*长/u.test(normalized)
+  const longTerm = !combined && normalized.includes('长期')
+  const shortTerm = !combined && normalized.includes('短期')
   if (normalized.includes('境外')) {
     return longTerm ? 'long_term_overseas' : shortTerm ? 'short_term_overseas' : null
   }

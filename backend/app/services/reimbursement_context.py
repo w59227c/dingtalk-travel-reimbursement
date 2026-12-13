@@ -5,9 +5,10 @@ import json
 from dataclasses import replace
 from typing import Annotated
 
-from fastapi import Depends, Request
+from fastapi import Depends, Header, Request
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.core.errors import ApiError
 from app.core.security import token_hash, tokens_match
@@ -24,6 +25,7 @@ from app.services.reimbursement_delegation_policy import (
 from app.services.sessions import (
     CurrentSession,
     get_current_session,
+    get_read_session,
     require_csrf,
     selectable_departments,
     session_directory_department_ids,
@@ -85,7 +87,13 @@ async def validate_reimbursement_operator(
     request: Request, database: Session, current: CurrentSession, *, fresh: bool = False
 ) -> tuple[str, ...]:
     record = current.record
-    policy = get_delegation_policy(database, record.corp_id)
+    # A read-only login has released its connection. Do not wait to check
+    # another one out on the event loop or dispatch with one already held.
+    policy = (
+        get_delegation_policy(database, record.corp_id)
+        if database.in_transaction()
+        else await run_in_threadpool(get_delegation_policy, database, record.corp_id)
+    )
     user_id = record.dingtalk_user_id
     if user_id in policy.employee_user_ids:
         return ()
@@ -101,11 +109,15 @@ async def validate_reimbursement_operator(
         if exc.code == "REIMBURSEMENT_EMPLOYEE_NOT_FOUND":
             raise delegation_forbidden() from None
         raise
-    record = _require_live_session(database, session_id)
-    if record.dingtalk_union_id != operator.union_id:
-        raise delegation_forbidden()
     department_ids = tuple(department.id for department in operator.departments)
-    require_delegation_permission_for_session(database, record, department_ids)
+
+    def check_operator() -> None:
+        live = _require_live_session(database, session_id)
+        if live.dingtalk_union_id != operator.union_id:
+            raise delegation_forbidden()
+        require_delegation_permission_for_session(database, live, department_ids)
+
+    await run_in_threadpool(check_operator)
     return department_ids
 
 
@@ -181,7 +193,10 @@ async def _select_context(
         current, beneficiary=employee, beneficiary_department=selected,
         reimbursement_operator_department_ids=operator_department_ids,
     )
-    require_live_reimbursement_actor(database, scoped, session_id_hash)
+    if database.in_transaction():
+        require_live_reimbursement_actor(database, scoped, session_id_hash)
+    else:
+        await run_in_threadpool(require_live_reimbursement_actor, database, scoped, session_id_hash)
     return with_reimbursement_department(scoped, selected, request)
 
 
@@ -232,6 +247,31 @@ async def get_reimbursement_session(
     return await restore_reimbursement_context(
         request, database, current, request.headers.get(REIMBURSEMENT_CONTEXT_HEADER)
     )
+
+
+async def get_reimbursement_reader(
+    request: Request,
+    current: Annotated[CurrentSession, Depends(get_read_session)],
+) -> CurrentSession:
+    token = request.headers.get(REIMBURSEMENT_CONTEXT_HEADER)
+    if token is None:
+        return current
+    with request.app.state.database_session_factory() as database:
+        return await restore_reimbursement_context(request, database, current, token)
+
+
+async def require_reimbursement_command(
+    request: Request,
+    current: Annotated[CurrentSession, Depends(get_read_session)],
+    csrf_token: Annotated[str | None, Header(alias="X-CSRF-Token")] = None,
+) -> CurrentSession:
+    """Release login and delegation reads before a synchronous handler queues.
+
+    The returned record is detached. Writers revalidate the actor in their
+    own transaction and must use a live record for session changes.
+    """
+    require_csrf(request, current, csrf_token)
+    return await get_reimbursement_reader(request, current)
 
 
 async def require_reimbursement_csrf(

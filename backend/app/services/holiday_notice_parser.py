@@ -218,8 +218,8 @@ def parse_holiday_notice(text: str) -> ParsedNotice:
             if target.intersection(dates):
                 result.issue("同一节日存在重复安排日期", clause)
             target.update(dates)
-        if not rest:
-            result.issue(f"{name}缺少可识别的放假日期", source)
+        if not any(day.year == result.year for day in rest):
+            result.issue(f"{name}缺少 {result.year} 年内可识别的放假日期", source)
         for working, dates in ((False, rest), (True, work)):
             for day in dates:
                 if day in output:

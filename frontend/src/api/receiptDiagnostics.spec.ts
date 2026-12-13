@@ -3,7 +3,10 @@ import { expect, it, vi } from 'vitest'
 import { diagnoseReceipt } from '@/api/receiptDiagnostics'
 import { http } from '@/api/http'
 
-vi.mock('@/api/http', () => ({ http: { post: vi.fn() } }))
+vi.mock('@/api/http', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/api/http')>(),
+  http: { post: vi.fn() },
+}))
 
 it('uploads one file to the admin endpoint with cancellation and bounded timeout', async () => {
   const report = { requestId: 'synthetic' }
@@ -14,5 +17,5 @@ it('uploads one file to the admin endpoint with cancellation and bounded timeout
   const [url, body, options] = vi.mocked(http.post).mock.calls[0]!
   expect(url).toBe('/admin/receipts/diagnose')
   expect((body as FormData).getAll('files[]')).toEqual([file])
-  expect(options).toEqual({ signal: controller.signal, timeout: 330_000 })
+  expect(options).toEqual({ signal: controller.signal, timeout: 360_000 })
 })

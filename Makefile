@@ -2,7 +2,7 @@
 	backend-install backend-test backend-lint backend-format \
 	frontend-install frontend-test frontend-typecheck frontend-lint frontend-build \
 	browser-smoke browser-smoke-install \
-	compose-config compose-config-development compose-config-release nginx-policy-check \
+	compose-config compose-config-development compose-config-release nginx-policy-check docs-check \
 	ocr-models-check ocr-runtime-check ocr-memory-check verify deploy-check clean \
 	dev dev-backend dev-frontend \
 	dev-dingtalk dev-dingtalk-backend dev-dingtalk-frontend \
@@ -57,6 +57,9 @@ compose-config-release:
 nginx-policy-check:
 	sh scripts/check-nginx-policy.sh
 
+docs-check:
+	python3 scripts/check-docs.py
+
 ocr-models-check:
 	python3 scripts/check-ocr-models.py \
 		--detection backend/models/onnx/PP-OCRv6_small_det \
@@ -77,7 +80,7 @@ ocr-memory-check:
 			--detection models/onnx/PP-OCRv6_small_det \
 			--recognition models/onnx/PP-OCRv6_small_rec --fixtures tests/fixtures/ocr
 
-verify: backend-test backend-lint frontend-test frontend-lint frontend-build compose-config-development nginx-policy-check ocr-models-check
+verify: backend-test backend-lint frontend-test frontend-lint frontend-build compose-config-development nginx-policy-check docs-check ocr-models-check
 
 deploy-check: compose-config nginx-policy-check ocr-models-check
 

@@ -17,13 +17,10 @@ from app.core.errors import ApiError
 from app.excel.template_contract import EXCEL_TEMPLATE
 from app.models.reimbursement import ReimbursementDraft, ReimbursementDraftFile, utc_now
 from app.schemas.reimbursements import ReimbursementDraftInput
-from app.services import reimbursement_files
+from app.services import reimbursement_preview
 from app.services.process_jobs import KillableProcessRunner, ProcessJobResourceLimit
-from app.services.reimbursement_drafts import (
-    apply_ocr_evidence,
-    require_complete_draft_input,
-    validate_draft_file_references,
-)
+from app.services.reimbursement_drafts import require_complete_draft_input
+from app.services.reimbursement_evidence import apply_ocr_evidence, validate_draft_file_references
 
 
 def test_partial_input_autosaves_and_incomplete_values_never_enter_totals(
@@ -95,7 +92,9 @@ def test_budget_option_ignores_client_project_and_full_label_reaches_excel(
 
     monkeypatch.setattr(reimbursement_files_api, "load_fresh_submission_catalog", verified_catalog)
     monkeypatch.setattr(reimbursement_drafts, "require_submission_ready_catalog", lambda _: catalog)
-    monkeypatch.setattr(reimbursement_files, "require_submission_ready_catalog", lambda _: catalog)
+    monkeypatch.setattr(
+        reimbursement_preview, "require_submission_ready_catalog", lambda _: catalog,
+    )
     client = client_factory(auth_mock_enabled=True)
     headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
     response = _create(client, headers, {**_input(), "project": {"mode": "selected", "id": 999999}})

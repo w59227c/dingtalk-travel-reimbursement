@@ -212,10 +212,11 @@ class ReimbursementStaging:
 
     @contextmanager
     def recovery_guard(self, draft_id: str, *, exclusive: bool = False) -> Iterator[None]:
-        """Fence recovery writers against deletion without holding a database lock.
+        """Fence draft uploads and recovery copies against concurrent deletion.
 
         The private owner directory is stable and contains no extra lock file.
-        Independent writers may share it; deletion must acquire it exclusively.
+        Writers share it. Cleanup tries an exclusive lock without waiting,
+        even when its SQLite write transaction is already open.
         Closing the descriptor (including process death) releases the kernel lock.
         """
         owner_fd = self._open_owner_directory_by_id(
@@ -227,7 +228,7 @@ class ReimbursementStaging:
                     owner_fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB
                 )
             except BlockingIOError:
-                raise StagingRecoveryBusy("recovery writer or cleanup is active") from None
+                raise StagingRecoveryBusy("draft writer or cleanup is active") from None
             except OSError as exc:
                 raise StagingLayoutError("recovery directory could not be locked safely") from exc
             yield

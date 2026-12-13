@@ -71,6 +71,49 @@ class WorkbookResult:
 
 
 @dataclass(frozen=True, slots=True)
+class ExcelGenerationInput:
+    """Carry the same normalized fields to preview and final workbook generation."""
+
+    employee_name: str
+    department_name: str
+    project: ResolvedProject
+    trip: TripInput | None
+    trips: tuple[TripInput, ...]
+    items: tuple[ExcelExpenseItemInput, ...]
+    subsidy: SubsidyCalculation | None
+    subsidies: tuple[SubsidyCalculation, ...]
+    totals: ExpenseTotals
+    detailed_subsidies: bool = True
+    compact_subsidies: bool = True
+    detail_order: ExcelDetailOrder = "current"
+    expense_labels: tuple[str, ...] = ()
+    subject_labels: tuple[str, ...] = ()
+    attendance_description_format: AttendanceDescriptionFormat = (
+        CURRENT_ATTENDANCE_DESCRIPTION_FORMAT
+    )
+
+    def render(self, template_path: Path) -> WorkbookResult:
+        return generate_expense_workbook(
+            template_path=template_path,
+            employee_name=self.employee_name,
+            department_name=self.department_name,
+            project=self.project,
+            trip=self.trip,
+            items=self.items,
+            subsidy=self.subsidy,
+            totals=self.totals,
+            trips=self.trips,
+            subsidies=self.subsidies,
+            detailed_subsidies=self.detailed_subsidies,
+            compact_subsidies=self.compact_subsidies,
+            attendance_description_format=self.attendance_description_format,
+            detail_order=self.detail_order,
+            expense_labels=self.expense_labels,
+            subject_labels=self.subject_labels,
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class OutputLine:
     category: ExpenseCategory
     sort_date: date

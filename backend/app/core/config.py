@@ -14,6 +14,16 @@ from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import make_url
 
+# One files[] part: up to 255 UTF-8 characters (4 bytes each) plus browser
+# boundaries, Content-Disposition and Content-Type. Other inputs use the URL.
+_MULTIPART_OVERHEAD_BYTES = 1024 + 512
+_NGINX_REQUEST_BYTES = 25 * 1024**2  # client_max_body_size in nginx/default.conf
+
+
+def reimbursement_output_reserve_bytes(max_file_bytes: int) -> int:
+    """A material submission retains both the generated PDF and workbook."""
+    return 2 * max_file_bytes
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -28,6 +38,7 @@ class Settings(BaseSettings):
     attendance_calendar_sync_enabled: bool = True
     log_level: str = "INFO"
     database_url: str = "sqlite:///./data/app.db"
+    database_volume_dir: Path | None = None
     temp_dir: Path = Path("/tmp/expense")
     reimbursement_staging_dir: Path = Path("/app/staging")
     reimbursement_staging_max_bytes: int = 4 * 1024 * 1024 * 1024
@@ -121,20 +132,38 @@ class Settings(BaseSettings):
             raise ValueError("V1 DATABASE_URL must use SQLite")
         return value
 
-    def validate_database_location(self) -> None:
+    @property
+    def database_filename(self) -> str | None:
         url = make_url(self.database_url)
         # Use the same relative path and URI semantics as the database engine.
         arguments, options = url.get_dialect()().create_connect_args(url)
         filename = arguments[0]
-        if not filename or filename == ":memory:":
-            return
-        if options.get("uri") and filename.startswith("file:"):
+        if filename and options.get("uri") and filename.startswith("file:"):
             filename = unquote(urlsplit(filename).path)
+        return filename
+
+    def validate_database_location(self) -> None:
+        filename = self.database_filename
+        if not filename or filename == ":memory:":
+            if self.database_volume_dir is not None:
+                raise ValueError("DATABASE_URL must name a file in DATABASE_VOLUME_DIR")
+            return
         path = Path(filename)
         temp = self.temp_dir.resolve()
         # Both the link and its target must survive cache cleanup.
         if path.parent.resolve().is_relative_to(temp) or path.resolve().is_relative_to(temp):
             raise ValueError("DATABASE_URL must be outside TEMP_DIR")
+        if self.database_volume_dir is not None:
+            volume = self.database_volume_dir.resolve()
+            if (
+                not path.parent.resolve().is_relative_to(volume)
+                or not path.resolve().is_relative_to(volume)
+                or "memory" in make_url(self.database_url).normalized_query.get("mode", ())
+            ):
+                raise ValueError(
+                    "DATABASE_URL must point to a persistent file in DATABASE_VOLUME_DIR. "
+                    "Check and migrate the existing database before starting."
+                )
 
     @field_validator("reimbursement_staging_dir")
     @classmethod
@@ -398,8 +427,17 @@ class Settings(BaseSettings):
                 machine = platform.machine().lower()
                 if sys.platform != "linux" or machine not in {"x86_64", "amd64"}:
                     raise ValueError("production OCR requires Linux x86_64/amd64 worker limits")
-        if self.upload_max_request_bytes < self.upload_max_file_bytes:
-            raise ValueError("UPLOAD_MAX_REQUEST_BYTES must cover one file plus multipart overhead")
+        minimum_request_bytes = self.upload_max_file_bytes + _MULTIPART_OVERHEAD_BYTES
+        if self.upload_max_request_bytes < minimum_request_bytes:
+            raise ValueError(
+                "UPLOAD_MAX_REQUEST_BYTES must cover UPLOAD_MAX_FILE_BYTES plus "
+                f"{_MULTIPART_OVERHEAD_BYTES} bytes of multipart overhead"
+            )
+        if minimum_request_bytes > _NGINX_REQUEST_BYTES:
+            raise ValueError(
+                "UPLOAD_MAX_FILE_BYTES plus multipart overhead must fit the Nginx "
+                f"request limit ({_NGINX_REQUEST_BYTES} bytes)"
+            )
         if self.upload_spool_memory_bytes > 8 * 1024 * 1024:
             raise ValueError("UPLOAD_SPOOL_MEMORY_BYTES must not exceed 8 MiB")
         if self.session_max_bytes < self.upload_max_file_bytes:
@@ -417,10 +455,10 @@ class Settings(BaseSettings):
             raise ValueError(
                 "TEMP_STORAGE_MAX_BYTES plus transfer and reserve must stay below the 1 GiB tmpfs"
             )
-        minimum_staging_bytes = self.session_max_bytes + self.upload_max_file_bytes
-        if self.reimbursement_staging_max_bytes < minimum_staging_bytes:
+        if self.reimbursement_staging_max_bytes < self.reimbursement_staging_minimum_free_bytes:
             raise ValueError(
-                "REIMBURSEMENT_STAGING_MAX_BYTES must cover one session plus generated output"
+                "REIMBURSEMENT_STAGING_MAX_BYTES must cover one session plus PDF and Excel "
+                f"({self.reimbursement_staging_minimum_free_bytes} bytes)"
             )
         if self.reimbursement_staging_max_bytes > 1024 * 1024 * 1024 * 1024:
             raise ValueError("REIMBURSEMENT_STAGING_MAX_BYTES must not exceed 1 TiB")
@@ -527,7 +565,9 @@ class Settings(BaseSettings):
 
     @property
     def reimbursement_staging_minimum_free_bytes(self) -> int:
-        return self.session_max_bytes + self.upload_max_file_bytes
+        return self.session_max_bytes + reimbursement_output_reserve_bytes(
+            self.upload_max_file_bytes
+        )
 
     def dingtalk_approval_url(self, process_instance_id: str) -> str:
         """Return a configured detail link or the known native approval entry point."""

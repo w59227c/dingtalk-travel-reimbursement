@@ -29,31 +29,38 @@ from app.models.reimbursement import (
     utc_now,
 )
 from app.services.reimbursement_drafts import DraftActor
-from app.services.reimbursement_submissions import (
-    ReimbursementSubmissionConflict,
-    advance_submission,
-    begin_orphan_cleanup,
+from app.services.reimbursement_submission_cleanup import (
+    finalize_local_upload_release,
+    list_due_linked_local_release_candidates,
+)
+from app.services.reimbursement_submission_guards import ReimbursementSubmissionConflict
+from app.services.reimbursement_submission_leases import (
+    claim_due_submission,
+    recover_expired_submission_leases,
+    renew_submission_lease,
+)
+from app.services.reimbursement_submission_uploads import (
     begin_upload_commit,
     begin_upload_put,
+    mark_upload_commit_uncertain,
+    record_upload_committed,
+    record_upload_put_done,
+    remove_discarded_generated_upload,
+    reset_rejected_upload_commit,
+)
+from app.services.reimbursement_submissions import (
+    advance_submission,
+    begin_orphan_cleanup,
     checkpoint_oa_create,
-    claim_due_submission,
     complete_orphan_cleanup,
     complete_verified_submission,
     create_submission,
+    fail_submission_final,
     fail_submission_retryable,
-    finalize_local_upload_release,
     find_owned_submission_for_draft,
-    list_due_linked_local_release_candidates,
     mark_oa_create_uncertain,
-    mark_upload_commit_uncertain,
     record_oa_instance,
-    record_upload_committed,
-    record_upload_put_done,
-    recover_expired_submission_leases,
-    remove_discarded_generated_upload,
-    renew_submission_lease,
     require_owned_submission,
-    reset_rejected_upload_commit,
 )
 
 _HASH_A = "a" * 64
@@ -89,7 +96,7 @@ def _new_ready_draft(
         department_id=actor.department_id,
         department_name=actor.department_name,
         template_process_code="PROC-REIMBURSEMENT",
-        template_config_version=3,
+        template_config_version=7,
         schema_fingerprint=_HASH_A,
         input_json='{"companyValue":"北京"}',
         related_instance_ids_json='["travel-1"]',
@@ -163,7 +170,7 @@ def test_delegated_submission_records_operator_and_isolates_pending_status(datab
         assert exc.value.status_code == 404
 
 
-def _claim_to_uploading(database: Session, draft: ReimbursementDraft, *, now):
+def _claim_to_validating(database: Session, draft: ReimbursementDraft, *, now):
     result = _create(database, draft, now=now)
     claim = claim_due_submission(
         database,
@@ -180,6 +187,11 @@ def _claim_to_uploading(database: Session, draft: ReimbursementDraft, *, now):
         to_status=ReimbursementSubmissionStatus.VALIDATING,
         now=now,
     )
+    return result, lease
+
+
+def _claim_to_uploading(database: Session, draft: ReimbursementDraft, *, now):
+    result, lease = _claim_to_validating(database, draft, now=now)
     lease = advance_submission(
         database,
         lease=lease,
@@ -731,6 +743,124 @@ def test_expired_oa_create_lease_moves_to_reconciliation_never_create_retry(
     assert reclaimed.oa_request_json == request
 
 
+def _resume_interrupted_work_after_other_employee(database, first, lease, now, expected_resume):
+    colleague = replace(_ACTOR, user_id="employee-2")
+    second_draft, _ = _new_ready_draft(database, actor=colleague)
+    second = _create(database, second_draft, actor=colleague, now=now + timedelta(seconds=1))
+    expired = now + timedelta(seconds=121)
+
+    def claim(at):
+        return claim_due_submission(
+            database, corp_id=_ACTOR.corp_id, worker_id="worker-2", lease_seconds=120, now=at,
+        )
+
+    assert claim(expired).lease.submission_id == second.submission_id
+    interrupted = database.get(ReimbursementSubmission, first.submission_id)
+    assert interrupted.status == "FAILED_RETRYABLE" and interrupted.resume_status == expected_resume
+    assert interrupted.attempt_count == 1 and interrupted.lease_token is None
+    assert interrupted.next_attempt_at == expired + timedelta(seconds=10)
+    retry_at = interrupted.next_attempt_at
+    assert claim(retry_at - timedelta(seconds=1)) is None
+    resumed = claim(retry_at)
+    assert resumed.lease.submission_id == first.submission_id and resumed.status == expected_resume
+    with pytest.raises(ReimbursementSubmissionConflict):
+        renew_submission_lease(
+            database, lease=lease, worker_id="worker-1", lease_seconds=120, now=retry_at,
+        )
+    return resumed, retry_at
+
+
+@pytest.mark.parametrize("post_upload", [False, True])
+def test_expired_approval_check_yields_to_new_submissions_and_resumes_after_backoff(
+    database: Session, post_upload: bool,
+) -> None:
+    now = utc_now()
+    draft, _ = _new_ready_draft(database)
+    if post_upload:
+        first, lease = _claim_to_uploading(database, draft, now=now)
+        submission = database.get(ReimbursementSubmission, first.submission_id)
+        upload = _add_generated_upload(
+            database, submission, status=ReimbursementUploadStatus.COMMITTED,
+        )
+        _resume_interrupted_work_after_other_employee(database, first, lease, now, "UPLOADING")
+        assert upload.upload_status == "COMMITTED" and upload.file_id == "file-generated-1"
+    else:
+        first, lease = _claim_to_validating(database, draft, now=now)
+        _resume_interrupted_work_after_other_employee(database, first, lease, now, "VALIDATING")
+
+
+@pytest.mark.parametrize("completed", [False, True])
+def test_expired_signed_put_yields_to_new_submissions_and_resumes_after_backoff(
+    database: Session, completed: bool,
+) -> None:
+    now = utc_now()
+    draft, _ = _new_ready_draft(database)
+    first, lease = _claim_to_uploading(database, draft, now=now)
+    upload = database.scalar(
+        select(ReimbursementUpload).where(ReimbursementUpload.submission_id == first.submission_id)
+    )
+    checkpoint = begin_upload_put(
+        database, lease=lease, worker_id="worker-1", upload_id=upload.id,
+        expected_status_version=upload.status_version, now=now,
+    )
+    if completed:
+        checkpoint = record_upload_put_done(
+            database, lease=lease, worker_id="worker-1", upload_id=upload.id,
+            expected_status_version=checkpoint.status_version, now=now,
+        )
+    resumed, retry_at = _resume_interrupted_work_after_other_employee(
+        database, first, lease, now, "UPLOADING",
+    )
+    restarted = begin_upload_put(
+        database, lease=resumed.lease, worker_id="worker-2", upload_id=upload.id,
+        expected_status_version=checkpoint.status_version, now=retry_at,
+    )
+    assert restarted.upload_status == "PUTTING"
+
+
+@pytest.mark.parametrize("phase", ["space", "next_file", "readback", "cleanup"])
+def test_expired_remote_work_yields_and_preserves_the_last_checkpoint(
+    database: Session, phase: str,
+) -> None:
+    now = utc_now()
+    draft, _ = _new_ready_draft(database)
+    first, lease = _claim_to_uploading(database, draft, now=now)
+    submission = database.get(ReimbursementSubmission, first.submission_id)
+    files = database.scalars(
+        select(ReimbursementUpload).where(ReimbursementUpload.submission_id == submission.id)
+        .order_by(ReimbursementUpload.sort_order)
+    ).all()
+    committed = {"space": 0, "next_file": 1, "readback": 2, "cleanup": 2}[phase]
+    for index, upload in enumerate(files[:committed]):
+        upload.upload_status = "COMMITTED"
+        upload.space_id = "space-generated"
+        upload.file_id = f"file-generated-{index}"
+    database.commit()
+    resume = "UPLOADING"
+    if phase == "readback":
+        request = '{"processCode":"PROC-REIMBURSEMENT"}'
+        lease = checkpoint_oa_create(
+            database, lease=lease, worker_id="worker-1", oa_request_json=request,
+            oa_request_hash=hashlib.sha256(request.encode()).hexdigest(),
+            reconciliation_deadline_at=now + timedelta(minutes=30), now=now,
+        )
+        lease = record_oa_instance(
+            database, lease=lease, worker_id="worker-1", process_instance_id="oa-1", now=now,
+        )
+        resume = "VERIFYING"
+    elif phase == "cleanup":
+        lease = begin_orphan_cleanup(
+            database, lease=lease, worker_id="worker-1", confirmation_code="CHECK_FAILED", now=now,
+        )
+        resume = "ORPHAN_CLEANUP"
+    _resume_interrupted_work_after_other_employee(database, first, lease, now, resume)
+    assert submission.process_instance_id == ("oa-1" if phase == "readback" else None)
+    assert [file.file_id for file in files[:committed]] == [
+        f"file-generated-{i}" for i in range(committed)
+    ]
+    assert all(file.upload_status == "PENDING" for file in files[committed:])
+
+
 def test_expired_commit_checkpoint_stops_in_manual_review(database: Session) -> None:
     now = utc_now()
     draft, _ = _new_ready_draft(database)
@@ -938,6 +1068,51 @@ def test_verified_submission_links_attachments_atomically_and_resumes_partial_li
         database.delete(database.get(ReimbursementUpload, generated.id))
         database.flush()
     database.rollback()
+
+
+@pytest.mark.parametrize("status", ["PENDING", "PUTTING", "PUT_DONE"])
+def test_failed_upload_release_checks_expiry_and_commit_before_idempotent_discard(
+    database: Session, status: str,
+) -> None:
+    now = utc_now()
+    draft, _ = _new_ready_draft(database)
+    expires_at = draft.expires_at
+    result, lease = _claim_to_uploading(database, draft, now=now)
+    first, second = database.scalars(
+        select(ReimbursementUpload).where(ReimbursementUpload.submission_id == result.submission_id)
+    ).all()
+    first.upload_status = second.upload_status = status
+    # A pre-commit status alone cannot disprove a recorded remote commit attempt.
+    second.commit_started_at = now
+    database.commit()
+    fail_submission_final(
+        database, lease=lease, worker_id="worker-1", error_code="TEST_FAILED",
+        error_message="合成上传失败", now=now,
+    )
+
+    def candidates(at):
+        rows, _ = list_due_linked_local_release_candidates(database, corp_id=_ACTOR.corp_id, now=at)
+        return [row.upload_id for row in rows]
+
+    def finalize(upload_id, version, at):
+        return finalize_local_upload_release(
+            database, corp_id=_ACTOR.corp_id, user_id=_ACTOR.user_id,
+            submission_id=result.submission_id, upload_id=upload_id,
+            expected_status_version=version, now=at,
+        )
+
+    version = first.status_version
+    assert candidates(now) == []
+    with pytest.raises(ReimbursementSubmissionConflict):
+        finalize(first.id, version, now)
+    assert candidates(expires_at) == [first.id]
+    with pytest.raises(ReimbursementSubmissionConflict):
+        finalize(second.id, second.status_version, expires_at)
+    assert finalize(first.id, version, expires_at) == version + 1
+    assert finalize(first.id, version, expires_at) == version + 1
+    assert (first.upload_status, first.local_status) == ("DISCARDED", "DELETED")
+    assert second.local_status == "READY"
+    assert candidates(expires_at) == []
 
 
 def test_discarded_generated_excel_can_be_removed_under_generation_lease(

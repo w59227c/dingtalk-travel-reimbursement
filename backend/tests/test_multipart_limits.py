@@ -211,7 +211,7 @@ def test_orphan_spool_is_counted_and_cleaned(
 ) -> None:
     settings = settings_factory(
         upload_max_file_bytes=100,
-        upload_max_request_bytes=1_000,
+        upload_max_request_bytes=2_000,
         session_max_bytes=1_000,
         temp_storage_max_bytes=1_000,
     )

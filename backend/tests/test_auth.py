@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import threading
 from datetime import timedelta
 from types import SimpleNamespace
 
 import httpx
 import pytest
 from pydantic import ValidationError
+from sqlalchemy import event
 
 from app.api import auth
 from app.core.security import token_hash
@@ -92,6 +95,31 @@ def success_transport(
         )
 
     return httpx.MockTransport(handler), calls
+
+
+def test_login_and_logout_allow_event_loop_progress_while_writing_sessions(client_factory):
+    transport, _ = success_transport()
+    client = client_factory(transport=transport)
+    loop = client.portal.call(asyncio.get_running_loop)
+    progress = []
+
+    def before_write(_conn, _cursor, statement, *_args):
+        if statement.startswith(("INSERT INTO sessions ", "DELETE FROM sessions ")):
+            completed = threading.Event()
+            loop.call_soon_threadsafe(completed.set)
+            progress.append(completed.wait(timeout=2))
+
+    engine = client.app.state.database_engine
+    event.listen(engine, "before_cursor_execute", before_write)
+    try:
+        login = client.post("/api/auth/dingtalk", json={"authCode": "one-time-code"})
+        assert login.status_code == 200
+        headers = {"X-CSRF-Token": login.json()["data"]["csrfToken"]}
+        assert client.post("/api/auth/logout", headers=headers).status_code == 200
+    finally:
+        event.remove(engine, "before_cursor_execute", before_write)
+    assert progress == [True, True]
+    assert client.get("/api/me").status_code == 401
 
 
 def test_single_department_login_session_cookie_and_stable_csrf(client_factory) -> None:

@@ -4,11 +4,11 @@ import asyncio
 import json
 import logging
 from collections import Counter
-from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from hashlib import sha256
+from typing import TYPE_CHECKING
 
 from sqlalchemy import Select, and_, case, delete, func, or_, select, update
 from sqlalchemy.orm import Session, sessionmaker, undefer
@@ -18,22 +18,13 @@ from app.core.config import Settings
 from app.core.errors import ApiError
 from app.domain.categories import ExpenseCategory
 from app.domain.expenses import calculate_expense_totals
-from app.domain.material_classification import material_classification
-from app.domain.reimbursement_proofs import (
-    has_non_rail_evidence,
-    payment_proof_category,
-    payment_proof_required,
-)
+from app.domain.money import money_string
 from app.integrations.dingtalk.client import DINGTALK_ACCESS_CONFIGURATION_ERRORS
 from app.integrations.dingtalk.workflow import DingTalkWorkflowClient, FormOption
 from app.models.reimbursement import (
     ReimbursementDraft,
-    ReimbursementDraftFile,
-    ReimbursementDraftFileRole,
-    ReimbursementDraftFileStatus,
     ReimbursementDraftRelatedApproval,
     ReimbursementDraftStatus,
-    ReimbursementOcrStatus,
     ReimbursementSubmission,
     ReimbursementSubmissionStatus,
     utc_now,
@@ -68,24 +59,41 @@ from app.services.general_reimbursement import (
 )
 from app.services.oa_template_profiles import (
     OaTemplateCatalogContract,
+    load_fresh_submission_catalog,
     require_submission_ready_catalog,
 )
 from app.services.reimbursement_delegation_policy import require_delegation_permission_for_session
+from app.services.reimbursement_evidence import (
+    DraftOriginal,
+    active_draft_originals,
+    apply_ocr_evidence,
+    detach_file_references,
+    draft_originals,
+    require_no_file_references,
+    require_preview_support_links,
+    validate_draft_file_references,
+    verify_draft_originals,
+)
+from app.services.reimbursement_file_errors import draft_not_ready_error
 from app.services.reimbursement_ocr_state import recover_stale_running_ocr
+from app.services.reimbursement_staging import ReimbursementStaging
 from app.services.sessions import CurrentSession, SessionIdentity
 from app.services.subsidy_calculation import (
     calculate_trip_subsidies,
     request_trips,
     require_legacy_trip_coverage,
     require_travel_dates,
-    subsidy_purpose_for_travel_type,
 )
 from app.services.travel_approvals import (
     TravelApprovalQueryWindow,
     TravelApprovalSelection,
+    TravelCategory,
     VerifiedTravelSelection,
     reverify_travel_approval_selection,
 )
+
+if TYPE_CHECKING:
+    from app.services.oa_reimbursement_payload import ReimbursementSnapshot
 
 _MUTABLE_STATUSES = (
     ReimbursementDraftStatus.DRAFT.value,
@@ -103,27 +111,23 @@ class DraftActor:
     department_name: str
     available_department_ids: tuple[str, ...] = ()
     operator_user_id: str | None = None
-    session_id_hash: str | None = None
+    login: SessionIdentity | None = None
     operator_department_ids: tuple[str, ...] = ()
 
-    def require_current_delegation(self, database: Session) -> None:
-        # Recheck after remote or filesystem work using the caller's transaction.
-        # Internal maintenance actors are reconstructed from an existing draft.
-        if self.operator_user_id is None or self.session_id_hash is None:
+    def require_current_access(self, database: Session) -> None:
+        # Only verified history reads and internal maintenance reconstruct actors
+        # without a login. Every request mutation keeps the original login.
+        if self.login is None:
             return
-        session = database.scalar(
-            select(UserSession)
-            .where(
-                UserSession.session_id_hash == self.session_id_hash,
-                UserSession.corp_id == self.corp_id,
-                UserSession.dingtalk_user_id == self.operator_user_id,
-                UserSession.expires_at > utc_now(),
+        if self.login.corp_id != self.corp_id or self.login.user_id != (
+            self.operator_user_id or self.user_id
+        ):
+            raise ApiError("UNAUTHORIZED", "登录身份已变化，请重新进入", 401)
+        session = self.login.require_active(database)
+        if self.operator_user_id is not None:
+            require_delegation_permission_for_session(
+                database, session, self.operator_department_ids
             )
-            .execution_options(populate_existing=True)
-        )
-        if session is None:
-            raise ApiError("UNAUTHORIZED", "登录状态已失效，请重新进入", 401)
-        require_delegation_permission_for_session(database, session, self.operator_department_ids)
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,7 +161,7 @@ class VerifiedInitialTravel:
 
 
 def require_empty_travel_workspace(database: Session, actor: DraftActor) -> None:
-    actor.require_current_delegation(database)
+    actor.require_current_access(database)
     if database.scalar(_workspace_drafts(actor).with_only_columns(ReimbursementDraft.id).limit(1)):
         raise ApiError("REIMBURSEMENT_CURRENT_EXISTS", "已有当前差旅报销，请先核对当前报销", 409)
 
@@ -178,11 +182,7 @@ def draft_actor(current: CurrentSession) -> DraftActor:
             department.id for department in current.reimbursement_departments
         ),
         operator_user_id=current.reimbursement_operator_user_id,
-        session_id_hash=(
-            current.record.session_id_hash
-            if current.reimbursement_operator_user_id is not None
-            else None
-        ),
+        login=SessionIdentity.from_record(current.record),
         operator_department_ids=current.reimbursement_operator_department_ids,
     )
 
@@ -197,7 +197,7 @@ def require_owned_draft(
     now: datetime | None = None,
     expected_revision: int | None = None,
 ) -> ReimbursementDraft:
-    actor.require_current_delegation(database)
+    actor.require_current_access(database)
     operator = ReimbursementDraft.operator_user_id == actor.operator_user_id
     if allow_submitted_beneficiary and not mutable and actor.operator_user_id is None:
         operator = or_(
@@ -249,16 +249,14 @@ def require_previewable_draft(
     # Every editable preview must still belong to a live, completed workspace.
     if draft.status != ReimbursementDraftStatus.LOCKED.value or draft.recovery_pending:
         _require_mutable(draft, now=utc_now())
-        files = database.scalars(
-            select(ReimbursementDraftFile).where(ReimbursementDraftFile.draft_id == draft.id)
-        ).all()
         editable_input = _stored_input(draft)
-        _validate_linked_support_files(editable_input, files)
+        require_preview_support_links(database, draft_id=draft.id, draft_input=editable_input)
         require_confirmed_subsidy_edits(editable_input)
         if draft.kind == "travel" and (
             editable_input.trip or editable_input.trips or _stored_related_ids(draft)
         ):
             _validate_related_snapshot(
+                database,
                 draft,
                 _ordered_approvals(database, draft.id),
                 require_submission_ready_catalog(database),
@@ -284,7 +282,6 @@ def bump_owned_draft_revision(
     ):
         raise ValueError("expected_revision must be a positive integer")
     changed_at = now or utc_now()
-    actor.require_current_delegation(database)
     result = database.execute(
         update(ReimbursementDraft)
         .where(
@@ -307,6 +304,9 @@ def bump_owned_draft_revision(
         .execution_options(synchronize_session=False)
     )
     if result.rowcount == 1:
+        # The UPDATE may itself have waited for the writer. Validate the caller
+        # while the CAS and all pending file changes can still roll back together.
+        actor.require_current_access(database)
         return expected_revision + 1
 
     database.expire_all()
@@ -348,15 +348,7 @@ def create_reimbursement_draft(
         raise ValueError("An initial travel approval requires an empty travel workspace")
     if kind == "general" and actor.operator_user_id is not None:
         raise ApiError("OA_GENERAL_SELF_ONLY", "普通费用暂只支持本人报销", 403)
-    if _draft_file_reference_ids(draft_input) or any(
-        item.itinerary_file_ids
-        or item.payment_proof_file_ids
-        or item.hotel_bill_file_ids
-        or item.receipt_attachment_file_ids
-        or item.waybill_file_ids
-        for item in draft_input.items
-    ):
-        raise _invalid_file_reference_error()
+    require_no_file_references(draft_input)
     draft_input = draft_input.model_copy(
         update={
             "ocr_disposition_version": CURRENT_OCR_DISPOSITION_VERSION,
@@ -388,7 +380,7 @@ def create_reimbursement_draft(
         # Serialize current-record selection, retirement and creation across tabs.
         database.connection().exec_driver_sql("BEGIN IMMEDIATE")
         if initial_travel is None:
-            actor.require_current_delegation(database)
+            actor.require_current_access(database)
             require_resolved_workspace(database, actor, kind=kind)
         else:
             require_empty_travel_workspace(database, actor)
@@ -459,7 +451,9 @@ def create_reimbursement_draft(
                         "已有当前报销，请确认新开后再替换",
                         409,
                     )
-                return commit_draft_snapshot(database, existing, now=created_at)
+                return commit_draft_snapshot(
+                    database, existing, now=created_at, read_for_correction=True
+                )
         # Reuse is independent of a page's stale department choice. Only after
         # deciding to create a record do we validate and adopt its explicit value.
         if expected_department_id is not None or expected_department_name is not None:
@@ -534,7 +528,7 @@ def list_reimbursement_drafts(
     now: datetime | None = None,
     kind: str = "travel",
 ) -> dict[str, object]:
-    actor.require_current_delegation(database)
+    actor.require_current_access(database)
     statement = _owned_drafts(actor, kind=kind)
     total = database.scalar(select(func.count()).select_from(statement.subquery())) or 0
     drafts = database.scalars(
@@ -702,7 +696,7 @@ def get_reimbursement_draft(
         actor=actor,
         allow_submitted_beneficiary=True,
     )
-    return draft_data(database, draft, now=now)
+    return draft_data(database, draft, read_for_correction=True, now=now)
 
 
 def update_reimbursement_draft(
@@ -759,7 +753,7 @@ def update_reimbursement_draft(
         draft_input=draft_input,
         max_items=max_items,
         allow_partial=True,
-        saved_general_input=stored_input if catalog.is_general else None,
+        saved_input=stored_input,
     )
     draft_input = ReimbursementDraftInput.model_validate(calculation.input_data)
     validate_draft_file_references(
@@ -801,11 +795,12 @@ async def mark_reimbursement_draft_review_ready(
     expected_revision: int,
     max_items: int,
     settings: Settings,
+    staging: ReimbursementStaging,
     now: datetime | None = None,
 ) -> dict[str, object]:
     """Validate the saved draft and atomically mark its checked revision review-ready."""
 
-    def prepare_review() -> tuple[DraftActor, list[str], SessionIdentity | None]:
+    def prepare_review() -> tuple[DraftActor, list[str] | None, SessionIdentity]:
         actor = draft_actor(current)
         draft = require_owned_draft(
             database,
@@ -815,25 +810,46 @@ async def mark_reimbursement_draft_review_ready(
             now=now,
             expected_revision=expected_revision,
         )
-        if draft.kind != "general":
-            return actor, [], None
-        general_ids = _stored_input(draft).general_approval_ids
+        general_ids = _stored_input(draft).general_approval_ids if draft.kind == "general" else None
         login = SessionIdentity.from_record(current.record)
         database.rollback()
         return actor, general_ids, login
 
     actor, general_ids, login = await run_in_threadpool(prepare_review)
-    if login is not None:
-        deadline = asyncio.get_running_loop().time() + GENERAL_PREFLIGHT_TIMEOUT_SECONDS
+    deadline = asyncio.get_running_loop().time() + GENERAL_PREFLIGHT_TIMEOUT_SECONDS
+    if general_ids is None:
+        try:
+            async with asyncio.timeout_at(deadline):
+                await load_fresh_submission_catalog(session_factory, workflow)
+        except TimeoutError:
+            raise ApiError(
+                "DINGTALK_REQUEST_TIMEOUT", "核对差旅模板超时，请稍后重试", 504
+            ) from None
+    else:
         async with general_submission_prewrite_deadline(deadline):
             await refresh_general_catalog(session_factory, workflow)
             if general_ids:
                 await verify_general_submission_approvals(
                     workflow, user_id=actor.user_id, instance_ids=general_ids
                 )
+
+    def check_originals() -> tuple[DraftOriginal, ...]:
+        with session_factory() as reader:
+            login.require_active(reader)
+            require_owned_draft(
+                reader, draft_id=draft_id, actor=actor, mutable=True,
+                expected_revision=expected_revision, now=now,
+            )
+            originals = active_draft_originals(reader, draft_id)
+        # Never hold the SQLite writer lock while hashing uploaded materials.
+        verify_draft_originals(staging, originals)
+        return originals
+
+    checked_originals = await run_in_threadpool(check_originals)
     return await run_in_threadpool(
         _persist_review_ready,
         database,
+        checked_originals=checked_originals,
         actor=actor,
         login=login,
         draft_id=draft_id,
@@ -847,18 +863,18 @@ async def mark_reimbursement_draft_review_ready(
 def _persist_review_ready(
     database: Session,
     *,
+    checked_originals: tuple[DraftOriginal, ...],
     actor: DraftActor,
-    login: SessionIdentity | None,
+    login: SessionIdentity,
     draft_id: str,
     expected_revision: int,
     max_items: int,
     settings: Settings,
     now: datetime | None,
 ) -> dict[str, object]:
-    if login is not None:
-        login.require_active(database)
-        # Keep the refreshed catalog and validated draft stable through the CAS.
-        database.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    # Keep the refreshed catalog and validated draft stable through the CAS.
+    database.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    login.require_active(database)
     changed_at = now or utc_now()
     draft = require_owned_draft(
         database,
@@ -882,10 +898,10 @@ def _persist_review_ready(
     else:
         require_draft_catalog_binding(draft, CatalogBinding.from_catalog(catalog))
     if not catalog.is_general and not _stored_related_ids(draft):
-        raise _not_ready_error("请先关联至少一张已通过的出差审批单")
+        raise draft_not_ready_error("请先关联至少一张已通过的出差审批单")
     draft_input = _stored_input(draft)
     if not catalog.is_general and not draft_input.accounting_source_verified:
-        raise _not_ready_error("请重新确认关联出差审批，以核验所属公司和预算代码")
+        raise draft_not_ready_error("请重新确认关联出差审批，以核验所属公司和预算代码")
     draft_input = apply_ocr_evidence(database, draft_id=draft.id, draft_input=draft_input)
     calculation = validate_and_calculate_input(
         database,
@@ -896,18 +912,19 @@ def _persist_review_ready(
     draft_input = ReimbursementDraftInput.model_validate(calculation.input_data)
     if not catalog.is_general:
         _validate_related_snapshot(
-            draft, _ordered_approvals(database, draft.id), catalog, draft_input=draft_input
+            database, draft, _ordered_approvals(database, draft.id), catalog,
+            draft_input=draft_input, calculation=calculation,
         )
-    elif not database.scalar(
-        select(ReimbursementDraftFile.id)
-        .where(
-            ReimbursementDraftFile.draft_id == draft.id,
-            ReimbursementDraftFile.file_status == ReimbursementDraftFileStatus.ACTIVE.value,
-        )
-        .limit(1)
-    ):
-        raise _not_ready_error("请先上传至少一个有效附件")
-    _validate_file_snapshot(database, draft_id=draft.id, draft_input=draft_input)
+    active_files = validate_draft_file_references(
+        database,
+        draft_id=draft.id,
+        draft_input=draft_input,
+        require_terminal_disposition=True,
+        require_submission_proofs=True,
+        require_active_file=catalog.is_general or bool(draft_input.items),
+    )
+    if draft_originals(active_files) != checked_originals:
+        raise ApiError("REIMBURSEMENT_DRAFT_FILE_CHANGED", "报销材料已更新，请重新核对", 409)
 
     try:
         result = database.execute(
@@ -942,9 +959,7 @@ def _persist_review_ready(
                 now=changed_at,
             )
             raise _revision_conflict_error()
-        # The CAS now holds the SQLite write lock, so logout cannot race this check and commit.
-        if login is not None:
-            login.require_active(database)
+        login.require_active(database)
         return commit_draft_snapshot(database, draft, calculation=calculation, now=changed_at)
     except Exception:
         database.rollback()
@@ -956,6 +971,7 @@ async def replace_related_approvals(
     workflow: DingTalkWorkflowClient,
     *,
     actor: DraftActor,
+    login: SessionIdentity,
     draft_id: str,
     expected_revision: int,
     selections: list[RelatedApprovalSelectionInput],
@@ -1013,6 +1029,7 @@ async def replace_related_approvals(
     return _store_related_approvals(
         database,
         actor=actor,
+        login=login,
         draft_id=draft_id,
         expected_revision=expected_revision,
         expected_binding=binding,
@@ -1029,6 +1046,7 @@ async def replace_general_approvals(
     workflow: DingTalkWorkflowClient,
     *,
     actor: DraftActor,
+    login: SessionIdentity,
     draft_id: str,
     expected_revision: int,
     instance_ids: list[str],
@@ -1072,6 +1090,7 @@ async def replace_general_approvals(
         ),
     )
     database.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    login.require_active(database)
     current_binding = CatalogBinding.from_catalog(get_general_catalog(database))
     require_draft_catalog_binding(draft, current_binding)
     revision = bump_owned_draft_revision(
@@ -1096,18 +1115,21 @@ async def replace_general_approvals(
 
 
 async def read_general_approval_summaries(
-    database: Session,
+    session_factory: sessionmaker[Session],
     workflow: DingTalkWorkflowClient,
     *,
     actor: DraftActor,
     draft_id: str,
     requested_ids: frozenset[str] | None = None,
 ) -> tuple[list[dict[str, object]], list[dict[str, str]]]:
-    draft = require_owned_draft(database, draft_id=draft_id, actor=actor)
-    if draft.kind != "general" or actor.operator_user_id is not None:
-        raise _not_found_error()
-    revision = draft.revision
-    draft_input = _stored_input(draft)
+    def read_saved() -> tuple[int, ReimbursementDraftInput]:
+        with session_factory() as database:
+            draft = require_owned_draft(database, draft_id=draft_id, actor=actor)
+            if draft.kind != "general" or actor.operator_user_id is not None:
+                raise _not_found_error()
+            return draft.revision, _stored_input(draft)
+
+    revision, draft_input = await run_in_threadpool(read_saved)
     instance_ids = [
         instance_id for instance_id in draft_input.general_approval_ids
         if requested_ids is None or instance_id in requested_ids
@@ -1116,7 +1138,6 @@ async def read_general_approval_summaries(
         entry.process_instance_id: entry.model_dump(by_alias=True)
         for entry in draft_input.general_approval_summaries
     }
-    database.rollback()
     errors: dict[str, ApiError] = {}
     unread_error = None
     timeout = asyncio.timeout(_LEGACY_APPROVAL_READ_TIMEOUT_SECONDS)
@@ -1159,9 +1180,14 @@ async def read_general_approval_summaries(
         for instance_id in instance_ids:
             if instance_id not in saved:
                 errors.setdefault(instance_id, unread_error)
-    current = require_owned_draft(database, draft_id=draft_id, actor=actor)
-    if current.revision != revision:
-        raise _revision_conflict_error()
+
+    def recheck_saved() -> None:
+        with session_factory() as database:
+            require_owned_draft(
+                database, draft_id=draft_id, actor=actor, expected_revision=revision
+            )
+
+    await run_in_threadpool(recheck_saved)
     summaries = [saved[instance_id] for instance_id in instance_ids if instance_id in saved]
     failures = [
         {
@@ -1185,7 +1211,7 @@ def validate_and_calculate_input(
     draft_input: ReimbursementDraftInput,
     max_items: int,
     allow_partial: bool = False,
-    saved_general_input: ReimbursementDraftInput | None = None,
+    saved_input: ReimbursementDraftInput | None = None,
 ) -> DraftCalculation:
     if len(draft_input.items) > max_items:
         raise ApiError(
@@ -1193,7 +1219,9 @@ def validate_and_calculate_input(
             f"当前部署每张报销单最多处理 {max_items} 条费用明细",
             422,
         )
-    previous = saved_general_input if allow_partial and catalog.is_general else None
+    # Only an autosave may retain an inactive option already on this draft.
+    # A travel draft must save edits before replacing its approval selection.
+    previous = saved_input if allow_partial else None
     if draft_input.company_value or not allow_partial:
         _require_exact_option(
             catalog,
@@ -1215,7 +1243,7 @@ def validate_and_calculate_input(
             or draft_input.trips
             or (draft_input.editing_state and draft_input.editing_state.include_subsidy)
         ):
-            raise _not_ready_error("普通费用报销不能申请差旅补助")
+            raise draft_not_ready_error("普通费用报销不能申请差旅补助")
         subjects = {
             option.value: subject_category(option.label)
             for option in general_options(catalog, "subjects")
@@ -1240,7 +1268,7 @@ def validate_and_calculate_input(
             if previous is not None and selected is not None and selected != item.category:
                 raise subject_category_changed_error(index)
             if selected is None and not allow_partial:
-                raise _not_ready_error("请逐项选择费用科目")
+                raise draft_not_ready_error("请逐项选择费用科目")
             category = selected or ExpenseCategory.OTHER
             normalized.append(
                 item.model_copy(
@@ -1254,7 +1282,7 @@ def validate_and_calculate_input(
                 )
             )
         if not allow_partial and not normalized:
-            raise _not_ready_error("请添加费用明细")
+            raise draft_not_ready_error("请添加费用明细")
         draft_input = draft_input.model_copy(update={"items": normalized, "editing_state": None})
     else:
         if (
@@ -1265,7 +1293,7 @@ def validate_and_calculate_input(
                 for item in draft_input.items
             )
         ):
-            raise _not_ready_error("差旅报销不能保存普通费用科目或审批")
+            raise draft_not_ready_error("差旅报销不能保存普通费用科目或审批")
         draft_input = draft_input.model_copy(
             update={
                 "items": [
@@ -1292,29 +1320,23 @@ def validate_and_calculate_input(
     if budget is None and previous and draft_input.budget_code_value == previous.budget_code_value:
         project = previous.project
     draft_input = draft_input.model_copy(update={"project": project})
-    if not allow_partial:
-        require_complete_draft_input(draft_input)
     return _calculate_input(database, draft_input, allow_partial=allow_partial)
+
+
+def _workbook_item(item: ReimbursementDraftExpenseItemInput) -> ExcelExpenseItemInput:
+    value = ExcelExpenseItemInput.model_validate(
+        item.model_dump(
+            mode="json", by_alias=True, include=set(ExcelExpenseItemInput.model_fields)
+        )
+    )
+    if item.welfare_type == "express":
+        return value.model_copy(update={"description": express_description(value.description)})
+    return value
 
 
 def complete_expense_items(draft_input: ReimbursementDraftInput) -> list[ExcelExpenseItemInput]:
     """Only validated workbook fields may reach arithmetic or generation."""
-    result = [
-        ExcelExpenseItemInput.model_validate(
-            item.model_dump(
-                mode="json",
-                by_alias=True,
-                include=set(ExcelExpenseItemInput.model_fields),
-            )
-        )
-        for item in draft_input.items
-    ]
-    return [
-        value.model_copy(update={"description": express_description(value.description)})
-        if item.welfare_type == "express"
-        else value
-        for item, value in zip(draft_input.items, result, strict=True)
-    ]
+    return [_workbook_item(item) for item in draft_input.items]
 
 
 def express_description(description: str) -> str:
@@ -1326,22 +1348,24 @@ def require_confirmed_subsidy_edits(draft_input: ReimbursementDraftInput) -> Non
     if state is None or not state.include_subsidy:
         return
     if state.legacy_subsidy_review_required:
-        raise _not_ready_error("请先核对旧稿补助，按当前审批重新填写")
+        raise draft_not_ready_error("请先核对旧稿补助，按当前审批重新填写")
     if any(item.pending_attendance_dates for item in (state.trip, *state.trips)):
-        raise _not_ready_error("请核对并确认市内出差的出勤日期")
+        raise draft_not_ready_error("请核对并确认市内出差的出勤日期")
 
 
-def require_complete_draft_input(draft_input: ReimbursementDraftInput) -> None:
+def require_complete_draft_input(
+    draft_input: ReimbursementDraftInput,
+) -> list[ExcelExpenseItemInput]:
     require_confirmed_subsidy_edits(draft_input)
     try:
-        complete_expense_items(draft_input)
+        items = complete_expense_items(draft_input)
     except ValueError:
-        raise _not_ready_error("请补齐费用的日期、说明和人民币报销金额") from None
+        raise draft_not_ready_error("请补齐费用的日期、说明和人民币报销金额") from None
     state = draft_input.editing_state
     if state is not None:
         calculated_trips = request_trips(trip=draft_input.trip, trips=draft_input.trips)
         if not state.include_subsidy and calculated_trips:
-            raise _not_ready_error("出差补助选择已变化，请重新确认")
+            raise draft_not_ready_error("出差补助选择已变化，请重新确认")
         if state.include_subsidy:
             try:
                 editing_trips = state.trips or [state.trip]
@@ -1354,286 +1378,8 @@ def require_complete_draft_input(draft_input: ReimbursementDraftInput) -> None:
                 if normalized_editing_trips != calculated_trips:
                     raise ValueError("editing trip differs")
             except ValueError:
-                raise _not_ready_error("请逐项补齐并确认出差补助的日期和时段") from None
-
-
-def validate_draft_file_references(
-    database: Session,
-    *,
-    draft_id: str,
-    draft_input: ReimbursementDraftInput,
-    require_terminal_disposition: bool = False,
-    require_submission_proofs: bool = False,
-    require_linked_support_files: bool = True,
-) -> None:
-    """Validate receipt provenance without revealing another draft's files."""
-
-    reference_ids = _draft_file_reference_ids(draft_input)
-    all_files = database.scalars(
-        select(ReimbursementDraftFile).where(
-            ReimbursementDraftFile.draft_id == draft_id,
-        )
-    ).all()
-    if require_terminal_disposition and any(
-        file.file_status
-        in {
-            ReimbursementDraftFileStatus.RESERVED.value,
-            ReimbursementDraftFileStatus.WRITING.value,
-            ReimbursementDraftFileStatus.DELETING.value,
-        }
-        or (
-            file.file_status == ReimbursementDraftFileStatus.ACTIVE.value
-            and (
-                file.ocr_status == ReimbursementOcrStatus.RUNNING.value
-                or (
-                    file.processing_role == ReimbursementDraftFileRole.EXPENSE_SOURCE.value
-                    and file.ocr_status == ReimbursementOcrStatus.NOT_REQUESTED.value
-                )
-            )
-        )
-        for file in all_files
-    ):
-        raise _not_ready_error("票据尚未识别，或附件仍在上传、删除、识别中")
-    files = [
-        file for file in all_files if file.file_status == ReimbursementDraftFileStatus.ACTIVE.value
-    ]
-    files_by_id = {item.id: item for item in files}
-    if require_submission_proofs or require_terminal_disposition:
-        for file in files:
-            classification = material_classification(file.ocr_result_json)
-            if classification and (
-                classification.get("status") not in {"classified", "confirmed"}
-                or file.ocr_status == ReimbursementOcrStatus.RUNNING.value
-            ):
-                raise _not_ready_error("请等待材料识别完成，并确认所有待确认材料的用途")
-    if any(
-        file_id not in files_by_id
-        or files_by_id[file_id].processing_role != ReimbursementDraftFileRole.EXPENSE_SOURCE.value
-        for file_id in reference_ids
-    ):
-        raise _invalid_file_reference_error()
-
-    receipt_attachment_ids: set[str] = set()
-    for item in draft_input.items:
-        if receipt_attachment_ids.intersection(item.receipt_attachment_file_ids):
-            raise _invalid_file_reference_error()
-        receipt_attachment_ids.update(item.receipt_attachment_file_ids)
-        for proof_ids, kind in (
-            (item.itinerary_file_ids, "itinerary"),
-            (item.payment_proof_file_ids, "payment_proof"),
-            (item.hotel_bill_file_ids, "hotel_bill"),
-            (item.receipt_attachment_file_ids, "other"),
-            (item.waybill_file_ids, "waybill"),
-        ):
-            if any(
-                file_id not in files_by_id
-                or files_by_id[file_id].processing_role
-                != ReimbursementDraftFileRole.ATTACHMENT_ONLY.value
-                or files_by_id[file_id].attachment_kind != kind
-                for file_id in proof_ids
-            ):
-                raise _invalid_file_reference_error()
-    if require_submission_proofs:
-        validate_submission_evidence(draft_input, files_by_id)
-    if require_linked_support_files and (require_terminal_disposition or require_submission_proofs):
-        _validate_linked_support_files(draft_input, files)
-
-    if not require_terminal_disposition:
-        return
-    terminal_ids = {
-        item.id
-        for item in files
-        if item.processing_role == ReimbursementDraftFileRole.EXPENSE_SOURCE.value
-        and item.ocr_status
-        in {
-            ReimbursementOcrStatus.COMPLETE.value,
-            ReimbursementOcrStatus.FAILED.value,
-        }
-    }
-    if not terminal_ids.issubset(reference_ids):
-        raise _not_ready_error("请确认每张已识别票据的费用明细，或明确忽略识别结果")
-
-
-def _validate_linked_support_files(
-    draft_input: ReimbursementDraftInput,
-    files: Sequence[ReimbursementDraftFile],
-) -> None:
-    active_files = {
-        file.id: file
-        for file in files
-        if file.file_status == ReimbursementDraftFileStatus.ACTIVE.value
-    }
-    for kind, field, label in (
-        ("itinerary", "itinerary_file_ids", "行程单"),
-        ("payment_proof", "payment_proof_file_ids", "付款凭证"),
-        ("hotel_bill", "hotel_bill_file_ids", "住宿明细"),
-    ):
-        linked = {file_id for item in draft_input.items for file_id in getattr(item, field)}
-        if any(
-            file.processing_role == ReimbursementDraftFileRole.ATTACHMENT_ONLY.value
-            and file.attachment_kind == kind
-            and file.id not in linked
-            for file in active_files.values()
-        ):
-            raise _not_ready_error(
-                f"还有未关联费用的{label}，请关联费用、修改用途或删除后再预览和提交"
-            )
-
-    waybill_ids = {
-        file.id for file in active_files.values()
-        if file.processing_role == ReimbursementDraftFileRole.ATTACHMENT_ONLY.value
-        and file.attachment_kind == "waybill"
-    }
-    if not waybill_ids:
-        return
-    linked_waybills: set[str] = set()
-    for item in draft_input.items:
-        attached = waybill_ids.intersection(item.waybill_file_ids)
-        if not attached:
-            continue
-        source = active_files.get(item.source_file_id or "")
-        has_invoice = bool(
-            source and source.processing_role == ReimbursementDraftFileRole.EXPENSE_SOURCE.value
-        ) or any(
-            file.processing_role == ReimbursementDraftFileRole.ATTACHMENT_ONLY.value
-            and file.attachment_kind == "other"
-            for file_id in item.receipt_attachment_file_ids
-            if (file := active_files.get(file_id)) is not None
-        )
-        courier = item.category == ExpenseCategory.EXPRESS or (
-            item.category == ExpenseCategory.EMPLOYEE_WELFARE and item.welfare_type == "express"
-        )
-        if not courier or not has_invoice:
-            raise _not_ready_error("运单明细须关联到已附对应发票的快递费用")
-        linked_waybills.update(attached)
-    if waybill_ids - linked_waybills:
-        raise _not_ready_error("还有未关联费用的运单明细，请关联到已附对应发票的快递费用")
-
-
-def validate_submission_evidence(
-    draft_input: ReimbursementDraftInput,
-    files_by_id: dict[str, ReimbursementDraftFile],
-) -> None:
-    for item in draft_input.items:
-        evidence = file_ocr_evidence(files_by_id.get(item.source_file_id or ""))
-        if item.category is ExpenseCategory.LODGING and not item.hotel_bill_file_ids:
-            raise _not_ready_error("住宿费用必须上传并关联住宿明细")
-        if (
-            payment_proof_required(
-                amount=item.amount,
-                category=payment_proof_category(
-                    item.category, item.subject_value, item.transport_type
-                ),
-                receipt_count=1 if item.source_file_id else item.receipt_count,
-                source_category=evidence.get("categoryId"),
-            )
-            and not item.payment_proof_file_ids
-        ):
-            raise _not_ready_error("单张票据金额超过500元，请上传并关联付款凭证")
-        requires_itinerary = item.requires_itinerary or item.transport_type == "ride_hailing"
-        if requires_itinerary and not item.itinerary_file_ids:
-            raise _not_ready_error("网约车费用缺少对应行程单，请上传并关联后提交")
-
-
-def _evidence_requires_cny_confirmation(evidence: dict[str, object]) -> bool:
-    warnings = evidence.get("warnings")
-    return evidence.get("type") == "foreign_receipt" or (
-        isinstance(warnings, list) and "FOREIGN_CURRENCY_REQUIRES_CNY_AMOUNT" in warnings
-    )
-
-
-def _authoritative_rail_type(
-    item: ReimbursementDraftExpenseItemInput, evidence: dict[str, object]
-) -> str:
-    if (
-        payment_proof_category(item.category, item.subject_value, item.transport_type)
-        is not ExpenseCategory.RAIL_FARE
-        or has_non_rail_evidence(evidence.get("categoryId"))
-    ):
-        return "unknown"
-    observed = evidence.get("railType")
-    if observed in {"high_speed", "emu", "regular"}:
-        if item.rail_type == "high_speed" and observed != "high_speed":
-            return str(observed)
-        return item.rail_type if item.rail_type != "unknown" else str(observed)
-    return item.rail_type
-
-
-def file_ocr_evidence(file: ReimbursementDraftFile | None) -> dict[str, object]:
-    if file is None:
-        return {}
-    try:
-        value = json.loads(file.ocr_result_json or "null")
-    except (TypeError, ValueError):
-        return {}
-    return value if isinstance(value, dict) else {}
-
-
-def _original_details_were_edited(
-    item: ReimbursementDraftExpenseItemInput,
-    evidence: dict[str, object],
-) -> bool:
-    """Preserve corrected values from drafts written before the edit marker existed."""
-    if "original_details_edited" in item.model_fields_set:
-        return item.original_details_edited
-    if item.original_currency is None and item.original_amount is None:
-        return False
-    evidence_currency = evidence.get("originalCurrency")
-    if item.original_currency != (
-        evidence_currency if isinstance(evidence_currency, str) else None
-    ):
-        return True
-    evidence_amount = evidence.get("originalAmount")
-    try:
-        normalized_evidence_amount = (
-            Decimal(str(evidence_amount)) if evidence_amount is not None else None
-        )
-    except (InvalidOperation, ValueError):
-        return True
-    return item.original_amount != normalized_evidence_amount
-
-
-def apply_ocr_evidence(
-    database: Session,
-    *,
-    draft_id: str,
-    draft_input: ReimbursementDraftInput,
-) -> ReimbursementDraftInput:
-    files = database.scalars(
-        select(ReimbursementDraftFile).where(
-            ReimbursementDraftFile.draft_id == draft_id,
-            ReimbursementDraftFile.file_status == ReimbursementDraftFileStatus.ACTIVE.value,
-        )
-    ).all()
-    by_id = {file.id: file for file in files}
-    items = []
-    for item in draft_input.items:
-        evidence = file_ocr_evidence(by_id.get(item.source_file_id or ""))
-        values = item.model_dump(mode="json", by_alias=True)
-        if (
-            not item.subject_value
-            and item.category == ExpenseCategory.EMPLOYEE_WELFARE
-            and item.welfare_type is None
-            and "WELFARE_TYPE_NEEDS_CONFIRMATION" in (evidence.get("warnings") or [])
-        ):
-            values["welfareType"] = "express"
-        original_details_edited = _original_details_were_edited(item, evidence)
-        if original_details_edited:
-            values["originalDetailsEdited"] = True
-        if item.source_file_id is not None:
-            values["receiptCount"] = 1
-        values["railType"] = _authoritative_rail_type(item, evidence)
-        currency = evidence.get("originalCurrency")
-        if _evidence_requires_cny_confirmation(evidence):
-            values["requiresCnyConfirmation"] = True
-        if isinstance(currency, str) and currency != "CNY":
-            values["requiresCnyConfirmation"] = True
-            if not original_details_edited:
-                values["originalCurrency"] = currency
-                if evidence.get("originalAmount") is not None:
-                    values["originalAmount"] = evidence["originalAmount"]
-        items.append(ReimbursementDraftExpenseItemInput.model_validate(values))
-    return draft_input.model_copy(update={"items": items})
+                raise draft_not_ready_error("请逐项补齐并确认出差补助的日期和时段") from None
+    return items
 
 
 def detach_draft_file_from_input(
@@ -1652,42 +1398,7 @@ def detach_draft_files_from_input(
     """Remove a batch of sources and proof links in one calculation."""
 
     draft_input = _stored_input(draft)
-    remaining_items = [
-        item.model_copy(
-            update={
-                "itinerary_file_ids": [
-                    value for value in item.itinerary_file_ids if value not in file_ids
-                ],
-                "payment_proof_file_ids": [
-                    value for value in item.payment_proof_file_ids if value not in file_ids
-                ],
-                "hotel_bill_file_ids": [
-                    value for value in item.hotel_bill_file_ids if value not in file_ids
-                ],
-                "receipt_attachment_file_ids": [
-                    value for value in item.receipt_attachment_file_ids if value not in file_ids
-                ],
-                "waybill_file_ids": [
-                    value for value in item.waybill_file_ids if value not in file_ids
-                ],
-            }
-        )
-        for item in draft_input.items
-        if item.source_file_id not in file_ids
-    ]
-    remaining_dismissed = [
-        value for value in draft_input.dismissed_ocr_file_ids if value not in file_ids
-    ]
-    if remaining_items == draft_input.items and len(remaining_dismissed) == len(
-        draft_input.dismissed_ocr_file_ids
-    ):
-        return _calculate_input(database, draft_input)
-    updated_input = draft_input.model_copy(
-        update={
-            "items": remaining_items,
-            "dismissed_ocr_file_ids": remaining_dismissed,
-        }
-    )
+    updated_input = detach_file_references(draft_input, file_ids)
     return _calculate_input(database, updated_input)
 
 
@@ -1696,7 +1407,18 @@ def _calculate_input(
     draft_input: ReimbursementDraftInput,
     *,
     allow_partial: bool = True,
+    read_for_correction: bool = False,
 ) -> DraftCalculation:
+    if allow_partial:
+        # Keep unfinished rows in the saved input, but count only complete amounts.
+        complete = []
+        for item in draft_input.items:
+            try:
+                complete.append(_workbook_item(item))
+            except ValueError:
+                continue
+    else:
+        complete = require_complete_draft_input(draft_input)
     subsidies = []
     try:
         require_confirmed_subsidy_edits(draft_input)
@@ -1707,18 +1429,23 @@ def _calculate_input(
     except (ApiError, ValueError):
         if not allow_partial:
             raise
-    complete = []
-    for item in draft_input.items:
-        try:
-            complete.extend(
-                complete_expense_items(draft_input.model_copy(update={"items": [item]}))
-            )
-        except ValueError:
-            if not allow_partial:
-                raise
-    totals = calculate_expense_totals(complete, subsidies).as_api_dict()
+    try:
+        totals = calculate_expense_totals(complete, subsidies).as_api_dict()
+    except ApiError as error:
+        # A new daily rate can put a previously saved draft over the cap.
+        # Reopening or restoring saved input can show the parts for correction.
+        # User edits, previews, review and locking still require a valid total.
+        if not read_for_correction or not subsidies or error.code != "REIMBURSEMENT_TOTAL_EXCEEDED":
+            raise
+        totals = calculate_expense_totals(complete, None).as_api_dict()
+        totals.update(
+            subsidyTotal=money_string(sum((item.total for item in subsidies), Decimal("0.00"))),
+            totalAmount=None,
+            uppercaseAmount=None,
+            totalExceeded=True,
+        )
     if not allow_partial and not draft_input.items and Decimal(totals["subsidyTotal"]) <= 0:
-        raise _not_ready_error("请添加费用明细或申请有效的出差补助")
+        raise draft_not_ready_error("请添加费用明细或申请有效的出差补助")
     totals["subsidy"] = subsidies[0].as_api_dict() if len(subsidies) == 1 else None
     totals["subsidies"] = [item.as_api_dict() for item in subsidies]
     input_data = _canonical_input_data(draft_input)
@@ -1740,12 +1467,15 @@ def commit_draft_snapshot(
     *,
     calculation: DraftCalculation | None = None,
     now: datetime | None = None,
+    read_for_correction: bool = False,
 ) -> dict[str, object]:
     # Refresh bulk CAS writes and read related rows while this transaction still
     # owns the write lock. A later revision must never label this response.
     database.flush()
     database.refresh(draft)
-    response = draft_data(database, draft, calculation=calculation, now=now)
+    response = draft_data(
+        database, draft, calculation=calculation, now=now, read_for_correction=read_for_correction
+    )
     database.commit()
     return response
 
@@ -1756,13 +1486,17 @@ def draft_data(
     *,
     calculation: DraftCalculation | None = None,
     now: datetime | None = None,
+    read_for_correction: bool = False,
 ) -> dict[str, object]:
     if calculation is None:
         stored_input = _stored_input(draft)
         if draft.status == ReimbursementDraftStatus.LOCKED.value:
             calculation = _locked_draft_calculation(database, draft, stored_input)
         else:
-            calculation = _calculate_input(database, stored_input)
+            calculation = _calculate_input(
+                database, stored_input,
+                read_for_correction=read_for_correction and draft.status in _MUTABLE_STATUSES,
+            )
     related = _ordered_approvals(database, draft.id)
     return {
         **_draft_summary(draft, now=now or utc_now()),
@@ -1784,15 +1518,11 @@ def draft_data(
     }
 
 
-def _locked_draft_calculation(
-    database: Session,
-    draft: ReimbursementDraft,
-    stored_input: ReimbursementDraftInput,
-) -> DraftCalculation:
-    from app.services.oa_reimbursement_payload import (
-        parse_locked_submission_snapshot,
-        snapshot_subject_options,
-    )
+def load_locked_draft_snapshot(
+    database: Session, draft: ReimbursementDraft,
+) -> ReimbursementSnapshot:
+    """Read the same verified submission for locked draft details and both previews."""
+    from app.services.oa_reimbursement_payload import parse_locked_submission_snapshot
 
     submission = database.scalar(
         select(ReimbursementSubmission).where(ReimbursementSubmission.draft_id == draft.id)
@@ -1803,7 +1533,17 @@ def _locked_draft_calculation(
             "锁定报销缺少提交快照，请联系管理员",
             500,
         )
-    snapshot = parse_locked_submission_snapshot(draft, submission)
+    return parse_locked_submission_snapshot(draft, submission)
+
+
+def _locked_draft_calculation(
+    database: Session,
+    draft: ReimbursementDraft,
+    stored_input: ReimbursementDraftInput,
+) -> DraftCalculation:
+    from app.services.oa_reimbursement_payload import snapshot_subject_options
+
+    snapshot = load_locked_draft_snapshot(database, draft)
     totals = snapshot.totals.model_dump(mode="json", by_alias=True)
     totals["subsidy"] = (
         snapshot.subsidy.model_dump(mode="json", by_alias=True)
@@ -1842,6 +1582,7 @@ def _store_related_approvals(
     database: Session,
     *,
     actor: DraftActor,
+    login: SessionIdentity,
     draft_id: str,
     expected_revision: int,
     expected_binding: CatalogBinding,
@@ -1850,6 +1591,9 @@ def _store_related_approvals(
     target_actor: DraftActor | None = None,
     bind_department_for: UserSession | None = None,
 ) -> dict[str, object]:
+    # Serialize the post-lookup login check with logout and the draft CAS.
+    database.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    login.require_active(database)
     current_catalog = require_submission_ready_catalog(database)
     current_binding = CatalogBinding.from_catalog(current_catalog)
     if current_binding != expected_binding:
@@ -2046,13 +1790,6 @@ def _canonical_input_data(draft_input: ReimbursementDraftInput) -> dict[str, obj
     return result
 
 
-def _draft_file_reference_ids(draft_input: ReimbursementDraftInput) -> set[str]:
-    return {
-        *(item.source_file_id for item in draft_input.items if item.source_file_id is not None),
-        *draft_input.dismissed_ocr_file_ids,
-    }
-
-
 def _stored_input(draft: ReimbursementDraft) -> ReimbursementDraftInput:
     try:
         return ReimbursementDraftInput.model_validate_json(draft.input_json)
@@ -2126,7 +1863,7 @@ def require_general_draft_options(
     subjects = {option.value for option in options}
     for index, item in enumerate(draft_input.items, 1):
         if not item.subject_value:
-            raise _not_ready_error("请逐项选择费用科目")
+            raise draft_not_ready_error("请逐项选择费用科目")
         if item.subject_value not in subjects:
             raise _invalid_general_subject_error(index)
     require_current_subject_categories(
@@ -2151,22 +1888,23 @@ def _ordered_approvals(database: Session, draft_id: str) -> list[ReimbursementDr
 
 
 def _validate_related_snapshot(
+    database: Session,
     draft: ReimbursementDraft,
     related: list[ReimbursementDraftRelatedApproval],
     catalog: OaTemplateCatalogContract,
     *,
     draft_input: ReimbursementDraftInput,
+    calculation: DraftCalculation | None = None,
 ) -> None:
     if not related:
-        raise _not_ready_error("请先关联至少一张已通过的出差审批单")
+        raise draft_not_ready_error("请先关联至少一张已通过的出差审批单")
 
     expected_ids = [item.process_instance_id for item in related]
     if _stored_related_ids(draft) != expected_ids:
         raise _corrupted_error()
 
     profiles = {profile.profile_key: profile for profile in catalog.travel_profiles}
-    travel_type_options: dict[str, FormOption] = {}
-    travel_type_identities: set[tuple[str, str]] = set()
+    categories: set[TravelCategory] = set()
     for item in related:
         profile = profiles.get(item.travel_profile_key)
         if (
@@ -2182,12 +1920,12 @@ def _validate_related_snapshot(
             )
             if option is None:
                 raise _template_changed_error()
-            travel_type_identities.add(("source", source_type))
         else:
+            if item.source_travel_type_value is not None:
+                raise _template_changed_error()
             option = profile.travel_type_option
-            travel_type_identities.add(("target", option.value))
-        travel_type_options[option.value] = option
-    if len(travel_type_options) != 1 or len(travel_type_identities) != 1:
+        categories.add(TravelCategory.from_profile(profile, option, item.source_travel_type_value))
+    if len(categories) != 1:
         raise _template_changed_error()
 
     periods = [(item.travel_start_date, item.travel_end_date) for item in related]
@@ -2196,10 +1934,7 @@ def _validate_related_snapshot(
         ((row.process_instance_id, row.travel_start_date, row.travel_end_date) for row in related),
     )
     subsidy_trips = request_trips(trip=draft_input.trip, trips=draft_input.trips)
-    selected_travel_type = next(iter(travel_type_options.values()))
-    expected_purpose = subsidy_purpose_for_travel_type(
-        selected_travel_type.label, related[0].source_travel_type_value
-    )
+    expected_purpose = categories.pop().purpose
     if subsidy_trips and (
         expected_purpose is None
         or any(item.trip_type is not expected_purpose for item in subsidy_trips)
@@ -2229,30 +1964,13 @@ def _validate_related_snapshot(
                     "补助项与关联出差审批不一致，请刷新后重新确认",
                     409,
                 )
-    require_travel_dates(periods, subsidy_trips, (item.date for item in draft_input.items))
-
-
-def _validate_file_snapshot(
-    database: Session,
-    *,
-    draft_id: str,
-    draft_input: ReimbursementDraftInput,
-) -> None:
-    files = database.scalars(
-        select(ReimbursementDraftFile).where(ReimbursementDraftFile.draft_id == draft_id)
-    ).all()
-    # The caller has already required a complete input and a positive subsidy
-    # for an empty expense list. Ordinary expenses still need actual materials.
-    if draft_input.items and not any(
-        item.file_status == ReimbursementDraftFileStatus.ACTIVE.value for item in files
-    ):
-        raise _not_ready_error("请先上传至少一个有效附件")
-    validate_draft_file_references(
-        database,
-        draft_id=draft_id,
-        draft_input=draft_input,
-        require_terminal_disposition=True,
-        require_submission_proofs=True,
+    require_travel_dates(
+        periods, subsidy_trips, (item.date for item in draft_input.items),
+        has_payable_subsidy=(
+            Decimal(calculation.totals_data["subsidyTotal"]) > 0
+            if calculation is not None
+            else any(item.total > 0 for item in calculate_trip_subsidies(database, subsidy_trips))
+        ),
     )
 
 
@@ -2395,18 +2113,6 @@ def _template_changed_error() -> ApiError:
         "REIMBURSEMENT_DRAFT_TEMPLATE_CHANGED",
         "OA 审批模板已更新，请重新发起报销",
         409,
-    )
-
-
-def _not_ready_error(message: str) -> ApiError:
-    return ApiError("REIMBURSEMENT_DRAFT_NOT_READY", message, 409)
-
-
-def _invalid_file_reference_error() -> ApiError:
-    return ApiError(
-        "REIMBURSEMENT_DRAFT_FILE_REFERENCE_INVALID",
-        "费用明细引用的票据文件无效，请刷新后重试",
-        422,
     )
 
 

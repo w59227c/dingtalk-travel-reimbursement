@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+from collections.abc import Iterator
 from datetime import UTC, date, datetime
 from uuid import uuid4
 
@@ -21,7 +22,11 @@ from app.core.errors import ApiError
 from app.models.setting import Setting
 from app.schemas.primitives import StrictCalendarDate
 from app.services.holiday_calendar_correction import CalendarCorrection, corrected_calendar
-from app.services.holiday_calendar_import import SOURCE_LABELS, parse_calendar_content
+from app.services.holiday_calendar_import import (
+    SOURCE_LABELS,
+    missing_festivals,
+    parse_calendar_content,
+)
 from app.services.holiday_notice_parser import MAX_NOTICE_CHARS, ParsedNotice
 
 PREFIX = "attendance_calendar:"
@@ -82,12 +87,24 @@ def _days(values: list, year: int) -> list[dict]:
     return [day.model_dump(mode="json") for day in sorted(checked, key=lambda day: day.date)]
 
 
-def _compose(record: dict) -> dict:
+def _combined_days(record: dict, valid_sources: set[str] | None = None) -> list[dict]:
     values = {day["date"]: day for day in record["legacyDays"]}
     for source in sorted(record["noticeParts"], key=int):
+        if valid_sources is not None and source not in valid_sources:
+            continue
         values.update((day["date"], day) for day in record["noticeParts"][source]["days"])
-    record["days"] = sorted(values.values(), key=lambda day: day["date"])
-    record["complete"] = record["legacyComplete"] or str(record["year"]) in record["noticeParts"]
+    return sorted(values.values(), key=lambda day: day["date"])
+
+
+def _compose(record: dict) -> dict:
+    record["days"] = _combined_days(record)
+    own = record["noticeParts"].get(str(record["year"]))
+    # Older imports could count a neighbouring year's holidays. Verify the
+    # target year's own contribution, before any adjacent overrides.
+    record["complete"] = record["legacyComplete"] or (
+        own is not None
+        and not missing_festivals(day["name"] for day in own["days"] if not day["working"])
+    )
     return record
 
 
@@ -138,9 +155,14 @@ def _records(database: Session) -> dict[int, tuple[str, dict]]:
     return {data["year"]: (raw, data) for key, raw in rows for data in [_stored(key, raw)]}
 
 
-def _public(record: dict) -> dict:
+def _valid_sources(records: dict) -> set[str]:
+    return {str(year) for year, (_, item) in records.items() if item["complete"]}
+
+
+def _public(record: dict, valid_sources: set[str]) -> dict:
     own = record["noticeParts"].get(str(record["year"]))
-    return {key: record[key] for key in ("year", "revision", "updatedAt", "days", "complete")} | {
+    return {key: record[key] for key in ("year", "revision", "updatedAt", "complete")} | {
+        "days": _combined_days(record, valid_sources),
         "noticeTitle": own["title"] if own else "",
         "sourceYears": sorted(int(source) for source in record["noticeParts"]),
         "legacy": record["legacyComplete"],
@@ -148,7 +170,9 @@ def _public(record: dict) -> dict:
 
 
 def list_calendars(database: Session) -> list[dict]:
-    return [_public(data) for _, data in _records(database).values()]
+    records = _records(database)
+    valid_sources = _valid_sources(records)
+    return [_public(data, valid_sources) for _, data in records.values()]
 
 
 def _edit_revisions(records: dict, year: int) -> dict[str, str | None]:
@@ -160,7 +184,7 @@ def _edit_revisions(records: dict, year: int) -> dict[str, str | None]:
 
 def _editable_record(records: dict, year: int) -> dict:
     record = records.get(year, (None, None))[1]
-    if record is None or not record["complete"]:
+    if record is None or not (record["legacyComplete"] or str(year) in record["noticeParts"]):
         raise ApiError(
             "ATTENDANCE_CALENDAR_EDIT_UNAVAILABLE",
             "该年没有完整年度安排，请修改对应来源年度，或使用手动填写重新录入",
@@ -232,13 +256,16 @@ def _parse_input(
 
 
 def attendance_calendar(database: Session) -> dict[str, object]:
-    calendars = list_calendars(database)
+    records = _records(database)
+    valid_sources = _valid_sources(records)
+    # Retain the original contributions for administrative correction, but
+    # exclude incomplete notices even from the neighbouring year's defaults.
     return {
-        "years": [item["year"] for item in calendars if item["complete"]],
+        "years": [year for year in records if str(year) in valid_sources],
         "days": {
             day["date"]: {"working": day["working"], "name": day["name"]}
-            for item in calendars
-            for day in item["days"]
+            for _, item in records.values()
+            for day in _combined_days(item, valid_sources)
         },
     }
 
@@ -298,6 +325,22 @@ def _same(old: dict | None, new: dict) -> bool:
     return all(old[key] == new[key] for key in ("legacyDays", "legacyComplete", "noticeParts"))
 
 
+def _plan_changes(
+    records: dict, plan: dict[int, dict],
+) -> Iterator[tuple[int, list[dict], list[dict], bool]]:
+    # Repairing an incomplete annual notice can activate an unchanged part
+    # in another year. Preview and CAS must both account for that change.
+    before = _valid_sources(records)
+    after = before.difference(str(year) for year in plan)
+    after.update(str(year) for year, value in plan.items() if value["complete"])
+    for year, value in plan.items():
+        old = records.get(year, (None, None))[1]
+        previous_days = _combined_days(old, before) if old else []
+        new_days = _combined_days(value, after)
+        changed = previous_days != new_days or not _same(old, value)
+        yield year, previous_days, new_days, changed
+
+
 def _digest(
     text: str, correction: CalendarCorrection | None = None, edit: CalendarEditContext | None = None
 ) -> str:
@@ -339,15 +382,15 @@ def preview_notice(
         _require_edit_base(records, edit)
     plan = _plan(parsed, records, editing=edit is not None)
     changes = []
-    for year, value in plan.items():
+    for year, previous_days, new_days, changed in _plan_changes(records, plan):
         old = records.get(year, (None, None))[1]
-        previous = {day["date"]: day for day in old["days"]} if old else {}
-        after = {day["date"]: day for day in value["days"]}
+        previous = {day["date"]: day for day in previous_days}
+        after = {day["date"]: day for day in new_days}
         changes.append(
             {
                 "year": year,
-                "complete": value["complete"],
-                "days": value["days"],
+                "complete": plan[year]["complete"],
+                "days": new_days,
                 "mode": "annual" if year == parsed.year else "adjacent",
                 "added": [after[key] for key in sorted(after.keys() - previous.keys())],
                 "removed": [previous[key] for key in sorted(previous.keys() - after.keys())],
@@ -356,7 +399,7 @@ def preview_notice(
                     for key in sorted(after.keys() & previous.keys())
                     if previous[key] != after[key]
                 ],
-                "changed": not _same(old, value),
+                "changed": changed,
             }
         )
         response["expectedRevisions"][str(year)] = old["revision"] if old else None
@@ -369,11 +412,12 @@ def _write_plan(
     database: Session, records: dict, plan: dict[int, dict], *, source_year: int
 ) -> None:
     try:
-        for year, value in plan.items():
-            raw, old = records.get(year, (None, None))
+        for year, _, _, changed in _plan_changes(records, plan):
             # The source version covers its contributions to every year.
-            if year != source_year and _same(old, value):
+            if year != source_year and not changed:
                 continue
+            value = plan[year]
+            raw = records.get(year, (None, None))[0]
             key = f"{PREFIX}{year}"
             empty = not value["noticeParts"] and not value["legacyComplete"]
             value.update(revision=str(uuid4()), updatedAt=datetime.now(UTC).isoformat())
@@ -431,7 +475,7 @@ def delete_calendar(database: Session, year: int, revision: str) -> list[dict]:
     old = records.get(year, (None, None))[1]
     if old is None or old["revision"] != revision:
         raise _conflict()
-    if not old["complete"]:
+    if not old["legacyComplete"] and str(year) not in old["noticeParts"]:
         raise ApiError(
             "ATTENDANCE_CALENDAR_PARTIAL", "这些日期来自相邻年度通知，请在对应通知年度删除", 422
         )

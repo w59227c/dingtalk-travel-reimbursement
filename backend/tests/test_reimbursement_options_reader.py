@@ -4,13 +4,15 @@ import asyncio
 import io
 import json
 import logging
+import threading
 from dataclasses import replace
 from datetime import timedelta
 
 import httpx
 import pytest
 from conftest import mock_login
-from test_general_reimbursement import GeneralWorkflow, configure_profiles
+from sqlalchemy import event
+from test_general_reimbursement import TRAVEL_PROCESS_CODE, GeneralWorkflow, configure_profiles
 
 from app.core.errors import ApiError
 from app.core.logging import JsonFormatter
@@ -21,6 +23,107 @@ from app.models.reimbursement import ReimbursementKind
 from app.services import reimbursement_options_reader
 from app.services.general_reimbursement import refresh_general_catalog
 from app.services.oa_template_profiles import load_fresh_submission_catalog
+
+
+@pytest.mark.parametrize("kind", ["travel", "general"])
+async def test_options_reject_logout_during_remote_refresh(client_factory, monkeypatch, kind):
+    client = client_factory(auth_mock_enabled=True)
+    session = mock_login(client)
+    workflow = GeneralWorkflow()
+    await configure_profiles(client.app, workflow)
+    get_schema = workflow.get_form_schema
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=client.app), base_url="http://testserver",
+        cookies=dict(client.cookies),
+    ) as employee:
+        async def logout(code):
+            if code != TRAVEL_PROCESS_CODE:
+                response = await employee.post(
+                    "/api/auth/logout", headers={"X-CSRF-Token": session["csrfToken"]},
+                )
+                assert response.status_code == 200
+            return await get_schema(code)
+
+        monkeypatch.setattr(workflow, "get_form_schema", logout)
+        response = await employee.get("/api/oa/reimbursements/options", params={"kind": kind})
+    assert response.status_code == 401, response.text
+    assert response.json()["error"]["code"] == "UNAUTHORIZED"
+
+
+async def test_travel_options_refresh_and_cached_reads_keep_sql_off_event_loop(client_factory):
+    client = client_factory(auth_mock_enabled=True)
+    mock_login(client)
+    app = client.app
+    await configure_profiles(app, GeneralWorkflow())
+    sql_threads = []
+
+    def record_thread(_conn, _cursor, statement, *_args):
+        if OaTemplateProfile.__tablename__ in statement:
+            sql_threads.append(threading.get_ident())
+
+    event.listen(app.state.database_engine, "before_cursor_execute", record_thread)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver",
+            cookies=dict(client.cookies),
+        ) as employee:
+            for params in ({}, {"background": True}):
+                sql_threads.clear()
+                response = await employee.get("/api/oa/reimbursements/options", params=params)
+                assert response.status_code == 200, response.text
+                assert sql_threads and threading.get_ident() not in sql_threads
+    finally:
+        event.remove(app.state.database_engine, "before_cursor_execute", record_thread)
+
+
+@pytest.mark.parametrize("kind", ["travel", "general"])
+async def test_concurrent_options_do_not_exhaust_the_pool_while_waiting_for_schema(
+    client_factory, monkeypatch, kind,
+):
+    client = client_factory(auth_mock_enabled=True)
+    app = client.app
+    workflow = GeneralWorkflow()
+    await configure_profiles(app, workflow)
+    # Keep the normal 5 + 10 pool. Bound the failure time if all connections
+    # are held by readers waiting on the same remote refresh.
+    monkeypatch.setattr(app.state.database_engine.pool, "_timeout", 2)
+    sessions = []
+    for index in range(15):
+        client.cookies.clear()
+        app.state.settings.auth_mock_user_id = f"employee-{index}"
+        mock_login(client)
+        sessions.append(dict(client.cookies))
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    get_schema = workflow.get_form_schema
+
+    async def gated(code):
+        entered.set()
+        await release.wait()
+        return await get_schema(code)
+
+    monkeypatch.setattr(workflow, "get_form_schema", gated)
+    reader = app.state.reimbursement_options_reader
+
+    async def read(cookies):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+            base_url="http://testserver", cookies=cookies,
+        ) as employee:
+            return await employee.get("/api/oa/reimbursements/options", params={"kind": kind})
+
+    tasks = [asyncio.create_task(read(sessions[0]))]
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        tasks.extend(asyncio.create_task(read(session)) for session in sessions[1:])
+        async with asyncio.timeout(5):
+            while not any(r.readers == len(tasks) for r in reader._reads.values()):
+                await asyncio.sleep(0.001)
+    finally:
+        release.set()
+        responses = await asyncio.gather(*tasks)
+    assert [response.status_code for response in responses] == [200] * len(sessions)
+    assert all(response.json()["data"]["companyOptions"] for response in responses)
 
 
 @pytest.mark.asyncio

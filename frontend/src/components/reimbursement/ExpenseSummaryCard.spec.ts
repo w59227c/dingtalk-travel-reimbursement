@@ -5,12 +5,14 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { h, nextTick, reactive } from 'vue'
 
+import * as expenseApi from '@/api/expenses'
 import { useExpenseStore } from '@/stores/expense'
 import { useReimbursementDraftStore } from '@/stores/reimbursementDraft'
+import type { CalculatedDraftFixture } from '@/tests/fixtures/reimbursements'
 import type { ReimbursementDraft } from '@/types/reimbursements'
 import ExpenseSummaryCard from './ExpenseSummaryCard.vue'
 
-function draft(): ReimbursementDraft {
+function draft(): CalculatedDraftFixture {
   return {
     id: 'draft-1',
     status: 'DRAFT',
@@ -380,6 +382,62 @@ describe('ExpenseSummaryCard', () => {
       expect(wrapper.get('.grand-total').text()).toContain('¥0.00')
       expect(wrapper.find('.el-alert').exists()).toBe(false)
     } finally { wrapper.unmount() }
+  })
+
+  it.each([false, true])('allows correction after a higher daily rate put the saved draft over the limit, mobile=%s', async (mobile) => {
+    const saved: ReimbursementDraft = draft()
+    saved.input.items = [{
+      category: 'rail_fare', date: '2026-09-01', displayDate: '9月1日', description: '合成车票',
+      amount: '999999999550.00', receiptCount: 1,
+    }]
+    saved.input.trips = [{
+      relatedApprovalId: 'synthetic-trip', tripType: 'short_term_project',
+      startDate: '2026-09-01', startTime: '09:00', endDate: '2026-09-03', endTime: '18:00',
+    }]
+    saved.totals = {
+      totalExceeded: true, totalAmount: null, uppercaseAmount: null, expenseTotal: '999999999550.00',
+      subsidyTotal: '450.00', receiptCount: 1,
+      subsidy: { tripType: 'short_term_project', calendarDays: 3, effectiveDays: '3', dailyRate: '150.00', total: '450.00' },
+    }
+    useReimbursementDraftStore().currentDraft = saved
+    const expense = useExpenseStore()
+    expense.hydrateFromDraft(saved, [])
+    const calculate = vi.spyOn(expenseApi, 'calculateTotals')
+      .mockRejectedValueOnce({ isAxiosError: true, response: { data: {
+        requestId: 'synthetic-rate-change',
+        error: { code: 'REIMBURSEMENT_TOTAL_EXCEEDED', message: '报销金额合计不能超过 999999999999.99 元' },
+      } } })
+      .mockResolvedValueOnce({
+        expenseTotal: '999999999549.99', subsidyTotal: '450.00', totalAmount: '999999999999.99',
+        receiptCount: 1, uppercaseAmount: '玖仟玖佰玖拾玖亿玖仟玖佰玖拾玖万玖仟玖佰玖拾玖元玖角玖分',
+        subsidy: saved.totals.subsidy,
+      })
+    const wrapper = mount(ExpenseSummaryCard, { props: { mobile }, global: { plugins: [ElementPlus] } })
+    try {
+      expect(expense.items[0]?.amount).toBe('999999999550.00')
+      expect(expense.calculationsCurrent).toBe(false)
+      expect(expense.displayTotal).toBeNull()
+      expect(wrapper.get('.grand-total').text()).toContain('超出上限')
+      expect(wrapper.get('.el-alert').text()).toContain('报销金额合计不能超过')
+      expect(wrapper.get('.excel-download-action button').attributes()).toHaveProperty('disabled')
+      await expense.refreshCalculations()
+      await nextTick()
+      expect(wrapper.get('.grand-total').text()).toContain('超出上限')
+      expect(wrapper.get('.request-reference').text()).toContain('synthetic-rate-change')
+      expense.items[0]!.amount = '999999999549.99'
+      await nextTick()
+      expect(expense.expenseLimitError).toBe('')
+      expect(wrapper.get('.grand-total').text()).not.toContain('超出上限')
+      expect(expense.calculationsCurrent).toBe(false)
+      await expense.refreshCalculations()
+      await nextTick()
+      expect(expense.calculationsCurrent).toBe(true)
+      expect(wrapper.get('.grand-total').text()).toContain('¥999999999999.99')
+      expect(wrapper.find('.el-alert').exists()).toBe(false)
+    } finally {
+      calculate.mockRestore()
+      wrapper.unmount()
+    }
   })
 
   it.each([false, true])('keeps recalculation available for a deduplicated calculation failure, mobile=%s', async (mobile) => {

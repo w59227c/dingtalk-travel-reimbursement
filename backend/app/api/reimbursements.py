@@ -9,6 +9,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request, status
 from pydantic import StringConstraints
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.core.errors import ApiError
 from app.core.request_id import request_id_for
@@ -31,12 +32,14 @@ from app.schemas.reimbursements import (
     ReplaceRelatedApprovalsRequest,
     UpdateReimbursementDraftRequest,
 )
-from app.schemas.responses import DraftData, OpenWorkspaceData, WorkspaceData
+from app.schemas.responses import DraftData, DraftReadData, OpenWorkspaceData, WorkspaceData
 from app.services.dingtalk import DepartmentIdentity
+from app.services.general_approvals import saved_approval_incomplete_reasons
 from app.services.oa_template_profiles import require_submission_ready_catalog
 from app.services.reimbursement_context import (
     REIMBURSEMENT_CONTEXT_HEADER,
-    get_reimbursement_session,
+    get_reimbursement_reader,
+    require_reimbursement_command,
     require_reimbursement_csrf,
     restore_reimbursement_context,
     with_reimbursement_department,
@@ -71,7 +74,12 @@ from app.services.reimbursement_workspaces import (
     open_workspace,
     workspace_actor,
 )
-from app.services.sessions import CurrentSession, get_current_session
+from app.services.sessions import (
+    CurrentSession,
+    SessionIdentity,
+    get_current_session,
+    get_read_session,
+)
 from app.services.travel_approvals import (
     TravelApprovalQueryWindow,
     TravelApprovalSelection,
@@ -90,7 +98,7 @@ def create_draft(
     request: Request,
     background_tasks: BackgroundTasks,
     database: Annotated[Session, Depends(get_db)],
-    current: Annotated[CurrentSession, Depends(require_reimbursement_csrf)],
+    current: Annotated[CurrentSession, Depends(require_reimbursement_command)],
 ) -> dict[str, object]:
     created = create_reimbursement_draft(
         database,
@@ -117,7 +125,7 @@ def create_draft(
 @router.get("/reimbursements/drafts")
 def list_drafts(
     database: Annotated[Session, Depends(get_db)],
-    current: Annotated[CurrentSession, Depends(get_reimbursement_session)],
+    current: Annotated[CurrentSession, Depends(get_reimbursement_reader)],
     offset: Annotated[int, Query(ge=0, le=10_000)] = 0,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     kind: ReimbursementKind = ReimbursementKind.TRAVEL,
@@ -142,14 +150,16 @@ def list_drafts(
 @router.get("/reimbursements/submission-history")
 def list_submission_history(
     database: Annotated[Session, Depends(get_db)],
-    current: Annotated[CurrentSession, Depends(get_current_session)],
+    current: Annotated[CurrentSession, Depends(get_read_session)],
     kind: ReimbursementKind | None = None,
 ) -> dict[str, object]:
+    login = SessionIdentity.from_record(current.record)
+    login.require_active(database)
     return success(
         list_reimbursement_submission_history(
             database,
-            corp_id=current.record.corp_id,
-            user_id=current.record.dingtalk_user_id,
+            corp_id=login.corp_id,
+            user_id=login.user_id,
             kind=kind,
         )
     )
@@ -161,7 +171,7 @@ def list_submission_history(
 )
 def get_workspace(
     database: Annotated[Session, Depends(get_db)],
-    current: Annotated[CurrentSession, Depends(get_reimbursement_session)],
+    current: Annotated[CurrentSession, Depends(get_reimbursement_reader)],
     kind: ReimbursementKind = ReimbursementKind.TRAVEL,
     expected_id: Annotated[
         str | None, Query(alias="expectedDepartmentId", max_length=128, deprecated=True)
@@ -188,7 +198,7 @@ def open_current_workspace(
     request: Request,
     background_tasks: BackgroundTasks,
     database: Annotated[Session, Depends(get_db)],
-    current: Annotated[CurrentSession, Depends(require_reimbursement_csrf)],
+    current: Annotated[CurrentSession, Depends(require_reimbursement_command)],
 ) -> dict[str, object]:
     chosen, retired_ids = open_workspace(
         database,
@@ -215,8 +225,9 @@ def open_current_workspace(
         department = next(iter(current.reimbursement_departments),
                           DepartmentIdentity(chosen.department_id, chosen.department_name))
     if current.beneficiary is None:
-        current.record.current_department_id = department.id
-        current.record.current_department_name = department.name
+        live = SessionIdentity.from_record(current.record).require_active(database)
+        live.current_department_id = department.id
+        live.current_department_name = department.name
     else:
         current = with_reimbursement_department(current, department, request)
     database.commit()
@@ -242,6 +253,7 @@ async def correct_draft_department(
     database: Annotated[Session, Depends(get_db)],
     current: Annotated[CurrentSession, Depends(require_reimbursement_csrf)],
 ) -> dict[str, object]:
+    login = SessionIdentity.from_record(current.record)
     actor = workspace_actor(current)
     # Locate only this beneficiary/operator's draft, preserving the old department
     # as the CAS source even when another tab changed the Session department.
@@ -356,6 +368,7 @@ async def correct_draft_department(
         result = _store_related_approvals(
             database,
             actor=actor,
+            login=login,
             target_actor=target,
             draft_id=draft_id,
             expected_revision=body.expected_revision,
@@ -396,7 +409,7 @@ def recover_draft(
     draft_id: str,
     body: DraftRevisionRequest,
     request: Request,
-    current: Annotated[CurrentSession, Depends(require_reimbursement_csrf)],
+    current: Annotated[CurrentSession, Depends(require_reimbursement_command)],
 ) -> dict[str, object]:
     try:
         result = recover_failed_reimbursement(
@@ -415,12 +428,12 @@ def recover_draft(
 
 @router.get(
     "/reimbursements/drafts/{draft_id}", response_model=None,
-    responses=json_responses(200, DraftData, 401, 403, 404),
+    responses=json_responses(200, DraftReadData, 401, 403, 404),
 )
 def get_draft(
     draft_id: str,
     database: Annotated[Session, Depends(get_db)],
-    current: Annotated[CurrentSession, Depends(get_reimbursement_session)],
+    current: Annotated[CurrentSession, Depends(get_reimbursement_reader)],
     history: bool = False,
 ) -> dict[str, object]:
     # SELECT alone does not open a SQLite snapshot in legacy transaction mode.
@@ -440,7 +453,7 @@ def get_draft(
 def delete_draft(
     draft_id: str,
     request: Request,
-    current: Annotated[CurrentSession, Depends(require_reimbursement_csrf)],
+    current: Annotated[CurrentSession, Depends(require_reimbursement_command)],
     expected_revision: Annotated[int, Query(alias="expectedRevision", ge=1)],
 ) -> dict[str, object]:
     quota: ReimbursementQuotaCoordinator = request.app.state.reimbursement_quota
@@ -461,7 +474,7 @@ def update_draft(
     body: UpdateReimbursementDraftRequest,
     request: Request,
     database: Annotated[Session, Depends(get_db)],
-    current: Annotated[CurrentSession, Depends(require_reimbursement_csrf)],
+    current: Annotated[CurrentSession, Depends(require_reimbursement_command)],
 ) -> dict[str, object]:
     return success(
         update_reimbursement_draft(
@@ -489,6 +502,7 @@ async def update_related_approvals(
             database,
             workflow,
             actor=draft_actor(current),
+            login=SessionIdentity.from_record(current.record),
             draft_id=draft_id,
             expected_revision=body.expected_revision,
             selections=body.selections,
@@ -501,8 +515,7 @@ async def update_related_approvals(
 async def get_saved_general_approvals(
     draft_id: str,
     request: Request,
-    database: Annotated[Session, Depends(get_db)],
-    current: Annotated[CurrentSession, Depends(get_reimbursement_session)],
+    current: Annotated[CurrentSession, Depends(get_reimbursement_reader)],
     instance_ids: Annotated[
         list[Annotated[str, StringConstraints(min_length=1, max_length=128)]] | None,
         Query(alias="instanceId", max_length=MAX_RELATED_APPROVALS),
@@ -511,18 +524,18 @@ async def get_saved_general_approvals(
     actor = draft_actor(current)
     union_id = current.reimbursement_union_id
     summaries, failures = await read_general_approval_summaries(
-        database,
+        request.app.state.database_session_factory,
         request.app.state.dingtalk_workflow,
         actor=actor,
         draft_id=draft_id,
         requested_ids=frozenset(instance_ids) if instance_ids is not None else None,
     )
-    database.expire_all()
-    live = get_current_session(request, database)
+    live = await run_in_threadpool(get_read_session, request)
     if live.reimbursement_user_id != actor.user_id or live.reimbursement_union_id != union_id:
         raise ApiError("UNAUTHORIZED", "登录身份已变化，请重新进入", 401)
     response = success(summaries)
     if failures:
+        request.state.diagnostic_incomplete_reasons = saved_approval_incomplete_reasons(failures)
         response.update(failures=failures, requestId=request_id_for(request))
     return response
 
@@ -540,6 +553,7 @@ async def update_general_approvals(
             database,
             request.app.state.dingtalk_workflow,
             actor=draft_actor(current),
+            login=SessionIdentity.from_record(current.record),
             draft_id=draft_id,
             expected_revision=body.expected_revision,
             instance_ids=body.instance_ids,
@@ -563,6 +577,7 @@ async def review_draft(
             database,
             request.app.state.dingtalk_workflow,
             session_factory=request.app.state.database_session_factory,
+            staging=request.app.state.reimbursement_staging,
             current=current,
             draft_id=draft_id,
             expected_revision=body.expected_revision,

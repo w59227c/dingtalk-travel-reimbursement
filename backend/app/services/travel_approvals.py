@@ -15,6 +15,7 @@ from app.integrations.dingtalk.workflow import (
     FormSchema,
     WorkflowProcessInstance,
 )
+from app.schemas.expenses import TripPurpose
 from app.services.subsidy_calculation import subsidy_purpose_for_travel_type
 
 _DINGTALK_TIME_ZONE = ZoneInfo("Asia/Shanghai")
@@ -39,6 +40,7 @@ class TravelTemplateLike(Protocol):
     start_date_component_id: str
     end_date_component_id: str
     travel_type_option: FormOption
+    travel_type_component_id: str | None
     travel_type_mappings: dict[str, FormOption] | None
     company_component_id: str | None
     budget_code_component_id: str | None
@@ -110,6 +112,26 @@ class ListedTravelApproval:
 
 
 @dataclass(frozen=True, slots=True)
+class TravelCategory:
+    source_value: str | None
+    target_value: str
+    purpose: TripPurpose | None
+
+    @classmethod
+    def from_profile(
+        cls, profile: TravelTemplateLike, option: FormOption, source_value: str | None
+    ) -> TravelCategory:
+        source_label = (
+            source_travel_type_label(profile.schema, profile.travel_type_component_id, source_value)
+            if source_value is not None
+            else None
+        )
+        return cls(
+            source_value, option.value, subsidy_purpose_for_travel_type(option.label, source_label)
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class TravelApprovalCandidate:
     listed: ListedTravelApproval
     instance: WorkflowProcessInstance
@@ -119,16 +141,29 @@ class TravelApprovalCandidate:
     budget_code_option: FormOption | None = None
     unavailable_reason: str | None = None
 
+    @property
+    def category(self) -> TravelCategory:
+        label = source_travel_type_label(
+            self.listed.source_schema,
+            self.listed.travel_type_component_id,
+            self.listed.source_travel_type_value,
+        )
+        option = self.listed.travel_type_option
+        return TravelCategory(
+            self.listed.source_travel_type_value,
+            option.value,
+            subsidy_purpose_for_travel_type(option.label, label),
+        )
+
     def as_dict(self) -> dict[str, object]:
+        purpose = self.category.purpose
         result: dict[str, object] = {
             "processInstanceId": self.instance.instance_id,
             "profileKey": self.listed.profile_key,
             "profileDisplayName": self.listed.profile_display_name,
             "sourceProcessCode": self.listed.source_process_code,
             "travelTypeOption": self.listed.travel_type_option.as_dict(),
-            "subsidyTripType": _subsidy_trip_type_value(
-                self.listed.travel_type_option, self.listed.source_travel_type_value
-            ),
+            "subsidyTripType": purpose.value if purpose is not None else None,
             "title": self.instance.title,
             "businessId": self.instance.business_id,
             "originatorDepartmentId": self.instance.originator_department_id,
@@ -247,8 +282,12 @@ def runtime_options(catalog: OaTemplateCatalogLike) -> dict[str, object]:
                             for key, value in profile.travel_type_mappings.items()
                         },
                         "subsidyTripTypeMappings": {
-                            key: _subsidy_trip_type_value(value, key)
-                            for key, value in profile.travel_type_mappings.items()
+                            source.value: _subsidy_trip_type_value(
+                                profile.travel_type_mappings[source.value], source.label
+                            )
+                            for source in _travel_type_options(
+                                profile.schema, profile.travel_type_component_id
+                            )
                         },
                     }
                     if getattr(profile, "travel_type_mappings", None) is not None
@@ -384,17 +423,7 @@ async def reverify_travel_approval_selection(
     # A group may span departments. Derive this ordinary attribute only when
     # the approvals agree; otherwise the existing manual fallback applies.
     department_id = next(iter(department_ids)) if len(department_ids) == 1 else None
-    travel_type_values = {item.listed.travel_type_option.value for item in approvals}
-    source_travel_type_values = [
-        item.listed.source_travel_type_value
-        for item in approvals
-        if item.listed.source_travel_type_value is not None
-    ]
-    if (
-        len(travel_type_values) != 1
-        or (source_travel_type_values and len(source_travel_type_values) != len(approvals))
-        or len(set(source_travel_type_values)) > 1
-    ):
+    if len({item.category for item in approvals}) != 1:
         raise ApiError(
             "TRAVEL_APPROVAL_TYPE_MISMATCH",
             "所选出差审批的出差类别不同，不能放在同一张报销单中",
@@ -671,6 +700,28 @@ def travel_source_component_id(profile: TravelTemplateLike, logical_field: str) 
     return matches[0] if len(matches) == 1 else None
 
 
+def _travel_type_options(
+    schema: FormSchema | None, component_id: str | None
+) -> tuple[FormOption, ...]:
+    if schema is None or component_id is None:
+        return ()
+    return next(
+        (item.options for item in schema.components if item.component_id == component_id), ()
+    )
+
+
+def source_travel_type_label(
+    schema: FormSchema | None, component_id: str | None, source_value: str | None
+) -> str | None:
+    """An option value identifies the mapping. Only its verified label describes the trip."""
+    if source_value is None:
+        return None
+    for option in _travel_type_options(schema, component_id):
+        if option.value == source_value:
+            return option.label
+    raise ApiError("TRAVEL_APPROVAL_TYPE_CHANGED", "出差审批类别已变化，请重新关联后提交", 409)
+
+
 def travel_instance_type_option(
     instance: WorkflowProcessInstance,
     *,
@@ -682,24 +733,26 @@ def travel_instance_type_option(
     if component_id is None and mappings is None:
         return fixed_option, None, None
     values = [value.value for value in instance.form_values if value.component_id == component_id]
-    source = next(
-        (
-            item
-            for item in getattr(source_schema, "components", ())
-            if item.component_id == component_id
-        ),
-        None,
-    )
-    if len(values) != 1 or not isinstance(values[0], str) or source is None or not mappings:
+    options = _travel_type_options(source_schema, component_id)
+    if len(values) != 1 or not isinstance(values[0], str) or not options or not mappings:
         return None, None, "出差审批的出差类别缺失或尚未配置对应关系"
     raw = values[0].strip()
     matches = [
-        option for option in source.options if raw in {option.value, option.label, option.key}
+        option for option in options if raw in {option.value, option.label, option.key}
     ]
     if len(matches) != 1 or matches[0].value not in mappings:
         return None, None, "出差审批的出差类别无法唯一对应报销类别"
-    source_value = matches[0].value
-    return mappings[source_value], source_value, None
+    source = matches[0]
+    target = mappings[source.value]
+    # A readable approval can also be an old option value. If it contradicts
+    # the current mapping, neither interpretation can safely authorize a rate.
+    if raw != source.label:
+        raw_purpose = subsidy_purpose_for_travel_type(raw)
+        if raw_purpose is not None and raw_purpose != subsidy_purpose_for_travel_type(
+            target.label, source.label
+        ):
+            return None, None, "审批原文与当前出差类别不一致，请联系管理员核对类别映射"
+    return target, source.value, None
 
 
 def travel_accounting_options(

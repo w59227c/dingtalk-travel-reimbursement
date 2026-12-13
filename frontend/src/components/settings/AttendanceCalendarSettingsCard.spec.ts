@@ -71,7 +71,21 @@ describe.each([false, true])('paste-only annual notice flow, mobile=%s', (mobile
     await button(wrapper, '确认保存').trigger('click'); await flushPromises()
     expect(applyAttendanceNotice).toHaveBeenCalledWith('', plan, expect.any(AbortSignal), patch, editForm.editContext)
   })
-  it('can start editing from read-only view but only edits complete annual sources', async () => {
+  it('offers correction for an incomplete own annual source while it is excluded from attendance', async () => {
+    vi.mocked(listAttendanceCalendars).mockResolvedValue([{ ...saved, complete: false }])
+    const wrapper = card(mobile); await flushPromises()
+    expect(wrapper.text()).toContain('待补齐')
+    expect(wrapper.text()).not.toContain('仅跨年补充')
+    expect(wrapper.find('[aria-label="修改 2042 年安排"]').exists()).toBe(true)
+    expect(wrapper.find('[aria-label="删除 2042 年安排"]').exists()).toBe(true)
+    await wrapper.get('[aria-label="查看 2042 年日历"]').trigger('click'); await flushPromises()
+    expect(wrapper.text()).toContain('请核对放假日期的年份')
+    await button(wrapper, '修改安排').trigger('click'); await flushPromises()
+    expect(wrapper.findComponent(correctionEditor).props('modelValue')).toEqual(editForm.correction)
+    expect(applyAttendanceNotice).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+  it('can start editing from read-only view but only edits annual sources', async () => {
     vi.mocked(listAttendanceCalendars).mockResolvedValue([saved, { ...saved, year: 2041, complete: false, sourceYears: [2042] }])
     const wrapper = card(mobile); await flushPromises()
     expect(wrapper.find('[aria-label="修改 2041 年安排"]').exists()).toBe(false)

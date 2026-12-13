@@ -81,6 +81,30 @@ import type {
 describe('ReimburseView single-form OA flow', () => {
   setupReimburseViewTest()
 
+  it.each([false, true])('uses the mapped duration for legacy combined labels and respects unresolved categories, mobile=%s', async mobile => {
+    const source = '市外项目出差（长/短期）'
+    const profile = {
+      ...options.travelProfiles[0]!,
+      travelTypeMappings: { [source]: { value: 'G1', label: '市外项目出差（长期）', key: null } },
+    }
+    vi.mocked(getOaReimbursementOptions).mockResolvedValue({ ...options, travelProfiles: [profile] })
+    server.draft = makeDraft({
+      relatedApprovalCount: 1,
+      relatedApprovals: [{ ...linkedApproval, sourceTravelTypeValue: source }],
+      input: { ...baseInput, accountingSourceVerified: true },
+    })
+    const { wrapper, drafts, expense } = await mountView(undefined, false, mobile, false, false, true)
+    try {
+      if (mobile) await wrapper.findAll('.mobile-step-nav button')[1]!.trigger('click')
+      await flushPromises()
+      expect(expense.trip.tripType).toBe('long_term_project')
+      drafts.reimbursementOptions!.travelProfiles[0]!.subsidyTripTypeMappings = { [source]: null }
+      await flushPromises()
+      expect(wrapper.text()).toContain('未能识别关联审批的出差类别')
+      expect(wrapper.get('[aria-label="申请出差补助"]').attributes('disabled')).toBeDefined()
+    } finally { wrapper.unmount() }
+  })
+
   it.each([false, true])('preserves local input when department correction has a concurrent revision, mobile=%s', async mobile => {
     const { wrapper, drafts, expense } = await mountView(auth => { auth.session!.departments.push({ id: '200', name: '另一部门' }) }, false, mobile)
     try {
@@ -273,6 +297,27 @@ describe('ReimburseView single-form OA flow', () => {
       expect(drafts.currentDraft?.input.generalApprovalIds).toEqual(['synthetic-terminated'])
       expect(drafts.currentDraft?.input.generalApprovalSummaries?.[0]?.status).toBe('TERMINATED')
     } finally { wrapper.unmount() }
+  })
+
+  it.each([false, true])('ignores a general approval save that resolves after the editor unmounts, mobile=%s', async mobile => {
+    server.draft = makeDraft({ kind: 'general', input: { ...baseInput, items: [] } })
+    const pending = deferred<ReimbursementDraft>()
+    vi.mocked(replaceGeneralApprovals).mockReturnValueOnce(pending.promise)
+    const { wrapper, expense } = await mountView(() => {
+      useReimbursementDraftStore().reimbursementKind = 'general'
+    }, false, mobile)
+    const ids = ['synthetic-approved']
+    try {
+      wrapper.getComponent({ name: 'GeneralApprovalPicker' }).vm.$emit('update:modelValue', ids)
+      await flushPromises()
+      expect(replaceGeneralApprovals).toHaveBeenCalledOnce()
+    } finally { wrapper.unmount() }
+
+    const hydrate = vi.spyOn(expense, 'hydrateFromDraft')
+    pending.resolve({ ...server.draft, revision: server.draft.revision + 1,
+      input: { ...server.draft.input, generalApprovalIds: ids } })
+    await flushPromises()
+    expect(hydrate).not.toHaveBeenCalled()
   })
 
   it.each([false, true])('keeps an old unapproved general association visible and removable, mobile=%s', async (mobile) => {
@@ -1950,11 +1995,18 @@ describe('ReimburseView single-form OA flow', () => {
       await drafts.loadReimbursementOptions({ background: true })
       await flushPromises()
       await vi.waitFor(() => expect(basics.text()).toContain('原预算代码已停用，请重新选择'))
+      const budget = basics.get('input[aria-label="预算代码"]')
+      expect(budget.attributes('aria-invalid')).toBe('true')
+      const errorId = basics.get('.general-accounting-form .el-form-item__error').attributes('id')
+      expect(errorId).toBeTruthy()
+      expect(budget.attributes('aria-describedby')?.split(' ')).toContain(errorId)
       expect(expense.items[0]?.description).toBe(baseInput.items[0]?.description)
       expect(drafts.files).toEqual([activeFile])
       expect(updateReimbursementDraft).not.toHaveBeenCalled()
       basics.findAllComponents({ name: 'ElSelect' })[1]!.vm.$emit('update:modelValue', added.value)
       await nextTick()
+      expect(budget.attributes('aria-invalid')).toBeUndefined()
+      expect(budget.attributes('aria-describedby')?.split(' ') ?? []).not.toContain(errorId)
       expect(basics.text()).not.toContain('原预算代码已停用')
       expect(basics.text()).toContain(added.label)
     } finally { wrapper.unmount() }
@@ -2310,6 +2362,38 @@ describe('ReimburseView single-form OA flow', () => {
       wrapper.unmount()
     },
   )
+
+  it.each([false, true])('saves an expense before clearing a retired travel budget, mobile=%s', async mobile => {
+    vi.useFakeTimers()
+    const accounting = { companyValue: '北京', budgetCodeValue: 'DEMO-001', accountingSourceVerified: true,
+      project: { mode: 'manual' as const, text: '已停用的项目' } }
+    server.draft = makeDraft({ relatedApprovalCount: 1, relatedApprovals: [linkedApproval],
+      input: { ...canonicalNoSubsidyInput(), ...accounting } })
+    const { wrapper, expense, drafts } = await mountView(undefined, false, mobile)
+    try {
+      await vi.advanceTimersByTimeAsync(1000)
+      drafts.reimbursementOptions = { ...options, budgetCodeOptions: [] }
+      await nextTick()
+      const revision = drafts.currentDraft!.revision
+      vi.mocked(updateReimbursementDraft).mockImplementationOnce(async (_, expectedRevision, input) => {
+        server.draft = { ...server.draft, revision: expectedRevision + 1,
+          input: { ...structuredClone(input), ...accounting } }
+        throw new Error('已保存费用但响应丢失')
+      })
+      expense.items[0]!.description = '调整后的费用'
+      await vi.advanceTimersByTimeAsync(1000)
+      await flushPromises()
+      expect(drafts.currentDraft?.revision).toBe(revision + 1)
+      expect(drafts.currentDraft?.input.project).toEqual(accounting.project)
+      wrapper.getComponent(TravelApprovalSelectorStub).vm.$emit('update:modelValue', [])
+      await flushPromises()
+      expect(vi.mocked(replaceReimbursementRelatedApprovals).mock.calls[0]?.slice(0, 3))
+        .toEqual([server.draft.id, revision + 1, []])
+      expect(drafts.currentDraft?.input.budgetCodeValue).toBe('')
+      expect(drafts.currentDraft?.input.items[0]?.description).toBe('调整后的费用')
+      expect(drafts.files).toEqual(server.files)
+    } finally { wrapper.unmount() }
+  })
 
   it.each([false, true])(
     'reconciles a lost response from explicit approval reconfirmation (mobile=%s)',
@@ -4876,7 +4960,7 @@ describe('ReimburseView single-form OA flow', () => {
     },
   )
 
-  it.each([false, true].flatMap((mobile) => ['saving', 'resolving'].map((stage) => ({ mobile, stage }))))(
+  it.each([false, true].flatMap((mobile) => ['saving', 'resolving', 'late-choice'].map((stage) => ({ mobile, stage }))))(
     'cancels old approval department work after an identity switch ($stage), mobile=$mobile', async ({ mobile, stage }) => {
       vi.useFakeTimers()
       server.draft.input = canonicalNoSubsidyInput()
@@ -4892,7 +4976,7 @@ describe('ReimburseView single-form OA flow', () => {
       wrapper.findComponent(TravelApprovalSelectorStub).vm.$emit('update:modelValue', [selection])
       await flushPromises()
       const oldInput = vi.mocked(updateReimbursementDraft).mock.calls.at(-1)?.[2]
-      expect(correctReimbursementDepartment).toHaveBeenCalledTimes(stage === 'resolving' ? 1 : 0)
+      expect(correctReimbursementDepartment).toHaveBeenCalledTimes(stage === 'saving' ? 0 : 1)
       expect(wrapper.findComponent(ExpenseItemsCardStub).props('readonly')).toBe(true)
       expect(visibleButton(wrapper, '新开一笔').attributes()).toHaveProperty('disabled')
       server.draft = makeDraft({ id: 'new-identity-current', input: canonicalNoSubsidyInput() })
@@ -4903,6 +4987,9 @@ describe('ReimburseView single-form OA flow', () => {
       await flushPromises()
       expect(drafts.currentDraft?.id).toBe('new-identity-current')
       if (stage === 'saving') pendingSave.resolve(makeDraft({ revision: 2, input: oldInput! }))
+      else if (stage === 'late-choice') pendingDepartment.reject(Object.assign(new Error('请选择办理部门'), {
+        isAxiosError: true, response: { status: 422, data: { error: { code: 'REIMBURSEMENT_DEPARTMENT_CHOICE_REQUIRED' } } },
+      }))
       else pendingDepartment.resolve({ draft: makeDraft({ department: { id: '200', name: '另一部门' } }), selectedDepartment: { id: '200', name: '另一部门' } })
       await flushPromises()
       expect(drafts.currentDraft?.id).toBe('new-identity-current')
@@ -4911,6 +4998,7 @@ describe('ReimburseView single-form OA flow', () => {
       expect(wrapper.findComponent(TravelApprovalSelectorStub).props('busy')).toBe(false)
       expect(wrapper.findComponent(ExpenseItemsCardStub).props('readonly')).toBe(false)
       expect(wrapper.text()).not.toContain('登录或部门状态已变化')
+      expect(wrapper.text()).not.toContain(selection.processInstanceId)
       wrapper.unmount()
     },
   )

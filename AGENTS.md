@@ -21,6 +21,7 @@
 
 ## 桌面端与移动端一致性检查
 
+- 报销页在 `frontend/src/components/reimbursement/workspace/` 统一办理会话、回读与提交。同级 `materials/` 按草稿和文件跟踪上传、识别与编辑。复用已有保存队列和操作范围，避免在展示组件中发起独立写入。
 - `/` 和 `/m` 由显式 `mobile` prop 区分，视口用于排版，设置返回原模式。两端共用业务状态、校验和操作逻辑，核对页均使用页内附件预览。移动端可用原生文件选择，提交成功后可通过钉钉打开 Excel。
 - 报销和设置的变更均核对受影响的双端能力及 320 px 宽度。[前端验收清单](docs/FRONTEND_UI_GUIDELINES.md#桌面手机与评审)
 
@@ -49,6 +50,7 @@
 ## 数据库迁移
 
 - 始终保持唯一 Alembic head。用 `cd backend && uv run --frozen --extra dev alembic heads` 核对实际版本。
+- SQLite 迁移按 revision 使用显式写事务。修改关键触发器或上传操作唯一索引时同步核对启动保护、readiness 和逐版中断重试回归，不能只比对版本号及列名。
 - 数据库结构变更通常同步更新 SQLAlchemy model 与必要的导出、Alembic revision、迁移测试、readiness 预期和测试库初始化。当前迁移号和兼容性统一记录在技术参考。[数据库版本与历史兼容](docs/TECHNICAL_REFERENCE.md#数据库版本与历史兼容)
 - 测试受支持的旧数据和空数据库升级路径，核对实际 head 和 readiness。若降级会静默丢失业务记录、审计证据、锁定快照或文件关系，必须拒绝降级并测试该保护。
 - 生产迁移前必须对同一时点的 SQLite 和 staging 一致性备份。
@@ -68,6 +70,7 @@ make frontend-lint
 make frontend-build
 make compose-config-development
 make nginx-policy-check
+make docs-check
 ```
 
 跨层、数据库结构、状态机、安全、OCR、Excel 或 OA 提交相关改动，应运行上面所有适用检查。仅在具备生产必需配置时运行 `make compose-config`。修改 OCR 制品、运行时、Docker 镜像或部署行为时，还要运行 `make ocr-models-check`、标准/低内存模式的 `make ocr-runtime-check`、`make ocr-memory-check` 及相关镜像 smoke 检查。
@@ -81,5 +84,6 @@ make nginx-policy-check
 ## 文档维护
 
 - 业务规则、支持行为或限制变化时更新产品契约。运行和部署变化更新对应专题文档。README 保留概览与启动入口。
+- 文档或其引用的文件有变动时运行 `make docs-check`。检查覆盖 Git 跟踪的 Markdown 内联链接和本地标题锚点。
 - 状态转换、持久化、异常恢复、安全边界或清理流程变化时更新技术参考。接口路径、鉴权、参数、返回约定或钉钉调用变化时更新 API 参考。[技术参考](docs/TECHNICAL_REFERENCE.md) · [API 参考](docs/API_REFERENCE.md)
 - 只记录已经实现的行为。未实际执行时，不得声称已经完成浏览器自动化、生产验证、模型可用性检查或外部钉钉/OA 验证。

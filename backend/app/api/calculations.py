@@ -12,8 +12,8 @@ from app.domain.expenses import calculate_expense_totals
 from app.schemas.common import success
 from app.schemas.expenses import TotalsRequest
 from app.services.reimbursement_context import (
-    get_reimbursement_session,
-    require_reimbursement_csrf,
+    get_reimbursement_reader,
+    require_reimbursement_command,
 )
 from app.services.sessions import CurrentSession
 from app.services.subsidy_calculation import calculate_trip_subsidies, request_trips
@@ -23,7 +23,7 @@ router = APIRouter(tags=["reimbursement"])
 
 @router.get("/expense-categories")
 def expense_categories(
-    _current: Annotated[CurrentSession, Depends(get_reimbursement_session)],
+    _current: Annotated[CurrentSession, Depends(get_reimbursement_reader)],
 ) -> dict[str, object]:
     return success([item.as_api_dict() for item in EXPENSE_CATEGORIES])
 
@@ -33,7 +33,7 @@ def totals(
     body: TotalsRequest,
     request: Request,
     database: Annotated[Session, Depends(get_db)],
-    _current: Annotated[CurrentSession, Depends(require_reimbursement_csrf)],
+    _current: Annotated[CurrentSession, Depends(require_reimbursement_command)],
 ) -> dict[str, object]:
     max_items = request.app.state.settings.expense_max_items
     if len(body.items) > max_items:

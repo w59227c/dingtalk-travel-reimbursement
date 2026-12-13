@@ -6,6 +6,7 @@ import logging
 import os
 import shutil
 import tempfile
+from contextvars import copy_context
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from functools import partial
@@ -14,7 +15,7 @@ from pathlib import Path
 from typing import BinaryIO
 from uuid import uuid4
 
-from pydantic import ValidationError
+import anyio
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session, sessionmaker
 from starlette.datastructures import UploadFile
@@ -22,7 +23,6 @@ from starlette.datastructures import UploadFile
 from app.core.config import Settings
 from app.core.errors import ApiError
 from app.core.ocr_stages import measure_ocr_stage
-from app.domain.expenses import calculate_expense_totals, expense_output_sort_key
 from app.domain.material_classification import (
     HOTEL_DATE_FIELDS,
     ITINERARY_DATE_FIELDS,
@@ -47,30 +47,14 @@ from app.models.reimbursement import (
     ReimbursementUpload,
     utc_now,
 )
-from app.models.session import UserSession
 from app.schemas.material_details import MaterialEdits
 from app.schemas.reimbursements import ReimbursementDraftInput
-from app.services.document_preview import (
-    generate_document_preview,
-    render_workbook_pdf,
-    run_preview_workbook_step,
-)
-from app.services.excel_generator import (
-    ResolvedProject,
-    WorkbookResult,
-    generate_expense_workbook,
-)
-from app.services.general_reimbursement import general_options, get_general_catalog
+from app.services.material_deadline import material_deadline
 from app.services.multipart_uploads import prepare_spool_directory
 from app.services.oa_reimbursement_payload import (
-    ExcelGenerationInput,
     expense_attachment_ids,
-    general_detail_order,
     parse_locked_submission_snapshot,
-    snapshot_excel_input,
-    verify_excel_template,
 )
-from app.services.oa_template_profiles import require_submission_ready_catalog
 from app.services.ocr_service import (
     ITINERARY_OCR_VERSION,
     OcrService,
@@ -78,37 +62,27 @@ from app.services.ocr_service import (
 )
 from app.services.process_jobs import (
     KillableProcessRunner,
-    ProcessJobBusy,
-    ProcessJobResourceLimit,
-    ProcessJobTimeout,
-)
-from app.services.receipt_bundle import (
-    BUNDLE_TIMEOUT_SECONDS,
-    ReceiptBundleEntry,
-    render_receipt_bundle,
 )
 from app.services.receipt_keywords import load_receipt_keyword_rules
 from app.services.reimbursement_drafts import (
     DraftActor,
-    apply_ocr_evidence,
     bump_owned_draft_revision,
-    complete_expense_items,
     detach_draft_file_from_input,
     detach_draft_files_from_input,
-    require_complete_draft_input,
-    require_general_draft_options,
     require_owned_draft,
-    require_previewable_draft,
-    validate_and_calculate_input,
-    validate_draft_file_references,
 )
-from app.services.reimbursement_file_errors import AttachmentContext, attachment_read_error
+from app.services.reimbursement_file_errors import (
+    attachment_read_error,
+    file_revision_conflict_error,
+)
 from app.services.reimbursement_ocr_state import (
     OCR_RUNNING_REQUEST_ID_KEY,
+    RETAINED_RECEIPT_KEY,
     failed_ocr_result,
     interrupted_ocr_payload,
     ocr_is_actively_running,
     recover_stale_running_ocr,
+    retained_receipt_category,
     running_ocr_request_id,
 )
 from app.services.reimbursement_quota import (
@@ -127,12 +101,7 @@ from app.services.reimbursement_staging import (
     StagingLimitExceeded,
     StagingObjectExists,
     StagingObjectNotFound,
-)
-from app.services.sessions import SessionIdentity
-from app.services.subsidy_calculation import (
-    calculate_trip_subsidies,
-    merge_overlapping_subsidy_trips,
-    request_trips,
+    StagingRecoveryBusy,
 )
 from app.services.temp_files import (
     StoredFile,
@@ -182,14 +151,6 @@ class DraftFileDeletion:
     sha256: str
     revision: int
     completed: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class WorkbookPreviewSnapshot:
-    # An unsubmitted preview has no issued document number.
-    canonical_input_json: str
-    excel: ExcelGenerationInput
-    filename: str | None = None
 
 
 def _normalize_legacy_itinerary_amount(payload: dict[str, object]) -> None:
@@ -258,6 +219,7 @@ def serialize_draft_file(
             if isinstance(ocr_result, dict):
                 ocr_result.pop(MATERIAL_CLASSIFICATION_KEY, None)
                 ocr_result.pop(MATERIAL_EDITS_KEY, None)
+                ocr_result.pop(RETAINED_RECEIPT_KEY, None)
                 ocr_result.pop(_PIPELINE_INPUT_HASH_KEY, None)
                 _normalize_legacy_itinerary_amount(ocr_result)
                 if file.attachment_kind == ReimbursementAttachmentKind.ITINERARY.value:
@@ -361,18 +323,7 @@ def list_draft_files(
         else:
             # A legacy lock without a snapshot can only identify files linked to its input.
             locked_input = ReimbursementDraftInput.model_validate_json(draft.input_json)
-            referenced_file_ids = {
-                file_id
-                for item in locked_input.items
-                for file_id in (
-                    item.source_file_id,
-                    *item.itinerary_file_ids,
-                    *item.payment_proof_file_ids,
-                    *item.hotel_bill_file_ids,
-                    *item.receipt_attachment_file_ids,
-                )
-                if file_id is not None
-            }
+            referenced_file_ids = set(expense_attachment_ids(locked_input.items))
         if metadata_only:
             visible_file_status = ReimbursementDraftFile.id.in_(referenced_file_ids)
         elif referenced_file_ids:
@@ -581,11 +532,9 @@ async def persist_draft_upload(
         draft_id=draft_id,
         expected_revision=expected_revision,
         operator_user_id=actor.operator_user_id,
-        session_id_hash=actor.session_id_hash,
+        login=actor.login,
         operator_department_ids=actor.operator_department_ids,
     )
-    reservation: QuotaReservation | None = None
-    finalized = False
     metadata: dict[str, object] = {}
     if auto_classify:
         metadata = {
@@ -605,7 +554,10 @@ async def persist_draft_upload(
             "pageCount": page_count,
             "manualAssociation": True,
         }
-    try:
+    # Claim the revision under the directory guard. Cleanup that finished first
+    # invalidates the claim, and a live writer keeps its reservation until it
+    # has finalized or discarded the exact attempt, including on cancellation.
+    with staging.recovery_guard(draft_id):
         reservation = quota.reserve_draft_file(
             owner,
             sort_order=sort_order,
@@ -619,25 +571,24 @@ async def persist_draft_upload(
             reserved_bytes=size_bytes,
             expires_at=utc_now() + timedelta(minutes=settings.upload_ttl_minutes),
         )
-        quota.mark_writing(owner, reservation)
-        upload.file.seek(0)
-        staged = await _write_staging_cancellation_safe(
-            staging,
-            reservation,
-            upload.file,
-            expected_size=size_bytes,
-        )
-        new_revision, file = quota.finalize_draft_file(
-            owner,
-            reservation,
-            staged,
-            actor=actor,
-        )
-        finalized = True
-    except BaseException:
-        if reservation is not None and not finalized:
+        try:
+            quota.mark_writing(owner, reservation)
+            upload.file.seek(0)
+            staged = await _write_staging_cancellation_safe(
+                staging,
+                reservation,
+                upload.file,
+                expected_size=size_bytes,
+            )
+            new_revision, file = quota.finalize_draft_file(
+                owner,
+                reservation,
+                staged,
+                actor=actor,
+            )
+        except BaseException:
             _abandon_upload_without_masking_error(quota, owner, reservation)
-        raise
+            raise
 
     return DraftFileMutationResult(revision=new_revision, file=_snapshot(file))
 
@@ -726,7 +677,9 @@ def update_draft_file(
         expected_kind = "expense" if next_role == "EXPENSE_SOURCE" else next_kind
         if edits.kind != expected_kind:
             raise ApiError("VALIDATION_ERROR", "材料信息与当前用途不一致，请重新核对", 422)
+    payload: dict[str, object] = {}
     if next_role != file.processing_role or next_kind != file.attachment_kind:
+        payload = retained_receipt_category(file, next_role=next_role)
         detached_input_json = detach_draft_file_from_input(
             database,
             draft=draft,
@@ -736,11 +689,8 @@ def update_draft_file(
         file.attachment_kind = next_kind
         file.ocr_status = ReimbursementOcrStatus.NOT_REQUESTED.value
         file.ocr_result_json = None
-    payload = (
-        json.loads(file.ocr_result_json)
-        if (confirms_purpose or edits is not None) and file.ocr_result_json
-        else {}
-    )
+    elif (confirms_purpose or edits is not None) and file.ocr_result_json:
+        payload = json.loads(file.ocr_result_json)
     if confirms_purpose:
         next_classification = {
             "status": "confirmed",
@@ -1080,7 +1030,6 @@ async def recognize_draft_file(
     staging: ReimbursementStaging,
     ocr_service: OcrService,
     allow_upload_overlap: bool = False,
-    session_id_hash: str | None = None,
     request_id: str | None = None,
 ) -> DraftFileMutationResult:
     operation_id = str(uuid4())
@@ -1107,9 +1056,9 @@ async def recognize_draft_file(
                 file=file,
                 actor=actor,
                 expected_revision=expected_revision,
-                session_id_hash=session_id_hash,
             )
         marker_data: dict[str, object] = {_OCR_RUNNING_MARKER_KEY: operation_id}
+        marker_data.update(retained_receipt_category(file))
         if request_id:
             marker_data[OCR_RUNNING_REQUEST_ID_KEY] = request_id
         if classification:
@@ -1182,56 +1131,57 @@ async def recognize_draft_file(
     final_status = ReimbursementOcrStatus.COMPLETE
 
     try:
-        with measure_ocr_stage("read_file"):
-            worker_path = await _materialize_cancellation_safe(source, settings, staging)
-        stored = StoredFile(
-            temp_id=file_id,
-            path=worker_path,
-            extension=source.extension,
-            media_type=source.media_type,
-            size=source.size_bytes,
-            original_name=source.original_name,
-        )
-        if auto_classify or is_hotel_bill or is_waybill:
-            payload = await ocr_service.recognize_material_file(
-                stored,
-                reference_year=reference_year,
-                keyword_rules=keyword_rules,
+        async with material_deadline("ocr"):
+            with measure_ocr_stage("read_file"):
+                worker_path = await _materialize_cancellation_safe(source, settings, staging)
+            stored = StoredFile(
+                temp_id=file_id,
+                path=worker_path,
+                extension=source.extension,
+                media_type=source.media_type,
+                size=source.size_bytes,
+                original_name=source.original_name,
             )
-            if is_hotel_bill and not auto_classify:
-                # Explicit purpose is authoritative; OCR is advisory and must
-                # neither replace the purpose nor create an expense result.
-                payload = {
-                    "hotelBillDetails": payload.get(
-                        "hotelBillDetails",
-                        {"warnings": ["HOTEL_BILL_INCOMPLETE", "HOTEL_BILL_REVIEW_REQUIRED"]},
-                    )
-                }
-            elif is_waybill and not auto_classify:
-                details = payload.get("waybillDetails")
-                if isinstance(details, dict) and any(
-                    details.get(key) is not None and details.get(key) != []
-                    for key in ("shipments", "invoiceNumber", "invoiceDate", "total")
-                ):
-                    payload = {"waybillDetails": details}
-                else:
-                    final_status = ReimbursementOcrStatus.FAILED
-                    payload = failed_ocr_result(
-                        file_id, attachment_kind,
-                        "WAYBILL_NOT_RECOGNIZED", "未识别到运单明细，原文件仍可关联",
-                    )
-        elif is_itinerary:
-            payload = await ocr_service.recognize_itinerary_file(
-                stored,
-                reference_year=reference_year,
-            )
-        else:
-            parsed = await ocr_service.recognize_file(
-                stored,
-                reference_year=reference_year,
-                keyword_rules=keyword_rules,
-            )
-            payload = parsed_expense_payload(file_id, parsed)
+            if auto_classify or is_hotel_bill or is_waybill:
+                payload = await ocr_service.recognize_material_file(
+                    stored,
+                    reference_year=reference_year,
+                    keyword_rules=keyword_rules,
+                )
+                if is_hotel_bill and not auto_classify:
+                    # Explicit purpose is authoritative; OCR is advisory and must
+                    # neither replace the purpose nor create an expense result.
+                    payload = {
+                        "hotelBillDetails": payload.get(
+                            "hotelBillDetails",
+                            {"warnings": ["HOTEL_BILL_INCOMPLETE", "HOTEL_BILL_REVIEW_REQUIRED"]},
+                        )
+                    }
+                elif is_waybill and not auto_classify:
+                    details = payload.get("waybillDetails")
+                    if isinstance(details, dict) and any(
+                        details.get(key) is not None and details.get(key) != []
+                        for key in ("shipments", "invoiceNumber", "invoiceDate", "total")
+                    ):
+                        payload = {"waybillDetails": details}
+                    else:
+                        final_status = ReimbursementOcrStatus.FAILED
+                        payload = failed_ocr_result(
+                            file_id, attachment_kind,
+                            "WAYBILL_NOT_RECOGNIZED", "未识别到运单明细，原文件仍可关联",
+                        )
+            elif is_itinerary:
+                payload = await ocr_service.recognize_itinerary_file(
+                    stored,
+                    reference_year=reference_year,
+                )
+            else:
+                parsed = await ocr_service.recognize_file(
+                    stored,
+                    reference_year=reference_year,
+                    keyword_rules=keyword_rules,
+                )
+                payload = parsed_expense_payload(file_id, parsed)
     except asyncio.CancelledError:
         payload = failed_ocr_result(
             file_id,
@@ -1250,7 +1200,6 @@ async def recognize_draft_file(
                 marker=marker,
                 payload=payload,
                 pipeline_input_json=pipeline_input_json,
-                session_id_hash=session_id_hash,
                 request_id=request_id,
                 previous=source,
             )
@@ -1286,7 +1235,6 @@ async def recognize_draft_file(
             final_status=final_status,
             payload=payload,
             pipeline_input_json=pipeline_input_json,
-            session_id_hash=session_id_hash,
             request_id=request_id,
         )
     except ApiError as exc:
@@ -1297,352 +1245,10 @@ async def recognize_draft_file(
             file_id=file_id,
             marker=marker,
             request_id=request_id,
-            session_ended=exc.status_code == 401,
+            error=exc,
             previous=source,
         )
         raise
-
-
-def _bundle_preview_manifest(
-    database: Session,
-    *,
-    actor: DraftActor,
-    draft_id: str,
-    expected_revision: int,
-) -> tuple[list[ReceiptBundleEntry], AttachmentContext]:
-    # Only the workspace actor can read original material, including a locked draft.
-    require_owned_draft(database, draft_id=draft_id, actor=actor)
-    draft = require_previewable_draft(
-        database,
-        actor=actor,
-        draft_id=draft_id,
-        expected_revision=expected_revision,
-    )
-    _, files, _ = list_draft_files(database, draft_id=draft_id, actor=actor)
-    by_id = {file.id: file for file in files if file.file_status == "ACTIVE"}
-    if draft.status == ReimbursementDraftStatus.LOCKED.value:
-        submission = database.scalar(
-            select(ReimbursementSubmission).where(ReimbursementSubmission.draft_id == draft.id)
-        )
-        if submission is None:
-            raise ApiError(
-                "REIMBURSEMENT_DRAFT_CORRUPTED", "锁定报销缺少提交快照，请联系管理员", 500
-            )
-        locked = parse_locked_submission_snapshot(draft, submission)
-        originals = locked.original_files
-        if any(source.draft_file_id not in by_id for source in originals):
-            raise ApiError(
-                "REIMBURSEMENT_BUNDLE_UNAVAILABLE", "原件已清理，请在钉钉 OA 查看票据汇总", 409
-            )
-        manifest = [ReceiptBundleEntry.from_snapshot(item) for item in originals]
-    else:
-        draft_input = ReimbursementDraftInput.model_validate_json(draft.input_json)
-        require_complete_draft_input(draft_input)
-        validate_draft_file_references(
-            database,
-            draft_id=draft.id,
-            draft_input=draft_input,
-            require_terminal_disposition=True,
-        )
-        if draft.kind == "general":
-            catalog = get_general_catalog(database)
-            require_general_draft_options(draft, catalog)
-            subjects = general_options(catalog, "subjects")
-            order = general_detail_order(draft_input.items, subjects)
-            ordered_items = [draft_input.items[index] for index in order]
-        else:
-            ordered_items = sorted(
-                draft_input.items,
-                key=lambda item: expense_output_sort_key(item.date, item.category),
-            )
-        ranks = {
-            file_id: index
-            for index, file_id in enumerate(expense_attachment_ids(ordered_items))
-        }
-        ordered_files = sorted(
-            by_id.values(), key=lambda file: (ranks.get(file.id, len(ranks)), file.sort_order)
-        )
-        manifest = [
-            ReceiptBundleEntry(
-                file_name=file.original_name,
-                file_type=file.extension,
-                storage_key=file.storage_key,
-                size_bytes=file.size_bytes,
-                sha256=file.sha256,
-            )
-            for file in ordered_files
-        ]
-    return manifest, "locked" if draft.status == ReimbursementDraftStatus.LOCKED else "draft"
-
-
-async def generate_draft_bundle_preview(
-    *,
-    actor: DraftActor,
-    draft_id: str,
-    expected_revision: int,
-    staging: ReimbursementStaging,
-    session_factory: sessionmaker[Session],
-    runner: KillableProcessRunner,
-    worker_limits: dict[str, int],
-) -> bytes:
-    with session_factory() as database:
-        manifest, context = _bundle_preview_manifest(
-            database, actor=actor, draft_id=draft_id, expected_revision=expected_revision
-        )
-
-    try:
-        content = await runner.run(
-            render_receipt_bundle, manifest, staging, worker_limits, context,
-            timeout_seconds=BUNDLE_TIMEOUT_SECONDS,
-        )
-    except ProcessJobBusy as exc:
-        raise ApiError("DOCUMENT_PREVIEW_BUSY", "文档预览正在生成，请稍后重试", 429) from exc
-    except ProcessJobTimeout as exc:
-        raise ApiError("DOCUMENT_PREVIEW_TIMEOUT", "票据汇总预览生成超时，请重试", 504) from exc
-    except ProcessJobResourceLimit as exc:
-        raise ApiError("DOCUMENT_PREVIEW_UNAVAILABLE", "票据汇总暂时无法预览，请重试", 503) from exc
-    if not isinstance(content, bytes):
-        raise ApiError(*content)
-    # Ordinary expense templates can change independently of the draft revision.
-    with session_factory() as database:
-        current = _bundle_preview_manifest(
-            database, actor=actor, draft_id=draft_id, expected_revision=expected_revision
-        )
-        if current != (manifest, context):
-            raise ApiError(
-                "REIMBURSEMENT_PREVIEW_CHANGED", "报销选项或材料已更新，请重新预览", 409
-            )
-    return content
-
-
-def _recover_excel_preview_ocr(
-    session_factory: sessionmaker[Session],
-    *,
-    login: SessionIdentity,
-    actor: DraftActor,
-    draft_id: str,
-    expected_revision: int,
-    ocr_timeout_seconds: int,
-) -> None:
-    with session_factory() as database:
-        database.connection().exec_driver_sql("BEGIN IMMEDIATE")
-        login.require_active(database)
-        draft = require_previewable_draft(
-            database, actor=actor, draft_id=draft_id, expected_revision=expected_revision,
-        )
-        if draft.status != ReimbursementDraftStatus.LOCKED.value and recover_stale_running_ocr(
-            database, draft_id=draft.id, ocr_timeout_seconds=ocr_timeout_seconds,
-        ):
-            # Keep the OCR retry available even if this draft cannot be rendered yet.
-            login.require_active(database)
-            database.commit()
-
-
-async def generate_draft_excel_preview(
-    *,
-    actor: DraftActor,
-    employee_name: str,
-    draft_id: str,
-    expected_revision: int,
-    settings: Settings,
-    session_factory: sessionmaker[Session],
-    as_pdf: bool = False,
-    ocr_recovery_session: SessionIdentity | None = None,
-) -> WorkbookResult:
-    if ocr_recovery_session is not None:
-        await run_preview_workbook_step(partial(
-            _recover_excel_preview_ocr,
-            session_factory,
-            login=ocr_recovery_session,
-            actor=actor,
-            draft_id=draft_id,
-            expected_revision=expected_revision,
-            ocr_timeout_seconds=settings.ocr_operation_timeout_seconds,
-        ))
-    with session_factory() as database:
-        snapshot = _workbook_preview_snapshot(
-            database,
-            actor=actor,
-            employee_name=employee_name,
-            draft_id=draft_id,
-            expected_revision=expected_revision,
-            settings=settings,
-        )
-
-    build_workbook = partial(
-        generate_expense_workbook,
-        template_path=settings.excel_template_path,
-        employee_name=snapshot.excel.employee_name,
-        department_name=snapshot.excel.department_name,
-        project=snapshot.excel.project,
-        trip=snapshot.excel.trip,
-        items=snapshot.excel.items,
-        subsidy=snapshot.excel.subsidy,
-        totals=snapshot.excel.totals,
-        trips=snapshot.excel.trips,
-        subsidies=snapshot.excel.subsidies,
-        detailed_subsidies=snapshot.excel.detailed_subsidies,
-        compact_subsidies=snapshot.excel.compact_subsidies,
-        attendance_description_format=snapshot.excel.attendance_description_format,
-        detail_order=snapshot.excel.detail_order,
-        expense_labels=snapshot.excel.expense_labels,
-        subject_labels=snapshot.excel.subject_labels,
-    )
-    if as_pdf:
-        async def build_pdf() -> bytes:
-            workbook = await run_preview_workbook_step(build_workbook)
-            return await render_workbook_pdf(workbook.content, prepare_spool_directory(settings))
-
-        pdf = await generate_document_preview(build_pdf)
-        result = WorkbookResult(content=pdf, filename="报销单.pdf")
-    else:
-        result = await asyncio.to_thread(build_workbook)
-        if snapshot.filename:
-            result = replace(result, filename=snapshot.filename)
-
-    # Check the saved content after the final rendering step, including PDF conversion.
-    with session_factory() as database:
-        current = require_previewable_draft(
-            database,
-            draft_id=draft_id,
-            actor=actor,
-            expected_revision=expected_revision,
-        )
-        if current.input_json != snapshot.canonical_input_json:
-            raise _revision_conflict_error()
-        # Both travel subsidy rates and general expense options can change
-        # independently of the saved draft revision.
-        if current.status != ReimbursementDraftStatus.LOCKED.value:
-            latest = _workbook_preview_snapshot(
-                database,
-                actor=actor,
-                employee_name=employee_name,
-                draft_id=draft_id,
-                expected_revision=expected_revision,
-                settings=settings,
-            )
-            if latest != snapshot:
-                raise ApiError(
-                    "REIMBURSEMENT_PREVIEW_CHANGED", "报销金额、选项或材料已更新，请重新预览", 409
-                )
-    return result
-
-
-def _workbook_preview_snapshot(
-    database: Session,
-    *,
-    actor: DraftActor,
-    employee_name: str,
-    draft_id: str,
-    expected_revision: int,
-    settings: Settings,
-) -> WorkbookPreviewSnapshot:
-    draft = require_previewable_draft(
-        database,
-        draft_id=draft_id,
-        actor=actor,
-        expected_revision=expected_revision,
-    )
-    if draft.status == ReimbursementDraftStatus.LOCKED.value:
-        submission = database.scalar(
-            select(ReimbursementSubmission).where(ReimbursementSubmission.draft_id == draft.id)
-        )
-        if submission is None:
-            raise ApiError(
-                "REIMBURSEMENT_DRAFT_CORRUPTED",
-                "锁定报销缺少提交快照，请联系管理员",
-                500,
-            )
-        submission_snapshot = parse_locked_submission_snapshot(draft, submission)
-        verify_excel_template(submission_snapshot, settings.excel_template_path)
-        return WorkbookPreviewSnapshot(
-            canonical_input_json=draft.input_json,
-            excel=snapshot_excel_input(submission_snapshot),
-            filename=submission_snapshot.excel.file_name,
-        )
-    try:
-        draft_input = ReimbursementDraftInput.model_validate_json(draft.input_json)
-    except ValidationError as exc:
-        raise ApiError(
-            "REIMBURSEMENT_DRAFT_INVALID",
-            "报销内容无法生成 Excel，请重新确认填写内容",
-            409,
-        ) from exc
-    if len(draft_input.items) > settings.expense_max_items:
-        raise ApiError(
-            "TOO_MANY_EXPENSE_LINES",
-            f"当前部署每张报销单最多处理 {settings.expense_max_items} 条费用明细",
-            422,
-        )
-    # A locked draft keeps the exact receipt counts and evidence it was reviewed with.
-    if draft.locked_at is None:
-        draft_input = apply_ocr_evidence(database, draft_id=draft.id, draft_input=draft_input)
-    require_complete_draft_input(draft_input)
-    catalog = (
-        get_general_catalog if draft.kind == "general" else require_submission_ready_catalog
-    )(database)
-    if catalog.is_general:
-        require_general_draft_options(draft, catalog)
-    calculation = validate_and_calculate_input(
-        database,
-        catalog=catalog,
-        draft_input=draft_input,
-        max_items=settings.expense_max_items,
-    )
-    draft_input = ReimbursementDraftInput.model_validate(calculation.input_data)
-    validate_draft_file_references(
-        database,
-        draft_id=draft.id,
-        draft_input=draft_input,
-        require_terminal_disposition=True,
-        require_submission_proofs=False,
-    )
-    if catalog.is_general and not database.scalar(
-        select(ReimbursementDraftFile.id)
-        .where(
-            ReimbursementDraftFile.draft_id == draft.id,
-            ReimbursementDraftFile.file_status == ReimbursementDraftFileStatus.ACTIVE.value,
-        )
-        .limit(1)
-    ):
-        raise ApiError("REIMBURSEMENT_DRAFT_NOT_READY", "请先上传至少一个有效附件", 409)
-    project = ResolvedProject(
-        display_text=draft_input.project.text, filename_component=draft_input.project.text
-    )
-    subsidies = calculate_trip_subsidies(
-        database,
-        request_trips(trip=draft_input.trip, trips=draft_input.trips),
-    )
-    subsidy = subsidies[0] if draft_input.trip is not None and len(subsidies) == 1 else None
-    totals = calculate_expense_totals(complete_expense_items(draft_input), subsidies)
-    output_trips = merge_overlapping_subsidy_trips(
-        request_trips(trip=draft_input.trip, trips=draft_input.trips)
-    )
-    subject_labels, expense_labels = (), ()
-    order = "current"
-    if catalog.is_general:
-        subjects = general_options(catalog, "subjects")
-        subject_labels = tuple(option.label for option in subjects)
-        order = general_detail_order(draft_input.items, subjects)
-        by_value = {option.value: option.label for option in subjects}
-        expense_labels = tuple(by_value[draft_input.items[index].subject_value] for index in order)
-    return WorkbookPreviewSnapshot(
-        canonical_input_json=draft.input_json,
-        excel=ExcelGenerationInput(
-            employee_name=employee_name,
-            department_name=draft.department_name,
-            project=project,
-            trip=output_trips[0] if draft_input.trip is not None and output_trips else None,
-            trips=tuple(output_trips) if draft_input.trips else (),
-            items=tuple(complete_expense_items(draft_input)),
-            subsidy=subsidy,
-            subsidies=tuple(subsidies),
-            totals=totals,
-            detail_order=order,
-            subject_labels=subject_labels,
-            expense_labels=expense_labels,
-        ),
-    )
 
 
 def _inspect_upload_spool(
@@ -1684,23 +1290,25 @@ async def _write_staging_cancellation_safe(
     *,
     expected_size: int,
 ) -> StagedObject:
-    task = asyncio.create_task(
-        asyncio.to_thread(
-            staging.write_stream,
-            reservation.staging,
-            source,
-            expected_size=expected_size,
-        )
+    # Shutdown cancels all Tasks, including a shielded to_thread wrapper.
+    # Keep the executor Future so completion still means the writer stopped.
+    write = partial(
+        staging.write_stream, reservation.staging, source, expected_size=expected_size,
     )
+    writer = asyncio.get_running_loop().run_in_executor(None, copy_context().run, write)
     try:
-        return await asyncio.shield(task)
+        return await asyncio.shield(writer)
     except asyncio.CancelledError:
-        # Never race reservation cleanup against the thread that may still be
-        # linking the final object.
-        try:
-            await task
-        except Exception:
-            pass
+        # Repeated cancellation must not release the directory guard while
+        # the thread can still publish the final object.
+        with anyio.CancelScope(shield=True):
+            while not writer.done():
+                try:
+                    await asyncio.wait((writer,))
+                except asyncio.CancelledError:
+                    continue
+            if not writer.cancelled():
+                writer.exception()
         raise
 
 
@@ -1759,7 +1367,7 @@ def _delete_file_and_release_quota(
             )
         )
         if file is None:
-            raise _revision_conflict_error()
+            raise file_revision_conflict_error()
         file.file_status = ReimbursementDraftFileStatus.PURGED.value
         file.part_storage_key = None
         file.reservation_expires_at = None
@@ -1837,7 +1445,6 @@ def _finish_ocr(
     final_status: ReimbursementOcrStatus,
     payload: dict[str, object],
     pipeline_input_json: str | None = None,
-    session_id_hash: str | None = None,
     request_id: str | None = None,
 ) -> DraftFileMutationResult:
     failure = payload.get("error")
@@ -1856,7 +1463,6 @@ def _finish_ocr(
             actor=actor,
             expected_revision=operation_revision,
             pipeline_input_json=pipeline_input_json,
-            session_id_hash=session_id_hash,
         )
         file = database.scalar(
             select(ReimbursementDraftFile).where(
@@ -1918,6 +1524,9 @@ def _finish_ocr(
         )
         if edits is not None and edits.get("kind") == effective_kind:
             payload[MATERIAL_EDITS_KEY] = edits
+        # Recognizing a supporting document cannot replace the original receipt evidence.
+        if final_status == ReimbursementOcrStatus.FAILED or effective_kind != "expense":
+            payload.update(retained_receipt_category(file))
         file.ocr_status = final_status.value
         file.ocr_result_json = json.dumps(
             payload,
@@ -2002,19 +1611,26 @@ def _mark_ocr_interrupted(
     file_id: str,
     marker: str,
     request_id: str | None,
-    session_ended: bool = False,
+    error: ApiError,
     previous: DraftFileSnapshot | None = None,
 ) -> None:
+    if error.status_code == 401:
+        code, message = "OCR_CANCELLED", "登录已失效，识别已中断，请重试"
+    elif error.code == "REIMBURSEMENT_DELEGATION_FORBIDDEN":
+        code, message = "OCR_CANCELLED", "代报权限已失效，识别已中断，请恢复权限后重试"
+    else:
+        code, message = "OCR_RESULT_CONFLICT", "报销内容在识别期间已变更，请重试"
+        previous = None
     _settle_interrupted_ocr_without_revision(
         session_factory,
         actor,
         draft_id,
         file_id,
         marker,
-        "OCR_CANCELLED" if session_ended else "OCR_RESULT_CONFLICT",
-        "登录已失效，识别已中断，请重试" if session_ended else "报销内容在识别期间已变更，请重试",
+        code,
+        message,
         request_id=request_id,
-        previous=previous if session_ended else None,
+        previous=previous,
     )
 
 
@@ -2028,7 +1644,6 @@ def _settle_cancelled_ocr(
     marker: str,
     payload: dict[str, object],
     pipeline_input_json: str | None = None,
-    session_id_hash: str | None = None,
     request_id: str | None = None,
     previous: DraftFileSnapshot | None = None,
 ) -> None:
@@ -2043,7 +1658,6 @@ def _settle_cancelled_ocr(
             final_status=ReimbursementOcrStatus.FAILED,
             payload=payload,
             pipeline_input_json=pipeline_input_json,
-            session_id_hash=session_id_hash,
             request_id=request_id,
         )
     except ApiError as exc:
@@ -2054,7 +1668,7 @@ def _settle_cancelled_ocr(
             file_id=file_id,
             marker=marker,
             request_id=request_id,
-            session_ended=exc.status_code == 401,
+            error=exc,
             previous=previous,
         )
 
@@ -2083,15 +1697,7 @@ def _pipeline_input_hash(input_json: str) -> str:
 
 def _input_references_file(input_json: str, file_id: str) -> bool:
     value = ReimbursementDraftInput.model_validate_json(input_json)
-    return file_id in value.dismissed_ocr_file_ids or any(
-        item.source_file_id == file_id
-        or file_id in item.itinerary_file_ids
-        or file_id in item.payment_proof_file_ids
-        or file_id in item.hotel_bill_file_ids
-        or file_id in item.waybill_file_ids
-        or file_id in item.receipt_attachment_file_ids
-        for item in value.items
-    )
+    return file_id in value.dismissed_ocr_file_ids or file_id in expense_attachment_ids(value.items)
 
 
 def _pipeline_not_allowed_error() -> ApiError:
@@ -2109,7 +1715,6 @@ def _admit_pipeline_ocr(
     file: ReimbursementDraftFile,
     actor: DraftActor,
     expected_revision: int,
-    session_id_hash: str | None,
 ) -> str:
     payload = json.loads(file.ocr_result_json) if file.ocr_result_json else {}
     classification = material_classification(file.ocr_result_json)
@@ -2130,14 +1735,13 @@ def _admit_pipeline_ocr(
     if expected_revision > draft.revision or payload.get(
         _PIPELINE_INPUT_HASH_KEY
     ) != _pipeline_input_hash(draft.input_json):
-        raise _revision_conflict_error()
+        raise file_revision_conflict_error()
     _guard_ocr_draft(
         database,
         draft=draft,
         actor=actor,
         expected_revision=expected_revision,
         pipeline_input_json=draft.input_json,
-        session_id_hash=session_id_hash,
     )
     return draft.input_json
 
@@ -2149,7 +1753,6 @@ def _guard_ocr_draft(
     actor: DraftActor,
     expected_revision: int,
     pipeline_input_json: str | None,
-    session_id_hash: str | None,
 ) -> None:
     # Claim a write lock before reading the file marker or changing classification.
     # Ordinary retries require the exact revision; only initial pipeline OCR may
@@ -2178,24 +1781,12 @@ def _guard_ocr_draft(
         .execution_options(synchronize_session=False)
     )
     if guarded.rowcount != 1:
-        raise _revision_conflict_error()
+        raise file_revision_conflict_error()
     # The guarded pipeline operation deliberately allows a concurrently
     # reserved upload to advance the global revision. Read the locked row's
     # latest value instead of returning the pre-UPDATE ORM snapshot.
     database.refresh(draft)
-    if actor.operator_user_id is not None:
-        actor.require_current_delegation(database)
-    elif session_id_hash is not None:
-        active_session = database.scalar(
-            select(UserSession.session_id_hash).where(
-                UserSession.session_id_hash == session_id_hash,
-                UserSession.corp_id == actor.corp_id,
-                UserSession.dingtalk_user_id == actor.user_id,
-                UserSession.expires_at > now,
-            )
-        )
-        if active_session is None:
-            raise ApiError("UNAUTHORIZED", "登录状态已失效，请重新进入", 401)
+    actor.require_current_access(database)
 
 
 def _snapshot(file: ReimbursementDraftFile) -> DraftFileSnapshot:
@@ -2227,15 +1818,7 @@ def _snapshot(file: ReimbursementDraftFile) -> DraftFileSnapshot:
 
 def _require_revision(draft: ReimbursementDraft, expected_revision: int) -> None:
     if draft.revision != expected_revision:
-        raise _revision_conflict_error()
-
-
-def _revision_conflict_error() -> ApiError:
-    return ApiError(
-        "REIMBURSEMENT_DRAFT_REVISION_CONFLICT",
-        "报销内容已在其他操作中更新，请刷新后重试",
-        409,
-    )
+        raise file_revision_conflict_error()
 
 
 def _file_not_found_error() -> ApiError:
@@ -2247,6 +1830,8 @@ def _file_not_found_error() -> ApiError:
 
 
 def map_reimbursement_storage_error(exc: Exception) -> ApiError:
+    if isinstance(exc, StagingRecoveryBusy):
+        return ApiError("UPLOAD_BUSY", "报销材料正在清理，请稍后重试", 429)
     if isinstance(exc, ReimbursementQuotaExceeded):
         return ApiError(
             "REIMBURSEMENT_STORAGE_FULL",
@@ -2254,7 +1839,7 @@ def map_reimbursement_storage_error(exc: Exception) -> ApiError:
             503,
         )
     if isinstance(exc, ReimbursementReservationConflict):
-        return _revision_conflict_error()
+        return file_revision_conflict_error()
     if isinstance(exc, StagingLimitExceeded):
         return ApiError("FILE_TOO_LARGE", "单个文件超过大小限制", 413)
     if isinstance(

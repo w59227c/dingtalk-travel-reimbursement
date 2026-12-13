@@ -1,6 +1,7 @@
 import asyncio
 import io
 import json
+from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path
 from threading import Event
@@ -30,7 +31,7 @@ from app.models.session import UserSession
 from app.models.setting import Setting
 from app.schemas.reimbursements import ReimbursementDraftInput
 from app.services.oa_reimbursement_payload import parse_snapshot
-from app.services.reimbursement_drafts import validate_draft_file_references
+from app.services.reimbursement_evidence import validate_draft_file_references
 from app.services.sessions import SessionIdentity
 
 pytest_plugins = ["test_oa_reimbursement_integration"]
@@ -127,7 +128,7 @@ def test_attachment_previews_use_saved_revision_without_submitting(
 def test_workbook_build_keeps_the_pdf_slot_until_cancellation_finishes(
     enabled_manual_worker_client, monkeypatch,
 ):
-    from app.services import document_preview, reimbursement_files
+    from app.services import document_preview, excel_generator, reimbursement_preview
     from app.services.excel_generator import WorkbookResult
 
     client = enabled_manual_worker_client
@@ -146,13 +147,14 @@ def test_workbook_build_keeps_the_pdf_slot_until_cancellation_finishes(
 
         build = MagicMock(side_effect=build_workbook)
         convert = AsyncMock(return_value=b"%PDF-synthetic")
-        monkeypatch.setattr(reimbursement_files, "generate_expense_workbook", build)
-        monkeypatch.setattr(reimbursement_files, "render_workbook_pdf", convert)
+        monkeypatch.setattr(excel_generator, "generate_expense_workbook", build)
+        monkeypatch.setattr(reimbursement_preview, "render_workbook_pdf", convert)
 
         async def preview_excel():
-            return await reimbursement_files.generate_draft_excel_preview(
+            return await reimbursement_preview.generate_draft_excel_preview(
                 actor=PERSONAL_ACTOR, employee_name="合成员工", draft_id=identifier,
                 expected_revision=4, settings=client.app.state.settings,
+                staging=client.app.state.reimbursement_staging,
                 session_factory=client.app.state.database_session_factory, as_pdf=True,
             )
 
@@ -189,7 +191,7 @@ def test_workbook_build_keeps_the_pdf_slot_until_cancellation_finishes(
 def test_cancelled_excel_preview_waits_for_ocr_recovery(
     enabled_manual_worker_client, monkeypatch,
 ):
-    from app.services import reimbursement_files
+    from app.services import excel_generator, reimbursement_preview
 
     client = enabled_manual_worker_client
     identifier, _ = ready_form(client)
@@ -207,11 +209,12 @@ def test_cancelled_excel_preview_waits_for_ocr_recovery(
             loop.call_soon_threadsafe(started.set)
             assert finish.wait(timeout=5)
 
-        monkeypatch.setattr(reimbursement_files, "_recover_excel_preview_ocr", recover)
-        monkeypatch.setattr(reimbursement_files, "generate_expense_workbook", build)
-        preview = asyncio.create_task(reimbursement_files.generate_draft_excel_preview(
+        monkeypatch.setattr(reimbursement_preview, "_recover_excel_preview_ocr", recover)
+        monkeypatch.setattr(excel_generator, "generate_expense_workbook", build)
+        preview = asyncio.create_task(reimbursement_preview.generate_draft_excel_preview(
             actor=PERSONAL_ACTOR, employee_name="合成员工", draft_id=identifier,
             expected_revision=4, settings=client.app.state.settings,
+            staging=client.app.state.reimbursement_staging,
             session_factory=factory, as_pdf=True, ocr_recovery_session=login,
         ))
         try:
@@ -301,7 +304,7 @@ async def test_cancelled_preview_keeps_print_workspace_until_cleanup(stage, tmp_
 def test_closing_attachment_preview_releases_the_shared_slot(
     enabled_manual_worker_client, monkeypatch, kind, stage,
 ):
-    from app.services import document_preview, reimbursement_files
+    from app.services import document_preview, excel_generator, reimbursement_preview
     from app.services.excel_generator import WorkbookResult
 
     client = enabled_manual_worker_client
@@ -333,8 +336,8 @@ def test_closing_attachment_preview_releases_the_shared_slot(
                 return WorkbookResult(content=b"synthetic workbook", filename="synthetic.xlsx")
 
             convert = AsyncMock()
-            monkeypatch.setattr(reimbursement_files, "generate_expense_workbook", run_workbook)
-            monkeypatch.setattr(reimbursement_files, "render_workbook_pdf", convert)
+            monkeypatch.setattr(excel_generator, "generate_expense_workbook", run_workbook)
+            monkeypatch.setattr(reimbursement_preview, "render_workbook_pdf", convert)
         elif stage == "merge":
             async def run_worker(_function, *_args, **_kwargs):
                 try:
@@ -452,11 +455,85 @@ def test_all_excel_preview_paths_enforce_current_state(
             assert response.json()["error"]["code"] == error_code
 
 
+@pytest.mark.parametrize("missing", [False, True])
+def test_editable_excel_and_review_check_saved_originals(
+    enabled_manual_worker_client, missing,
+):
+    client = enabled_manual_worker_client
+    identifier, headers = ready_form(client)
+    base = f"/api/reimbursements/drafts/{identifier}"
+    payload = {"expectedRevision": 4}
+    issued = client.post(f"{base}/excel-preview-ticket", headers=headers, json=payload)
+    assert issued.status_code == 200, issued.text
+    ticket = issued.json()["data"]
+    with client.app.state.database_session_factory() as database:
+        file = database.query(ReimbursementDraftFile).filter_by(draft_id=identifier).first()
+        path = client.app.state.reimbursement_staging.root / file.storage_key
+    original = path.read_bytes()
+    if missing:
+        path.unlink()
+    else:
+        path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+
+    for response in (
+        client.get(f"{base}/excel-preview", params=payload),
+        client.post(f"{base}/excel-preview", headers=headers, json=payload),
+        client.post(f"{base}/excel-preview-ticket", headers=headers, json=payload),
+        client.get(ticket["downloadUrl"], headers={
+            "X-Reimbursement-Download-Token": ticket["downloadToken"],
+        }),
+        client.post(f"{base}/attachment-preview/excel", headers=headers, json=payload),
+        client.post(f"{base}/review", headers=headers, json=payload),
+    ):
+        assert response.status_code == 409, response.request.url.path
+        assert response.json()["error"]["code"] == "REIMBURSEMENT_DRAFT_FILE_CHANGED"
+    assert client.get(base).json()["data"]["revision"] == 4
+    path.write_bytes(original)
+    reviewed = client.post(f"{base}/review", headers=headers, json=payload)
+    assert reviewed.status_code == 200, reviewed.text
+    assert reviewed.json()["data"]["status"] == "REVIEW_READY"
+
+
+@pytest.mark.parametrize("action", ["excel-preview", "excel-preview-ticket", "review"])
+def test_file_checks_allow_concurrent_writes_and_reject_new_metadata(
+    enabled_manual_worker_client, monkeypatch, action,
+):
+    client = enabled_manual_worker_client
+    identifier, headers = ready_form(client)
+    staging = client.app.state.reimbursement_staging
+    read = staging.open_verified
+    changed = False
+
+    @contextmanager
+    def check_then_change(key, **kwargs):
+        nonlocal changed
+        with read(key, **kwargs) as stream:
+            yield stream
+        if not changed:
+            with client.app.state.database_session_factory() as writer:
+                writer.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                file = writer.query(ReimbursementDraftFile).filter_by(storage_key=key).one()
+                file.sha256 = "b" * 64
+                writer.commit()
+            changed = True
+
+    monkeypatch.setattr(staging, "open_verified", check_then_change)
+    base = f"/api/reimbursements/drafts/{identifier}"
+    response = client.post(f"{base}/{action}", headers=headers, json={"expectedRevision": 4})
+    assert changed
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == (
+        "REIMBURSEMENT_DRAFT_FILE_CHANGED"
+        if action == "review" else "REIMBURSEMENT_PREVIEW_CHANGED"
+    )
+    assert client.get(base).json()["data"]["revision"] == 4
+
+
 @pytest.mark.parametrize("route", ["post", "get", "native", "pdf", "locked-history"])
 def test_excel_rechecks_subsidy_rates_after_rendering_unless_frozen(
     enabled_manual_worker_client, monkeypatch, route,
 ):
-    from app.services import reimbursement_files
+    from app.services import excel_generator, reimbursement_preview
 
     client = enabled_manual_worker_client
     identifier, headers = ready_form(client)
@@ -487,7 +564,7 @@ def test_excel_rechecks_subsidy_rates_after_rendering_unless_frozen(
         action = "attachment-preview/excel" if route == "pdf" else "excel-preview"
         return client.post(f"{base}/{action}", headers=headers, json=payload)
 
-    generate = reimbursement_files.generate_expense_workbook
+    generate = excel_generator.generate_expense_workbook
     rendered = []
 
     def change_rate_after_generation(**kwargs):
@@ -507,9 +584,9 @@ def test_excel_rechecks_subsidy_rates_after_rendering_unless_frozen(
         return b"%PDF-synthetic"
 
     monkeypatch.setattr(
-        reimbursement_files, "generate_expense_workbook", change_rate_after_generation,
+        excel_generator, "generate_expense_workbook", change_rate_after_generation,
     )
-    monkeypatch.setattr(reimbursement_files, "render_workbook_pdf", convert)
+    monkeypatch.setattr(reimbursement_preview, "render_workbook_pdf", convert)
     first = download()
     assert rendered == [818.39]
     if route == "locked-history":
@@ -526,17 +603,17 @@ def test_excel_rechecks_subsidy_rates_after_rendering_unless_frozen(
 def test_preview_rechecks_access_after_generation_without_a_revision_change(
     enabled_manual_worker_client, monkeypatch, state
 ):
-    from app.services import reimbursement_files
+    from app.services import excel_generator
 
     client = enabled_manual_worker_client
     identifier, headers = ready_form(client)
-    generate = reimbursement_files.generate_expense_workbook
+    generate = excel_generator.generate_expense_workbook
 
     def change_during_generation(**kwargs):
         change_preview_state(client, identifier, state)
         return generate(**kwargs)
 
-    monkeypatch.setattr(reimbursement_files, "generate_expense_workbook", change_during_generation)
+    monkeypatch.setattr(excel_generator, "generate_expense_workbook", change_during_generation)
     response = client.post(
         f"/api/reimbursements/drafts/{identifier}/excel-preview",
         json={"expectedRevision": 4},

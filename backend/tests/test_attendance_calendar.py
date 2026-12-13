@@ -69,6 +69,37 @@ def items(client):
     return client.get("/api/admin/attendance-calendars").json()["data"]["items"]
 
 
+@pytest.mark.parametrize("source", ["notice", "holiday_cn", "manual"])
+def test_adjacent_year_rest_dates_cannot_replace_the_annual_holiday(client_factory, source):
+    client, headers = admin(client_factory)
+    # The current year still has make-up workdays for this holiday.
+    text = NOTICE_2025.replace("5月1日至5日", "2024年5月1日至5日")
+    body = {"text": text}
+    if source != "notice":
+        days = [day.as_dict() for day in parse_holiday_notice(NOTICE_2025).days]
+        for day in days:
+            if day["name"] == "劳动节" and not day["working"]:
+                day["date"] = day["date"].replace("2025", "2024")
+        if source == "manual":
+            ranges = [
+                dict(name=d["name"], startDate=d["date"], endDate=d["date"], working=d["working"])
+                for d in days
+            ]
+            body = {"text": "", "correction": {"year": 2025, "ranges": ranges}}
+        else:
+            entries = [
+                dict(name=d["name"], date=d["date"], isOffDay=not d["working"]) for d in days
+            ]
+            body = {"text": json.dumps({"year": 2025, "days": entries})}
+    path = "/api/admin/attendance-calendars"
+    plan = client.post(f"{path}/parse", headers=headers, json=body).json()["data"]
+    assert not plan["canSave"]
+    assert "劳动节" in plan["errors"][0]["message"]
+    body.update(previewDigest=plan["previewDigest"], expectedRevisions=plan["expectedRevisions"])
+    assert client.post(f"{path}/apply", headers=headers, json=body).status_code == 422
+    assert not items(client)
+
+
 def test_annual_formats_counts_recommendations_and_weekend_combination():
     for text, rest, work in [(NOTICE, 33, 6), (NOTICE_2025, 28, 5)]:
         parsed = parse_holiday_notice(text)
@@ -132,6 +163,39 @@ def test_preview_read_only_apply_reparse_and_lost_response_retry(client_factory)
         raw = database.get(Setting, "attendance_calendar:2026").value
         assert "节假日期间" not in raw and "星期" not in raw
         assert attendance_calendar(database)["years"] == [2026]
+
+
+def test_repairing_a_notice_previews_and_versions_reactivated_adjacent_days(client_factory):
+    client, headers = admin(client_factory)
+    assert save(client, headers, NOTICE_2025.replace("2025", "2018")).status_code == 200
+    assert save(client, headers, CROSS_NOTICE).status_code == 200
+    # Earlier importers accepted incomplete notices that still contributed
+    # valid-looking dates to an already maintained neighbouring year.
+    with client.app.state.database_session_factory() as database:
+        stored = database.get(Setting, "attendance_calendar:2019")
+        record = json.loads(stored.value)
+        record["noticeParts"]["2019"]["days"] = record["days"] = record["days"][:1]
+        stored.value = json.dumps(record)
+        database.commit()
+        assert "2018-12-29" not in attendance_calendar(database)["days"]
+    before = items(client)[0]
+    assert before["year"] == 2018 and before["complete"]
+    assert all(day["date"] != "2018-12-29" for day in before["days"])
+    plan = preview(client, headers, CROSS_NOTICE).json()["data"]
+    change = next(item for item in plan["changes"] if item["year"] == 2018)
+    assert change["changed"]
+    assert [day["date"] for day in change["added"]] == ["2018-12-29", "2018-12-30", "2018-12-31"]
+    assert save(client, headers, CROSS_NOTICE, plan).status_code == 200
+    after = items(client)[0]
+    assert after["days"] == change["days"] and after["revision"] != before["revision"]
+    with client.app.state.database_session_factory() as database:
+        assert attendance_calendar(database)["days"]["2018-12-29"]["working"]
+    assert client.delete(
+        "/api/admin/attendance-calendars/2018",
+        params={"revision": before["revision"]}, headers=headers,
+    ).status_code == 409
+    assert save(client, headers, CROSS_NOTICE, plan).json()["data"]["unchanged"]
+    assert items(client)[0] == after
 
 
 def test_cross_year_merge_replace_delete_preserves_other_sources(client_factory):

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 import {
   reimbursementEditingAvailability, reimbursementOutputAvailability, reimbursementWorkspaceAvailability,
+  reimbursementWorkspaceGuards,
   type ReimbursementOperationState, type ReimbursementOutputInput, type WorkspaceOperationInput,
 } from './reimbursementOperationPolicy'
 
@@ -146,6 +147,34 @@ describe('reimbursement operation policy', () => {
       expect(reimbursementWorkspaceAvailability(observation, editing, workspace()).operationReason).toBe('请等待当前操作完成')
     },
   )
+
+  it.each(['bindingDepartment', 'pendingDepartmentApproval', 'verifyingApprovals'] as const)(
+    'pauses autosave, navigation and record changes during %s while allowing readback', activity => {
+      const observation = state()
+      observation.activity[activity] = true
+      expect(reimbursementWorkspaceGuards(observation)).toEqual({
+        approvalPending: true, navigationBlocked: true, recordChangeBlocked: true, recordReadBlocked: false,
+      })
+    },
+  )
+
+  it.each(['busy', 'saving', 'confirmingReload'] as const)(
+    'temporarily blocks record reads during %s without invalidating open history', activity => {
+      const observation = state()
+      observation.activity[activity] = true
+      expect(reimbursementWorkspaceGuards(observation)).toMatchObject({
+        recordReadBlocked: true, recordChangeBlocked: false,
+      })
+    },
+  )
+
+  it('keeps the current record readable while a new workspace needs confirmation', () => {
+    const observation = state()
+    observation.verification.workspaceUncertain = true
+    expect(reimbursementWorkspaceGuards(observation)).toMatchObject({
+      recordChangeBlocked: true, recordReadBlocked: false, navigationBlocked: false,
+    })
+  })
 
   it('requires department confirmation before reporting concurrent operations', () => {
     const observation = state()

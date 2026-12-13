@@ -1,4 +1,5 @@
-name: dingtalk-travel-reimbursement
+# Existing test hosts must keep their old project name explicitly to reuse old volumes.
+name: dingtalk-travel-reimbursement-test
 
 services:
   backend:

@@ -12,6 +12,8 @@ services:
       APP_ENV: ${APP_ENV:?Set APP_ENV explicitly to development or production}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       DATABASE_URL: ${DATABASE_URL:-sqlite:////app/data/app.db}
+      # Reject overrides outside the mounted volume before running migrations.
+      DATABASE_VOLUME_DIR: /app/data
       # Match the tmpfs mount and the image's TMPDIR, even with a legacy .env.
       TEMP_DIR: /tmp/expense
       # The volume target is intentionally fixed: overriding this inside Compose

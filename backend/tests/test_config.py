@@ -89,6 +89,28 @@ def test_global_temp_quota_must_reserve_tmpfs_headroom() -> None:
         Settings(temp_storage_max_bytes=1024 * 1024 * 1024)
 
 
+def test_upload_limits_leave_room_for_a_full_size_multipart_file(settings_factory) -> None:
+    limit = 20 * 1024**2
+    for overhead in (0, 1, 1535):
+        with pytest.raises(ValidationError, match="UPLOAD_MAX_REQUEST_BYTES"):
+            settings_factory(upload_max_file_bytes=limit, upload_max_request_bytes=limit + overhead)
+    accepted = settings_factory(upload_max_file_bytes=limit, upload_max_request_bytes=limit + 1536)
+    assert accepted.upload_max_file_bytes == limit
+
+
+def test_upload_limit_cannot_exceed_nginx_even_with_larger_backend_requests(settings_factory):
+    proxy = 25 * 1024**2
+    production = {
+        "app_env": "production",
+        "session_cookie_secure": True,
+        "upload_max_request_bytes": proxy * 2,
+    }
+    with pytest.raises(ValidationError, match="UPLOAD_MAX_FILE_BYTES.*Nginx"):
+        settings_factory(**production, upload_max_file_bytes=proxy - 1535)
+    accepted = settings_factory(**production, upload_max_file_bytes=proxy - 1536)
+    assert accepted.upload_max_file_bytes == proxy - 1536
+
+
 def test_upload_receive_deadline_is_finite_bounded_and_wired_for_deployment() -> None:
     assert Settings().upload_receive_timeout_seconds == 90
     for invalid in (0, -1, 301, float("inf"), float("nan")):
@@ -101,12 +123,15 @@ def test_upload_receive_deadline_is_finite_bounded_and_wired_for_deployment() ->
 
 
 def test_reimbursement_staging_quota_covers_one_complete_submission() -> None:
+    minimum = (100 + 20 + 20) * 1024 * 1024
     with pytest.raises(ValidationError, match="REIMBURSEMENT_STAGING_MAX_BYTES"):
         Settings(
             session_max_bytes=100 * 1024 * 1024,
             upload_max_file_bytes=20 * 1024 * 1024,
-            reimbursement_staging_max_bytes=119 * 1024 * 1024,
+            reimbursement_staging_max_bytes=minimum - 1,
         )
+    settings = Settings(reimbursement_staging_max_bytes=minimum)
+    assert settings.reimbursement_staging_minimum_free_bytes == minimum
 
     with pytest.raises(ValidationError, match="REIMBURSEMENT_STAGING_DIR"):
         Settings(reimbursement_staging_dir=Path("/tmp/.."))

@@ -26,6 +26,11 @@ export function apiErrorCode(error: unknown): string | null {
   return typeof code === 'string' && code ? code : null
 }
 
+export function isDelegationContextError(error: unknown): boolean {
+  const code = apiErrorCode(error)
+  return code === 'REIMBURSEMENT_DELEGATION_FORBIDDEN' || code === 'REIMBURSEMENT_CONTEXT_INVALID'
+}
+
 const expectedInputErrorCodes = new Set([
   'EMPTY_FILE', 'FILE_TOO_LARGE', 'UNSUPPORTED_FILE_TYPE', 'MULTI_PAGE_PDF_UNSUPPORTED', 'INVALID_PDF',
   'REIMBURSEMENT_FILE_LIMIT', 'REIMBURSEMENT_STORAGE_LIMIT', 'REIMBURSEMENT_FILE_DUPLICATE',

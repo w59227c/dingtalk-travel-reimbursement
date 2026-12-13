@@ -18,6 +18,7 @@ from openpyxl import load_workbook
 from PIL import Image
 from sqlalchemy import delete, event, func, select, update
 from sqlalchemy.orm import Session
+from starlette.datastructures import UploadFile
 
 from app.api import reimbursement_files as reimbursement_files_api
 from app.core.errors import ApiError
@@ -35,7 +36,7 @@ from app.models.session import UserSession
 from app.ocr.engine import FakeOcrEngine
 from app.ocr.types import OcrLine
 from app.schemas.reimbursements import ReimbursementDraftInput
-from app.services import reimbursement_files
+from app.services import reimbursement_files, reimbursement_preview
 from app.services.dingtalk import DepartmentIdentity, DingTalkIdentity
 from app.services.file_coordination import SessionFilesRetired, UploadBusy
 from app.services.reimbursement_drafts import DraftActor
@@ -681,7 +682,8 @@ def test_upload_quota_failure_creates_no_persistent_bytes(client_factory) -> Non
         session_max_bytes=4096,
         temp_storage_max_bytes=16384,
         temp_storage_reserve_bytes=8192,
-        reimbursement_staging_max_bytes=8192,
+        # Two full originals fit, leaving exactly the PDF and workbook reserve.
+        reimbursement_staging_max_bytes=16384,
     )
     csrf = str(mock_login(client)["csrfToken"])
     draft_id = _insert_draft(client)
@@ -719,6 +721,148 @@ def test_upload_quota_failure_creates_no_persistent_bytes(client_factory) -> Non
     ]
     with client.app.state.database_session_factory() as database:
         assert database.scalar(select(func.count()).select_from(ReimbursementDraftFile)) == 2
+
+
+@pytest.mark.parametrize("published", [False, True])
+@pytest.mark.parametrize("cleanup", ["delete", "draft_ttl", "upload_ttl", "restart"])
+def test_cleanup_waits_for_durable_upload_before_releasing_files_and_quota(
+    client_factory, monkeypatch, cleanup, published,
+) -> None:
+    client = client_factory(auth_mock_enabled=True)
+    csrf = str(mock_login(client)["csrfToken"])
+    draft_id = _insert_draft(client)
+    url = f"/api/reimbursements/drafts/{draft_id}"
+    quota = client.app.state.reimbursement_quota
+    staging = client.app.state.reimbursement_staging
+    first = _upload(client, csrf, draft_id, revision=1, name="first.png")
+    assert first.status_code == 201
+    first_id = first.json()["data"]["file"]["id"]
+    write = staging.write_stream
+    ready, resume = Event(), Event()
+
+    def paused_write(*args, **kwargs):
+        result = write(*args, **kwargs) if published else None
+        ready.set()
+        assert resume.wait(10)
+        return result if published else write(*args, **kwargs)
+
+    monkeypatch.setattr(staging, "write_stream", paused_write)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        posting = pool.submit(_upload, client, csrf, draft_id, revision=2, name="second.png")
+        try:
+            assert ready.wait(10)
+            data = client.get(f"{url}/files").json()["data"]
+            assert data["revision"] == 3
+            assert data["pendingUploads"][0]["status"] == "WRITING"
+            usage = quota.usage()
+            if cleanup == "delete":
+                response = client.delete(
+                    url, headers={"X-CSRF-Token": csrf}, params={"expectedRevision": 3},
+                )
+                assert response.status_code == 409
+                assert response.json()["error"]["code"] == "REIMBURSEMENT_FILE_BUSY"
+            elif cleanup == "restart":
+                assert quota.reclaim_interrupted_local_writes() == 0
+            else:
+                delay = timedelta(days=2) if cleanup == "draft_ttl" else timedelta(hours=1)
+                failures = []
+                assert quota.reclaim_expired(now=utc_now() + delay, on_failure=failures.append) == 0
+                assert failures == []
+            assert quota.usage() == usage
+            assert client.get(f"{url}/files").json()["data"] == data
+        finally:
+            resume.set()
+        result = posting.result(timeout=10)
+
+    assert result.status_code == 201, result.text
+    second_id = result.json()["data"]["file"]["id"]
+    for file_id, name in [(first_id, "first.png"), (second_id, "second.png")]:
+        assert client.get(f"{url}/files/{file_id}/content").content == _named_image_bytes(name)
+    assert quota.usage() == usage
+    assert quota.reclaim_interrupted_local_writes() == 0
+    if cleanup == "delete":
+        response = client.delete(
+            url, headers={"X-CSRF-Token": csrf}, params={"expectedRevision": 3},
+        )
+        assert response.status_code == 200
+    else:
+        assert quota.reclaim_expired(now=utc_now() + timedelta(days=2)) == 1
+    assert client.get(url).status_code == 404
+    assert quota.usage().reserved_bytes == 0
+    assert not any(path.is_file() for path in staging.root.rglob("*"))
+
+
+def test_upload_during_directory_cleanup_can_retry_without_a_new_revision(client_factory):
+    client = client_factory(auth_mock_enabled=True)
+    csrf = str(mock_login(client)["csrfToken"])
+    draft_id = _insert_draft(client)
+    with client.app.state.reimbursement_staging.recovery_guard(draft_id, exclusive=True):
+        busy = _upload(client, csrf, draft_id, revision=1)
+        assert busy.status_code == 429
+        assert busy.json()["error"]["code"] == "UPLOAD_BUSY"
+        assert client.app.state.reimbursement_quota.usage().reserved_bytes == 0
+    assert _upload(client, csrf, draft_id, revision=1).status_code == 201
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancellation", ["repeated", "shutdown"])
+async def test_cancel_keeps_draft_reservation_until_disk_writer_finishes(
+    client_factory, monkeypatch, tmp_path, cancellation,
+):
+    client = client_factory(auth_mock_enabled=True)
+    draft_id = _insert_draft(client)
+    quota = client.app.state.reimbursement_quota
+    staging = client.app.state.reimbursement_staging
+    ready, resume = Event(), Event()
+    write = staging.write_stream
+
+    def paused_write(*args, **kwargs):
+        ready.set()
+        assert resume.wait(10)
+        return write(*args, **kwargs)
+
+    monkeypatch.setattr(staging, "write_stream", paused_write)
+    path = tmp_path / "synthetic.png"
+    path.write_bytes(_image_bytes())
+    with path.open("rb") as source:
+        prior_tasks = asyncio.all_tasks()
+        task = asyncio.create_task(reimbursement_files.persist_draft_upload(
+            upload=UploadFile(source, filename=path.name),
+            actor=DraftActor(
+                corp_id="corp-fixed", user_id="mock-user",
+                department_id="100", department_name="测试部门",
+            ),
+            draft_id=draft_id,
+            expected_revision=1,
+            processing_role=ReimbursementDraftFileRole.EXPENSE_SOURCE,
+            settings=client.app.state.settings,
+            session_factory=client.app.state.database_session_factory,
+            quota=quota,
+            staging=staging,
+            process_runner=client.app.state.file_validation_runner,
+        ))
+        try:
+            assert await asyncio.to_thread(ready.wait, 10)
+            if cancellation == "shutdown":
+                # Simulate loop shutdown for the request and all its child tasks.
+                for pending in asyncio.all_tasks() - prior_tasks:
+                    pending.cancel()
+            else:
+                task.cancel()
+                await asyncio.sleep(0)
+                task.cancel()
+            done, _ = await asyncio.wait([task], timeout=0.05)
+            assert not done
+            assert quota.usage().reserved_bytes == path.stat().st_size
+        finally:
+            resume.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    assert quota.usage().reserved_bytes == 0
+    assert not any(path.is_file() for path in staging.root.rglob("*"))
+    with client.app.state.database_session_factory() as database:
+        assert database.scalar(select(ReimbursementDraftFile.file_status)) == "PURGED"
 
 
 def test_upload_revision_drift_discards_written_object_and_reservation(
@@ -1611,6 +1755,45 @@ def test_interrupted_delete_remains_visible_and_is_safely_resumable(
     assert client.app.state.reimbursement_quota.usage().reserved_bytes == 0
 
 
+def test_material_deadline_allows_retry_without_replaying_a_saved_upload(
+    client_factory, monkeypatch,
+) -> None:
+    from app.services import material_deadline
+
+    client = client_factory(auth_mock_enabled=True, ocr_enabled=True, ocr_engine=FakeOcrEngine({}))
+    csrf = str(mock_login(client)["csrfToken"])
+    draft_id = _insert_draft(client)
+    path = f"/api/reimbursements/drafts/{draft_id}/files"
+
+    async def slow(*args, **kwargs):
+        await asyncio.sleep(1)
+        raise AssertionError("request outlived the material deadline")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(material_deadline, "PROCESSING_SECONDS", 0.1)
+        patch.setattr(client.app.state.file_validation_runner, "run", slow)
+        rejected = _upload(client, csrf, draft_id, revision=1)
+    assert rejected.status_code == 504
+    assert rejected.json()["error"]["code"] == "UPLOAD_PROCESSING_TIMEOUT"
+    assert client.app.state.reimbursement_quota.usage().reserved_bytes == 0
+
+    uploaded = _upload(client, csrf, draft_id, revision=1).json()["data"]
+    file_id = uploaded["file"]["id"]
+    with monkeypatch.context() as patch:
+        patch.setattr(material_deadline, "PROCESSING_SECONDS", 0.1)
+        patch.setattr(client.app.state.ocr_service, "recognize_file", slow)
+        response = client.post(
+            f"{path}/{file_id}/ocr", headers={"X-CSRF-Token": csrf},
+            json={"expectedRevision": uploaded["revision"]},
+        )
+    assert response.status_code == 200
+    saved = client.get(path).json()["data"]["items"]
+    assert len(saved) == 1
+    assert saved[0]["id"] == file_id
+    assert saved[0]["ocrStatus"] == "FAILED"
+    assert saved[0]["ocrResult"]["error"]["code"] == "OCR_TIMEOUT"
+
+
 def test_ocr_result_is_persisted_and_recovered_after_restart(client_factory) -> None:
     engine = FakeOcrEngine(
         {
@@ -1650,19 +1833,83 @@ def test_ocr_result_is_persisted_and_recovered_after_restart(client_factory) -> 
     assert recovered["ocrResult"] == data["file"]["ocrResult"]
 
 
-@pytest.mark.parametrize("session_end", ["logout", "expiry"])
+def _delegated_file_context(client, headers, monkeypatch, grant):
+    delegate_draft = _insert_draft(
+        client,
+        owner_user_id="travel-employee",
+        operator_user_id="mock-user",
+        department_id="200",
+        department_name="报销部门",
+    )
+    admin_path = "/api/admin/reimbursement-delegation"
+    previous = client.get(admin_path).json()["data"]["revision"]
+    policy = client.put(
+        admin_path,
+        headers=headers,
+        json={
+            "expectedRevision": previous,
+            "departmentIds": ["100"] if grant == "department" else [],
+            "employeeUserIds": ["mock-user"] if grant == "employee" else [],
+        },
+    )
+    assert policy.status_code == 200, policy.text
+
+    async def employee(user_id, *, fresh=False):
+        if grant == "department" and user_id == "mock-user":
+            return DingTalkIdentity(
+                user_id,
+                "mock-union-id:mock-user",
+                "经办人",
+                (DepartmentIdentity("100", "测试部门"),),
+            )
+        assert user_id == "travel-employee"
+        return DingTalkIdentity(
+            user_id, "beneficiary-union", "报销员工", (DepartmentIdentity("200", "报销部门"),)
+        )
+
+    monkeypatch.setattr(client.app.state.dingtalk_service, "get_employee_identity", employee)
+    context = client.post(
+        "/api/me/reimbursement-context", json={"userId": "travel-employee"}, headers=headers
+    ).json()["data"]["reimbursementContext"]
+
+    def revoke():
+        revoked = client.put(
+            admin_path,
+            headers=headers,
+            json={
+                "expectedRevision": policy.json()["data"]["revision"],
+                "departmentIds": [],
+                "employeeUserIds": [],
+            },
+        )
+        assert revoked.status_code == 200, revoked.text
+
+    return delegate_draft, context, revoke
+
+
+@pytest.mark.parametrize("access_end", ["logout", "expiry", "employee", "department"])
 @pytest.mark.parametrize("with_previous_result", [False, True])
 def test_ocr_completion_requires_the_original_live_session(
-    client_factory, monkeypatch, session_end, with_previous_result,
+    client_factory, monkeypatch, access_end, with_previous_result,
 ):
     engine = FakeOcrEngine({"*": [OcrLine(value, 0.99) for value in (
         "铁路电子客票 G123", "2026年6月30日", "北京南-合肥南", "票价 ￥454.00",
     )]})
-    client = client_factory(auth_mock_enabled=True, ocr_enabled=True, ocr_engine=engine)
+    client = client_factory(
+        auth_mock_enabled=True, admin_user_ids="mock-user", ocr_enabled=True, ocr_engine=engine,
+    )
     csrf = str(mock_login(client)["csrfToken"])
     headers = {"X-CSRF-Token": csrf}
-    draft_id = _insert_draft(client)
-    uploaded = _upload(client, csrf, draft_id, revision=1)
+    delegated = access_end in {"employee", "department"}
+    context = None
+    if delegated:
+        draft_id, context, revoke = _delegated_file_context(
+            client, headers, monkeypatch, access_end,
+        )
+        headers = {**headers, "X-Reimbursement-Context": context}
+    else:
+        draft_id = _insert_draft(client)
+    uploaded = _upload(client, csrf, draft_id, revision=1, reimbursement_context=context)
     upload = uploaded.json()["data"]
     file_id = upload["file"]["id"]
     url = f"/api/reimbursements/drafts/{draft_id}/files/{file_id}/ocr"
@@ -1696,7 +1943,9 @@ def test_ocr_completion_requires_the_original_live_session(
         )
         try:
             assert started.wait(5)
-            if session_end == "logout":
+            if delegated:
+                revoke()
+            elif access_end == "logout":
                 assert client.post("/api/auth/logout", headers=headers).status_code == 200
             else:
                 with client.app.state.database_session_factory() as database:
@@ -1706,7 +1955,11 @@ def test_ocr_completion_requires_the_original_live_session(
             finish.set()
         response = identification.result(timeout=15)
 
-    assert response.status_code == 401, response.text
+    if delegated:
+        assert response.status_code == 403, response.text
+        assert response.json()["error"]["code"] == "REIMBURSEMENT_DELEGATION_FORBIDDEN"
+    else:
+        assert response.status_code == 401, response.text
     with client.app.state.database_session_factory() as database:
         file = database.get(ReimbursementDraftFile, file_id)
         if with_previous_result:
@@ -1847,7 +2100,10 @@ def test_legacy_subsidy_needs_approval_before_excel_preview_and_recalculates_aft
         return catalog
 
     monkeypatch.setattr(reimbursement_files_api, "load_fresh_submission_catalog", fresh_catalog)
-    monkeypatch.setattr(reimbursement_files, "require_submission_ready_catalog", lambda _: catalog)
+    monkeypatch.setattr(
+        reimbursement_preview, "require_submission_ready_catalog", lambda _: catalog,
+    )
+    monkeypatch.setattr(reimbursement_drafts, "load_fresh_submission_catalog", fresh_catalog)
     monkeypatch.setattr(reimbursement_drafts, "require_submission_ready_catalog", lambda _: catalog)
     client = client_factory(auth_mock_enabled=True)
     headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
@@ -1912,10 +2168,9 @@ def test_excel_preview_recovers_stale_ocr_and_requires_explicit_disposition(
 ) -> None:
     from test_reimbursement_drafts import _catalog
 
-    from app.services import reimbursement_files
 
     monkeypatch.setattr(
-        reimbursement_files, "require_submission_ready_catalog", lambda _: _catalog()
+        reimbursement_preview, "require_submission_ready_catalog", lambda _: _catalog()
     )
     client = client_factory(auth_mock_enabled=True)
     csrf = str(mock_login(client)["csrfToken"])
@@ -1930,6 +2185,7 @@ def test_excel_preview_recovers_stale_ocr_and_requires_explicit_disposition(
         file.ocr_status = "RUNNING"
         file.ocr_result_json = json.dumps({
             "operationId": "interrupted-operation", "requestId": "fixture-ocr-before-restart",
+            "categoryId": "local_transport", "transportType": "taxi",
         })
         file.updated_at = utc_now() - timedelta(
             seconds=client.app.state.settings.ocr_operation_timeout_seconds + 31
@@ -1962,6 +2218,7 @@ def test_excel_preview_recovers_stale_ocr_and_requires_explicit_disposition(
     with client.app.state.database_session_factory() as database:
         file = database.get(ReimbursementDraftFile, file_id)
         assert file.ocr_status == "FAILED"
+        assert json.loads(file.ocr_result_json)["categoryId"] == "local_transport"
         assert json.loads(file.ocr_result_json)["error"] == {
             "code": "OCR_INTERRUPTED",
             "message": "材料识别因服务中断未完成，请重新识别或手动处理",
@@ -1997,7 +2254,7 @@ def test_excel_preview_rechecks_authority_before_recovering_ocr(
     from test_reimbursement_drafts import _catalog
 
     monkeypatch.setattr(
-        reimbursement_files, "require_submission_ready_catalog", lambda _: _catalog(),
+        reimbursement_preview, "require_submission_ready_catalog", lambda _: _catalog(),
     )
     client = client_factory(auth_mock_enabled=True)
     headers = {"X-CSRF-Token": str(mock_login(client)["csrfToken"])}
@@ -2081,43 +2338,7 @@ def test_delegated_workspace_restores_its_files_and_native_ticket_rechecks_polic
         department_id="200",
         department_name="报销部门",
     )
-    delegate_draft = _insert_draft(
-        client,
-        owner_user_id="travel-employee",
-        operator_user_id="mock-user",
-        department_id="200",
-        department_name="报销部门",
-    )
-    admin_path = "/api/admin/reimbursement-delegation"
-    previous = client.get(admin_path).json()["data"]["revision"]
-    policy = client.put(
-        admin_path,
-        headers=headers,
-        json={
-            "expectedRevision": previous,
-            "departmentIds": ["100"] if grant == "department" else [],
-            "employeeUserIds": ["mock-user"] if grant == "employee" else [],
-        },
-    )
-    assert policy.status_code == 200, policy.text
-
-    async def employee(user_id, *, fresh=False):
-        if grant == "department" and user_id == "mock-user":
-            return DingTalkIdentity(
-                user_id,
-                "mock-union-id:mock-user",
-                "经办人",
-                (DepartmentIdentity("100", "测试部门"),),
-            )
-        assert user_id == "travel-employee"
-        return DingTalkIdentity(
-            user_id, "beneficiary-union", "报销员工", (DepartmentIdentity("200", "报销部门"),)
-        )
-
-    monkeypatch.setattr(client.app.state.dingtalk_service, "get_employee_identity", employee)
-    context = client.post(
-        "/api/me/reimbursement-context", json={"userId": "travel-employee"}, headers=headers
-    ).json()["data"]["reimbursementContext"]
+    delegate_draft, context, revoke = _delegated_file_context(client, headers, monkeypatch, grant)
     context_headers = {**headers, "X-Reimbursement-Context": context}
 
     personal_upload = _upload(client, csrf, personal_draft, revision=1, name="personal.png")
@@ -2186,16 +2407,7 @@ def test_delegated_workspace_restores_its_files_and_native_ticket_rechecks_polic
     assert download.status_code == 200, download.text
     assert download.content == b"synthetic workbook"
 
-    revoked = client.put(
-        admin_path,
-        headers=headers,
-        json={
-            "expectedRevision": policy.json()["data"]["revision"],
-            "departmentIds": [],
-            "employeeUserIds": [],
-        },
-    )
-    assert revoked.status_code == 200, revoked.text
+    revoke()
     assert client.get(source_url, headers=context_headers).status_code == 403
     native = TestClient(client.app)
     try:
@@ -2219,10 +2431,9 @@ def test_excel_preview_native_ticket_survives_external_download_without_session_
 ) -> None:
     from test_reimbursement_drafts import _catalog
 
-    from app.services import reimbursement_files
 
     monkeypatch.setattr(
-        reimbursement_files, "require_submission_ready_catalog", lambda _: _catalog()
+        reimbursement_preview, "require_submission_ready_catalog", lambda _: _catalog()
     )
     client = client_factory(auth_mock_enabled=True)
     csrf = str(mock_login(client)["csrfToken"])
@@ -2416,11 +2627,11 @@ def test_excel_preview_releases_sync_session_before_generation(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("itinerary", [False, True])
+@pytest.mark.parametrize("case", ["initial", "retry", "itinerary"])
 @pytest.mark.parametrize("draft_changed", [False, True])
 async def test_cancelled_ocr_finishes_as_failed_and_releases_worker_copy(
     client_factory,
-    itinerary,
+    case,
     draft_changed,
 ) -> None:
     client = client_factory(auth_mock_enabled=True)
@@ -2432,10 +2643,16 @@ async def test_cancelled_ocr_finishes_as_failed_and_releases_worker_copy(
         draft = database.get(ReimbursementDraft, draft_id)
         assert draft is not None
         draft.status = "REVIEW_READY"
-        if itinerary:
-            file = database.get(ReimbursementDraftFile, file_id)
+        file = database.get(ReimbursementDraftFile, file_id)
+        if case == "itinerary":
             file.processing_role = "ATTACHMENT_ONLY"
             file.attachment_kind = "itinerary"
+        if case == "retry":
+            file.ocr_status = "COMPLETE"
+            file.ocr_result_json = json.dumps({
+                "categoryId": "local_transport", "transportType": "taxi",
+                "status": "recognized", "amount": "660.00",
+            })
         database.commit()
     started = asyncio.Event()
 
@@ -2490,6 +2707,11 @@ async def test_cancelled_ocr_finishes_as_failed_and_releases_worker_copy(
         expected_error = "OCR_RESULT_CONFLICT" if draft_changed else "OCR_CANCELLED"
         assert result["error"]["code"] == expected_error
         assert result["error"]["requestId"] == "fixture-ocr-cancelled"
-        if itinerary:
+        if case == "itinerary":
             assert result["kind"] == "itinerary"
+        elif case == "retry":
+            assert result["categoryId"] == "local_transport"
+            assert result["transportType"] == "taxi"
+            assert result["status"] == "failed"
+            assert result["amount"] is None
     assert not list((client.app.state.settings.temp_dir / ".spool").glob("ocr-*"))

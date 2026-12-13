@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session, SessionTransaction, sessionmaker
 
 from app.core.request_diagnostics import RequestDiagnostics
 from app.core.request_id import is_request_id
+from app.domain.categories import CATEGORY_BY_ID, ExpenseCategory
 from app.domain.material_classification import (
     MATERIAL_CLASSIFICATION_KEY,
     MATERIAL_EDITS_KEY,
@@ -20,6 +21,7 @@ from app.models.reimbursement import (
     ReimbursementAttachmentKind,
     ReimbursementDraft,
     ReimbursementDraftFile,
+    ReimbursementDraftFileRole,
     ReimbursementDraftFileStatus,
     ReimbursementOcrStatus,
     utc_now,
@@ -28,6 +30,7 @@ from app.services.ocr_service import failed_expense_payload, failed_itinerary_pa
 
 OCR_STALE_GRACE_SECONDS = 30
 OCR_RUNNING_REQUEST_ID_KEY = "requestId"
+RETAINED_RECEIPT_KEY = "_retainedReceipt"
 _RECOVERED_OCR_REQUESTS = "recovered_ocr_requests"
 
 
@@ -58,6 +61,41 @@ def running_ocr_request_id(marker: str | None) -> str | None:
         return None
     value = payload.get(OCR_RUNNING_REQUEST_ID_KEY) if isinstance(payload, dict) else None
     return value if isinstance(value, str) and is_request_id(value) else None
+
+
+def retained_receipt_category(
+    file: ReimbursementDraftFile, *, next_role: str | None = None,
+) -> dict[str, object]:
+    """Keep receipt evidence private while the same original is used as an attachment."""
+    try:
+        payload = json.loads(file.ocr_result_json or "null")
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(payload, dict) or payload.get("fileId", file.id) != file.id:
+        return {}
+    if file.processing_role != ReimbursementDraftFileRole.EXPENSE_SOURCE.value:
+        payload = payload.get(RETAINED_RECEIPT_KEY)
+        if not isinstance(payload, dict):
+            return {}
+    try:
+        category = ExpenseCategory(payload.get("categoryId"))
+    except (TypeError, ValueError):
+        return {}
+    if category is ExpenseCategory.OTHER:
+        return {}
+    # Keep neither a previous amount nor a successful status on the new attempt.
+    evidence = {
+        "categoryId": category.value,
+        "categoryName": CATEGORY_BY_ID[category].name,
+        **{
+            key: payload[key]
+            for key in ("type", "transportType", "railType", "welfareType")
+            if isinstance(payload.get(key), str)
+        },
+    }
+    if (next_role or file.processing_role) == ReimbursementDraftFileRole.ATTACHMENT_ONLY.value:
+        return {RETAINED_RECEIPT_KEY: evidence}
+    return evidence
 
 
 def ocr_is_actively_running(
@@ -187,6 +225,7 @@ def interrupted_ocr_payload(
     edits = material_edits(marker)
     if classification and classification.get("status") in PENDING_CLASSIFICATION_STATUSES:
         return {
+            **retained_receipt_category(file),
             MATERIAL_CLASSIFICATION_KEY: failed_material_classification(
                 classification,
                 code=code,
@@ -203,6 +242,7 @@ def interrupted_ocr_payload(
     }:
         kind = str(classification["kind"])
     payload = failed_ocr_result(file.id, kind, code, message)
+    payload.update(retained_receipt_category(file))
     error = payload.get("error")
     if request_id and isinstance(error, dict):
         error["requestId"] = request_id

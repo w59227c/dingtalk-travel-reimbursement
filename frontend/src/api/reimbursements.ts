@@ -2,7 +2,7 @@ import axios from 'axios'
 
 import { ReportedApiError } from './errors'
 import { filenameFromContentDisposition } from './excel'
-import { http, reimbursementContextHeaders } from './http'
+import { http, MATERIAL_REQUEST_TIMEOUT_MS, reimbursementContextHeaders } from './http'
 import type { ApiEnvelope, Department } from '@/types/auth'
 import type {
   OaReimbursementOptions,
@@ -34,9 +34,6 @@ import type {
 const DRAFT_EXCEL_PREVIEW_FILENAME = '差旅费报销单预览.xlsx'
 const EXCEL_PREVIEW_REQUEST_TIMEOUT_MS = 60_000
 const OA_CONFIRMATION_REQUEST_TIMEOUT_MS = 210_000
-// Keep the client attached through the OCR worker ceiling and its settlement window.
-// Covers the bounded server queue, one OCR run, and process cleanup headroom.
-const OCR_REQUEST_TIMEOUT_MS = 360_000
 
 export interface ReimbursementRequestOptions {
   kind?: ReimbursementKind
@@ -183,7 +180,7 @@ export async function recoverReimbursementDraft(
   sourceId: string, expectedRevision: number, options: ReimbursementRequestOptions = {},
 ): Promise<ReimbursementDraft> {
   const response = await http.post<ApiEnvelope<ReimbursementDraft>>(
-    `${draftUrl(sourceId)}/recover`, { expectedRevision }, { signal: options.signal, timeout: OCR_REQUEST_TIMEOUT_MS },
+    `${draftUrl(sourceId)}/recover`, { expectedRevision }, { signal: options.signal, timeout: MATERIAL_REQUEST_TIMEOUT_MS },
   )
   return response.data.data
 }
@@ -326,7 +323,7 @@ export async function uploadReimbursementDraftFile(
         ...(options.uploadOperationId ? { uploadOperationId: options.uploadOperationId } : {}),
       },
       signal: options.signal,
-      timeout: 120_000,
+      timeout: MATERIAL_REQUEST_TIMEOUT_MS,
     },
   )
   return response.data.data
@@ -384,7 +381,7 @@ export async function recognizeReimbursementDraftFile(
   const response = await http.post<ApiEnvelope<ReimbursementDraftFileMutation>>(
     `${fileUrl(draftId, fileId)}/ocr`,
     input,
-    { signal: options.signal, timeout: OCR_REQUEST_TIMEOUT_MS },
+    { signal: options.signal, timeout: MATERIAL_REQUEST_TIMEOUT_MS },
   )
   return response.data.data
 }

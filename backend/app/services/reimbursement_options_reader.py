@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 
 from sqlalchemy.orm import Session, sessionmaker
+from starlette.concurrency import run_in_threadpool
 
 from app.core.errors import ApiError
 from app.core.request_id import current_request_id
@@ -53,12 +54,14 @@ class ReimbursementOptionsReader:
         # sources/adapters. These keys are never persisted or logged.
         key = (kind, id(factory), id(workflow))
         read = self._reads.get(key)
+        if (read is None or read.task.done()) and (reuse_recent or background):
+            max_age = _BACKGROUND_CATALOG_MAX_AGE if background else _RECENT_CATALOG_MAX_AGE
+            recent = await run_in_threadpool(self._recent_catalog, factory, kind, max_age=max_age)
+            # A fresh read may have started while the cache was being checked.
+            read = self._reads.get(key)
+            if recent is not None and (read is None or read.task.done()):
+                return recent
         if read is None or read.task.done():
-            if reuse_recent or background:
-                max_age = _BACKGROUND_CATALOG_MAX_AGE if background else _RECENT_CATALOG_MAX_AGE
-                recent = self._recent_catalog(factory, kind, max_age=max_age)
-                if recent is not None:
-                    return recent
             refresh = (
                 refresh_general_catalog
                 if kind == ReimbursementKind.GENERAL

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import stat
 from dataclasses import dataclass
 from functools import lru_cache
@@ -9,10 +10,16 @@ from pathlib import Path
 from uuid import uuid4
 
 from sqlalchemy import Engine, inspect, text
+from sqlalchemy.dialects import sqlite
+from sqlalchemy.schema import CreateIndex
 
 import app.models  # noqa: F401  -- register every mapped table before inspecting metadata
 from app.core.config import Settings
 from app.database.base import Base
+from app.models.reimbursement import (
+    _SQLITE_REIMBURSEMENT_SAFETY_TRIGGERS,
+    ReimbursementDraftFile,
+)
 from app.ocr.model_artifacts import model_directory_ready
 from app.services.excel_generator import load_validated_template
 from app.services.reimbursement_staging import StagingArea
@@ -30,29 +37,65 @@ _REQUIRED_COLUMNS = {
     table.name: frozenset(column.name for column in table.columns)
     for table in Base.metadata.tables.values()
 }
+_CRITICAL_TRIGGERS = (
+    "trg_reimbursement_submissions_snapshot_immutable",
+    "trg_reimbursement_submissions_process_instance_immutable",
+    "trg_reimbursement_submissions_oa_request_immutable",
+)
 
 
-def _database_ready(engine: Engine) -> bool:
+def _ddl_tokens(ddl: str) -> tuple[str, ...]:
+    # Ignore formatting between tokens, never whitespace inside literals or
+    # differences in the partial index predicate or trigger body.
+    return tuple(re.findall(r"'(?:''|[^'])*'|\w+|\S", ddl))
+
+
+@lru_cache(maxsize=1)
+def _required_guards() -> dict[str, tuple[str, ...]]:
+    # Use the same definitions as create_all. A migration test checks the
+    # actual Alembic head against them, including the audited OA exception.
+    triggers = {ddl.split()[2]: ddl for ddl in _SQLITE_REIMBURSEMENT_SAFETY_TRIGGERS}
+    expected = {name: _ddl_tokens(triggers[name]) for name in _CRITICAL_TRIGGERS}
+    name = "uq_reimbursement_draft_files_upload_operation"
+    index = next(i for i in ReimbursementDraftFile.__table__.indexes if i.name == name)
+    expected[name] = _ddl_tokens(str(CreateIndex(index).compile(dialect=sqlite.dialect())))
+    return expected
+
+
+def database_schema_issue(engine: Engine) -> str | None:
+    """Only report known schema names, never row data, SQL errors or local paths."""
     try:
         with engine.connect() as connection:
             if connection.execute(text("SELECT 1")).scalar_one() != 1:
-                return False
+                return "database probe failed"
             inspector = inspect(connection)
             table_names = set(inspector.get_table_names())
             if not {*_REQUIRED_COLUMNS, "alembic_version"}.issubset(table_names):
-                return False
+                return "required tables missing"
             for table_name, expected_columns in _REQUIRED_COLUMNS.items():
                 actual_columns = {
                     str(column["name"]) for column in inspector.get_columns(table_name)
                 }
                 if not expected_columns.issubset(actual_columns):
-                    return False
+                    return f"required columns missing from {table_name}"
             revisions = (
                 connection.execute(text("SELECT version_num FROM alembic_version")).scalars().all()
             )
-            return revisions == [_EXPECTED_ALEMBIC_REVISION]
+            if revisions != [_EXPECTED_ALEMBIC_REVISION]:
+                return f"expected Alembic revision {_EXPECTED_ALEMBIC_REVISION}"
+            guards = dict(connection.exec_driver_sql(
+                "SELECT name, sql FROM main.sqlite_master WHERE type IN ('index', 'trigger')"
+            ).all())
+            for name, expected in _required_guards().items():
+                if _ddl_tokens(guards.get(name) or "") != expected:
+                    return f"missing or invalid {name}"
+            return None
     except Exception:
-        return False
+        return "unable to inspect database"
+
+
+def _database_ready(engine: Engine) -> bool:
+    return database_schema_issue(engine) is None
 
 
 @lru_cache(maxsize=8)

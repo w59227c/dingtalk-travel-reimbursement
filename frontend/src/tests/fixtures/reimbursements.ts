@@ -1,6 +1,7 @@
 import savedExpenseReadback from './savedExpenseReadback.json'
 import deletedReceiptReadback from './deletedReceiptReadback.json'
 import type { AuthSession } from '@/types/auth'
+import type { ExpenseTotals } from '@/types/expenses'
 import type {
   ReimbursementDraft, ReimbursementDraftFile, ReimbursementDraftFileList,
   ReimbursementDraftInput, ReimbursementSubmission,
@@ -48,7 +49,9 @@ export function emptyTravelInputFixture(): ReimbursementDraftInput {
     trips: [], editingState: noSubsidyEditingState(), items: [], dismissedOcrFileIds: [] }
 }
 
-export function reimbursementDraftFixture(overrides: Partial<ReimbursementDraft> = {}): ReimbursementDraft {
+export type CalculatedDraftFixture = Omit<ReimbursementDraft, 'totals'> & { totals: ExpenseTotals }
+
+export function reimbursementDraftFixture(overrides: Partial<CalculatedDraftFixture> = {}): CalculatedDraftFixture {
   return copyFixture({
     id: 'draft-1', status: 'DRAFT', revision: 1,
     department: { id: '100', name: '测试部门' }, templateConfigVersion: 12, relatedApprovalCount: 0,

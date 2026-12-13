@@ -39,13 +39,15 @@ from app.models.reimbursement import (
 from app.services.oa_reimbursement import (
     DurableOAReimbursementWorker,
     OAReimbursementProcessor,
+)
+from app.services.oa_reimbursement_payload import SnapshotOaInitiator
+from app.services.oa_submission_job import (
     SubmissionJob,
     SubmissionLease,
     SubmissionUpload,
-    strict_instance_matches_command,
 )
-from app.services.oa_reimbursement_payload import SnapshotOaInitiator
-from app.services.reimbursement_submissions import ReimbursementSubmissionConflict
+from app.services.oa_submission_readback import strict_instance_matches_command
+from app.services.reimbursement_submission_guards import ReimbursementSubmissionConflict
 
 NOW = datetime(2026, 9, 4, 8, 0, 0)
 CONTENT = b"locked attachment bytes"
@@ -575,6 +577,99 @@ async def test_upload_checkpoints_precede_remote_mutations_and_oa_is_verified() 
     assert storage.events == ["space", "prepare", "put", "commit"]
 
 
+async def test_upload_preparation_failure_uses_the_latest_lease_for_retry() -> None:
+    now = [NOW]
+
+    class SlowStorage(FakeStorage):
+        async def get_approval_space(self, user_id):
+            now[0] += timedelta(seconds=3)
+            return await super().get_approval_space(user_id)
+
+        async def prepare_upload(self, **kwargs):
+            now[0] += timedelta(seconds=3)
+            await super().prepare_upload(**kwargs)
+            raise DingTalkOpenAPIError(http_status=503)
+
+    state = ExpiringLeaseState(_job(ReimbursementSubmissionStatus.UPLOADING), clock=lambda: now[0])
+    workflow = FakeWorkflow()
+    storage = SlowStorage()
+    processor = OAReimbursementProcessor(
+        state=state, materializer=FakeMaterializer(), workflow=workflow,
+        storage=storage, lease_seconds=5, clock=lambda: now[0],
+    )
+    await processor.process(_lease(ReimbursementSubmissionStatus.UPLOADING))
+    assert storage.events == ["space", "prepare"]
+    assert workflow.created == 0
+    assert state.job.status is ReimbursementSubmissionStatus.FAILED_RETRYABLE
+    assert state.job.resume_status is ReimbursementSubmissionStatus.UPLOADING
+
+
+async def test_orphan_resume_checks_lease_before_recycling_pending_file() -> None:
+    upload = replace(
+        _upload(ReimbursementUploadStatus.COMMITTED),
+        status=ReimbursementUploadStatus.CLEANUP_PENDING,
+    )
+    state = LeaseLosingState(
+        _job(ReimbursementSubmissionStatus.ORPHAN_CLEANUP, upload=upload), fail_renew_at=1,
+    )
+    storage = FakeStorage()
+
+    with pytest.raises(ReimbursementSubmissionConflict):
+        await _processor(state, FakeWorkflow(), storage).process(
+            _lease(ReimbursementSubmissionStatus.ORPHAN_CLEANUP)
+        )
+
+    assert storage.events == []
+    assert state.job.uploads == (upload,)
+    assert state.job.status is ReimbursementSubmissionStatus.ORPHAN_CLEANUP
+
+
+async def _stall_after_send(monkeypatch):
+    loop = asyncio.get_running_loop()
+    clock = loop.time
+    with monkeypatch.context() as patch:
+        patch.setattr(loop, "time", lambda: clock() + 29)
+        await asyncio.sleep(0.01)
+        pytest.fail("remote operation consumed the time reserved for recording a checkpoint")
+
+
+@pytest.mark.parametrize("mutation", ["commit", "create"])
+@pytest.mark.parametrize("stalls", [False, True])
+async def test_unclassified_timeout_never_discards_a_remote_mutation(
+    mutation: str, stalls: bool, monkeypatch,
+) -> None:
+    failure = None if stalls else ApiError("DINGTALK_REQUEST_TIMEOUT", "合成超时", 504)
+    state = FakeState(_job(ReimbursementSubmissionStatus.UPLOADING))
+    storage = FakeStorage(commit_error=failure if mutation == "commit" else None)
+    workflow = FakeWorkflow(create_error=failure if mutation == "create" else None)
+    if stalls:
+        receiver, method = (
+            (storage, "commit_prepared_upload") if mutation == "commit"
+            else (workflow, "create_process_instance")
+        )
+        send = getattr(receiver, method)
+
+        async def sent_but_stalled(*args, **kwargs):
+            await send(*args, **kwargs)
+            await _stall_after_send(monkeypatch)
+
+        monkeypatch.setattr(receiver, method, sent_but_stalled)
+    await _processor(state, workflow, storage).process(
+        _lease(ReimbursementSubmissionStatus.UPLOADING)
+    )
+
+    assert storage.events == ["space", "prepare", "put", "commit"]
+    assert state.job.orphan_confirmation_code is None
+    if mutation == "commit":
+        assert workflow.created == 0
+        assert state.job.uploads[0].status is ReimbursementUploadStatus.COMMIT_UNCERTAIN
+        assert state.job.status is ReimbursementSubmissionStatus.MANUAL_REVIEW
+    else:
+        assert workflow.created == 1
+        assert state.job.uploads[0].status is ReimbursementUploadStatus.COMMITTED
+        assert state.job.status is ReimbursementSubmissionStatus.RECONCILING
+
+
 async def test_checkpoint_validation_failure_finishes_without_creating_oa() -> None:
     class InvalidManifestState(FakeState):
         def checkpoint_oa_create(self, lease, **kwargs):
@@ -716,8 +811,9 @@ async def test_unknown_commit_becomes_manual_review_and_is_not_replayed() -> Non
     (
         ApprovalAttachment("space-1", "file-1", "发票.pdf", len(CONTENT) + 1, "pdf"),
         ApprovalAttachment("space-1", "file-1", "发票.png", len(CONTENT), "png"),
+        ApprovalAttachment("space-1", "file-1", "发票.pdf", float(len(CONTENT)), "pdf"),
     ),
-    ids=("size-mismatch", "type-mismatch"),
+    ids=("size-mismatch", "type-mismatch", "noninteger-size"),
 )
 async def test_untrusted_commit_metadata_stops_for_manual_review(
     committed_attachment: ApprovalAttachment,
@@ -1221,8 +1317,11 @@ async def test_worker_logs_submitted_when_cancelled_during_verified_completion(m
     try:
         await asyncio.wait_for(committed.wait(), timeout=5)
         assert state.job.status is ReimbursementSubmissionStatus.SUBMITTED
-        running.cancel()
-        await asyncio.sleep(0)
+        # Repeated cancellation must not detach the still-running database write.
+        for _ in range(2):
+            running.cancel()
+            await asyncio.sleep(0)
+            assert not running.done()
         unblock.set()
         with pytest.raises(asyncio.CancelledError):
             await running
@@ -1347,6 +1446,86 @@ def test_readback_matching_accepts_dingtalk_related_titles_only_with_exact_ext_i
         command,
         replace(instance, form_values=(replace(value, ext_value=None),)),
     )
+
+
+@pytest.mark.parametrize(
+    "phase, read_seconds",
+    [
+        (ReimbursementSubmissionStatus.VALIDATING, (29,)),
+        (ReimbursementSubmissionStatus.UPLOADING, (29,)),
+        (ReimbursementSubmissionStatus.VALIDATING, (17, 17)),
+    ],
+)
+async def test_approval_read_deadline_tracks_renewals(phase, read_seconds, monkeypatch):
+    loop = asyncio.get_running_loop()
+    clock = loop.time
+
+    class SlowApproval(FakeMaterializer):
+        async def validate(self, job, *, heartbeat):
+            # Each read must finish within a lease, but a healthy paginated
+            # query may exceed the 30-second lease in total.
+            elapsed = 0
+            with monkeypatch.context() as patch:
+                patch.setattr(loop, "time", lambda: clock() + elapsed)
+                for seconds in read_seconds:
+                    await heartbeat()
+                    elapsed += seconds
+                    await asyncio.sleep(0.01)
+
+        validate_before_create = validate
+
+    state = FakeState(_job(phase))
+    workflow = FakeWorkflow()
+    storage = FakeStorage()
+    processor = _processor(state, workflow, storage, materializer=SlowApproval())
+    await processor.process(_lease(phase))
+
+    if len(read_seconds) > 1:
+        assert state.job.status is ReimbursementSubmissionStatus.SUBMITTED
+        assert workflow.created == 1
+        return
+    assert state.job.status is ReimbursementSubmissionStatus.FAILED_RETRYABLE
+    assert state.job.resume_status is phase
+    assert workflow.created == 0 and "recycle" not in storage.events
+    if phase is ReimbursementSubmissionStatus.UPLOADING:
+        assert state.job.uploads[0].status is ReimbursementUploadStatus.COMMITTED
+
+
+@pytest.mark.parametrize("phase, operation", [
+    (ReimbursementSubmissionStatus.UPLOADING, "get_approval_space"),
+    (ReimbursementSubmissionStatus.UPLOADING, "prepare_upload"),
+    (ReimbursementSubmissionStatus.UPLOADING, "probe_attachment"),
+    (ReimbursementSubmissionStatus.VERIFYING, "get_process_instance"),
+    (ReimbursementSubmissionStatus.RECONCILING, "list_process_instance_ids"),
+    (ReimbursementSubmissionStatus.ORPHAN_CLEANUP, "recycle_attachment"),
+])
+async def test_remote_work_times_out_before_lease_loss_without_restarting_creation(
+    phase, operation, monkeypatch,
+):
+    workflow = FakeWorkflow()
+    storage = FakeStorage()
+    pending = operation in {"get_approval_space", "prepare_upload"}
+    state = FakeState(_job(
+        phase, upload=_upload() if pending else _upload(ReimbursementUploadStatus.COMMITTED),
+        process_instance_id=(
+            "instance-1" if phase is ReimbursementSubmissionStatus.VERIFYING else None
+        ),
+        checkpointed=phase is not ReimbursementSubmissionStatus.UPLOADING,
+    ))
+
+    async def slow_response(*args, **kwargs):
+        await _stall_after_send(monkeypatch)
+
+    upstream = workflow if hasattr(workflow, operation) else storage
+    monkeypatch.setattr(upstream, operation, slow_response)
+    await _processor(state, workflow, storage).process(_lease(phase))
+    if phase is ReimbursementSubmissionStatus.RECONCILING:
+        assert state.job.status is phase
+    else:
+        assert state.job.status is ReimbursementSubmissionStatus.FAILED_RETRYABLE
+        assert state.job.resume_status is phase
+    assert workflow.created == 0
+    assert "commit" not in storage.events and "cleanup:done" not in state.events
 
 
 async def test_transient_validation_failure_is_retried_from_validation_phase() -> None:

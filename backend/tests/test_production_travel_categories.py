@@ -1,4 +1,7 @@
+import hashlib
+import json
 from dataclasses import replace
+from datetime import date
 from types import SimpleNamespace
 
 import pytest
@@ -9,7 +12,13 @@ from app.api.oa_templates import TravelCatalogConfirmation
 from app.core.errors import ApiError
 from app.integrations.dingtalk.workflow import FormOption, WorkflowFormValue, WorkflowInstanceIdPage
 from app.schemas.expenses import TripPurpose
-from app.services.oa_reimbursement_payload import build_snapshot, parse_snapshot, serialize_snapshot
+from app.services.oa_reimbursement_payload import (
+    build_snapshot,
+    number_submission_snapshot,
+    parse_snapshot,
+    require_current_travel_template,
+    serialize_snapshot,
+)
 from app.services.oa_template_profiles import (
     _deserialize_travel_profiles,
     _serialize_travel_profiles,
@@ -20,28 +29,31 @@ from app.services.travel_approvals import (
     TravelApprovalSelection,
     list_current_user_travel_approvals,
     reverify_travel_approval_selection,
+    runtime_options,
     travel_accounting_options,
     travel_instance_type_option,
 )
 
 
-def _dynamic_source():
+def _dynamic_source(
+    *, source_value="商务出差", source_label="商务出差", purpose=TripPurpose.BUSINESS,
+):
     source = _source()
     source = replace(
         source,
         draft_input=source.draft_input.model_copy(
             update={
                 "trip": source.draft_input.trip.model_copy(
-                    update={"trip_type": TripPurpose.BUSINESS}
+                    update={"trip_type": purpose}
                 )
             }
         ),
         totals_data=source.totals_data
-        | {"subsidy": source.totals_data["subsidy"] | {"tripType": "business"}},
+        | {"subsidy": source.totals_data["subsidy"] | {"tripType": purpose.value}},
     )
     profile = source.catalog.travel_profiles[0]
     source_options = (
-        FormOption("商务出差", "商务出差", "business"),
+        FormOption(source_value, source_label, "business"),
         FormOption("公司内部出差（长期）", "公司内部出差（长期）", "internal"),
     )
     target = profile.travel_type_option
@@ -60,7 +72,7 @@ def _dynamic_source():
     related = replace(
         source.related_approvals[0],
         schema_fingerprint=profile.schema.fingerprint,
-        source_travel_type_value="商务出差",
+        source_travel_type_value=source_value,
     )
     return replace(
         source,
@@ -120,6 +132,22 @@ def test_source_travel_categories_map_to_reimbursement_categories(
     assert subsidy_purpose_for_travel_type(target_label).value == expected_policy
 
 
+def test_conflicting_approval_text_and_source_label_require_reselection():
+    option = FormOption("市外项目出差（短期）", "市外项目出差（长期）", "P1")
+    field = WorkflowFormValue("type", "类别", "DDSelectField", option.value, None, None)
+    mapped, _, reason = travel_instance_type_option(
+        replace(_instance("a"), form_values=(field,)),
+        source_schema=SimpleNamespace(
+            components=(SimpleNamespace(component_id="type", options=(option,)),)
+        ),
+        component_id="type",
+        mappings={option.value: option},
+        fixed_option=option,
+    )
+    assert mapped is None
+    assert "类别" in reason
+
+
 def test_dynamic_config_roundtrip_and_api_contract():
     source = _dynamic_source()
     profile = source.catalog.travel_profiles[0]
@@ -161,6 +189,154 @@ def test_dynamic_snapshot_roundtrip_uses_current_version():
     assert snapshot.snapshot_version == 11
     assert parse_snapshot(serialize_snapshot(snapshot)) == snapshot
     assert snapshot.related_approvals[0].source_travel_type_value == "商务出差"
+
+
+def test_dynamic_snapshot_freezes_verified_source_label_separately_from_mapping_value():
+    source = _dynamic_source(source_value="市外项目出差（短期）")
+    snapshot = number_submission_snapshot(
+        build_snapshot(source), submission_date=date(2026, 9, 4), sequence=1
+    )
+    raw = serialize_snapshot(snapshot)
+    assert parse_snapshot(raw) == snapshot
+    assert snapshot.related_approvals[0].source_travel_type_value == "市外项目出差（短期）"
+    assert snapshot.related_approvals[0].source_travel_type_label == "商务出差"
+    assert snapshot.input.trip.trip_type == TripPurpose.BUSINESS
+    changed = raw.replace(
+        '"sourceTravelTypeLabel":"商务出差"',
+        '"sourceTravelTypeLabel":"市外项目出差（短期）"',
+    )
+    with pytest.raises(ApiError):
+        parse_snapshot(changed)
+
+
+def test_legacy_dynamic_snapshot_keeps_original_hash_and_category_rule():
+    raw = json.loads(serialize_snapshot(build_snapshot(_dynamic_source())))
+    del raw["relatedApprovals"][0]["sourceTravelTypeLabel"]
+    del raw["relatedApprovals"][0]["categoryRuleVersion"]
+    legacy = json.dumps(raw, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    digest = hashlib.sha256(legacy.encode()).hexdigest()
+    assert serialize_snapshot(parse_snapshot(legacy, expected_sha256=digest)) == legacy
+
+
+def test_one_snapshot_cannot_mix_duration_rules_even_when_amounts_match():
+    source = _source()
+    first = source.related_approvals[0]
+    second = replace(first, sort_order=1, process_instance_id="travel-instance-2")
+    snapshot = build_snapshot(replace(source, related_approvals=(first, second)))
+    raw = json.loads(serialize_snapshot(snapshot))
+    assert [item["categoryRuleVersion"] for item in raw["relatedApprovals"]] == [2, 2]
+    del raw["relatedApprovals"][1]["categoryRuleVersion"]
+    with pytest.raises(ApiError):
+        parse_snapshot(json.dumps(raw, sort_keys=True, ensure_ascii=False, separators=(",", ":")))
+
+
+def test_legacy_combined_label_preserves_frozen_category_but_blocks_new_creation(monkeypatch):
+    # The old parser chose long term when both words occurred in the source.
+    source = _dynamic_source(
+        source_value="P1",
+        source_label="市外项目出差（长期）",
+        purpose=TripPurpose.LONG_TERM_PROJECT,
+    )
+    numbered = number_submission_snapshot(
+        build_snapshot(source), submission_date=date(2026, 9, 4), sequence=1,
+    )
+    raw = json.loads(serialize_snapshot(numbered))
+    combined = "市外项目出差（长期/短期）"
+    raw["relatedApprovals"][0]["sourceTravelTypeLabel"] = combined
+    del raw["relatedApprovals"][0]["categoryRuleVersion"]
+    legacy = json.dumps(raw, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    digest = hashlib.sha256(legacy.encode()).hexdigest()
+    snapshot = parse_snapshot(legacy, expected_sha256=digest)
+    assert serialize_snapshot(snapshot) == legacy
+    assert snapshot.input.trip.trip_type == TripPurpose.LONG_TERM_PROJECT
+    current = _dynamic_source(source_value="P1", source_label=combined)
+    draft = SimpleNamespace(
+        template_process_code=snapshot.template.process_code,
+        template_config_version=snapshot.template.config_version,
+    )
+    monkeypatch.setattr(
+        "app.services.oa_reimbursement_payload.require_submission_ready_catalog",
+        lambda _: current.catalog,
+    )
+    with pytest.raises(ApiError) as failure:
+        require_current_travel_template(None, draft, snapshot)
+    assert failure.value.code == "TRAVEL_APPROVAL_TYPE_CHANGED"
+    # A later rename can accidentally match the original misclassification.
+    profile = current.catalog.travel_profiles[0]
+    with pytest.raises(ApiError) as renamed:
+        snapshot.related_approvals[0].require_current_category(
+            profile.schema, profile.travel_type_component_id,
+            frozen_target_label=snapshot.selections.travel_type.label,
+            current_target_label="市外项目出差（长期）",
+        )
+    assert renamed.value.code == "TRAVEL_APPROVAL_TYPE_CHANGED"
+
+
+def test_final_template_check_allows_cosmetic_changes_but_not_new_subsidy_category(monkeypatch):
+    source = _dynamic_source()
+    snapshot = build_snapshot(source)
+    draft = SimpleNamespace(
+        template_process_code=snapshot.template.process_code,
+        template_config_version=snapshot.template.config_version,
+    )
+    current = _dynamic_source(source_label="境内商务出差")
+    monkeypatch.setattr(
+        "app.services.oa_reimbursement_payload.require_submission_ready_catalog",
+        lambda _: current.catalog,
+    )
+    require_current_travel_template(None, draft, snapshot)
+    current = _dynamic_source(source_label="公司内部出差（短期）")
+    with pytest.raises(ApiError) as failure:
+        require_current_travel_template(None, draft, snapshot)
+    assert failure.value.code == "TRAVEL_APPROVAL_TYPE_CHANGED"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source_value,source_label,target_label,expected",
+    [
+        (
+            "市外项目出差（短期）",
+            "市外项目出差（长期）",
+            "境内市外项目出差（长期）",
+            "long_term_project",
+        ),
+        ("P1", "公司内部出差（长期）", "公司内部出差", "long_term_internal"),
+        ("P2", "市外项目出差（长/短期）", "市外项目出差（长期）", "long_term_project"),
+        ("P3", "市外项目出差（长期/短期）", "市外项目出差（短期）", "short_term_project"),
+        ("P4", "公司内部出差（短、长期）", "公司内部出差（短期）", "short_term_internal"),
+        ("P5", "境外长短期出差", "境外商务出差（长期）", "long_term_overseas"),
+        ("P6", "境外长期或短期出差", "境外商务出差（长／短期）", None),
+    ],
+)
+async def test_dynamic_subsidy_uses_approved_label_on_selection_and_restore(
+    source_value, source_label, target_label, expected,
+):
+    profile = _profile("domestic", "PROC-DOMESTIC")
+    profile.travel_type_component_id = "source-type"
+    profile.travel_type_mappings = {source_value: FormOption("code", target_label, "t")}
+    profile.schema.components = (
+        SimpleNamespace(
+            component_id="source-type",
+            options=(FormOption(source_value, source_label, "k"),),
+        ),
+    )
+    instance = _instance("a")
+    field = WorkflowFormValue("source-type", "类别", "DDSelectField", source_label, None, None)
+    workflow = FakeWorkflow(
+        {("PROC-DOMESTIC", 0): WorkflowInstanceIdPage(("a",), None)},
+        {"a": replace(instance, form_values=(*instance.form_values, field))},
+    )
+    catalog = _catalog(profile)
+    candidates = await list_current_user_travel_approvals(
+        workflow, catalog, current_user_id="employee-1", query_window=_window()
+    )
+    selected = candidates[0].as_dict()
+    assert selected["sourceTravelTypeValue"] == source_value
+    assert selected["subsidyTripType"] == expected
+    assert runtime_options(catalog)["travelProfiles"][0]["subsidyTripTypeMappings"] == {
+        source_value: expected,
+    }
 
 
 @pytest.mark.asyncio
@@ -226,13 +402,44 @@ async def test_two_types_in_one_template_resolve_per_instance_and_missing_is_una
 
 
 @pytest.mark.asyncio
-async def test_worker_rejects_changed_source_even_when_target_is_same(monkeypatch):
-    from app.services.oa_reimbursement import SnapshotSubmissionMaterializer
+async def test_same_option_id_across_templates_cannot_mix_long_and_short_approvals():
+    profiles, pages, details, selections = [], {}, {}, []
+    for key, duration in (("a", "长期"), ("b", "短期")):
+        profile = _profile(key, f"PROC-{key}", travel_type="公司内部出差")
+        profile.travel_type_component_id = "source-type"
+        profile.travel_type_mappings = {"P1": profile.travel_type_option}
+        profile.schema.components = (
+            SimpleNamespace(
+                component_id="source-type",
+                options=(FormOption("P1", f"公司内部出差（{duration}）", "k"),),
+            ),
+        )
+        profiles.append(profile)
+        pages[(profile.process_code, 0)] = WorkflowInstanceIdPage((key,), None)
+        instance = _instance(key)
+        field = WorkflowFormValue("source-type", "类别", "DDSelectField", "P1", None, None)
+        details[key] = replace(instance, form_values=(*instance.form_values, field))
+        selections.append(TravelApprovalSelection(key, key, _window()))
+    with pytest.raises(ApiError) as error:
+        await reverify_travel_approval_selection(
+            FakeWorkflow(pages, details), _catalog(*profiles),
+            current_user_id="employee-1", selections=tuple(selections),
+        )
+    assert error.value.code == "TRAVEL_APPROVAL_TYPE_MISMATCH"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("same_value", [False, True])
+async def test_worker_rejects_changed_source_even_when_target_is_same(monkeypatch, same_value):
     from app.services.oa_reimbursement_payload import snapshot_sha256
+    from app.services.oa_submission_materials import SnapshotSubmissionMaterializer
 
     source = _dynamic_source()
     snapshot = build_snapshot(source)
-    profile = source.catalog.travel_profiles[0]
+    profile = (
+        _dynamic_source(source_label="市外项目出差（长期）").catalog
+        if same_value else source.catalog
+    ).travel_profiles[0]
     item = snapshot.related_approvals[0]
     instance = replace(
         _instance(item.process_instance_id, user_id=snapshot.identity.user_id),
@@ -242,7 +449,8 @@ async def test_worker_rejects_changed_source_even_when_target_is_same(monkeypatc
             ),
             WorkflowFormValue("travel-end", "结束", "DDDateField", str(item.end_date), None, None),
             WorkflowFormValue(
-                "source-type", "类别", "DDSelectField", "公司内部出差（长期）", None, None
+                "source-type", "类别", "DDSelectField",
+                "business" if same_value else "公司内部出差（长期）", None, None
             ),
         ),
     )
@@ -261,7 +469,9 @@ async def test_worker_rejects_changed_source_even_when_target_is_same(monkeypatc
         async def list_process_instance_ids(self, **kwargs):
             return WorkflowInstanceIdPage((item.process_instance_id,), None)
 
-    monkeypatch.setattr("app.services.oa_reimbursement.verify_excel_template", lambda *args: None)
+    monkeypatch.setattr(
+        "app.services.oa_submission_materials.verify_excel_template", lambda *args: None
+    )
     job = SimpleNamespace(
         draft_id=snapshot.draft_id,
         process_code=snapshot.template.process_code,

@@ -416,11 +416,12 @@ def test_pending_city_edits_survive_reload_but_cannot_authorize_subsidies(
         _catalog_with_travel,
         _create,
         _input,
+        _install_catalog,
         _selection,
     )
 
     from app.api import reimbursement_files as file_routes
-    from app.services import reimbursement_drafts, reimbursement_files
+    from app.services import reimbursement_preview
 
     catalog = _catalog_with_travel(travel_type="境内市内项目出差（长/短期）")
 
@@ -428,8 +429,10 @@ def test_pending_city_edits_survive_reload_but_cannot_authorize_subsidies(
         return catalog
 
     monkeypatch.setattr(file_routes, "load_fresh_submission_catalog", fresh_catalog)
-    monkeypatch.setattr(reimbursement_drafts, "require_submission_ready_catalog", lambda _: catalog)
-    monkeypatch.setattr(reimbursement_files, "require_submission_ready_catalog", lambda _: catalog)
+    _install_catalog(monkeypatch, catalog)
+    monkeypatch.setattr(
+        reimbursement_preview, "require_submission_ready_catalog", lambda _: catalog,
+    )
     client = client_factory(auth_mock_enabled=True)
     install_calendar(client)
     headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
@@ -517,13 +520,12 @@ def test_clearing_ambiguous_city_approvals_keeps_legacy_review_pending_in_same_r
         FakeTravelWorkflow,
         _catalog_with_travel,
         _create,
+        _install_catalog,
         _selection,
     )
 
-    from app.services import reimbursement_drafts
-
     catalog = _catalog_with_travel(travel_type="境内市内项目出差（长/短期）")
-    monkeypatch.setattr(reimbursement_drafts, "require_submission_ready_catalog", lambda _: catalog)
+    _install_catalog(monkeypatch, catalog)
     client = client_factory(auth_mock_enabled=True)
     install_calendar(client)
     headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}

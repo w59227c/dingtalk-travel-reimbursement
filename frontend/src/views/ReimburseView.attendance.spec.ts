@@ -39,8 +39,102 @@ async function select(wrapper: VueWrapper, approvals: ReimbursementRelatedApprov
   await autosave()
 }
 
-describe('city attendance across approval changes', () => {
+describe('subsidies across approval changes', () => {
   setupReimburseViewTest()
+
+  it.each([false, true].flatMap(mobile => ['start', 'end'].map(edge => ({ mobile, edge }))))(
+    'keeps a one-day approval valid when editing a merged $edge, mobile=$mobile',
+    async ({ mobile, edge }) => {
+      vi.useFakeTimers()
+      const span = { ...linkedApproval, subsidyTripType: 'business' as const, startDate: '2026-09-01', endDate: '2026-09-03' }
+      const first = edge === 'start'
+      const date = first ? span.startDate : span.endDate
+      const single = { ...span, processInstanceId: 'single', startDate: date, endDate: date }
+      const { wrapper } = await open(mobile)
+      try {
+        await select(wrapper, [single])
+        await wrapper.get('[aria-label="申请出差补助"]').trigger('click')
+        const departure = '[aria-label="补助 1 出发时段"] input[value="afternoon"]'
+        const arrival = '[aria-label="补助 1 返回时段"] input[value="morning"]'
+        await wrapper.get(first ? arrival : departure).setValue()
+        await autosave()
+        await select(wrapper, [single, span])
+        await wrapper.get(first ? departure : arrival).setValue()
+        await autosave()
+        const time = first ? '18:00' : '09:00'
+        const trips = server.draft.input.trips
+        expect(trips?.find(row => row.relatedApprovalId === 'single'))
+          .toMatchObject({ startTime: time, endTime: time })
+        expect(trips?.find(row => row.relatedApprovalId === span.processInstanceId))
+          .toMatchObject({ startTime: time, endTime: time })
+      } finally { wrapper.unmount() }
+    },
+  )
+
+  it.each([false, true].flatMap(mobile => ['aa-first', 'zz-last'].map(id => ({ mobile, id }))))(
+    'preserves both selected half-days through adding, removing and reopening identical dates, mobile=$mobile id=$id',
+    async ({ mobile, id }) => {
+      vi.useFakeTimers()
+      const first = { ...linkedApproval, subsidyTripType: 'business' as const, startDate: '2026-09-01', endDate: '2026-09-03' }
+      const second = { ...first, processInstanceId: id }
+      const expected = { startTime: '18:00', endTime: '09:00' }
+      const initial = await open(mobile)
+      try {
+        const { wrapper } = initial
+        await select(wrapper, [first])
+        await wrapper.get('[aria-label="申请出差补助"]').trigger('click')
+        await autosave()
+        await wrapper.get('[aria-label="补助 1 出发时段"] input[value="afternoon"]').setValue()
+        await wrapper.get('[aria-label="补助 1 返回时段"] input[value="morning"]').setValue()
+        await autosave()
+        expect(server.draft.input.trips).toMatchObject([expected])
+        await select(wrapper, [first, second])
+        expect(server.draft.input.trips).toMatchObject([expected, expected])
+        await select(wrapper, [second])
+        expect(server.draft.input.trips).toMatchObject([{ ...expected, relatedApprovalId: id }])
+      } finally { initial.wrapper.unmount() }
+      const { wrapper, expense } = await open(mobile)
+      try {
+        expect(wrapper.find('[aria-label="补助 1 出发时段"] input[value="afternoon"]:checked').exists()).toBe(true)
+        expect(wrapper.find('[aria-label="补助 1 返回时段"] input[value="morning"]:checked').exists()).toBe(true)
+        expect(expense.tripPayloads()).toMatchObject([{ ...expected, relatedApprovalId: id }])
+      } finally { wrapper.unmount() }
+    },
+  )
+
+  it.each([false, true].flatMap(mobile => [false, true].map(split => ({ mobile, split }))))(
+    'saves and restores an early end when removing an overlapping approval, mobile=$mobile split=$split',
+    async ({ mobile, split }) => {
+      vi.useFakeTimers()
+      const first = { ...linkedApproval, subsidyTripType: 'business' as const, startDate: '2026-09-01', endDate: '2026-09-03' }
+      const last = { ...first, processInstanceId: 'last', startDate: split ? '2026-09-07' : '2026-09-03', endDate: '2026-09-10' }
+      const bridge = { ...first, processInstanceId: 'bridge', startDate: '2026-09-02', endDate: '2026-09-08' }
+      const initial = await open(mobile)
+      const adjusted = { type: 'early_end', startDate: '2026-09-05', startTime: '18:00' }
+      try {
+        await select(initial.wrapper, split ? [first, bridge, last] : [first, last])
+        await initial.wrapper.get('[aria-label="申请出差补助"]').trigger('click')
+        await autosave()
+        initial.wrapper.getComponent({ name: 'ElDatePicker' }).vm.$emit('update:modelValue', [first.startDate, adjusted.startDate])
+        await autosave()
+        expect(server.draft.input.trips?.[0]?.excludedPeriods).toEqual([adjusted])
+        await select(initial.wrapper, split ? [first, last] : [last])
+        expect(server.draft.input.editingState?.trips?.flatMap(trip => trip.excludedPeriods ?? [])).toEqual([adjusted])
+        if (split) expect(server.draft.input.trips).toEqual([])
+        else expect(server.draft.input.trips).toMatchObject([{ relatedApprovalId: 'last', excludedPeriods: [adjusted] }])
+      } finally { initial.wrapper.unmount() }
+      const { wrapper, expense } = await open(mobile)
+      try {
+        if (split) {
+          expect(expense.tripPayloads()).toEqual([])
+          expect(wrapper.text()).toContain('请核对原补助调整')
+          await select(wrapper, [last, bridge, first])
+          expect(expense.policyInputError).toBe('')
+        }
+        expect(expense.tripPayloads().flatMap(trip => trip.excludedPeriods ?? [])).toEqual([adjusted])
+      } finally { wrapper.unmount() }
+    },
+  )
 
   it.each([false, true].flatMap(mobile => ['refresh', 'remove', 'partial'].map(action => ({ mobile, action }))))(
     'keeps unconfirmed days when the cross-year approval is selected first, mobile=$mobile action=$action',

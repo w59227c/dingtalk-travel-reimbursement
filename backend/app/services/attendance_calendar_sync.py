@@ -91,6 +91,23 @@ def _new(year: int) -> dict:
     }
 
 
+def _calendar_states(database: Session) -> tuple[dict[int, dict], set[int]]:
+    states = _read(database)
+    complete = set()
+    for item in list_calendars(database):
+        year = item["year"]
+        if item["complete"]:
+            complete.add(year)
+        elif year in item["sourceYears"]:
+            # A pre-fix import may have counted adjacent holidays. Reopen only
+            # that year's job, preserving pauses, retry deadlines and leases.
+            states.setdefault(year, _new(year))
+    for year, state in states.items():
+        if state["status"] == "completed" and year not in complete:
+            state.update(status="pending", nextAttemptAt=None, completedAt=None, errorCode="")
+    return states, complete
+
+
 def pause_year(database: Session, year: int) -> None:
     state = _read(database).get(year, _new(year))
     state.update(
@@ -215,8 +232,7 @@ class AttendanceCalendarSync:
     def status(self, now: datetime | None = None) -> dict:
         now = now or datetime.now(UTC)
         with self.session_factory() as database:
-            states = _read(database)
-            complete = {item["year"] for item in list_calendars(database) if item["complete"]}
+            states, complete = _calendar_states(database)
         local = now.astimezone(SHANGHAI)
         target = local.year + 1 if local.year < 9999 else local.year
         if target not in states:
@@ -276,7 +292,7 @@ class AttendanceCalendarSync:
     def _prepare(self, now: datetime) -> list[int]:
         with self.session_factory() as database:
             database.execute(text("BEGIN IMMEDIATE"))
-            states = _read(database)
+            states, _ = _calendar_states(database)
             for year in _targets(now):
                 if year not in states:
                     states[year] = _new(year)
@@ -291,8 +307,9 @@ class AttendanceCalendarSync:
     def _claim(self, year: int, now: datetime, force: bool) -> str | None:
         with self.session_factory() as database:
             database.execute(text("BEGIN IMMEDIATE"))
-            state = _read(database).get(year, _new(year))
-            if any(item["year"] == year and item["complete"] for item in list_calendars(database)):
+            states, complete = _calendar_states(database)
+            state = states.get(year, _new(year))
+            if year in complete:
                 state.update(status="completed", nextAttemptAt=None, leaseToken="", leaseUntil=None)
                 _put(database, state)
                 database.commit()

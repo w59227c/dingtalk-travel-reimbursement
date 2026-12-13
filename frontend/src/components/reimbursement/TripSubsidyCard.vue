@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import RequestErrorMessage from '@/components/RequestErrorMessage.vue'
 import { ElMessageBox } from 'element-plus'
-import { computed, ref, useId, type DirectiveBinding } from 'vue'
+import { computed, ref, useId } from 'vue'
+import { vDescribeFieldInputs } from '@/components/describeFieldInputs'
 
 import ActionableAlert from '@/components/ActionableAlert.vue'
 import { useExpenseStore } from '@/stores/expense'
@@ -53,22 +54,6 @@ type AbsenceField = 'dates' | 'startTime' | 'endTime'
 function absenceFieldErrorId(groupIndex: number, rowIndex: number, field: AbsenceField | 'range'): string {
   return `${absenceErrorId}-${groupIndex}-${rowIndex}-${field}`
 }
-
-// Element Plus places fallthrough attributes on the control wrapper, where inputs cannot read the error.
-function describeFieldInputs(element: HTMLElement, { value, oldValue }: DirectiveBinding<string | undefined>): void {
-  for (const input of element.querySelectorAll('input')) {
-    const descriptions = new Set(input.getAttribute('aria-describedby')?.split(/\s+/u).filter(Boolean))
-    if (oldValue) descriptions.delete(oldValue)
-    if (value) {
-      descriptions.add(value)
-      input.setAttribute('aria-invalid', 'true')
-    } else if (oldValue) input.removeAttribute('aria-invalid')
-    if (descriptions.size) input.setAttribute('aria-describedby', [...descriptions].join(' '))
-    else input.removeAttribute('aria-describedby')
-  }
-}
-
-const vDescribeFieldInputs = { mounted: describeFieldInputs, updated: describeFieldInputs }
 
 async function refreshCalendar(): Promise<void> {
   await drafts.loadReimbursementOptions()
@@ -136,21 +121,25 @@ function attendanceMode(group: SubsidyTripGroup): boolean {
     && (!props.readonly || group.trips.every((trip) => trip.attendanceDates !== undefined))
 }
 
-async function restartLegacySubsidy(): Promise<void> {
+async function restartSubsidy(): Promise<void> {
   const draft = drafts.currentDraft
   const approvals = props.approvals
   const type = props.approvalTripType
-  if (props.readonly || !type || !expense.legacySubsidyReviewRequired) return
+  const pending = expense.pendingAdjustmentGroups
+  if (props.readonly || !type || (!expense.legacySubsidyReviewRequired && !pending.length)) return
   try {
     await ElMessageBox.confirm(
-      '将清除旧稿中的出勤日期和非补助时段。请按当前审批逐项核对并填写补助。',
+      pending.length
+        ? '将清除下列原行程的补助日期调整和非补助时段。请按当前审批重新核对并填写。'
+        : '将清除旧稿中的出勤日期和非补助时段。请按当前审批逐项核对并填写补助。',
       '重新填写补助？',
       { confirmButtonText: '重新填写', cancelButtonText: '取消', type: 'warning' },
     )
   } catch { return }
   if (props.readonly || draft !== drafts.currentDraft || type !== props.approvalTripType
-    || approvals !== props.approvals || !expense.includeSubsidy) return
-  expense.restartLegacySubsidy(approvals, type)
+    || approvals !== props.approvals || !expense.includeSubsidy || pending !== expense.pendingAdjustmentGroups) return
+  if (pending.length) expense.resetPendingAdjustments(approvals)
+  else expense.restartLegacySubsidy(approvals, type)
 }
 
 function updateAttendance(group: SubsidyTripGroup, dates: string[]): void {
@@ -358,6 +347,46 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
         :closable="false"
       />
 
+      <div v-else-if="expense.pendingAdjustmentGroups.length">
+        <el-alert
+          title="请核对原补助调整"
+          description="原行程已分段或剩余审批可保存的调整数量不足。请重新勾选原审批，或核对后重新填写下列行程的调整。"
+          type="warning"
+          :closable="false"
+        />
+        <details
+          v-for="group in expense.pendingAdjustmentGroups"
+          :key="group.key"
+        >
+          <summary>
+            原行程 {{ group.startDate }} {{ period(group.startTime) === 'afternoon' ? '下午' : '上午' }}
+            至 {{ group.endDate }} {{ period(group.endTime) === 'morning' ? '上午' : '下午' }}
+          </summary>
+          <p
+            v-for="(item, index) in group.excludedPeriods"
+            :key="index"
+          >
+            <template v-if="item.type === 'late_departure'">
+              延后出发 {{ item.endDate }} {{ item.endTime }}
+            </template>
+            <template v-else-if="item.type === 'early_end'">
+              提前结束 {{ item.startDate }} {{ item.startTime }}
+            </template>
+            <template v-else>
+              中途离开 {{ item.startDate }} {{ item.startTime }} 至 {{ item.endDate }} {{ item.endTime }}
+            </template>
+          </p>
+        </details>
+        <el-button
+          type="primary"
+          plain
+          data-testid="reset-split-adjustments"
+          @click="restartSubsidy"
+        >
+          按当前审批重新填写调整
+        </el-button>
+      </div>
+
       <div v-else-if="expense.legacySubsidyReviewRequired">
         <el-alert
           title="请先核对旧稿补助"
@@ -383,7 +412,7 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
           type="primary"
           plain
           data-testid="restart-legacy-subsidy"
-          @click="restartLegacySubsidy"
+          @click="restartSubsidy"
         >
           按当前审批重新填写
         </el-button>

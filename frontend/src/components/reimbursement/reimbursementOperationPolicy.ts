@@ -81,6 +81,19 @@ export interface WorkspaceOperationInput {
   hasUnsavedChanges: boolean
 }
 
+/** Leaving the page, changing records and reloading a record have different prerequisites. */
+export function reimbursementWorkspaceGuards({ activity, verification }: ReimbursementOperationState) {
+  const approvalPending = activity.bindingDepartment || activity.pendingDepartmentApproval || activity.verifyingApprovals
+  const transitionPending = approvalPending || activity.switchingEmployee || activity.recovering || activity.submitting
+  return {
+    approvalPending,
+    navigationBlocked: transitionPending || activity.initializing || activity.replacingTemplate,
+    recordChangeBlocked: transitionPending || activity.submissionRequest || verification.workspaceUncertain,
+    recordReadBlocked: activity.initializing || activity.busy || activity.saving
+      || activity.submitting || activity.submissionRequest || activity.confirmingReload,
+  }
+}
+
 /** A revoked delegate may return to their own scope after the caller rechecks permission. */
 export function reimbursementWorkspaceAvailability(
   state: ReimbursementOperationState, editing: EditingAvailability, input: WorkspaceOperationInput,
@@ -88,9 +101,7 @@ export function reimbursementWorkspaceAvailability(
   const { activity, verification } = state
   let operationReason = ''
   if (input.departmentUnconfirmed) operationReason = '请先确认办理部门'
-  else if (activity.switchingEmployee || activity.initializing || activity.bindingDepartment
-    || activity.pendingDepartmentApproval || activity.verifyingApprovals || activity.submitting
-    || activity.submissionRequest || activity.recovering || activity.replacingTemplate
+  else if (reimbursementWorkspaceGuards(state).navigationBlocked || activity.submissionRequest
     || activity.confirmingReload) operationReason = '请等待当前操作完成'
   else if (activity.processingFiles) operationReason = '请等待本批文件上传和识别完成'
   else if (activity.materialEditor) operationReason = '请先完成材料编辑'
@@ -102,7 +113,10 @@ export function reimbursementWorkspaceAvailability(
   else if (verification.reloadRequired) switchRecheckReason = '请先核对最新报销内容'
   else if (state.draft && !editing.allowed && input.hasUnsavedChanges) switchRecheckReason = editing.reason
 
-  return { operationReason, switchBlockReason: operationReason || input.failedUploadReason, switchRecheckReason }
+  // A revoked delegate cannot retry or remove local failures. Only returning
+  // to self is available, with discard consent after active work finishes.
+  const switchBlockReason = operationReason || (verification.delegationRevoked ? '' : input.failedUploadReason)
+  return { operationReason, switchBlockReason, switchRecheckReason }
 }
 
 export interface ReimbursementOutputInput {

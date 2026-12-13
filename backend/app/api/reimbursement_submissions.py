@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
+from anyio import from_thread
 from fastapi import APIRouter, Depends, Header, Request, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy.orm import Session
@@ -25,8 +25,8 @@ from app.services.general_approvals import (
     verify_general_submission_approvals,
 )
 from app.services.general_reimbursement import refresh_general_catalog
-from app.services.oa_reimbursement import matches_checkpointed_instance
 from app.services.oa_reimbursement_payload import (
+    ReimbursementSnapshot,
     SnapshotOaInitiator,
     build_snapshot,
     collect_snapshot_source,
@@ -36,30 +36,35 @@ from app.services.oa_reimbursement_payload import (
     require_submission_revision,
     serialize_snapshot,
     snapshot_sha256,
+    total_changed_error,
 )
+from app.services.oa_submission_readback import matches_checkpointed_instance
 from app.services.oa_template_profiles import load_fresh_submission_catalog
 from app.services.reimbursement_approval_scope import verify_delegated_saved_approvals
 from app.services.reimbursement_context import (
-    get_reimbursement_session,
+    get_reimbursement_reader,
+    require_reimbursement_command,
     require_reimbursement_csrf,
 )
 from app.services.reimbursement_drafts import draft_actor, history_draft_actor, require_owned_draft
 from app.services.reimbursement_recovery import failed_recovery_availability
-from app.services.reimbursement_submissions import (
+from app.services.reimbursement_submission_review import (
     admin_confirm_manual_review_not_created,
     admin_instance_recovery_candidate,
     admin_resume_manual_review_with_instance,
+    request_submission_recheck,
+)
+from app.services.reimbursement_submissions import (
     create_or_get_submission,
     find_owned_submission_for_draft,
-    request_submission_recheck,
     require_owned_submission,
 )
 from app.services.sessions import (
+    AdminAuthorization,
     CurrentSession,
     SessionIdentity,
     get_current_session,
-    has_admin_access,
-    require_admin_csrf,
+    require_admin_authorization,
     selectable_departments,
 )
 
@@ -184,13 +189,13 @@ async def submit_reimbursement(
         )
         if operator.user_id != login.user_id or operator.union_id != login.union_id:
             raise ApiError("UNAUTHORIZED", "登录身份已变化，请重新进入", 401)
-        departments = tuple(item for item in operator.departments if is_oa_department_id(item.id))
-        department_id = next(
-            (item.id for item in departments if item.id == preferred_department_id), None
-        )
-        if department_id is None:
-            department_id = next((item.id for item in selectable_departments(departments)), None)
-        if department_id is None:
+        # Prefer the exact selection before name deduplication. A renamed
+        # department must still pass the same eligibility rules as a new one.
+        departments = selectable_departments(tuple(sorted(
+            (item for item in operator.departments if is_oa_department_id(item.id)),
+            key=lambda item: item.id != preferred_department_id,
+        )))
+        if not departments:
             raise ApiError(
                 "OA_INITIATOR_DEPARTMENT_UNAVAILABLE",
                 "无法确认经办人的钉钉发起部门，请联系管理员",
@@ -202,7 +207,7 @@ async def submit_reimbursement(
         oa_initiator = SnapshotOaInitiator(
             user_id=operator.user_id,
             union_id=operator.union_id,
-            department_id=department_id,
+            department_id=departments[0].id,
         )
     await verify_delegated_saved_approvals(
         database,
@@ -211,62 +216,68 @@ async def submit_reimbursement(
         draft_id=draft_id,
         expected_revision=body.expected_revision,
     )
-    source = collect_snapshot_source(
-        database,
-        staging=request.app.state.reimbursement_staging,
-        actor=actor,
-        originator_union_id=originator_union_id,
-        originator_name=originator_name,
-        draft_id=draft_id,
-        expected_revision=body.expected_revision,
-        microapp_agent_id=agent_id,
-        excel_template_path=settings.excel_template_path,
-        max_items=settings.expense_max_items,
-        ocr_timeout_seconds=settings.ocr_operation_timeout_seconds,
-        oa_initiator=oa_initiator,
-    )
-    snapshot = build_snapshot(source)
-    if (
-        body.expected_total_amount is not None
-        and body.expected_total_amount != snapshot.totals.total_amount
-    ):
-        raise ApiError(
-            "REIMBURSEMENT_TOTAL_CHANGED",
-            "报销金额已更新，请重新计算并核对最新金额后提交",
-            409,
-        )
-    async with (
-        general_submission_prewrite_deadline(finish_before)
-        if finish_before is not None else nullcontext()
-    ):
-        if snapshot.input.general_approval_ids:
-            database.rollback()
-            await verify_general_submission_approvals(
-                workflow,
-                user_id=actor.user_id,
-                instance_ids=list(snapshot.input.general_approval_ids),
+    database.rollback()
+
+    async def verify_approvals(snapshot: ReimbursementSnapshot, deadline: float) -> None:
+        async with general_submission_prewrite_deadline(deadline):
+            if snapshot.input.general_approval_ids:
+                await verify_general_submission_approvals(
+                    workflow,
+                    user_id=actor.user_id,
+                    instance_ids=list(snapshot.input.general_approval_ids),
+                )
+
+    def prepare_and_lock() -> dict[str, object]:
+        # Keep the file reads, draft recovery and final CAS in one worker-owned
+        # session. Release its transaction before any remote approval checks.
+        with factory() as writer:
+            source = collect_snapshot_source(
+                writer,
+                staging=request.app.state.reimbursement_staging,
+                actor=actor,
+                originator_union_id=originator_union_id,
+                originator_name=originator_name,
+                draft_id=draft_id,
+                expected_revision=body.expected_revision,
+                microapp_agent_id=agent_id,
+                excel_template_path=settings.excel_template_path,
+                max_items=settings.expense_max_items,
+                ocr_timeout_seconds=settings.ocr_operation_timeout_seconds,
+                oa_initiator=oa_initiator,
             )
-    snapshot_json = serialize_snapshot(snapshot)
-    result = create_or_get_submission(
-        database,
-        actor=actor,
-        draft_id=draft_id,
-        expected_revision=body.expected_revision,
-        originator_union_id=originator_union_id,
-        originator_name=originator_name,
-        idempotency_key=normalized_key,
-        snapshot_version=snapshot.snapshot_version,
-        schema_fingerprint=snapshot.template.schema_fingerprint,
-        form_snapshot_json=snapshot_json,
-        snapshot_sha256=snapshot_sha256(snapshot),
-        session_identity=login,
-    )
-    submission = require_owned_submission(
-        database,
-        actor=actor,
-        submission_id=result.submission_id,
-    )
-    return success(_submission_data(database, submission))
+            snapshot = build_snapshot(source)
+            if (
+                body.expected_total_amount is not None
+                and body.expected_total_amount != snapshot.totals.total_amount
+            ):
+                raise total_changed_error()
+            if finish_before is not None:
+                if snapshot.input.general_approval_ids:
+                    writer.rollback()
+                from_thread.run(verify_approvals, snapshot, finish_before)
+            snapshot_json = serialize_snapshot(snapshot)
+            result = create_or_get_submission(
+                writer,
+                actor=actor,
+                draft_id=draft_id,
+                expected_revision=body.expected_revision,
+                originator_union_id=originator_union_id,
+                originator_name=originator_name,
+                idempotency_key=normalized_key,
+                snapshot_version=snapshot.snapshot_version,
+                schema_fingerprint=snapshot.template.schema_fingerprint,
+                form_snapshot_json=snapshot_json,
+                snapshot_sha256=snapshot_sha256(snapshot),
+                session_identity=login,
+            )
+            submission = require_owned_submission(
+                writer,
+                actor=actor,
+                submission_id=result.submission_id,
+            )
+            return success(_submission_data(writer, submission))
+
+    return await run_in_threadpool(prepare_and_lock)
 
 
 @router.get(
@@ -276,7 +287,7 @@ async def submit_reimbursement(
 def get_reimbursement_submission(
     submission_id: str,
     database: Annotated[Session, Depends(get_db)],
-    current: Annotated[CurrentSession, Depends(get_reimbursement_session)],
+    current: Annotated[CurrentSession, Depends(get_reimbursement_reader)],
 ) -> dict[str, object]:
     submission = require_owned_submission(
         database,
@@ -293,18 +304,18 @@ async def recover_reimbursement_submission_as_admin(
     body: AdminSubmissionRecoveryRequest,
     request: Request,
     database: Annotated[Session, Depends(get_db)],
-    current: Annotated[CurrentSession, Depends(require_admin_csrf)],
+    administrator: Annotated[AdminAuthorization, Depends(require_admin_authorization)],
 ) -> dict[str, object]:
     """Resolve an otherwise terminal manual-review checkpoint without recreating OA."""
 
     if not request.app.state.settings.dingtalk_oa_worker_enabled:
         raise ApiError("OA_SUBMISSION_DISABLED", "审批处理服务尚未启用", 503)
-    administrator = SessionIdentity.from_record(current.record)
+    login = administrator.login
     instance_id = body.process_instance_id or ""
     verified_version = None
     if body.action == "ATTACH_INSTANCE":
         candidate, instance_id = admin_instance_recovery_candidate(
-            database, corp_id=administrator.corp_id, submission_id=submission_id,
+            database, corp_id=login.corp_id, submission_id=submission_id,
             process_instance_id=instance_id,
         )
         if candidate.status != ReimbursementSubmissionStatus.MANUAL_REVIEW.value:
@@ -319,10 +330,9 @@ async def recover_reimbursement_submission_as_admin(
         database.rollback()
         instance = await request.app.state.dingtalk_workflow.get_process_instance(instance_id)
         fresh = await run_in_threadpool(get_current_session, request, database)
-        if SessionIdentity.from_record(fresh.record) != administrator:
+        if SessionIdentity.from_record(fresh.record) != login:
             raise ApiError("UNAUTHORIZED", "登录状态已失效，请重新进入", 401)
-        if not await has_admin_access(request, database, fresh, fresh_directory=True):
-            raise ApiError("FORBIDDEN", "仅管理员可以执行此操作", 403)
+        administrator = await require_admin_authorization(request, database, fresh)
         if instance.instance_id != instance_id or not matches_checkpointed_instance(
             command, instance, lambda: snapshot,
         ):
@@ -340,16 +350,16 @@ async def recover_reimbursement_submission_as_admin(
                     process_instance_id=instance_id,
                     verified_status_version=verified_version,
                     administrator=administrator,
+                    settings=request.app.state.settings,
                     verification_note=body.verification_note,
                     diagnostics=request.app.state.request_diagnostics,
                 )
             else:
-                administrator.require_active(writer)
                 submission = admin_confirm_manual_review_not_created(
                     writer,
-                    corp_id=administrator.corp_id,
+                    administrator=administrator,
+                    settings=request.app.state.settings,
                     submission_id=submission_id,
-                    admin_user_id=administrator.user_id,
                     verification_note=body.verification_note,
                     confirm_uncertain_uploads_absent=body.confirm_uncertain_uploads_absent,
                     diagnostics=request.app.state.request_diagnostics,
@@ -364,7 +374,7 @@ def recheck_reimbursement_submission(
     submission_id: str,
     request: Request,
     database: Annotated[Session, Depends(get_db)],
-    current: Annotated[CurrentSession, Depends(require_reimbursement_csrf)],
+    current: Annotated[CurrentSession, Depends(require_reimbursement_command)],
 ) -> dict[str, object]:
     actor = draft_actor(current)
     existing = require_owned_submission(database, actor=actor, submission_id=submission_id)
@@ -392,7 +402,7 @@ def recheck_reimbursement_submission(
 def get_reimbursement_submission_for_draft(
     draft_id: str,
     database: Annotated[Session, Depends(get_db)],
-    current: Annotated[CurrentSession, Depends(get_reimbursement_session)],
+    current: Annotated[CurrentSession, Depends(get_reimbursement_reader)],
     history: bool = False,
 ) -> dict[str, object]:
     """Recover an existing submission without mutating or locking its draft."""

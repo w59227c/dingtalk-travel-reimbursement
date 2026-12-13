@@ -40,6 +40,7 @@ _READ_FAILURE_REASONS = {
     "DINGTALK_APP_TOKEN_INVALID": "credentials",
     "DINGTALK_APP_CREDENTIALS_UNAVAILABLE": "credentials",
     "DINGTALK_REQUEST_TIMEOUT": "timeout",
+    "GENERAL_APPROVAL_DETAIL_READ_DEFERRED": "timeout",
     "DINGTALK_CONNECTION_FAILED": "connection",
     "DINGTALK_UPSTREAM_BUSY": "busy",
 }
@@ -65,6 +66,16 @@ def _record_read_failure(error: ApiError, reasons: set[str], stage: str) -> bool
         },
     )
     return reason in _PAUSE_REASONS
+
+
+def saved_approval_incomplete_reasons(failures: list[dict[str, str]]) -> list[str]:
+    """Expose only fixed categories for failed reads of saved approval details."""
+    reasons = set()
+    for failure in failures:
+        reasons.add("detail")
+        if reason := _READ_FAILURE_REASONS.get(failure["code"]):
+            reasons.add(reason)
+    return sorted(reasons)
 
 
 def directory_incomplete_reasons(complete: bool, error: ApiError | None) -> set[str]:

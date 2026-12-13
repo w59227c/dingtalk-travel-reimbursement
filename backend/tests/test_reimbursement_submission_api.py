@@ -14,6 +14,7 @@ from alembic.config import Config
 from conftest import mock_login
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
+from test_oa_reimbursement_payload import seed_snapshot_catalog
 
 from app.api import reimbursement_submissions as api
 from app.core.config import get_settings
@@ -628,6 +629,10 @@ def _persist_submission_for_mock_user(client, *, valid_snapshot: bool = False) -
         fixture_path = Path(__file__).parent / "fixtures/reimbursement_snapshots/adjusted_v11.json"
         fixture = json.loads(fixture_path.read_text())
     with client.app.state.database_session_factory() as database:
+        if fixture:
+            seed_snapshot_catalog(database)
+            # Reproduce the rates in effect when the historical v11 task was created.
+            database.merge(Setting(key="subsidy_short_term_project_per_day", value="180.00"))
         draft = ReimbursementDraft(
             corp_id=actor.corp_id,
             owner_user_id=actor.user_id,

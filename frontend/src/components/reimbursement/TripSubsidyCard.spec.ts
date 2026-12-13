@@ -2,7 +2,7 @@ import ElementPlus, { ElMessageBox } from 'element-plus'
 import { createPinia, setActivePinia } from 'pinia'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { nextTick } from 'vue'
+import { nextTick, type DefineComponent } from 'vue'
 
 import { calculateTotals } from '@/api/expenses'
 import { useExpenseStore } from '@/stores/expense'
@@ -38,10 +38,8 @@ describe('TripSubsidyCard', () => {
     expense.setTripType(tripType)
     expense.syncSubsidyApprovals(selected)
     expense.setSubsidyIncluded(true)
-    return mount(TripSubsidyCard, {
-      props: { mobile, readonly, approvals: selected, approvalTripType: tripType },
-      global: { plugins: [ElementPlus] },
-    })
+    const props = { mobile, readonly, approvals: selected, approvalTripType: tripType }
+    return mount(TripSubsidyCard as DefineComponent<typeof props>, { props, global: { plugins: [ElementPlus] } })
   }
 
   it.each([false, true])('asks before rebuilding ambiguous legacy attendance, mobile=%s', async (mobile) => {
@@ -120,6 +118,102 @@ describe('TripSubsidyCard', () => {
     expect(items[0]?.text()).toContain('合肥二期')
     expect(items[1]?.text()).toContain('2026-09-09 至 2026-09-10')
     expect(items[1]?.text()).not.toContain('合并')
+  })
+
+  it.each([false, true])('carries only unchanged boundaries when extending a trip, mobile=%s', async (mobile) => {
+    const original = approvals[0]!
+    const expense = useExpenseStore()
+    const wrapper = mountCard('business', [original], false, mobile)
+    await wrapper.get('[aria-label="补助 1 出发时段"] input[value="afternoon"]').setValue()
+    await wrapper.get('[aria-label="补助 1 返回时段"] input[value="morning"]').setValue()
+    const later = { ...approvals[1]!, startDate: original.startDate }
+    const earlier = { ...approvals[1]!, processInstanceId: 'earlier', startDate: '2026-08-31', endDate: original.endDate }
+    expense.syncSubsidyApprovals([original, later])
+    expect(expense.tripPayloads().find(row => row.relatedApprovalId === later.processInstanceId))
+      .toMatchObject({ startTime: '18:00', endTime: '18:00' })
+    expense.syncSubsidyApprovals([original])
+    expense.syncSubsidyApprovals([earlier, original])
+    expect(expense.tripPayloads().find(row => row.relatedApprovalId === earlier.processInstanceId))
+      .toMatchObject({ startTime: '09:00', endTime: '09:00' })
+    // A reverified approval can start sharing the boundary without changing its ID.
+    const nested = { ...approvals[1]!, startDate: '2026-09-02', endDate: '2026-09-02' }
+    expense.syncSubsidyApprovals([original, nested])
+    expense.syncSubsidyApprovals([original, { ...nested, startDate: original.startDate, endDate: original.endDate }])
+    expect(expense.tripPayloads().find(row => row.relatedApprovalId === nested.processInstanceId))
+      .toMatchObject({ startTime: '18:00', endTime: '09:00' })
+    expense.syncSubsidyApprovals([approvals[1]!])
+    expect(expense.tripPayloads()).toMatchObject([{ startTime: '09:00', endTime: '18:00' }])
+  })
+
+  it.each([false, true])('preserves half-day choices for review when a trip splits, mobile=%s', async (mobile) => {
+    const bridge = { ...approvals[0]!, processInstanceId: 'bridge', endDate: approvals[1]!.endDate }
+    const expense = useExpenseStore()
+    const wrapper = mountCard('business', [...approvals, bridge], false, mobile)
+    await wrapper.get('[aria-label="补助 1 出发时段"] input[value="afternoon"]').setValue()
+    await wrapper.get('[aria-label="补助 1 返回时段"] input[value="morning"]').setValue()
+    expense.syncSubsidyApprovals(approvals)
+    await wrapper.setProps({ approvals })
+    expect(expense.tripPayloads()).toEqual([])
+    expect(wrapper.text()).toContain('2026-09-01 下午')
+    expect(wrapper.text()).toContain('2026-09-05 上午')
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValueOnce('confirm' as never)
+    try {
+      await wrapper.get('[data-testid="reset-split-adjustments"]').trigger('click')
+      await flushPromises()
+      const defaults = { startTime: '09:00', endTime: '18:00' }
+      expect(expense.tripPayloads()).toMatchObject([defaults, defaults])
+    } finally { confirm.mockRestore() }
+  })
+
+  it.each([false, true])('retains the effective end after removing an overlapping approval, mobile=%s', async (mobile) => {
+    const remaining = { ...approvals[1]!, startDate: '2026-09-03', endDate: '2026-09-10' }
+    const expense = useExpenseStore()
+    const wrapper = mountCard('business', [remaining, approvals[0]!], false, mobile)
+    const range = wrapper.getComponent({ name: 'ElDatePicker' })
+    range.vm.$emit('update:modelValue', ['2026-09-01', '2026-09-05'])
+    await nextTick()
+    expense.syncSubsidyApprovals([remaining])
+    await wrapper.setProps({ approvals: [remaining] })
+    expect(expense.tripPayloads()).toMatchObject([{
+      relatedApprovalId: remaining.processInstanceId,
+      excludedPeriods: [{ type: 'early_end', startDate: '2026-09-05', startTime: '18:00' }],
+    }])
+    expect(wrapper.getComponent({ name: 'ElDatePicker' }).props('modelValue')).toEqual(['2026-09-03', '2026-09-05'])
+  })
+
+  it.each([false, true])('requires confirmation to reset ambiguous adjustments after a split, mobile=%s', async (mobile) => {
+    const bridge = { ...approvals[0]!, processInstanceId: 'bridge', endDate: '2026-09-06' }
+    const expense = useExpenseStore()
+    const wrapper = mountCard('business', [...approvals, bridge], false, mobile)
+    wrapper.getComponent({ name: 'ElDatePicker' }).vm.$emit('update:modelValue', ['2026-09-01', '2026-09-02'])
+    await nextTick()
+    expense.syncSubsidyApprovals(approvals)
+    await wrapper.setProps({ approvals })
+    expect(expense.tripPayloads()).toEqual([])
+    expect(wrapper.text()).toContain('2026-09-02')
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValueOnce('cancel').mockResolvedValueOnce('confirm' as never)
+    try {
+      const reset = wrapper.get('[data-testid="reset-split-adjustments"]')
+      await reset.trigger('click')
+      await flushPromises()
+      expect(expense.policyInputError).toContain('核对')
+      await reset.trigger('click')
+      await flushPromises()
+      expect(expense.tripPayloads()).toHaveLength(2)
+      expect(wrapper.findAll('.subsidy-item')).toHaveLength(2)
+    } finally { confirm.mockRestore() }
+  })
+
+  it('keeps original adjustments pending when removing an approval exceeds remaining capacity', () => {
+    const remaining = { ...approvals[1]!, startDate: '2026-09-03', endDate: '2026-09-10' }
+    const expense = useExpenseStore()
+    expense.syncSubsidyApprovals([approvals[0]!, remaining])
+    expense.setSubsidyIncluded(true)
+    expense.subsidyTrips[0]!.excludedPeriods = [{ type: 'early_end', startDate: '2026-09-05', startTime: '18:00' }]
+    expense.subsidyTrips[1]!.excludedPeriods = Array.from({ length: 100 }, () => ({ startDate: '' }))
+    expense.syncSubsidyApprovals([remaining])
+    expect(expense.policyInputError).toContain('核对')
+    expect(expense.subsidyTrips.flatMap(trip => trip.excludedPeriods ?? [])).toHaveLength(101)
   })
 
   it('matches calculated amounts to approvals instead of relying on response order', async () => {

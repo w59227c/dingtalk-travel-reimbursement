@@ -2,10 +2,34 @@ from __future__ import annotations
 
 import json
 import logging
+import sys
 from datetime import UTC, datetime
 
-from app.core.request_diagnostics import DiagnosticLogHandler
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from app.core.request_diagnostics import DiagnosticLogHandler, diagnostic_exception_type
 from app.core.request_id import current_request_id
+
+
+def safe_lifespan_failures(app: ASGIApp) -> ASGIApp:
+    """Keep Starlette's pre-rendered traceback out of the server's log message."""
+    async def middleware(scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "lifespan":
+            await app(scope, receive, send)
+            return
+
+        async def send_status(message: Message) -> None:
+            event = message["type"]
+            if event in ("lifespan.startup.failed", "lifespan.shutdown.failed"):
+                error = sys.exception()
+                kind = diagnostic_exception_type(error) if isinstance(error, Exception) else None
+                logging.getLogger(__name__).error(event, extra={"exception_type": kind})
+                message = {"type": event, "message": ""}
+            await send(message)
+
+        await app(scope, receive, send_status)
+
+    return middleware
 
 
 class JsonFormatter(logging.Formatter):

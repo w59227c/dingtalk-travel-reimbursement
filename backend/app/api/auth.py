@@ -6,7 +6,8 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
+from starlette.concurrency import run_in_threadpool
 
 from app.core.config import Settings
 from app.core.errors import ApiError
@@ -30,6 +31,7 @@ from app.services.reimbursement_context import (
     can_delegate_reimbursements,
     get_reimbursement_session,
     require_live_reimbursement_actor,
+    require_reimbursement_command,
     require_reimbursement_csrf,
     restore_reimbursement_context,
     validate_reimbursement_operator,
@@ -49,7 +51,9 @@ from app.services.reimbursement_recovery import workspace_reimbursements
 from app.services.reimbursement_workspaces import workspace_actor
 from app.services.sessions import (
     CurrentSession,
+    SessionIdentity,
     create_session,
+    delete_session,
     get_current_session,
     get_session_csrf,
     has_admin_access,
@@ -120,20 +124,18 @@ def _set_session_cookie(response: Response, settings: Settings, token: str) -> N
 def _login_response(
     response: Response,
     request: Request,
-    database: Session,
     identity: DingTalkIdentity,
 ) -> dict[str, object]:
     settings: Settings = request.app.state.settings
-    record, session_token, csrf_token = create_session(
-        database,
-        settings,
-        identity,
-        request.cookies.get(settings.session_cookie_name),
-    )
-    set_diagnostic_identity(record.corp_id, record.dingtalk_user_id)
-    _set_session_cookie(response, settings, session_token)
-    return success(
-        session_payload(
+    with request.app.state.database_session_factory() as database:
+        record, session_token, csrf_token = create_session(
+            database,
+            settings,
+            identity,
+            request.cookies.get(settings.session_cookie_name),
+        )
+        set_diagnostic_identity(record.corp_id, record.dingtalk_user_id)
+        payload = session_payload(
             CurrentSession(
                 record=record,
                 departments=selectable_departments(identity.departments),
@@ -145,7 +147,8 @@ def _login_response(
                 item.id for item in identity.departments
             ),
         )
-    )
+    _set_session_cookie(response, settings, session_token)
+    return success(payload)
 
 
 @router.get("/config/public")
@@ -179,21 +182,19 @@ async def dingtalk_login(
     body: DingTalkLoginRequest,
     request: Request,
     response: Response,
-    database: Annotated[Session, Depends(get_db)],
 ) -> dict[str, object]:
     # The configured app is single-tenant. Attribute diagnostic metadata even
     # if DingTalk cannot return an identity and no session can be created.
     set_diagnostic_identity(request.app.state.settings.dingtalk_corp_id)
     service: DingTalkService = request.app.state.dingtalk_service
     identity = await service.get_identity(body.auth_code)
-    return _login_response(response, request, database, identity)
+    return await run_in_threadpool(_login_response, response, request, identity)
 
 
 @router.post("/auth/mock", response_model=None, responses=json_responses(200, AuthSessionData, 404))
 def mock_login(
     request: Request,
     response: Response,
-    database: Annotated[Session, Depends(get_db)],
 ) -> dict[str, object]:
     settings: Settings = request.app.state.settings
     if settings.app_env not in {"development", "test"} or not settings.auth_mock_enabled:
@@ -210,7 +211,7 @@ def mock_login(
         name=settings.auth_mock_user_name,
         departments=departments,
     )
-    return _login_response(response, request, database, identity)
+    return _login_response(response, request, identity)
 
 
 @router.get("/me", response_model=None, responses=json_responses(200, AuthSessionData, 401, 403))
@@ -312,7 +313,7 @@ class GeneralDepartmentRequest(BaseModel):
 def select_general_department(
     body: GeneralDepartmentRequest,
     database: Annotated[Session, Depends(get_db)],
-    current: Annotated[CurrentSession, Depends(require_reimbursement_csrf)],
+    current: Annotated[CurrentSession, Depends(require_reimbursement_command)],
 ) -> dict[str, object]:
     if current.beneficiary is not None:
         raise ApiError("OA_GENERAL_SELF_ONLY", "普通费用暂只支持本人报销", 403)
@@ -321,17 +322,18 @@ def select_general_department(
     )
     if department is None:
         raise ApiError("REIMBURSEMENT_DEPARTMENT_INVALID", "所选部门不在当前可用部门中", 422)
-    existing = workspace_reimbursements(database, actor=workspace_actor(current), kind="general")[
-        "items"
-    ]
+    actor = workspace_actor(current)
+    database.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    existing = workspace_reimbursements(database, actor=actor, kind="general")["items"]
     if existing and any(item["department"]["id"] != department.id for item in existing):
         raise ApiError(
             "REIMBURSEMENT_DEPARTMENT_CORRECTION_REQUIRED",
             "请在当前报销中更正办理部门，原内容和材料会保留",
             409,
         )
-    current.record.current_department_id = department.id
-    current.record.current_department_name = department.name
+    live = SessionIdentity.from_record(current.record).require_active(database)
+    live.current_department_id = department.id
+    live.current_department_name = department.name
     database.commit()
     return success({"selectedDepartment": {"id": department.id, "name": department.name}})
 
@@ -431,6 +433,10 @@ async def select_department_from_travel_approval(
 
     # Existing content must be corrected through the draft CAS endpoint. Legacy
     # clients cannot reserve another department's slot or silently replace it.
+    if not open_first_draft and fresh_current.beneficiary is None:
+        # Serialize the live workspace/session check with the department write.
+        # First-draft creation takes its own lock, and delegation writes no Session.
+        await run_in_threadpool(database.connection().exec_driver_sql, "BEGIN IMMEDIATE")
     existing = [] if open_first_draft else workspace_reimbursements(database, actor=actor)["items"]
     if existing and any(item["department"]["id"] != selected.id for item in existing):
         raise ApiError(
@@ -473,6 +479,19 @@ async def select_department_from_travel_approval(
     )
 
 
+def _retire_session(
+    factory: sessionmaker[Session], settings: Settings, session_id_hash: str,
+) -> None:
+    delete_session(factory, session_id_hash)
+    try:
+        delete_session_files(settings, session_id_hash)
+    except OSError as exc:
+        logger.warning(
+            "Temporary session cleanup failed during logout",
+            extra={"exception_type": type(exc).__name__},
+        )
+
+
 @router.post("/auth/logout")
 async def logout(
     request: Request,
@@ -482,6 +501,9 @@ async def logout(
 ) -> dict[str, object]:
     settings: Settings = request.app.state.settings
     session_id_hash = current.record.session_id_hash
+    factory = request.app.state.database_session_factory
+    # Release the authentication read before waiting for in-flight file work.
+    await run_in_threadpool(database.rollback)
     coordinator: SessionFileCoordinator = request.app.state.file_coordinator
     try:
         async with coordinator.async_session_lease(
@@ -489,19 +511,10 @@ async def logout(
             retire=True,
             wait_seconds=settings.logout_file_wait_seconds,
         ):
-            database.delete(current.record)
-            database.commit()
-            try:
-                delete_session_files(settings, session_id_hash)
-            except OSError as exc:
-                logger.warning(
-                    "Temporary session cleanup failed during logout",
-                    extra={"exception_type": type(exc).__name__},
-                )
+            await run_in_threadpool(_retire_session, factory, settings, session_id_hash)
     except SessionFilesRetired:
         # A duplicate logout is already effectively complete.
-        database.delete(current.record)
-        database.commit()
+        await run_in_threadpool(delete_session, factory, session_id_hash)
     except FileOperationBusy as exc:
         raise ApiError("FILE_OPERATION_BUSY", "临时票据正在处理中，请稍后重试退出", 429) from exc
     response.delete_cookie(

@@ -76,14 +76,23 @@ class DraftTemplateData(TypedDict):
     schemaFingerprint: str
 
 
-class DraftTotalsData(TypedDict):
+class DraftAmountComponents(TypedDict):
     expenseTotal: str
     subsidyTotal: str
-    totalAmount: str
     receiptCount: int
-    uppercaseAmount: str
     subsidy: NotRequired[dict[str, Any] | None]
     subsidies: NotRequired[list[dict[str, Any]]]
+
+
+class DraftTotalsData(DraftAmountComponents):
+    totalAmount: str
+    uppercaseAmount: str
+
+
+class ExceededDraftTotalsData(DraftAmountComponents):
+    totalExceeded: Literal[True]
+    totalAmount: None
+    uppercaseAmount: None
 
 
 class RelatedApprovalSummaryData(TypedDict):
@@ -114,14 +123,21 @@ class SubmittedDetailsData(TypedDict):
     subjectLabels: NotRequired[dict[str, str]]
 
 
-class DraftData(DraftSummaryData):
+class DraftFields(DraftSummaryData):
     template: DraftTemplateData
     input: ReimbursementDraftInput
-    totals: DraftTotalsData
     attachmentMode: NotRequired[Literal["excel_only", "bundle_and_excel"]]
     submittedDetails: NotRequired[SubmittedDetailsData]
     relatedApprovals: list[RelatedApprovalData]
     relatedApprovalSummary: RelatedApprovalSummaryData | None
+
+
+class DraftData(DraftFields):
+    totals: DraftTotalsData
+
+
+class DraftReadData(DraftFields):
+    totals: DraftTotalsData | ExceededDraftTotalsData
 
 
 class WorkspaceData(TypedDict):

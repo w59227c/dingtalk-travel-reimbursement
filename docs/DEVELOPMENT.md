@@ -1,6 +1,6 @@
 # 本地开发与联调
 
-本文面向源码开发和本地联调，命令均在仓库根目录执行。前端布局和人工验收按界面规范执行，生产服务器使用发布镜像的步骤见部署说明。[前端界面规范](FRONTEND_UI_GUIDELINES.md) · [服务器部署](deployment/README.md)
+从源码首次启动见[项目 README](../README.md#本地启动)。联调前先[选择运行模式](#选择本地运行模式)。本文命令在仓库根目录执行。生产环境按[服务器部署](deployment/README.md)使用发布镜像。
 
 ## 避免重复回归
 
@@ -22,7 +22,7 @@
 ## 依赖与版本
 
 - 前端提交 npm v3 `package-lock.json`，本地安装、CI 与容器构建统一使用 `npm ci --ignore-scripts`，构建阶段禁止改写锁文件。
-- 前端使用 TypeScript 官方的 7/6 并行过渡方案：`@typescript/native` 提供 TypeScript 7 原生 `tsc`，`typescript` 别名指向 TypeScript 6 API，供尚未兼容原生编译器 API 的 `vue-tsc` 和 `typescript-eslint` 使用。`npm run typecheck` 会同时运行两条检查链，不能删除其中任一依赖后只验证另一条。
+- [前端依赖](../frontend/package.json)同时保留两个 TypeScript 版本。`@typescript/native` 提供 TypeScript 7 的原生 `tsc`，`typescript` 指向 TypeScript 6 API，供 `vue-tsc` 和 `typescript-eslint` 使用。`make frontend-typecheck` 同时检查原生项目和 Vue 组件。
 - 本地开发和 CI 按 [.node-version](../.node-version) 选择 Node.js。Python 版本见 [.python-version](../backend/.python-version)，本地由 uv 管理，CI 读取同一文件。前端和后端的容器基础镜像见对应的 Dockerfile，两种语言的版本与开发和 CI 对齐。[前端 Dockerfile](../frontend/Dockerfile) · [后端 Dockerfile](../backend/Dockerfile)
 - 后端业务请求使用 `httpx`，Starlette `TestClient` 使用测试依赖 `httpx2`。锁定版本见 [uv.lock](../backend/uv.lock)。
 - 当前 npm 11 标准生成结果并未为全部依赖条目写入 `resolved`/`integrity`。这里不手工拼接 URL 或哈希，也不宣称具备完整的锁文件校验和覆盖；若上线环境把完整哈希作为供应链硬性要求，应在干净 npm 环境中重新生成并单独复核后再发布。
@@ -31,29 +31,31 @@
 
 ## 选择本地运行模式
 
-三种入口都在本机运行，使用各自的数据库。默认前端为 `http://127.0.0.1:5173`，后端为 `http://127.0.0.1:8000`，Vite 同源代理 `/api`。启动前先释放占用这些端口的服务。
+三个启动脚本都使用本机服务。默认前端为 `http://127.0.0.1:5173`，后端为 `http://127.0.0.1:8000`，Vite 同源代理 `/api`。切换模式前先停止占用端口的旧服务。下表中的数据库和持久材料目录均相对于 `backend/data/`。
 
-| 用途 | 命令 | 配置与数据库 |
-| --- | --- | --- |
-| 普通浏览器 | `make dev` | 固定合成管理员，`backend/data/dev.db` |
-| 钉钉测试组织 | `make dev-dingtalk` | 测试应用变量或 `.env.dingtalk-dev`，`backend/data/dev-dingtalk.db` |
-| 本机联调正式公司 | `make dev-dingtalk-prod` | 读取根目录 `.env`，`backend/data/dev-dingtalk-prod.db` |
+| 用途 | 命令 | 身份与配置 | 数据库 | 默认材料目录 |
+| --- | --- | --- | --- | --- |
+| 普通浏览器 | `make dev` | 固定合成管理员 | `dev.db` | `reimbursement-staging/` |
+| [钉钉测试组织](#测试组织) | `make dev-dingtalk` | 测试应用变量或 `.env.dingtalk-dev` | `dev-dingtalk.db` | `reimbursement-staging/` |
+| [正式公司本机联调](#使用正式公司配置在本机联调) | `make dev-dingtalk-prod` | 根目录 `.env` | `dev-dingtalk-prod.db` | `reimbursement-staging-prod/` |
 
-真实联调的 OA 开关取自对应配置。首次验证免登时先关闭，启用后提交会创建目标组织的真实审批。
+**普通浏览器和钉钉测试组织默认共用材料目录。** 新建测试组织环境时，可在 `.env.dingtalk-dev` 中把 `REIMBURSEMENT_STAGING_DIR` 设为独立目录的绝对路径。已有材料时先核对数据库与原目录的对应关系。只改路径会使已有单据找不到原件。[普通启动脚本](../scripts/dev-backend.sh) · [钉钉启动脚本](../scripts/dev-dingtalk-backend.sh)
 
-安装锁定依赖，首次运行按[模型目录说明](../backend/models/README.md)准备模型后进行校验。
+真实联调的 OA 开关取自对应配置。首次验证免登时保持 `DINGTALK_OA_WORKER_ENABLED=false`。启用后提交会创建目标组织的真实审批。
 
-```bash
-make backend-install
-make frontend-install
-make ocr-models-check
-```
+按[本地启动](../README.md#本地启动)安装依赖并准备模型。`make dev` 会检查模型、执行迁移并加载固定身份 `local-dev-user / 本地开发用户 / 本地开发部门`。需要分开看日志时，分别运行 `make dev-backend` 和 `make dev-frontend`。
 
-运行 `make dev` 后打开前端，点击「使用固定测试身份」。合成身份为 `local-dev-user / 本地开发用户 / 本地开发部门`。后端启动时执行迁移并核对锁定的 OCR 依赖和模型。需要分开看日志时，分别运行 `make dev-backend` 和 `make dev-frontend`。
+### 使用源码 Compose 开发
+
+若从源码用 Docker Compose 开发，新建环境使用 `.env.example` 的 `COMPOSE_PROJECT_NAME=dingtalk-travel-reimbursement-local`。已有环境先核对原项目名和数据库、材料卷，直接改名会让容器使用另一组卷。与正式服务共用 Docker 主机时，用独立配置和空闲端口，所有命令固定带同一个 `-p`，例如 `APP_ENV=development APP_PORT=18080 docker compose -p expense-local config --quiet`。确认未引用正式卷、真实凭据或后台接单配置后再启动。源码生产部署继续沿用实际生产项目名。
+
+## 回归检查
+
+按[项目验证要求](../AGENTS.md#验证要求)选择命令。后端全量测试默认使用 4 个进程，串行排查使用 `make backend-test BACKEND_TEST_WORKERS=0`。文档检查使用 `make docs-check` 核对 Git 跟踪的 Markdown 本地链接和标题锚点。接口参数、业务条件和命令示例还需与实际实现逐项比对。
 
 ### 交互测试数据
 
-前端报销测试共享 `frontend/src/tests/fixtures/reimbursements.ts` 中的合成草稿、材料、
+前端报销测试共享[合成数据](../frontend/src/tests/fixtures/reimbursements.ts)中的草稿、材料、
 会话和提交回执构造器。每次构造独立复制数据；嵌套字段覆盖会替换整个字段，测试须明确
 提供所需的来源票据、手工费用、补助编辑状态及办理身份，避免依赖其他用例修改过的对象。
 保存与删除回读使用独立的后端序列化样例，保留空值、默认值、十进制表示和空引用省略；
@@ -71,13 +73,9 @@ make browser-smoke
 
 日常联调可用本机 LibreOffice。报销单预览涉及字体、换行、列宽或分页的改动，以本次按发布配置构建的后端 `linux/amd64` 镜像生成的 PDF 为验收依据。用含长项目名、多页明细的合成报销单检查首尾列显示和分页位置。[镜像本地复现](CI_AND_RELEASE.md#本地复现)
 
-同时运行常规验证与浏览器回归时，使用 `make verify browser-smoke` 共用一次前端构建。构建包含两条类型检查链。
-后端全量测试默认使用 4 个进程。需要串行排查时可用 `make backend-test BACKEND_TEST_WORKERS=0`。
+同时运行常规验证与浏览器回归时，使用 `make verify browser-smoke` 共用一次前端构建。浏览器输出的 `Startup assets` 记录主入口、首屏脚本总量及样式大小，计量范围和上限见[前端与双端回归](CI_AND_RELEASE.md#前端与双端回归)。
 
-该命令面向 macOS／Linux。`make browser-smoke` 先构建当前前端，执行公开资源、请求守卫和进程清理检查，
-再使用锁定的 Playwright 和 Chromium 并行运行桌面组和手机组。桌面组使用 1440 px，手机组依次覆盖 390 px 和 320 px。浏览器安装独立于 `npm ci`；Playwright 版本变化后按
-[官方浏览器安装说明](https://playwright.dev/docs/browsers)重新安装。也可通过
-`BROWSER_SMOKE_EXECUTABLE_PATH` 显式指定已经安装的 Chrome／Chromium 可执行文件。
+`make browser-smoke` 面向 macOS 和 Linux。先构建当前前端，执行公开资源、请求守卫和进程清理检查，再用锁定的 Playwright 和 Chromium 并行运行桌面组和手机组。桌面组使用 1440 px，手机组依次覆盖 390 px 和 320 px。浏览器安装独立于 `npm ci`。Playwright 版本变化后按[浏览器安装说明](https://playwright.dev/docs/browsers)重新安装，也可用 `BROWSER_SMOKE_EXECUTABLE_PATH` 指定已安装的 Chrome 或 Chromium。
 
 每组使用独立的操作系统临时目录、随机本地端口、SQLite 和 staging，执行当前 Alembic
 迁移并准备合成模板。测试配置忽略 `.env` 和业务环境变量；浏览器不读取现有登录状态，
@@ -110,7 +108,7 @@ Apple Silicon 可用锁定的 macOS arm64 CPU 依赖做本地测试。按普通�
 `SESSION_COOKIE_SECURE=false`；只有确保所有用户入口都是 HTTPS 时才设为 `true`。生产环境仍需配置至少 32 字符的随机
 `SESSION_SECRET`。
 
-联调按公开配置、免登码换取 Session、读取当前身份的顺序检查。身份、CSRF、代报及草稿接口见 API 参考。[身份接口](API_REFERENCE.md#身份和设置) · [草稿接口](API_REFERENCE.md#自动保存和持久文件)
+联调按公开配置、免登码换取 Session、读取当前身份的顺序检查。身份、CSRF、代报及草稿接口见 API 参考。[身份接口](API_REFERENCE.md#身份和设置) · [草稿接口](API_REFERENCE.md#工作区与草稿)
 
 ### 从钉钉测试真实 dev 免登
 
@@ -130,11 +128,11 @@ cp .env.dingtalk-dev.example .env.dingtalk-dev
 
 #### 测试组织
 
-运行 `make dev-dingtalk`，或分开运行 `make dev-dingtalk-backend` 和 `make dev-dingtalk-frontend`。上传临时目录为 `/tmp/dingtalk-travel-reimbursement-dingtalk-dev`，持久材料默认在 `backend/data/reimbursement-staging`，可通过 `REIMBURSEMENT_STAGING_DIR` 指定。
+运行 `make dev-dingtalk`，或分开运行 `make dev-dingtalk-backend` 和 `make dev-dingtalk-frontend`。上传临时目录为 `/tmp/dingtalk-travel-reimbursement-dingtalk-dev`。持久材料目录见[运行模式对照表](#选择本地运行模式)。
 
 #### 使用正式公司配置在本机联调
 
-运行 `make dev-dingtalk-prod`，或分开运行 `make dev-dingtalk-prod-backend` 和 `make dev-dingtalk-prod-frontend`。附件保存在 `backend/data/reimbursement-staging-prod`。本机数据库和附件与测试组织及 Docker 数据隔离，新库仍需管理员确认模板目录。
+运行 `make dev-dingtalk-prod`，或分开运行 `make dev-dingtalk-prod-backend` 和 `make dev-dingtalk-prod-frontend`。脚本固定使用[正式公司联调目录](#选择本地运行模式)和独立的会话 Cookie。新库仍需管理员确认模板目录。
 
 #### 调试入口
 

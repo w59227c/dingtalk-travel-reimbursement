@@ -268,6 +268,13 @@ function unavailableReason(row: ApprovalRow): string {
     && candidate.sourceTravelTypeValue !== sourceTravelType) {
     return '出差类别与已选审批不同'
   }
+  // Different source templates can reuse both option IDs for different rates.
+  // Older responses omit the policy field. Leave those to server verification.
+  const subsidyType = baseline?.subsidyTripType !== undefined
+    ? baseline.subsidyTripType
+    : sourceTravelType ? profile?.subsidyTripTypeMappings?.[sourceTravelType] : profile?.subsidyTripType
+  if (subsidyType !== undefined && candidate.subsidyTripType !== undefined
+    && candidate.subsidyTripType !== subsidyType) return '出差类别与已选审批不同'
   return ''
 }
 

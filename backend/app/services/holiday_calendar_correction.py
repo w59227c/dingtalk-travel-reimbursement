@@ -82,7 +82,8 @@ def corrected_calendar(text: str, correction: CalendarCorrection) -> ParsedNotic
     for issue in result.errors:
         if issue["message"].startswith("缺少全年节日安排："):
             issue["message"] = (
-                issue["message"].split("；", 1)[0] + "；请补齐这些节日的放假日期后重新生成预览"
+                issue["message"].split("；", 1)[0]
+                + f"；请补齐这些节日的放假日期，至少有一天在 {correction.year} 年内"
             )
         elif issue["message"] == "JSON 存在重复或冲突日期，请核对完整数据":
             issue["message"] = "存在重复或冲突日期，请修改或删除重叠的日期安排"

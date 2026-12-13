@@ -119,11 +119,12 @@ WITH events AS (
             WHEN kind = 'ocr' OR operation LIKE '%/files/%/ocr'
               OR operation = '/api/admin/receipts/diagnose'
                 THEN 'ocr'
-            WHEN operation LIKE '%/excel%' THEN 'excel'
+            WHEN operation LIKE '%/excel%' OR payload ->> '$._previewKind' = 'excel' THEN 'excel'
             WHEN kind = 'oa' OR operation LIKE '%/submission%' OR operation LIKE '%/submit'
                 THEN 'oa'
-            WHEN operation LIKE '%/files%' THEN 'files'
+            WHEN operation LIKE '%/files%' OR payload ->> '$._previewKind' = 'bundle' THEN 'files'
             WHEN operation LIKE '/api/oa/%approvals%'
+              OR operation = '/api/reimbursements/drafts/{draft_id}/general-approvals'
               OR operation LIKE '/api/admin/oa/%approvals%' THEN 'approvals'
             WHEN kind = 'directory' OR operation LIKE '/api/admin/%' THEN 'settings'
             WHEN kind = 'dingtalk' THEN 'dingtalk'
@@ -639,6 +640,7 @@ def _response_event(row: tuple[int, float, str]) -> dict[str, object]:
     event_id, occurred_at, payload = row
     fields = json.loads(payload)
     fields.pop("_employeeKey", None)
+    fields.pop("_previewKind", None)
     return {
         "id": event_id,
         "at": _iso(occurred_at),

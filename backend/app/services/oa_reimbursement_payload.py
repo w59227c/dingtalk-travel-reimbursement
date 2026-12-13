@@ -45,6 +45,7 @@ from app.integrations.dingtalk.workflow import (
     CreateProcessInstanceCommand,
     CreateWorkflowFormValue,
     FormOption,
+    FormSchema,
     form_schema_from_dict,
     serialize_create_process_instance_command,
 )
@@ -52,7 +53,6 @@ from app.models.reimbursement import (
     ReimbursementDraft,
     ReimbursementDraftFile,
     ReimbursementDraftFileRole,
-    ReimbursementDraftFileStatus,
     ReimbursementDraftRelatedApproval,
     ReimbursementDraftStatus,
     ReimbursementOcrStatus,
@@ -60,7 +60,6 @@ from app.models.reimbursement import (
     ReimbursementUploadRole,
     utc_now,
 )
-from app.schemas.excel import ExcelExpenseItemInput
 from app.schemas.expenses import TripInput, TripPurpose
 from app.schemas.primitives import DecimalString, MinuteTime, StrictCalendarDate
 from app.schemas.reimbursements import (
@@ -69,7 +68,7 @@ from app.schemas.reimbursements import (
 )
 from app.services.excel_generator import (
     XLSX_MEDIA_TYPE,
-    ExcelDetailOrder,
+    ExcelGenerationInput,
     ResolvedProject,
     build_download_filename,
     sanitize_filename_component,
@@ -89,25 +88,27 @@ from app.services.oa_template_profiles import (
     require_submission_ready_catalog,
 )
 from app.services.reimbursement_drafts import (
+    CatalogBinding,
     DraftActor,
-    apply_ocr_evidence,
     complete_expense_items,
     express_description,
     require_confirmed_subsidy_edits,
+    require_draft_catalog_binding,
     require_owned_draft,
     validate_and_calculate_input,
+)
+from app.services.reimbursement_evidence import (
+    apply_ocr_evidence,
+    draft_originals,
     validate_draft_file_references,
+    verify_draft_originals,
 )
-from app.services.reimbursement_file_errors import attachment_read_error
 from app.services.reimbursement_ocr_state import recover_stale_running_ocr
-from app.services.reimbursement_staging import (
-    ReimbursementStaging,
-    ReimbursementStagingError,
-)
+from app.services.reimbursement_staging import ReimbursementStaging
 from app.services.subsidy_calculation import (
+    calculate_trip_subsidies,
     merge_overlapping_subsidy_trips,
     request_trips,
-    require_expense_date_overlap,
     require_legacy_trip_coverage,
     require_travel_dates,
     subsidy_purpose_for_travel_type,
@@ -120,6 +121,11 @@ from app.services.subsidy_description import (
     SubsidyDescriptionFormat,
     subsidy_explanation,
     summarize_subsidies,
+)
+from app.services.travel_approvals import (
+    TravelCategory,
+    source_travel_type_label,
+    travel_source_component_id,
 )
 
 SNAPSHOT_VERSION = 11
@@ -402,6 +408,46 @@ class SnapshotRelatedApproval(_SnapshotModel):
     source_travel_type_value: LongText | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    source_travel_type_label: LongText | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    category_rule_version: Literal[2] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    def frozen_purpose(self, target_label: str) -> TripPurpose | None:
+        # Older snapshots used the source value before labels were frozen,
+        # and treated combined duration labels as a single duration.
+        return subsidy_purpose_for_travel_type(
+            target_label,
+            self.source_travel_type_label or self.source_travel_type_value,
+            legacy_duration=self.category_rule_version is None,
+        )
+
+    def require_current_category(
+        self,
+        schema: FormSchema,
+        component_id: str | None,
+        *,
+        frozen_target_label: str,
+        current_target_label: str,
+    ) -> None:
+        frozen = self.frozen_purpose(frozen_target_label)
+        current = subsidy_purpose_for_travel_type(
+            current_target_label,
+            source_travel_type_label(schema, component_id, self.source_travel_type_value),
+        )
+        # A rename must not legitimize an old misclassification just because
+        # today's target happens to match the previously charged category.
+        if current != frozen or (
+            self.category_rule_version is None
+            and frozen != subsidy_purpose_for_travel_type(
+                frozen_target_label, self.source_travel_type_label or self.source_travel_type_value
+            )
+        ):
+            raise ApiError(
+                "TRAVEL_APPROVAL_TYPE_CHANGED", "出差审批类别已变化，请重新关联后提交", 409
+            )
 
 
 class SnapshotOriginalFile(_SnapshotModel):
@@ -563,27 +609,6 @@ class SnapshotSource:
     oa_initiator: SnapshotOaInitiator | None = None
 
 
-@dataclass(frozen=True, slots=True)
-class ExcelGenerationInput:
-    employee_name: str
-    department_name: str
-    project: ResolvedProject
-    trip: TripInput | None
-    trips: tuple[TripInput, ...]
-    items: tuple[ExcelExpenseItemInput, ...]
-    subsidy: SubsidyCalculation | None
-    subsidies: tuple[SubsidyCalculation, ...]
-    totals: ExpenseTotals
-    detailed_subsidies: bool = True
-    compact_subsidies: bool = True
-    detail_order: ExcelDetailOrder = "current"
-    expense_labels: tuple[str, ...] = ()
-    subject_labels: tuple[str, ...] = ()
-    attendance_description_format: AttendanceDescriptionFormat = (
-        CURRENT_ATTENDANCE_DESCRIPTION_FORMAT
-    )
-
-
 def require_submission_revision(
     draft: ReimbursementDraft, *, expected_revision: int,
 ) -> None:
@@ -593,6 +618,64 @@ def require_submission_revision(
             "报销内容版本已更新，请刷新后重试",
             409,
         )
+
+
+def total_changed_error() -> ApiError:
+    return ApiError(
+        "REIMBURSEMENT_TOTAL_CHANGED",
+        "报销金额已更新，请重新计算并核对最新金额后提交",
+        409,
+    )
+
+
+def require_current_travel_template(
+    database: Session, draft: ReimbursementDraft, snapshot: ReimbursementSnapshot,
+) -> None:
+    """Recheck the local catalog under the draft CAS, after potentially slow file reads."""
+    catalog = require_submission_ready_catalog(database)
+    require_draft_catalog_binding(draft, CatalogBinding.from_catalog(catalog))
+    # Adding identity fields preserves the draft binding but changes what a new
+    # submission must send. Unrelated option additions need no new snapshot.
+    template = snapshot.template
+    if (
+        snapshot.kind != "travel"
+        or template.process_code != catalog.reimbursement.process_code
+        or template.config_version != catalog.config_version
+        or {field.logical_key: field.component_id for field in template.fields}
+        != catalog.reimbursement.mappings
+    ):
+        raise _snapshot_error("审批模板已更新，请刷新后重新确认")
+    selections = snapshot.selections
+    for key, selected in (
+        ("company", selections.company),
+        ("budgetCode", selections.budget_code),
+        ("travelType", selections.travel_type),
+    ):
+        if selected is None or _mapped_option(catalog, key, selected.value).label != selected.label:
+            raise _snapshot_error("审批模板选项已更新，请刷新后重新核对报销内容")
+    for related in snapshot.related_approvals:
+        profile = catalog.travel_profile(related.profile_key)
+        # The exact target label was just checked under the write lock.
+        related.require_current_category(
+            profile.schema, profile.travel_type_component_id,
+            frozen_target_label=selections.travel_type.label,
+            current_target_label=selections.travel_type.label,
+        )
+
+
+def require_current_subsidies(database: Session, snapshot: ReimbursementSnapshot) -> None:
+    """Recheck only new claims, under the draft write lock. Never reprice a replay."""
+    trips = snapshot.input.trips or ((snapshot.input.trip,) if snapshot.input.trip else ())
+    if not trips:
+        return
+    # The session may still hold settings or calendars read before the file checks.
+    database.expire_all()
+    current = calculate_trip_subsidies(
+        database, [TripInput.model_validate(item.model_dump(mode="json")) for item in trips]
+    )
+    frozen = snapshot.subsidies or ((snapshot.subsidy,) if snapshot.subsidy else ())
+    if tuple(_snapshot_subsidy(item.as_api_dict()) for item in current) != frozen:
+        raise total_changed_error()
 
 
 def collect_snapshot_source(
@@ -687,17 +770,12 @@ def collect_snapshot_source(
         ):
             raise _snapshot_error("关联审批数据损坏，请重新选择")
     else:
-        _validate_related_sources(draft.related_instance_ids_json, related, catalog, draft_input)
+        _validate_related_sources(
+            draft.related_instance_ids_json, related, catalog, draft_input,
+            has_payable_subsidy=Decimal(calculation.totals_data["subsidyTotal"]) > 0,
+        )
 
-    all_files = database.scalars(
-        select(ReimbursementDraftFile)
-        .where(ReimbursementDraftFile.draft_id == draft.id)
-        .order_by(ReimbursementDraftFile.sort_order, ReimbursementDraftFile.id)
-    ).all()
-    active_files = tuple(
-        item for item in all_files if item.file_status == ReimbursementDraftFileStatus.ACTIVE.value
-    )
-    validate_draft_file_references(
+    active_files = validate_draft_file_references(
         database,
         draft_id=draft.id,
         draft_input=draft_input,
@@ -716,16 +794,7 @@ def collect_snapshot_source(
             "请先上传至少一个有效附件",
             409,
         )
-    try:
-        for original in originals:
-            with staging.open_verified(
-                original.storage_key,
-                expected_size=original.size_bytes,
-                expected_sha256=original.sha256,
-            ):
-                pass
-    except (OSError, ReimbursementStagingError) as exc:
-        raise attachment_read_error(exc, context="draft") from None
+    verify_draft_originals(staging, draft_originals(active_files))
     return SnapshotSource(
         draft_id=draft.id,
         draft_revision=draft.revision,
@@ -767,11 +836,6 @@ def build_snapshot(source: SnapshotSource) -> ReimbursementSnapshot:
     if source.catalog.is_general:
         return _build_general_snapshot(source)
     require_confirmed_subsidy_edits(source.draft_input)
-    if not source.draft_input.trip and not source.draft_input.trips:
-        require_expense_date_overlap(
-            ((row.start_date, row.end_date) for row in source.related_approvals),
-            (item.date for item in source.draft_input.items),
-        )
     require_legacy_trip_coverage(
         source.draft_input.trip,
         (
@@ -824,7 +888,16 @@ def build_snapshot(source: SnapshotSource) -> ReimbursementSnapshot:
         )
         subsidy_format = CURRENT_SUBSIDY_DESCRIPTION_FORMAT if subsidy or subsidies else None
         totals = _snapshot_totals(source.totals_data)
-        related = tuple(_snapshot_related(item) for item in source.related_approvals)
+        require_travel_dates(
+            [(row.start_date, row.end_date) for row in source.related_approvals],
+            request_trips(trip=source.draft_input.trip, trips=source.draft_input.trips),
+            (item.date for item in source.draft_input.items),
+            has_payable_subsidy=totals.subsidy_total > 0,
+        )
+        related = tuple(
+            _snapshot_related(item, source.catalog.travel_profile(item.profile_key))
+            for item in source.related_approvals
+        )
         attachment_order = {
             file_id: index for index, file_id in enumerate(expense_attachment_ids(ordered_items))
         }
@@ -1360,6 +1433,8 @@ def _validate_related_sources(
     related: tuple[RelatedApprovalSource, ...],
     catalog: OaTemplateCatalogContract,
     draft_input: ReimbursementDraftInput,
+    *,
+    has_payable_subsidy: bool,
 ) -> None:
     if not related:
         raise ApiError(
@@ -1375,8 +1450,7 @@ def _validate_related_sources(
     if stored_ids != ids or len(ids) != len(set(ids)):
         raise _snapshot_error("关联审批数据损坏，请重新选择")
     profiles = {item.profile_key: item for item in catalog.travel_profiles}
-    travel_type_options: dict[str, FormOption] = {}
-    travel_type_identities: set[tuple[str, str]] = set()
+    categories: set[TravelCategory] = set()
     for item in related:
         profile = profiles.get(item.profile_key)
         if (
@@ -1387,15 +1461,12 @@ def _validate_related_sources(
             or item.listed_to_ms < item.listed_from_ms
         ):
             raise _snapshot_error("关联审批或模板已经变化，请重新选择")
-        option = _profile_selected_type(profile, item.source_travel_type_value)
-        travel_type_options[option.value] = option
-        if profile.travel_type_mappings is not None:
-            if item.source_travel_type_value is None:
-                raise _snapshot_error("关联审批的来源出差类别缺失，请重新选择")
-            travel_type_identities.add(("source", item.source_travel_type_value))
-        else:
-            travel_type_identities.add(("target", option.value))
-    if len(travel_type_options) != 1 or len(travel_type_identities) != 1:
+        try:
+            option = _profile_selected_type(profile, item.source_travel_type_value)
+        except ValueError:
+            raise _snapshot_error("关联审批的来源出差类别已变化，请重新选择") from None
+        categories.add(TravelCategory.from_profile(profile, option, item.source_travel_type_value))
+    if len(categories) != 1:
         raise _snapshot_error("关联的出差审批类别不一致，请重新选择")
     periods = [(item.start_date, item.end_date) for item in related]
     require_legacy_trip_coverage(
@@ -1403,10 +1474,7 @@ def _validate_related_sources(
         ((row.process_instance_id, row.start_date, row.end_date) for row in related),
     )
     subsidy_trips = request_trips(trip=draft_input.trip, trips=draft_input.trips)
-    selected_travel_type = next(iter(travel_type_options.values()))
-    expected_purpose = subsidy_purpose_for_travel_type(
-        selected_travel_type.label, related[0].source_travel_type_value
-    )
+    expected_purpose = categories.pop().purpose
     if subsidy_trips and (
         expected_purpose is None
         or any(item.trip_type is not expected_purpose for item in subsidy_trips)
@@ -1424,7 +1492,10 @@ def _validate_related_sources(
                 or trip.end_date != related_item.end_date
             ):
                 raise _snapshot_error("补助项与关联出差审批不一致，请重新确认")
-    require_travel_dates(periods, subsidy_trips, (item.date for item in draft_input.items))
+    require_travel_dates(
+        periods, subsidy_trips, (item.date for item in draft_input.items),
+        has_payable_subsidy=has_payable_subsidy,
+    )
 
 
 def _snapshot_template(catalog: OaTemplateCatalogContract) -> SnapshotTemplate:
@@ -1460,8 +1531,6 @@ def _snapshot_template(catalog: OaTemplateCatalogContract) -> SnapshotTemplate:
 
 
 def _snapshot_travel_profile(item: TravelTemplateContract) -> SnapshotTravelProfile:
-    from app.services.travel_approvals import travel_source_component_id
-
     company_component_id = travel_source_component_id(item, "company")
     budget_code_component_id = travel_source_component_id(item, "budgetCode")
     mapped_component_ids = {
@@ -1564,7 +1633,9 @@ def _snapshot_totals(value: dict[str, object]) -> SnapshotTotals:
     )
 
 
-def _snapshot_related(item: RelatedApprovalSource) -> SnapshotRelatedApproval:
+def _snapshot_related(
+    item: RelatedApprovalSource, profile: TravelTemplateContract
+) -> SnapshotRelatedApproval:
     return SnapshotRelatedApproval(
         sort_order=item.sort_order,
         process_instance_id=item.process_instance_id,
@@ -1582,6 +1653,10 @@ def _snapshot_related(item: RelatedApprovalSource) -> SnapshotRelatedApproval:
         verified_at=_utc_timestamp(item.verified_at),
         originator_department_id=item.originator_department_id,
         source_travel_type_value=item.source_travel_type_value,
+        source_travel_type_label=source_travel_type_label(
+            profile.schema, profile.travel_type_component_id, item.source_travel_type_value
+        ),
+        category_rule_version=2,
     )
 
 
@@ -2251,11 +2326,27 @@ def _validate_business_snapshot(snapshot: ReimbursementSnapshot) -> None:
         options.append(_profile_selected_type(profile, related.source_travel_type_value))
     if any(item != snapshot.selections.travel_type for item in options):
         raise ValueError("travel type option mismatch")
-    if snapshot.snapshot_version >= 7 and subsidy_trips:
-        expected_purpose = subsidy_purpose_for_travel_type(
-            snapshot.selections.travel_type.label,
-            snapshot.related_approvals[0].source_travel_type_value,
+    if len({item.category_rule_version for item in snapshot.related_approvals}) != 1:
+        raise ValueError("inconsistent frozen category rules")
+    if any(
+        item.source_travel_type_label is not None
+        or (item.category_rule_version is not None and item.source_travel_type_value is not None)
+        for item in snapshot.related_approvals
+    ):
+        categories = set()
+        for item in snapshot.related_approvals:
+            if item.source_travel_type_value is None or item.source_travel_type_label is None:
+                raise ValueError("incomplete frozen source category")
+            purpose = item.frozen_purpose(snapshot.selections.travel_type.label)
+            categories.add((item.source_travel_type_value, purpose))
+        if len(categories) != 1:
+            raise ValueError("inconsistent frozen source categories")
+        _, expected_purpose = categories.pop()
+    else:
+        expected_purpose = snapshot.related_approvals[0].frozen_purpose(
+            snapshot.selections.travel_type.label
         )
+    if snapshot.snapshot_version >= 7 and subsidy_trips:
         if expected_purpose is None or any(
             item.trip_type != expected_purpose for item in subsidy_trips
         ):

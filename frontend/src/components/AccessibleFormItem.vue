@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, useId } from 'vue'
+import { vDescribeFieldInputs } from './describeFieldInputs'
 
 const props = defineProps<{ error?: string }>()
 const errorId = useId()
@@ -11,6 +12,7 @@ const inputAttrs = computed(() => ({
 
 <template>
   <el-form-item
+    v-describe-field-inputs="error ? errorId : undefined"
     :error="error"
     :show-message="false"
   >

@@ -21,6 +21,11 @@ describe('travel type mapping', () => {
     expect(subsidyTripTypeForTravelLabel(label)).toBe(policy)
   })
 
+  it.each(['境外长短期出差', '市外项目出差（长期/短期）', '公司内部出差（短、长期）'])(
+    'does not infer a single duration from %s',
+    label => expect(subsidyTripTypeForTravelLabel(label)).toBeNull(),
+  )
+
   it('resolves a source value through the configured mapping', () => {
     const profile: OaReimbursementTravelProfile = {
       profileKey: 'domestic',

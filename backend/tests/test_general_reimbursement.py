@@ -43,11 +43,12 @@ from app.models.oa_template_profile import OaTemplateProfile
 from app.models.reimbursement import ReimbursementDraft, ReimbursementSubmission
 from app.models.session import UserSession
 from app.services import (
+    excel_generator,
     general_approvals,
     general_reimbursement,
     receipt_bundle,
     reimbursement_drafts,
-    reimbursement_files,
+    reimbursement_preview,
 )
 from app.services.general_approval_browser import GeneralApprovalBrowser
 from app.services.general_reimbursement import (
@@ -712,7 +713,7 @@ def test_general_attachment_preview_rechecks_template_after_rendering(
         async def convert(*args):
             return render(*args)
 
-        monkeypatch.setattr(reimbursement_files, "render_workbook_pdf", convert)
+        monkeypatch.setattr(reimbursement_preview, "render_workbook_pdf", convert)
     else:
         async def run_worker(function, *args, **_kwargs):
             return function(*args)
@@ -807,7 +808,7 @@ def test_general_template_confirmation_and_excel_share_draft_binding(client_fact
     assert confirm(renamed, 1) == 1
     assert client.post(f"{path}/excel-preview", headers=headers, json=revision).status_code == 200
 
-    workbook_generator = reimbursement_files.generate_expense_workbook
+    workbook_generator = excel_generator.generate_expense_workbook
     stopped_budget = _schema(
         GENERAL_CODE,
         tuple(
@@ -825,7 +826,7 @@ def test_general_template_confirmation_and_excel_share_draft_binding(client_fact
 
     with monkeypatch.context() as context:
         context.setattr(
-            reimbursement_files, "generate_expense_workbook", stop_budget_during_generation
+            excel_generator, "generate_expense_workbook", stop_budget_during_generation
         )
         rejected_preview = client.post(f"{path}/excel-preview", headers=headers, json=revision)
     rejected_review = client.post(f"{path}/review", headers=headers, json=revision)
@@ -1257,6 +1258,35 @@ def test_general_approval_search_returns_all_owned_statuses(client_factory):
     assert {item["processCode"] for item in page["items"]} == {PURCHASE_CODE}
     assert page["complete"] is True
     assert workflow.requested_statuses == [("COMPLETED", "RUNNING", "TERMINATED")]
+
+
+def test_general_selection_rechecks_login_after_remote_verification(client_factory):
+    client = client_factory(auth_mock_enabled=True)
+    headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
+
+    class LogoutDuringLookup(GeneralWorkflow):
+        async def get_process_instance_summary(self, instance_id):
+            result = await super().get_process_instance_summary(instance_id)
+            logout = await asyncio.to_thread(client.post, "/api/auth/logout", headers=headers)
+            assert logout.status_code == 200
+            return result
+
+    asyncio.run(configure_profiles(client.app, LogoutDuringLookup()))
+    draft = client.post(
+        "/api/reimbursements/drafts", headers=headers,
+        json={"kind": "general", "expectedRevision": 0, "input": {"items": []}},
+    ).json()["data"]
+    path = f"/api/reimbursements/drafts/{draft['id']}"
+    response = client.put(
+        path + "/general-approvals", headers=headers,
+        json={"expectedRevision": draft["revision"], "instanceIds": [PURCHASE_INSTANCE]},
+    )
+    assert response.status_code == 401
+    assert "data" not in response.json()
+    mock_login(client)
+    saved = client.get(path).json()["data"]
+    assert saved["revision"] == draft["revision"]
+    assert saved["input"] == draft["input"]
 
 
 @pytest.mark.parametrize(

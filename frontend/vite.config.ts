@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath, URL } from 'node:url'
+import { gzipSync } from 'node:zlib'
 
 import vue from '@vitejs/plugin-vue'
 import AutoImport from 'unplugin-auto-import/vite'
@@ -11,7 +12,40 @@ import { defineConfig } from 'vite'
 export default defineConfig({
   // Vite copies public/ verbatim and serves it outside server.fs.deny.
   publicDir: false,
+  build: {
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          // Keep stable framework assets cacheable across form edits. Admin-only
+          // controls must stay with their lazy route, outside the expense page.
+          groups: [
+            { name: 'framework', test: /node_modules\/(?:@vue|vue|vue-router|axios|pinia)\//, priority: 1 },
+            { name: 'ui', test: /node_modules\/element-plus\//, entriesAware: true, priority: 1 },
+            { name: 'stores', test: /\/src\/stores\//, entriesAware: true },
+          ],
+        },
+      },
+    },
+  },
   plugins: [
+    {
+      name: 'precompress-web-assets',
+      apply: 'build',
+      generateBundle: {
+        order: 'post',
+        handler(_, bundle) {
+          // Compress the final hashed files once. Nginx serves the original to identity clients.
+          for (const asset of Object.values(bundle)) {
+            if (!/^assets\/.+\.(?:m?js|css)$/.test(asset.fileName)) continue
+            const source = asset.type === 'chunk' ? asset.code : asset.source
+            if (Buffer.byteLength(source) < 1024) continue
+            this.emitFile({
+              type: 'asset', fileName: `${asset.fileName}.gz`, source: gzipSync(source, { level: 9 }),
+            })
+          }
+        },
+      },
+    },
     {
       name: 'project-icon',
       configureServer(server) {

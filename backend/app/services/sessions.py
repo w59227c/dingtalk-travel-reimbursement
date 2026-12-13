@@ -86,9 +86,9 @@ class SessionIdentity:
             record.session_id_hash, record.corp_id, record.dingtalk_user_id, union_id,
         )
 
-    def require_active(self, database: Session) -> None:
+    def require_active(self, database: Session) -> UserSession:
         identity = database.scalar(
-            select(UserSession.session_id_hash).where(
+            select(UserSession).where(
                 UserSession.session_id_hash == self.session_id_hash,
                 UserSession.corp_id == self.corp_id,
                 UserSession.dingtalk_user_id == self.user_id,
@@ -98,6 +98,7 @@ class SessionIdentity:
         )
         if identity is None:
             raise ApiError("UNAUTHORIZED", "登录状态已失效，请重新进入", 401)
+        return identity
 
 
 class SessionCleanupGate:
@@ -195,6 +196,11 @@ def purge_expired_sessions(database: Session) -> None:
         return
     database.execute(delete(UserSession).where(UserSession.expires_at <= utc_now()))
     database.commit()
+
+
+def delete_session(session_factory: sessionmaker[Session], session_id_hash: str) -> None:
+    with session_factory.begin() as database:
+        database.execute(delete(UserSession).where(UserSession.session_id_hash == session_id_hash))
 
 
 def require_fresh_active_file_session(
@@ -377,6 +383,18 @@ def get_current_session(
     return CurrentSession(record=record, departments=departments)
 
 
+def get_read_session(request: Request) -> CurrentSession:
+    """Authenticate without holding a connection until the handler runs.
+
+    FastAPI schedules dependencies and synchronous routes separately. If each
+    waiting request holds its login connection, the next wave of logins can
+    occupy every worker waiting for one. The detached record is read-only.
+    Writers using it must revalidate the login in their own transaction.
+    """
+    with request.app.state.database_session_factory() as database:
+        return get_current_session(request, database)
+
+
 def read_diagnostic_identity(request: Request) -> tuple[str, str | None]:
     """Attribute a pre-routing rejection only if its session is still valid."""
     settings = _configured_settings(request)
@@ -414,38 +432,60 @@ def require_csrf(
     return current
 
 
-async def has_admin_access(
+@dataclass(frozen=True, slots=True)
+class AdminAuthorization:
+    login: SessionIdentity
+    verified_department_ids: tuple[str, ...] = ()
+
+    def require_current_access(self, database: Session, settings: Settings) -> None:
+        """Recheck local grants under the writer lock, without calling the directory."""
+        self.login.require_active(database)
+        corp_id = self.login.corp_id
+        if self.login.user_id in (settings.admin_ids | get_additional_admin_ids(database, corp_id)):
+            return
+        if get_admin_department_ids(database, corp_id).isdisjoint(self.verified_department_ids):
+            raise ApiError("FORBIDDEN", "仅管理员可以执行此操作", status.HTTP_403_FORBIDDEN)
+
+
+async def _admin_authorization(
     request: Request, database: Session, current: CurrentSession, *, fresh_directory: bool = False,
-) -> bool:
-    record = current.record
+) -> AdminAuthorization | None:
+    login = SessionIdentity.from_record(current.record)
     settings = _configured_settings(request)
-    user_id = record.dingtalk_user_id
-    if user_id in (settings.admin_ids | get_additional_admin_ids(database, record.corp_id)):
-        return True
-    corp_id = record.corp_id
-    department_ids = get_admin_department_ids(database, corp_id)
-    if not department_ids:
-        return False
-    session_id = record.session_id_hash
+    if login.user_id in (settings.admin_ids | get_additional_admin_ids(database, login.corp_id)):
+        return AdminAuthorization(login)
+    if not get_admin_department_ids(database, login.corp_id):
+        return None
     database.rollback()
     try:
         employee = await request.app.state.dingtalk_service.get_employee_identity(
-            user_id, fresh=fresh_directory
+            login.user_id, fresh=fresh_directory
         )
     except ApiError as exc:
         if exc.code == "REIMBURSEMENT_EMPLOYEE_NOT_FOUND":
-            return False
+            return None
         raise
     database.expire_all()
     live = await run_in_threadpool(get_current_session, request, database)
-    if live.record.session_id_hash != session_id:
+    if SessionIdentity.from_record(live.record) != login:
         raise ApiError("UNAUTHORIZED", "登录状态已失效，请重新进入", 401)
-    return live.record.is_admin or (
-        live.record.dingtalk_union_id == employee.union_id
-        and not get_admin_department_ids(database, corp_id).isdisjoint(
-            item.id for item in employee.departments
-        )
+    if live.record.is_admin:
+        return AdminAuthorization(login)
+    if employee.user_id != login.user_id or employee.union_id != login.union_id:
+        return None
+    verified = tuple(item.id for item in employee.departments)
+    if get_admin_department_ids(database, login.corp_id).isdisjoint(verified):
+        return None
+    return AdminAuthorization(login, verified)
+
+
+async def has_admin_access(
+    request: Request, database: Session, current: CurrentSession, *, fresh_directory: bool = False,
+) -> bool:
+    authorization = await _admin_authorization(
+        request, database, current, fresh_directory=fresh_directory
     )
+    return authorization is not None
 
 
 async def require_admin(
@@ -458,13 +498,23 @@ async def require_admin(
     return current
 
 
+async def require_admin_authorization(
+    request: Request,
+    database: Annotated[Session, Depends(get_db)],
+    current: Annotated[CurrentSession, Depends(require_csrf)],
+) -> AdminAuthorization:
+    authorization = await _admin_authorization(request, database, current, fresh_directory=True)
+    if authorization is None:
+        raise ApiError("FORBIDDEN", "仅管理员可以执行此操作", status.HTTP_403_FORBIDDEN)
+    return authorization
+
+
 async def require_admin_csrf(
     request: Request,
     database: Annotated[Session, Depends(get_db)],
     current: Annotated[CurrentSession, Depends(require_csrf)],
 ) -> CurrentSession:
-    if not await has_admin_access(request, database, current, fresh_directory=True):
-        raise ApiError("FORBIDDEN", "仅管理员可以执行此操作", status.HTTP_403_FORBIDDEN)
+    await require_admin_authorization(request, database, current)
     return current
 
 

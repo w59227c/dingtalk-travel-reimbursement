@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterable
 from datetime import date
 
 from app.services.holiday_notice_parser import (
@@ -42,6 +43,12 @@ def _families(name: str) -> set[str]:
     if re.fullmatch(r"(?:大年)?初[一二三四五六七八九十]", name) or name == "大年三十":
         values.add("春节")
     return values
+
+
+def missing_festivals(annual_rest_names: Iterable[str]) -> frozenset[str]:
+    return FESTIVALS.difference(
+        family for name in annual_rest_names for family in _families(name)
+    )
 
 
 def _unique_object(pairs: list[tuple]) -> dict:
@@ -124,8 +131,9 @@ def parse_annual_json(text: str) -> ParsedNotice:
             raise ValueError("JSON 存在重复或冲突日期，请核对完整数据")
         if not any(day.date.year == result.year for day in days):
             raise ValueError("JSON 未包含适用年份的日期")
-        covered = set().union(*(_families(day.name) for day in days if not day.working))
-        missing = FESTIVALS - covered
+        missing = missing_festivals(
+            day.name for day in days if day.date.year == result.year and not day.working
+        )
         result.days = sorted(days, key=lambda day: day.date)
         result.title = f"{SOURCE_LABELS[result.source_format]}（{result.year} 年）"
         groups: dict[str, list[NoticeDay]] = {}
@@ -151,7 +159,7 @@ def parse_annual_json(text: str) -> ParsedNotice:
             raise ValueError(
                 "缺少全年节日安排："
                 + "、".join(sorted(missing))
-                + "；请复制完整年度 JSON，不能使用月度或单日数据"
+                + f"；请核对 {result.year} 年的放假日期，跨年补充不能代替本年安排"
             )
         result.issue(
             "第三方数据可能与政府通知存在差异，请核对全年放假和补班日期后保存。", warning=True

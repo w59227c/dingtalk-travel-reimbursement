@@ -13,7 +13,7 @@ from app.domain.expenses import calculate_expense_totals
 from app.models.reimbursement import ReimbursementDraft, ReimbursementDraftFile, utc_now
 from app.schemas.reimbursements import ReimbursementDraftInput
 from app.services.oa_reimbursement_payload import build_snapshot, parse_snapshot, serialize_snapshot
-from app.services.reimbursement_drafts import validate_draft_file_references
+from app.services.reimbursement_evidence import validate_draft_file_references
 
 
 def _setup(client_factory, monkeypatch):

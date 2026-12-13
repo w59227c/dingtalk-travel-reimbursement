@@ -46,6 +46,7 @@ import {
   listReimbursementDraftFiles,
   listReimbursementSubmissionHistory,
   listWorkspaceReimbursements,
+  recognizeReimbursementDraftFile,
   recoverReimbursementDraft,
   markReimbursementDraftReviewReady,
   replaceReimbursementRelatedApprovals,
@@ -60,6 +61,80 @@ import type { ReimbursementDraft, ReimbursementSubmission } from '@/types/reimbu
 
 describe('ReimburseView single-form OA flow', () => {
   setupReimburseViewTest()
+
+  it.each([false, true])('checks the files the employee saw before confirming submission, mobile=%s', async mobile => {
+    vi.useFakeTimers()
+    const input = canonicalNoSubsidyInput()
+    input.accountingSourceVerified = true
+    server.draft = makeDraft({ input, relatedApprovals: [linkedApproval], relatedApprovalCount: 1 })
+    const { wrapper, drafts } = await mountView(undefined, false, mobile, true)
+    try {
+      await openReviewStep(wrapper, mobile)
+      const confirm = vi.spyOn(ElMessageBox, 'confirm').mockImplementationOnce(async () => {
+        // A second tab's attachment was finalized after this page's last read.
+        server.files.push(reimbursementFileFixture({ id: 'other', name: '补充证明.pdf', role: 'ATTACHMENT_ONLY', sortOrder: 1 }))
+        return 'confirm' as never
+      })
+      await visibleButton(wrapper, '提交 OA').trigger('click')
+      await flushPromises()
+      expect(confirm).toHaveBeenCalledOnce()
+      expect(submitOaReimbursement).not.toHaveBeenCalled()
+      expect(drafts.revisionConflict).toBe(true)
+      expect(wrapper.text()).toContain('核对最新报销内容')
+      await visibleButton(wrapper, '核对最新报销内容').trigger('click')
+      await flushPromises()
+      expect(drafts.files).toEqual(server.files)
+      expect(drafts.revisionConflict).toBe(false)
+    } finally { wrapper.unmount() }
+  })
+
+  it.each([false, true].flatMap(mobile => ['added', 'removed'].map(change => ({ mobile, change }))))(
+    'requires a fresh review when another page $change an attachment during initial OCR, mobile=$mobile',
+    async ({ mobile, change }) => {
+      vi.useFakeTimers()
+      const input = canonicalNoSubsidyInput()
+      input.accountingSourceVerified = true
+      server.draft = makeDraft({ input, relatedApprovals: [linkedApproval], relatedApprovalCount: 1, revision: 4 })
+      const other = reimbursementFileFixture({ id: 'other', role: 'ATTACHMENT_ONLY', name: '补充材料.pdf', sortOrder: 1 })
+      const uploaded = reimbursementFileFixture({ id: 'new', role: 'ATTACHMENT_ONLY', name: '本批材料.jpg', sortOrder: 2 })
+      if (change === 'removed') server.files.push(other)
+      vi.mocked(uploadReimbursementDraftFile).mockImplementationOnce(async (draftId, revision) => {
+        server.draft = { ...server.draft, revision: revision + 1 }
+        server.files.push(uploaded)
+        return { draftId, revision: server.draft.revision, file: uploaded }
+      })
+      vi.mocked(recognizeReimbursementDraftFile).mockImplementationOnce(async (draftId, id, request) => {
+        expect(request.allowUploadOverlap).toBe(true)
+        const file = { ...uploaded, id, ocrStatus: 'COMPLETE' as const }
+        server.draft = { ...server.draft, revision: 6 }
+        server.files = change === 'removed' ? [activeFile, file] : [activeFile, other, file]
+        return { draftId, revision: 6, file }
+      })
+      const { wrapper, drafts, expense } = await mountView(undefined, true, mobile, true)
+      try {
+        if (mobile) await wrapper.findAll('.mobile-step-nav button').at(-2)!.trigger('click')
+        expense.items[0]!.description = '保留本地编辑'
+        const picker = wrapper.get('[data-testid="durable-expense-input"]')
+        Object.defineProperty(picker.element, 'files', { configurable: true, value: [new File(['photo'], uploaded.name)] })
+        await picker.trigger('change')
+        await flushPromises()
+        await vi.advanceTimersByTimeAsync(750)
+        expect(recognizeReimbursementDraftFile).toHaveBeenCalledOnce()
+        expect(drafts.revisionConflict).toBe(true)
+        expect(expense.items[0]!.description).toBe('保留本地编辑')
+        expect(updateReimbursementDraft).not.toHaveBeenCalled()
+        expect(markReimbursementDraftReviewReady).not.toHaveBeenCalled()
+        expect(submitOaReimbursement).not.toHaveBeenCalled()
+        vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue(undefined as never)
+        await visibleButton(wrapper, '核对最新报销内容').trigger('click')
+        await flushPromises()
+        expect(drafts.revisionConflict).toBe(false)
+        expect(drafts.files).toEqual(server.files)
+        expect(drafts.currentDraft?.revision).toBe(6)
+        expect(uploadReimbursementDraftFile).toHaveBeenCalledOnce()
+      } finally { wrapper.unmount() }
+    },
+  )
 
   it.each([false, true])('submits the reverted budget after losing both save and readback, mobile=%s', async (mobile) => {
     vi.useFakeTimers()
@@ -1526,12 +1601,11 @@ describe('ReimburseView single-form OA flow', () => {
     { amount: '900.00', category: 'office', railType: 'unknown', kind: 'payment_proof', linked: true, blocked: false },
   ] as const)('checks payments for single source tickets before review: %j', async ({ amount, category, railType, kind, linked, blocked }) => {
     const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue(undefined as never)
+    server.files.push({ ...activeFile, id: 'proof-1', role: 'ATTACHMENT_ONLY', attachmentKind: kind, ocrResult: null })
     const { wrapper, expense } = await mountView()
-    const drafts = useReimbursementDraftStore()
     expense.categories.push({ id: 'rail_fare', name: '火车票', order: 2, manualSelectable: true })
     Object.assign(expense.items[0]!, { category, amount, railType, receiptCount: 10, paymentProofFileIds: linked ? ['proof-1'] : [] })
     server.draft.totals = { ...server.draft.totals, expenseTotal: amount, totalAmount: amount, receiptCount: 1 }
-    drafts.files.push({ ...activeFile, id: 'proof-1', role: 'ATTACHMENT_ONLY', attachmentKind: kind, ocrResult: null })
     wrapper.findComponent(TravelApprovalSelectorStub).vm.$emit('update:modelValue', [selection])
     await flushPromises()
     await visibleButton(wrapper, '提交 OA').trigger('click')
@@ -1780,6 +1854,54 @@ describe('ReimburseView single-form OA flow', () => {
     } finally { wrapper.unmount() }
   })
 
+  it.each([false, true].flatMap(mobile =>
+    ['response lost', 'added', 'removed', 'draft unavailable', 'list unavailable'].map(change => ({ mobile, change })),
+  ))('checks the material list after a failed upload retry ($change), mobile=$mobile', async ({ mobile, change }) => {
+    vi.useFakeTimers()
+    server.draft.input = canonicalNoSubsidyInput()
+    const file = new File(['synthetic'], '待确认的票据.pdf', { type: 'application/pdf' })
+    const other = reimbursementFileFixture({
+      id: 'other', role: 'ATTACHMENT_ONLY', sortOrder: 1,
+      name: change === 'response lost' ? file.name : '另一页的附件.pdf',
+    })
+    if (change === 'removed') server.files.push(other)
+    const upload = vi.mocked(uploadReimbursementDraftFile)
+    upload.mockRejectedValueOnce(new Error('合成上传失败')).mockImplementationOnce(async () => {
+      server.draft = { ...server.draft, revision: server.draft.revision + 1 }
+      server.files = change === 'removed' ? [activeFile] : [activeFile, other]
+      if (change === 'draft unavailable') {
+        vi.mocked(getReimbursementDraft).mockRejectedValueOnce(new Error('草稿读取失败'))
+      } else if (change === 'list unavailable') {
+        vi.mocked(listReimbursementDraftFiles).mockRejectedValueOnce(new Error('材料清单读取失败'))
+      }
+      throw new Error('重试响应丢失')
+    })
+    const { wrapper, drafts, expense } = await mountView(undefined, true, mobile)
+    try {
+      if (mobile) await wrapper.findAll('.mobile-step-nav button').at(-2)!.trigger('click')
+      const picker = wrapper.get('[data-testid="durable-expense-input"]')
+      Object.defineProperty(picker.element, 'files', { value: [file] })
+      await picker.trigger('change')
+      await flushPromises()
+      expect(visibleButton(wrapper, '重试上传').attributes('disabled')).toBeUndefined()
+      expense.items[0]!.description = '尚未保存的编辑'
+      await visibleButton(wrapper, '重试上传').trigger('click')
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(750)
+      expect(visibleButton(wrapper, '新开一笔').attributes('disabled')).toBeDefined()
+      expect(drafts.currentDraft?.revision).toBeLessThan(server.draft.revision)
+      expect(updateReimbursementDraft).not.toHaveBeenCalled()
+      expect(expense.items[0]!.description).toBe('尚未保存的编辑')
+      vi.spyOn(ElMessageBox, 'confirm').mockResolvedValueOnce('confirm' as never)
+      await visibleButton(wrapper, '核对最新报销内容').trigger('click')
+      await flushPromises()
+      expect(drafts.files).toEqual(server.files)
+      expect(drafts.currentDraft?.revision).toBe(server.draft.revision)
+      expect(visibleButton(wrapper, '重试上传').attributes('disabled')).toBeUndefined()
+      expect(upload).toHaveBeenCalledTimes(2)
+    } finally { wrapper.unmount() }
+  })
+
   it.each([false, true])('preserves the local upload retry when material status reports a newer draft, mobile=%s', async mobile => {
     server.draft.input = canonicalNoSubsidyInput()
     vi.mocked(uploadReimbursementDraftFile).mockRejectedValueOnce(new Error('合成上传失败'))
@@ -1903,7 +2025,7 @@ describe('ReimburseView single-form OA flow', () => {
     const refreshed = deferred<Awaited<ReturnType<typeof listReimbursementDraftFiles>>>()
     vi.mocked(listReimbursementDraftFiles).mockReturnValueOnce(refreshed.promise)
     await visibleButton(wrapper, '刷新材料状态').trigger('click')
-    const row = wrapper.get(mobile ? '.expense-mobile-card' : '.el-table__row')
+    const row = wrapper.get(mobile ? '.expense-mobile-card' : '.expense-table-row')
     await row.get('[data-testid="edit-expense-item"]').trigger('click')
     const editor = wrapper.get('.el-dialog textarea')
     await editor.setValue('刷新期间填写的费用说明')
@@ -2226,6 +2348,32 @@ describe('ReimburseView single-form OA flow', () => {
     expect(listReimbursementSubmissionHistory).toHaveBeenCalledTimes(2)
     expect(createReimbursementDraft).not.toHaveBeenCalled()
     wrapper.unmount()
+  })
+
+  it.each([false, true])('ignores a closed history request after reopening the list, mobile=%s', async mobile => {
+    const stale = deferred<Awaited<ReturnType<typeof listReimbursementSubmissionHistory>>>()
+    const current = { id: 'newer-submission', budgetLabel: '合成新记录', lockedAt: '2026-09-04T00:03:00Z', relatedApprovalCount: 1 }
+    const list = vi.mocked(listReimbursementSubmissionHistory)
+    list.mockReturnValueOnce(stale.promise).mockResolvedValueOnce([current])
+    const { wrapper } = await mountView(undefined, false, mobile)
+    try {
+      await visibleButton(wrapper, '报销记录').trigger('click')
+      const firstSignal = list.mock.calls[0]?.[0]?.signal
+      const history = wrapper.findAllComponents({ name: mobile ? 'ElDrawer' : 'ElDialog' })
+        .find(overlay => overlay.props('title') === '报销记录')!
+      history.vm.$emit('update:modelValue', false)
+      await flushPromises()
+      expect(firstSignal?.aborted).toBe(true)
+      await visibleButton(wrapper, '报销记录').trigger('click')
+      await flushPromises()
+      const records = wrapper.get('[data-testid="reimbursement-history"]')
+      expect(records.text()).toContain(current.budgetLabel)
+      stale.resolve([{ ...current, id: 'older-submission', budgetLabel: '合成旧记录' }])
+      await flushPromises()
+      expect(records.text()).toContain(current.budgetLabel)
+      expect(records.text()).not.toContain('合成旧记录')
+      expect(list).toHaveBeenCalledTimes(2)
+    } finally { wrapper.unmount() }
   })
 
   it.each([false, true])('opens personal history before selecting a department, mobile=%s', async (mobile) => {

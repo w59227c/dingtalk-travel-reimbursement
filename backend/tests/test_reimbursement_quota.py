@@ -45,7 +45,8 @@ from app.services.reimbursement_staging import (
 _HASH = "a" * 64
 
 
-def _coordinator(engine, staging, *, max_bytes: int, corp_id: str = "corp-test"):
+def _coordinator(engine, staging, *, max_bytes: int = 300, corp_id: str = "corp-test"):
+    # Most tests allow 100 bytes of originals plus two 100-byte outputs.
     return ReimbursementQuotaCoordinator(
         engine, staging, max_bytes=max_bytes, cleanup_corp_id=corp_id,
     )
@@ -108,7 +109,7 @@ def _create_active_deleting_file(tmp_path: Path, content: bytes):
         max_object_bytes=maximum_bytes,
     )
     staging.prepare()
-    coordinator = _coordinator(engine, staging, max_bytes=maximum_bytes)
+    coordinator = _coordinator(engine, staging, max_bytes=3 * maximum_bytes)
     owner = DraftFileOwner("corp-test", "employee-1", draft_id, 1)
     reservation = coordinator.reserve_draft_file(
         owner,
@@ -131,6 +132,53 @@ def _create_active_deleting_file(tmp_path: Path, content: bytes):
     return engine, staging, coordinator, draft_id, reservation, staged
 
 
+def test_drafts_and_recovery_leave_room_for_both_generated_files(tmp_path: Path) -> None:
+    engine = create_database_engine(f"sqlite:///{tmp_path / 'quota.db'}")
+    Base.metadata.create_all(engine)
+    staging = ReimbursementStaging((tmp_path / "staging").resolve(), max_object_bytes=20)
+    staging.prepare()
+    quota = _coordinator(engine, staging, max_bytes=140)
+    with Session(engine) as database:
+        draft = _new_draft()
+        database.add(draft)
+        database.commit()
+        draft_id = draft.id
+
+    def reserve_original(index: int, size: int):
+        return quota.reserve_draft_file(
+            DraftFileOwner("corp-test", "employee-1", draft_id, index + 1),
+            sort_order=index, processing_role=ReimbursementDraftFileRole.EXPENSE_SOURCE,
+            original_name=f"receipt-{index}.pdf", extension="pdf", media_type="application/pdf",
+            reserved_bytes=size, expires_at=utc_now() + timedelta(minutes=5),
+        )
+
+    for index in range(5):
+        reserve_original(index, 20)
+    with pytest.raises(ReimbursementQuotaExceeded):
+        reserve_original(5, 1)
+    with Session(engine) as database:
+        database.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        with pytest.raises(ReimbursementQuotaExceeded):
+            quota.admit_recovery_copy(database, 1)
+        draft = database.get(ReimbursementDraft, draft_id)
+        assert draft.revision == 6
+        submission = _new_generating_submission(draft)
+        database.add(submission)
+        database.commit()
+        lease = SubmissionLease("corp-test", "employee-1", submission.id, "lease-token-1", 3)
+    for order, role, name in (
+        (0, ReimbursementUploadRole.GENERATED_PDF, "bundle.pdf"),
+        (1, ReimbursementUploadRole.GENERATED_EXCEL, "expense.xlsx"),
+    ):
+        quota.reserve_generated_upload(
+            lease, sort_order=order, file_name=name, role=role, reserved_bytes=20,
+            expires_at=utc_now() + timedelta(minutes=5),
+        )
+    assert quota.usage().reserved_bytes == 140
+    assert quota.usage().available_bytes == 0
+    engine.dispose()
+
+
 def test_concurrent_database_reservations_admit_only_one_writer(tmp_path: Path) -> None:
     database_url = f"sqlite:///{tmp_path / 'quota.db'}"
     setup_engine = create_database_engine(database_url)
@@ -151,8 +199,8 @@ def test_concurrent_database_reservations_admit_only_one_writer(tmp_path: Path) 
     first_engine = create_database_engine(database_url)
     second_engine = create_database_engine(database_url)
     coordinators = (
-        _coordinator(first_engine, staging, max_bytes=100),
-        _coordinator(second_engine, staging, max_bytes=100),
+        _coordinator(first_engine, staging),
+        _coordinator(second_engine, staging),
     )
     owner = DraftFileOwner(
         corp_id="corp-test",
@@ -218,7 +266,7 @@ def test_generated_reservation_is_owned_by_the_active_submission_lease(
         max_object_bytes=100,
     )
     staging.prepare()
-    coordinator = _coordinator(engine, staging, max_bytes=100)
+    coordinator = _coordinator(engine, staging)
     lease = SubmissionLease(
         corp_id="corp-test",
         user_id="employee-1",
@@ -271,7 +319,7 @@ def test_draft_file_reservation_moves_to_writing_and_finalizes_with_cas(
         max_object_bytes=100,
     )
     staging.prepare()
-    coordinator = _coordinator(engine, staging, max_bytes=100)
+    coordinator = _coordinator(engine, staging)
     owner = DraftFileOwner("corp-test", "employee-1", draft_id, 1, operator_user_id)
     reservation = coordinator.reserve_draft_file(
         owner,
@@ -338,7 +386,7 @@ def test_draft_file_reservation_claims_revision_and_reopens_review_ready_draft(
         max_object_bytes=100,
     )
     staging.prepare()
-    coordinator = _coordinator(engine, staging, max_bytes=100)
+    coordinator = _coordinator(engine, staging)
     owner = DraftFileOwner("corp-test", "employee-1", draft_id, 1)
 
     reservation = coordinator.reserve_draft_file(
@@ -376,7 +424,7 @@ def test_finalize_never_accepts_more_bytes_than_were_reserved(tmp_path: Path) ->
         max_object_bytes=100,
     )
     staging.prepare()
-    coordinator = _coordinator(engine, staging, max_bytes=100)
+    coordinator = _coordinator(engine, staging)
     owner = DraftFileOwner("corp-test", "employee-1", draft_id, 1)
     reservation = coordinator.reserve_draft_file(
         owner,
@@ -423,7 +471,7 @@ def test_generated_upload_lifecycle_rejects_a_stale_worker_lease(tmp_path: Path)
         max_object_bytes=100,
     )
     staging.prepare()
-    coordinator = _coordinator(engine, staging, max_bytes=100)
+    coordinator = _coordinator(engine, staging)
     lease = SubmissionLease(
         "corp-test",
         "employee-1",
@@ -479,7 +527,7 @@ def test_release_aborts_an_unwritten_draft_reservation_and_frees_quota(
         max_object_bytes=100,
     )
     staging.prepare()
-    coordinator = _coordinator(engine, staging, max_bytes=100)
+    coordinator = _coordinator(engine, staging)
     owner = DraftFileOwner("corp-test", "employee-1", draft_id, 1)
     reservation = coordinator.reserve_draft_file(
         owner,
@@ -523,7 +571,7 @@ def test_release_refuses_remote_commit_but_linked_release_only_deletes_local_cop
         max_object_bytes=100,
     )
     staging.prepare()
-    coordinator = _coordinator(engine, staging, max_bytes=100)
+    coordinator = _coordinator(engine, staging)
     lease = SubmissionLease(
         "corp-test",
         "employee-1",
@@ -615,7 +663,7 @@ def test_expired_draft_write_reclaims_its_installed_but_unfinalized_object(
         max_object_bytes=100,
     )
     staging.prepare()
-    coordinator = _coordinator(engine, staging, max_bytes=100)
+    coordinator = _coordinator(engine, staging)
     owner = DraftFileOwner("corp-test", "employee-1", draft_id, 1)
     reservation = coordinator.reserve_draft_file(
         owner,
@@ -630,7 +678,7 @@ def test_expired_draft_write_reclaims_its_installed_but_unfinalized_object(
     coordinator.mark_writing(owner, reservation)
     staged = staging.write_bytes(reservation.staging, b"unfinalized-content")
 
-    other = _coordinator(engine, staging, max_bytes=100, corp_id="corp-other")
+    other = _coordinator(engine, staging, corp_id="corp-other")
     assert other.reclaim_expired(now=utc_now() + timedelta(minutes=2)) == 0
     assert other.usage().reserved_bytes == 70
     assert coordinator.reclaim_expired(now=utc_now() + timedelta(minutes=2)) == 1
@@ -663,7 +711,7 @@ def test_startup_reclaims_unexpired_interrupted_draft_write(tmp_path: Path) -> N
         max_object_bytes=100,
     )
     staging.prepare()
-    coordinator = _coordinator(engine, staging, max_bytes=100)
+    coordinator = _coordinator(engine, staging)
     owner = DraftFileOwner("corp-test", "employee-1", draft_id, 1)
     reservation = coordinator.reserve_draft_file(
         owner,
@@ -678,7 +726,7 @@ def test_startup_reclaims_unexpired_interrupted_draft_write(tmp_path: Path) -> N
     coordinator.mark_writing(owner, reservation)
     staging.write_bytes(reservation.staging, b"interrupted-content")
 
-    other = _coordinator(engine, staging, max_bytes=100, corp_id="corp-other")
+    other = _coordinator(engine, staging, corp_id="corp-other")
     assert other.reclaim_interrupted_local_writes() == 0
     assert other.usage().reserved_bytes == 70
     assert coordinator.reclaim_interrupted_local_writes() == 1
@@ -707,7 +755,7 @@ def test_startup_reclaims_unexpired_interrupted_generated_write(tmp_path: Path) 
         max_object_bytes=100,
     )
     staging.prepare()
-    coordinator = _coordinator(engine, staging, max_bytes=100)
+    coordinator = _coordinator(engine, staging)
     lease = SubmissionLease(
         "corp-test",
         "employee-1",
@@ -725,7 +773,7 @@ def test_startup_reclaims_unexpired_interrupted_generated_write(tmp_path: Path) 
     coordinator.mark_writing(lease, reservation)
     staging.write_bytes(reservation.staging, b"interrupted-workbook")
 
-    other = _coordinator(engine, staging, max_bytes=100, corp_id="corp-other")
+    other = _coordinator(engine, staging, corp_id="corp-other")
     assert other.reclaim_interrupted_local_writes() == 0
     assert other.reclaim_expired(now=utc_now() + timedelta(hours=2)) == 0
     assert other.usage().reserved_bytes == 70
@@ -758,7 +806,7 @@ def test_reclaim_continues_after_one_expired_reservation_cleanup_fails(
         max_object_bytes=100,
     )
     staging.prepare()
-    coordinator = _coordinator(engine, staging, max_bytes=100)
+    coordinator = _coordinator(engine, staging)
     reservations = []
     for draft_id in draft_ids:
         owner = DraftFileOwner("corp-test", "employee-1", draft_id, 1)
@@ -814,7 +862,7 @@ def test_reclaim_before_database_migrations_is_a_safe_noop(tmp_path: Path) -> No
         max_object_bytes=100,
     )
     staging.prepare()
-    coordinator = _coordinator(engine, staging, max_bytes=100)
+    coordinator = _coordinator(engine, staging)
 
     assert coordinator.reclaim_expired() == 0
 
@@ -834,7 +882,7 @@ def test_reclaim_completes_a_deleting_file_after_its_draft_expires(tmp_path: Pat
         max_object_bytes=100,
     )
     staging.prepare()
-    coordinator = _coordinator(engine, staging, max_bytes=100)
+    coordinator = _coordinator(engine, staging)
     owner = DraftFileOwner("corp-test", "employee-1", draft_id, 1)
     reservation = coordinator.reserve_draft_file(
         owner,
@@ -890,7 +938,7 @@ def test_reclaim_continues_after_one_deleting_file_cleanup_fails(
         max_object_bytes=100,
     )
     staging.prepare()
-    coordinator = _coordinator(engine, staging, max_bytes=100)
+    coordinator = _coordinator(engine, staging)
     reservations = []
     for draft_id in draft_ids:
         owner = DraftFileOwner("corp-test", "employee-1", draft_id, 1)
@@ -961,7 +1009,7 @@ def test_reclaim_removes_every_local_file_state_and_related_rows_for_an_expired_
         max_object_bytes=100,
     )
     staging.prepare()
-    coordinator = _coordinator(engine, staging, max_bytes=200)
+    coordinator = _coordinator(engine, staging, max_bytes=400)
     reservations = []
     for sort_order, expected_revision in enumerate(range(1, 6)):
         owner = DraftFileOwner(
@@ -1059,7 +1107,7 @@ def test_reclaim_continues_after_one_expired_draft_cleanup_fails(
         max_object_bytes=100,
     )
     staging.prepare()
-    coordinator = _coordinator(engine, staging, max_bytes=100)
+    coordinator = _coordinator(engine, staging)
     reservations = {}
     for draft_id, contents in (
         (bad_draft_id, b"bad-draft"),
@@ -1149,7 +1197,7 @@ def test_reclaim_never_touches_locked_or_submitted_drafts(
         max_object_bytes=100,
     )
     staging.prepare()
-    coordinator = _coordinator(engine, staging, max_bytes=100)
+    coordinator = _coordinator(engine, staging)
     staged_files = {}
     for draft_id, contents in (
         (locked_draft_id, b"locked"),
@@ -1321,6 +1369,7 @@ def test_concurrent_deleting_file_reclaims_are_idempotent(
 
 def test_delete_owned_draft_cleans_active_and_unfinished_files_before_database_row(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     engine = create_database_engine(f"sqlite:///{tmp_path / 'quota.db'}")
     Base.metadata.create_all(engine)
@@ -1334,7 +1383,7 @@ def test_delete_owned_draft_cleans_active_and_unfinished_files_before_database_r
         max_object_bytes=100,
     )
     staging.prepare()
-    coordinator = _coordinator(engine, staging, max_bytes=100)
+    coordinator = _coordinator(engine, staging)
     first_owner = DraftFileOwner("corp-test", "employee-1", draft_id, 1)
     active = coordinator.reserve_draft_file(
         first_owner,
@@ -1368,6 +1417,20 @@ def test_delete_owned_draft_cleans_active_and_unfinished_files_before_database_r
         department_id="department-1",
         department_name="测试部门",
     )
+
+    # A transient guard failure must leave both files and the revision intact.
+    def unavailable(*args, **kwargs):
+        raise StagingLayoutError("synthetic lock failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(staging, "recovery_guard", unavailable)
+        failed = []
+        assert coordinator.reclaim_expired(
+            now=utc_now() + timedelta(days=2), on_failure=failed.append,
+        ) == 0
+        assert [error.code for error in failed] == ["REIMBURSEMENT_STORAGE_ERROR"]
+    assert coordinator.usage().reserved_bytes == 60
+    assert all((staging.root / item.staging.storage_key).is_file() for item in (active, unfinished))
 
     deleted_id = coordinator.delete_owned_draft(
         actor=actor,
@@ -1408,7 +1471,7 @@ def test_delete_owned_draft_resumes_its_intent_after_storage_failure(
         max_object_bytes=100,
     )
     staging.prepare()
-    coordinator = _coordinator(engine, staging, max_bytes=100)
+    coordinator = _coordinator(engine, staging)
     owner = DraftFileOwner("corp-test", "employee-1", draft_id, 1)
     reservation = coordinator.reserve_draft_file(
         owner,
@@ -1489,7 +1552,7 @@ def test_expired_reclaim_skips_an_active_submission_then_frees_its_stale_reserva
         max_object_bytes=100,
     )
     staging.prepare()
-    coordinator = _coordinator(engine, staging, max_bytes=100)
+    coordinator = _coordinator(engine, staging)
     lease = SubmissionLease(
         "corp-test",
         "employee-1",
@@ -1546,7 +1609,7 @@ def test_restart_rebuilds_usage_and_deduplicates_an_original_upload_manifest(
         max_object_bytes=100,
     )
     staging.prepare()
-    coordinator = _coordinator(engine, staging, max_bytes=100)
+    coordinator = _coordinator(engine, staging)
     owner = DraftFileOwner("corp-test", "employee-1", draft_id, 1)
     reservation = coordinator.reserve_draft_file(
         owner,
@@ -1596,6 +1659,7 @@ def test_restart_rebuilds_usage_and_deduplicates_an_original_upload_manifest(
     engine.dispose()
 
     restarted_engine = create_database_engine(database_url)
+    # Simulate a smaller legacy quota. Existing reservations still count in full.
     restarted = _coordinator(restarted_engine, staging, max_bytes=100)
     assert restarted.usage().reserved_bytes == 60
     lease = SubmissionLease(

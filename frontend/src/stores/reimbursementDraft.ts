@@ -2,7 +2,7 @@ import axios from 'axios'
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 
-import { apiErrorCode, apiErrorMessage, withApiErrorRequestId } from '@/api/errors'
+import { apiErrorCode, apiErrorMessage, isDelegationContextError, withApiErrorRequestId } from '@/api/errors'
 import {
   createReimbursementDraft,
   recoverReimbursementDraft,
@@ -96,6 +96,15 @@ export function saveScope(draft: ReimbursementDraft, files: ReimbursementDraftFi
     draft.relatedApprovals, files, pending])
 }
 
+// Only a missing initial OCR response can explain a changed classification.
+// Even then, file identity, order and saved manual edits must still match.
+export function reviewFileSignature(files: ReimbursementDraftFile[], awaitingOcr?: ReadonlySet<string>): string {
+  return JSON.stringify(files.map(file => [
+    file.id, file.name, file.status, file.sortOrder, file.mediaType, file.sizeBytes, manualMaterialState(file),
+    ...(awaitingOcr?.has(file.id) ? [] : [file.role, file.attachmentKind, fileRecognitionEvidence(file)]),
+  ]))
+}
+
 // Reusing a revision for a future write also requires the original department.
 // Readback of an already committed input can show the new department to the
 // employee, who must confirm it again before submission.
@@ -143,10 +152,19 @@ interface FilePipeline {
   controllers: Set<AbortController>
   uploadedIds: Set<string>
   recognizedIds: Set<string>
+  missingOcrResponses: Set<string>
   fileRevisions: Map<string, number>
   uploading: boolean
   recognizing: boolean
   needsRefresh: boolean
+  unverifiedRevision?: number
+}
+
+function matchesPipelineDraft(pipeline: FilePipeline, current: ReimbursementDraft, latest: ReimbursementDraft): boolean {
+  return latest.id === pipeline.draftId && ['DRAFT', 'REVIEW_READY'].includes(latest.status)
+    && inputSignature(latest.input) === pipeline.inputSignature
+    && sameDepartment(latest.department, current.department)
+    && saveScope(latest, [], []) === saveScope(current, [], [])
 }
 
 const CONSISTENT_READ_ATTEMPTS = 2
@@ -199,6 +217,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
   const travelApprovalsErrorCode = ref('')
   const mutationError = ref('')
   const revisionConflict = ref(false)
+  const delegationDenied = ref(false)
 
   let lifecycleEpoch = 0
   let unconfirmedSave: UnconfirmedSave | null = null
@@ -259,8 +278,9 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     }
     filePipeline = {
       id: ++filePipelineSequence, draftId: target.id,
-      epoch: lifecycleEpoch, intentVersion: currentIntentVersion, inputSignature: JSON.stringify(target.input),
-      controllers: new Set(), uploadedIds: new Set(), recognizedIds: new Set(), fileRevisions: new Map(),
+      epoch: lifecycleEpoch, intentVersion: currentIntentVersion, inputSignature: inputSignature(target.input),
+      controllers: new Set(), uploadedIds: new Set(), recognizedIds: new Set(), missingOcrResponses: new Set(),
+      fileRevisions: new Map(),
       uploading: false, recognizing: false, needsRefresh: false,
     }
     filePipelineActive.value = true
@@ -285,9 +305,12 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     result: ReimbursementDraftFileMutation, draftId: string, context: RequestContext, pipeline: FilePipeline,
   ): void {
     if (!isFilePipelineActive(pipeline.id) || !accepts(context) || result.draftId !== draftId) return
-    // Whole-draft revisions can arrive out of order across the two lanes.
-    // Preserve the newer draft revision, but do not drop a different file's OCR.
-    adoptFileRevision(draftId, Math.max(currentDraft.value!.revision, result.revision), context)
+    // Only an upload claims a revision. Initial OCR may observe another page's
+    // change or a later upload whose response is still in flight.
+    if (!pipeline.recognizedIds.has(result.file.id)) {
+      if (pipeline.unverifiedRevision === undefined) adoptFileRevision(draftId, result.revision, context)
+      else pipeline.unverifiedRevision = Math.max(pipeline.unverifiedRevision, result.revision)
+    }
     if (result.revision < (pipeline.fileRevisions.get(result.file.id) ?? -1)) return
     pipeline.fileRevisions.set(result.file.id, result.revision)
     upsertFile(result.file)
@@ -303,14 +326,17 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
       const result = await getReimbursementDraft(pipeline.draftId, { signal: context.controller.signal })
       if (!isFilePipelineActive(pipeline.id) || !accepts(context)) return
       if (observeReadOnlyDraft(result, context, guard)) throw new Error(mutationError.value)
-      if (result.id !== pipeline.draftId || !['DRAFT', 'REVIEW_READY'].includes(result.status)
-        || JSON.stringify(result.input) !== pipeline.inputSignature) {
+      if (!matchesPipelineDraft(pipeline, currentDraft.value!, result)) {
         throw new Error('报销内容已发生变化，请刷新检查后继续')
       }
-      adoptFileRevision(result.id, Math.max(currentDraft.value!.revision, result.revision), context)
+      // Only this batch can use a new revision until the full list is verified.
+      if (result.revision > (pipeline.unverifiedRevision ?? currentDraft.value!.revision)) {
+        pipeline.unverifiedRevision = result.revision
+      }
     } catch (error) {
-      if (isFilePipelineActive(pipeline.id)) {
+      if (isFilePipelineActive(pipeline.id) && !observeReadOnlyFailure(error, context, guard)) {
         mutationError.value = apiErrorMessage(error, '文件状态同步失败，请刷新后继续')
+        revisionConflict.value = true
         cancelFilePipeline(pipeline.id)
       }
       throw error
@@ -327,28 +353,40 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     const context = requestContext()
     const guard = draftReadGuard(pipeline.draftId, pipeline.intentVersion)
     pipeline.controllers.add(context.controller)
+    const observedRevision = Math.max(
+      pipeline.unverifiedRevision ?? currentDraft.value!.revision, ...pipeline.fileRevisions.values(),
+    )
+    const verifyRevision = observedRevision > currentDraft.value!.revision
     let readingFiles = false
     try {
-      if (pipeline.needsRefresh) {
+      if (pipeline.needsRefresh || verifyRevision) {
         readingFiles = true
         const result = await readConsistentDraft(pipeline.draftId, { signal: context.controller.signal })
         readingFiles = false
         if (!isFilePipelineActive(id) || !accepts(context)) return false
         if (observeReadOnlyDraft(result.draft, context, guard)) return false
-        if (result.draft.id !== pipeline.draftId || !['DRAFT', 'REVIEW_READY'].includes(result.draft.status)
-          || JSON.stringify(result.draft.input) !== pipeline.inputSignature) {
-          throw new Error('报销内容已发生变化，请刷新检查后继续')
+        const current = currentDraft.value!
+        // Progress may change without a new revision. Publish it to the retry
+        // controls, but do not use a different reservation to justify a newer revision.
+        const advancing = verifyRevision || result.draft.revision !== current.revision
+        if (result.draft.revision < observedRevision || !matchesPipelineDraft(pipeline, current, result.draft)
+          || (advancing && JSON.stringify(result.pendingUploads) !== JSON.stringify(pendingUploads.value))
+          || reviewFileSignature(result.files, pipeline.missingOcrResponses)
+            !== reviewFileSignature(files.value, pipeline.missingOcrResponses)) {
+          mutationError.value = '报销内容或材料清单已变化，请核对最新报销内容后继续'
+          revisionConflict.value = true
+          return false
         }
-        if (adoptDraft(result.draft, context, pipeline.draftId)) {
-          applyFileRead(result.files, result.pendingUploads)
-        }
+        return adoptDraftRead(result, context, guard)
       }
       return true
     } catch (error) {
       if (isFilePipelineActive(id)) {
+        observeReadOnlyFailure(error, context, guard)
         const message = apiErrorMessage(error, '文件状态同步失败，请刷新后继续')
         mutationError.value = message
-        if (readingFiles) fileReadError = { draftId: pipeline.draftId, message }
+        if (verifyRevision) revisionConflict.value = true
+        else if (readingFiles) fileReadError = { draftId: pipeline.draftId, message }
       }
       return false
     } finally {
@@ -443,7 +481,16 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     return true
   }
 
+  function observeDelegationDenial(context: RequestContext, guard?: DraftReadGuard): boolean {
+    if (!accepts(context)) return false
+    if (guard && (guard.intentVersion !== currentIntentVersion || currentDraft.value?.id !== guard.draftId)) return false
+    delegationDenied.value = true
+    if (filePipeline) cancelFilePipeline(filePipeline.id)
+    return true
+  }
+
   function observeReadOnlyFailure(error: unknown, context: RequestContext, guard: DraftReadGuard): boolean {
+    if (isDelegationContextError(error)) return observeDelegationDenial(context, guard)
     const code = apiErrorCode(error) ?? ''
     const state = READ_ONLY_FAILURES[code]
     // Retirement, expiry and locking cannot revert to editable. A concurrent
@@ -541,6 +588,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     const observation = ++optionObservationVersion
     activeReimbursementOptionsController?.abort()
     const context = requestContext()
+    const guard = currentDraft.value ? draftReadGuard(currentDraft.value.id, currentIntentVersion) : undefined
     activeReimbursementOptionsController = context.controller
     // Native pickers can foreground the page before dispatching their files.
     // Passive reads must not make that pending selection look like a busy write.
@@ -562,9 +610,13 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
       if (
         accepts(context)
         && requestVersion === reimbursementOptionsRequestVersion
-        && observation >= appliedOptionObservationVersion
         && !isCancellation(error)
       ) {
+        if (isDelegationContextError(error)) {
+          observeDelegationDenial(context, guard)
+          return
+        }
+        if (observation < appliedOptionObservationVersion) return
         const code = apiErrorCode(error)
         const status = axios.isAxiosError(error) ? error.response?.status : undefined
         const transient = status !== 401 && status !== 403 && (code
@@ -602,6 +654,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     const observation = ++optionObservationVersion
     activeTravelApprovalsController?.abort()
     const context = requestContext()
+    const guard = currentDraft.value ? draftReadGuard(currentDraft.value.id, currentIntentVersion) : undefined
     activeTravelApprovalsController = context.controller
     loadingTravelApprovals.value = true
     try {
@@ -641,9 +694,13 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
       if (
         accepts(context)
         && requestVersion === travelApprovalsRequestVersion
-        && observation >= appliedOptionObservationVersion
         && !isCancellation(error)
       ) {
+        if (isDelegationContextError(error)) {
+          observeDelegationDenial(context, guard)
+          return
+        }
+        if (observation < appliedOptionObservationVersion) return
         appliedOptionObservationVersion = observation
         travelApprovalsErrorCode.value = apiErrorCode(error) ?? ''
         travelApprovalsError.value = apiErrorMessage(
@@ -727,6 +784,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
       ) {
         tombstoneDraft(draftId)
       } else if (canHandleFailure) {
+        if (!history && isDelegationContextError(error)) observeDelegationDenial(context, guard)
         loadError.value = apiErrorMessage(error, '报销内容加载失败，请重试')
       }
     } finally {
@@ -745,7 +803,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     const draftId = target.id
     const revision = target.revision
     const intentVersion = currentIntentVersion
-    const stateGeneration = draftStateGeneration(draftId)
+    const guard = draftReadGuard(draftId, intentVersion)
     const context = requestContext()
     const operation = (async () => {
       try {
@@ -753,9 +811,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
           signal: context.controller.signal,
         })
         if (
-          accepts(context)
-          && currentIntentVersion === intentVersion
-          && draftStateGeneration(draftId) === stateGeneration
+          acceptsDraftRead(context, guard)
           && currentDraft.value?.id === draftId
           && currentDraft.value.revision === revision
           && result.draftId === draftId
@@ -764,6 +820,9 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
           applyFileRead(result.items, result.pendingUploads ?? [])
         }
         return undefined
+      } catch (error) {
+        if (isDelegationContextError(error)) observeDelegationDenial(context, guard)
+        throw error
       } finally {
         releaseRequest(context)
       }
@@ -851,6 +910,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
       if (!acceptsDraftRead(context, guard) || currentDraft.value?.id !== draftId) return false
       return adoptDraftRead(result, refresh, guard)
     } catch (error) {
+      if (isDelegationContextError(error) && observeReadOnlyFailure(error, context, guard)) throw error
       if (
         !isCancellation(error)
         && apiErrorCode(error) === 'REIMBURSEMENT_DRAFT_NOT_FOUND'
@@ -895,7 +955,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
   ): Promise<T> {
     let target = requireCurrentDraft()
     const draftId = target.id
-    let expectedRevision = target.revision
+    let expectedRevision = options.pipeline?.unverifiedRevision ?? target.revision
     let canRetryRevisionConflict = options.retryRevisionConflictOnce !== undefined
     const retryScope = options.retryRevisionConflictOnce === 'input' ? saveScope(target, files.value, pendingUploads.value) : null
     const intentVersion = currentIntentVersion
@@ -935,11 +995,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
           const benign = errorCode !== null && options.benignErrorCodes?.includes(errorCode) === true
           const shouldReload = !benign && !options.pipeline && (conflict || options.reloadAfterFailure === true)
           const refreshed = accepts(context) && !cancelled && shouldReload
-            ? await reloadAuthoritativeDraft(
-              context,
-              refreshGuard,
-            )
-            : false
+            ? await reloadAuthoritativeDraft(context, refreshGuard) : false
           const readback = currentDraft.value?.id === draftId ? currentDraft.value : null
           const refreshedRevision = readback?.revision ?? null
           const removedFileIds = new Set(options.removingFileIds?.filter((id) =>
@@ -1079,7 +1135,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     }
     // The first upload starts its pipeline before this read. Its baseline may
     // advance only to this proven result of our own save, before any file runs.
-    if (pipeline) pipeline.inputSignature = JSON.stringify(readback.input)
+    if (pipeline) pipeline.inputSignature = inputSignature(readback.input)
     if (unconfirmedSave === previous) unconfirmedSave = null
     return readback
   }
@@ -1119,7 +1175,12 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
           if (!uncertain || !acceptsSave()) throw error
           unconfirmedSave = attempt
           let readback: DraftRead | null = null
-          try { readback = await readConsistentDraft(draftId, { signal }) } catch { /* Retry reconciles before another write. */ }
+          try {
+            readback = await readConsistentDraft(draftId, { signal })
+          } catch (readError) {
+            if (isDelegationContextError(readError)) throw readError
+            // Retry reconciles other failures before another write.
+          }
           if (readback && acceptsSave() && editable(readback.draft)
             && saveScope(readback.draft, readback.files, readback.pendingUploads) === attempt.scope
             && inputSignature(readback.draft.input) === desired) {
@@ -1219,13 +1280,17 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     )
   }
 
-  async function markReviewReady(): Promise<ReimbursementDraft> {
+  async function markReviewReady(confirmedFiles = reviewFileSignature(files.value)): Promise<ReimbursementDraft> {
     return mutateCurrent(
-      (draftId, revision, signal) => markReimbursementDraftReviewReady(
-        draftId,
-        revision,
-        { signal },
-      ),
+      async (draftId, revision, signal) => {
+        const list = await listReimbursementDraftFiles(draftId, { signal })
+        if (signal.aborted || currentDraft.value?.id !== draftId) throw new DOMException('Draft changed', 'AbortError')
+        if (list.draftId !== draftId || list.revision !== revision || list.pendingUploads?.length
+          || confirmedFiles !== reviewFileSignature(list.items)) {
+          throw new MaterialEditConflict('材料清单已变化，请核对最新报销内容')
+        }
+        return markReimbursementDraftReviewReady(draftId, revision, { signal })
+      },
       applyDraftMutation,
       '报销内容检查失败，请核对内容后重试',
       { reloadAfterFailure: true },
@@ -1446,7 +1511,10 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
         },
       )
     } catch (error) {
-      if (pipeline) pipeline.needsRefresh = true
+      if (pipeline) {
+        pipeline.missingOcrResponses.add(fileId)
+        pipeline.needsRefresh = true
+      }
       throw error
     } finally {
       if (pipeline) pipeline.recognizing = false
@@ -1471,31 +1539,48 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     }
   }
 
-  async function runSavedPreview<T>(
-    read: (draftId: string, revision: number, signal: AbortSignal) => Promise<T>,
-    options: { signal?: AbortSignal; accept?: (result: T) => void } = {},
-  ): Promise<T | undefined> {
+  function beginPreview(signal?: AbortSignal) {
     const target = requireCurrentDraft()
-    const draftId = target.id
-    const revision = target.revision
+    const { id: draftId, revision } = target
     const intentVersion = currentIntentVersion
     const refreshGuard = draftReadGuard(draftId, intentVersion)
     const requestVersion = ++previewRequestVersion
     activePreviewController?.abort()
     const context = requestContext()
     const cancel = () => context.controller.abort()
-    if (options.signal?.aborted) cancel()
-    else options.signal?.addEventListener('abort', cancel, { once: true })
+    if (signal?.aborted) cancel()
+    else signal?.addEventListener('abort', cancel, { once: true })
     activePreviewController = context.controller
     downloadingPreview.value = true
     mutationError.value = ''
     revisionConflict.value = false
-    const ownsPreview = () => context.epoch === lifecycleEpoch && intentVersion === currentIntentVersion
-      && requestVersion === previewRequestVersion && currentDraft.value?.id === draftId
-    const isCurrent = () => accepts(context) && ownsPreview()
-      && currentDraft.value?.revision === revision
+    const latestRequest = () => context.epoch === lifecycleEpoch && requestVersion === previewRequestVersion
+    const ownsPreview = () => latestRequest() && intentVersion === currentIntentVersion && currentDraft.value?.id === draftId
+    const isCurrent = () => accepts(context) && ownsPreview() && currentDraft.value?.revision === revision
+    function finish() {
+      signal?.removeEventListener('abort', cancel)
+      releaseRequest(context)
+      if (!latestRequest()) return
+      downloadingPreview.value = false
+      if (activePreviewController === context.controller) activePreviewController = null
+    }
+    return { target, context, refreshGuard, ownsPreview, isCurrent, finish }
+  }
+
+  function reportPreviewConflict(error: unknown, refreshed: boolean): void {
+    revisionConflict.value = true
+    mutationError.value = withApiErrorRequestId(refreshed
+      ? '报销内容在操作期间已更新，已加载最新内容；请检查后重新操作'
+      : '报销内容在操作期间已更新，但最新内容加载失败；请手动重新加载', error)
+  }
+
+  async function runSavedPreview<T>(
+    read: (draftId: string, revision: number, signal: AbortSignal) => Promise<T>,
+    options: { signal?: AbortSignal; accept?: (result: T) => void } = {},
+  ): Promise<T | undefined> {
+    const { target, context, refreshGuard, ownsPreview, isCurrent, finish } = beginPreview(options.signal)
     try {
-      const preview = await read(draftId, revision, context.controller.signal)
+      const preview = await read(target.id, target.revision, context.controller.signal)
       if (isCurrent()) {
         options.accept?.(preview)
         syncOptionsAfterPreview(target)
@@ -1503,38 +1588,17 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
       }
     } catch (error) {
       if (observeReadOnlyFailure(error, context, refreshGuard)) throw error
-      if (
-        accepts(context)
-        && apiErrorCode(error) === 'REIMBURSEMENT_DRAFT_REVISION_CONFLICT'
-      ) {
-        const refreshed = await reloadAuthoritativeDraft(
-          context,
-          refreshGuard,
-        )
+      if (accepts(context) && apiErrorCode(error) === 'REIMBURSEMENT_DRAFT_REVISION_CONFLICT') {
+        const refreshed = await reloadAuthoritativeDraft(context, refreshGuard)
         // Adopting the latest revision closes the old dialog and can abort its request.
-        if (ownsPreview() && (refreshed || accepts(context))) {
-          revisionConflict.value = true
-          mutationError.value = withApiErrorRequestId(refreshed
-            ? '报销内容在操作期间已更新，已加载最新内容；请检查后重新操作'
-            : '报销内容在操作期间已更新，但最新内容加载失败；请手动重新加载', error)
-        }
-      } else if (
-        accepts(context) && ownsPreview() && !isCancellation(error)
-      ) {
-        if (isCurrent()) await refreshGeneralPreviewOptions(target, error)
+        if (ownsPreview() && (refreshed || accepts(context))) reportPreviewConflict(error, refreshed)
+      } else if (isCurrent() && !isCancellation(error)) {
+        await refreshGeneralPreviewOptions(target, error)
         if (isCurrent()) mutationError.value = apiErrorMessage(error, 'Excel 预览生成失败，请重试')
       }
       throw error
     } finally {
-      options.signal?.removeEventListener('abort', cancel)
-      releaseRequest(context)
-      if (
-        context.epoch === lifecycleEpoch
-        && requestVersion === previewRequestVersion
-      ) {
-        downloadingPreview.value = false
-        if (activePreviewController === context.controller) activePreviewController = null
-      }
+      finish()
     }
   }
 
@@ -1555,28 +1619,11 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
   }
 
   async function openExcelPreviewInDingTalk(history = false, signal?: AbortSignal): Promise<void> {
-    const target = requireCurrentDraft()
-    const draftId = target.id
-    const revision = target.revision
-    const intentVersion = currentIntentVersion
-    const refreshGuard = draftReadGuard(draftId, intentVersion)
-    const requestVersion = ++previewRequestVersion
-    activePreviewController?.abort()
-    const context = requestContext()
-    const cancel = () => context.controller.abort()
-    if (signal?.aborted) cancel()
-    else signal?.addEventListener('abort', cancel, { once: true })
-    activePreviewController = context.controller
-    downloadingPreview.value = true
-    mutationError.value = ''
-    revisionConflict.value = false
-    const isCurrent = () => accepts(context) && intentVersion === currentIntentVersion
-      && requestVersion === previewRequestVersion && currentDraft.value?.id === draftId
-      && currentDraft.value.revision === revision
+    const { target, context, refreshGuard, ownsPreview, isCurrent, finish } = beginPreview(signal)
     const cancelled = () => new DOMException('已取消原报销文件预览', 'AbortError')
     let nativeTicket: ReimbursementExcelPreviewTicket | undefined
     try {
-      const ticket = await requestReimbursementDraftExcelPreviewTicket(draftId, revision, {
+      const ticket = await requestReimbursementDraftExcelPreviewTicket(target.id, target.revision, {
         signal: context.controller.signal,
         ...(history ? { history } : {}),
       })
@@ -1594,53 +1641,27 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     } catch (nativeError) {
       if (!isCurrent() || isCancellation(nativeError)) throw cancelled()
       const reported = nativeTicket
-        ? await getNativeExcelPreviewFailure(draftId, nativeTicket.downloadToken, context.controller.signal)
+        ? await getNativeExcelPreviewFailure(target.id, nativeTicket.downloadToken, context.controller.signal)
           .catch(() => null)
         : null
       if (!isCurrent()) throw cancelled()
       const error = reported ?? nativeError
       if (observeReadOnlyFailure(error, context, refreshGuard)) throw error
-      if (
-        accepts(context)
-        && apiErrorCode(error) === 'REIMBURSEMENT_DRAFT_REVISION_CONFLICT'
-      ) {
+      if (accepts(context) && apiErrorCode(error) === 'REIMBURSEMENT_DRAFT_REVISION_CONFLICT') {
         const refreshed = await reloadAuthoritativeDraft(context, refreshGuard)
-        if (
-          accepts(context)
-          && intentVersion === currentIntentVersion
-          && requestVersion === previewRequestVersion
-          && currentDraft.value?.id === draftId
-        ) {
-          revisionConflict.value = true
-          mutationError.value = withApiErrorRequestId(refreshed
-            ? '报销内容在操作期间已更新，已加载最新内容；请检查后重新操作'
-            : '报销内容在操作期间已更新，但最新内容加载失败；请手动重新加载', error)
-        }
-      } else if (
-        accepts(context)
-        && intentVersion === currentIntentVersion
-        && requestVersion === previewRequestVersion
-        && currentDraft.value?.id === draftId
-        && !isCancellation(error)
-      ) {
-        if (isCurrent()) await refreshGeneralPreviewOptions(target, error, Boolean(nativeTicket && !reported))
+        if (ownsPreview() && accepts(context)) reportPreviewConflict(error, refreshed)
+      } else if (isCurrent() && !isCancellation(error)) {
+        await refreshGeneralPreviewOptions(target, error, Boolean(nativeTicket && !reported))
         if (isCurrent()) mutationError.value = apiErrorMessage(error, 'Excel 预览打开失败，请重试')
       }
       throw error
     } finally {
-      signal?.removeEventListener('abort', cancel)
-      releaseRequest(context)
-      if (
-        context.epoch === lifecycleEpoch
-        && requestVersion === previewRequestVersion
-      ) {
-        downloadingPreview.value = false
-        if (activePreviewController === context.controller) activePreviewController = null
-      }
+      finish()
     }
   }
 
   function reset(): void {
+    delegationDenied.value = false
     fileReadError = null
     if (filePipeline) cancelFilePipeline(filePipeline.id)
     lifecycleEpoch += 1
@@ -1715,6 +1736,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     travelApprovalsErrorCode,
     mutationError,
     revisionConflict,
+    delegationDenied,
     busy,
     loadReimbursementOptions,
     loadTravelApprovals,

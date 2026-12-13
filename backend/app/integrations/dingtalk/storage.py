@@ -46,6 +46,7 @@ _FORBIDDEN_SIGNED_HEADERS = frozenset(
     }
 )
 _ACCEPTED_FILE_TYPES = frozenset({"jpeg", "jpg", "pdf", "png", "xlsx"})
+_MAX_SIGNED_PUT_ATTEMPTS = 3
 
 
 class DingTalkStorageCommitOutcomeUnknown(ApiError):
@@ -324,6 +325,7 @@ class DingTalkStorageClient:
         self,
         *,
         prepared: PreparedApprovalUpload,
+        before_request: Callable[[], Awaitable[None]] | None = None,
     ) -> PreparedApprovalUpload:
         """Send bytes for a prepared upload, but never commit the remote dentry."""
 
@@ -333,18 +335,30 @@ class DingTalkStorageClient:
             ticket = prepared._lifecycle.ticket
             assert ticket is not None
             try:
-                await self._put_signed(ticket, prepared._file.content, prepared._lifecycle)
+                await self._put_signed(
+                    ticket, prepared._file.content, prepared._lifecycle, before_request,
+                )
             except _UploadTicketExpired:
                 if ticket_attempt == 0:
+                    deadline = None
                     try:
-                        prepared._lifecycle.ticket = await self._query_upload_info(
-                            space_id=prepared._space_id,
-                            union_id=prepared._union_id,
-                            file=prepared._file,
-                        )
-                    except BaseException:
+                        if before_request is not None:
+                            await before_request()
+                        # A replacement ticket can itself stall. Start the
+                        # total timeout only after the renewal CAS completes.
+                        seconds = self._settings.dingtalk_storage_upload_timeout_seconds
+                        deadline = asyncio.timeout(seconds)
+                        async with deadline:
+                            prepared._lifecycle.ticket = await self._query_upload_info(
+                                space_id=prepared._space_id,
+                                union_id=prepared._union_id,
+                                file=prepared._file,
+                            )
+                    except BaseException as exc:
                         prepared._lifecycle.stage = _PreparedUploadStage.FAILED
                         prepared._lifecycle.ticket = None
+                        if isinstance(exc, TimeoutError) and deadline and deadline.expired():
+                            raise DingTalkStorageUploadError(http_status=None) from exc
                         raise
                     continue
                 prepared._lifecycle.stage = _PreparedUploadStage.FAILED
@@ -536,9 +550,13 @@ class DingTalkStorageClient:
 
     async def _put_signed(
         self, ticket: _UploadTicket, content: bytes, lifecycle: _PreparedUploadLifecycle,
+        before_request: Callable[[], Awaitable[None]] | None,
     ) -> None:
         failure_status: int | None = None
-        for attempt in range(3):
+        # Replacing an expired ticket must not reset the file's retry budget.
+        while lifecycle.put_attempts < _MAX_SIGNED_PUT_ATTEMPTS:
+            if before_request is not None:
+                await before_request()
             if self._clock() >= ticket.expires_at - 2:
                 raise _UploadTicketExpired
             response: httpx.Response | None = None
@@ -549,13 +567,16 @@ class DingTalkStorageClient:
             lifecycle.put_attempts += 1
             started_at = perf_counter()
             try:
-                response = await self._upload_http.request(
-                    "PUT",
-                    ticket.resource_url,
-                    headers=dict(ticket.headers),
-                    content=content,
-                )
-            except httpx.TimeoutException:
+                # HTTPX timeouts apply per I/O phase. Bound the whole attempt
+                # to keep a slow stream within the worker's renewed lease.
+                async with asyncio.timeout(self._settings.dingtalk_storage_upload_timeout_seconds):
+                    response = await self._upload_http.request(
+                        "PUT",
+                        ticket.resource_url,
+                        headers=dict(ticket.headers),
+                        content=content,
+                    )
+            except (httpx.TimeoutException, TimeoutError):
                 failure_kind = "timeout"
                 failure_status = None
             except httpx.TransportError:
@@ -588,10 +609,10 @@ class DingTalkStorageClient:
                 if not _retryable_upload_status(response.status_code):
                     raise DingTalkStorageUploadError(http_status=response.status_code)
 
-            if attempt + 1 < 3:
+            if lifecycle.put_attempts < _MAX_SIGNED_PUT_ATTEMPTS:
                 if self._clock() >= ticket.expires_at - 2:
                     raise _UploadTicketExpired
-                await self._sleep(0.2 * (2**attempt))
+                await self._sleep(0.2 * (2 ** (lifecycle.put_attempts - 1)))
                 continue
             raise DingTalkStorageUploadError(http_status=failure_status)
         raise DingTalkStorageUploadError(http_status=failure_status)

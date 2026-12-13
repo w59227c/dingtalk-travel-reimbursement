@@ -593,6 +593,42 @@ describe('TravelApprovalSelector', () => {
     wrapper.unmount()
   })
 
+  it.each([false, true].flatMap(mobile => [false, true].map(restored => ({ mobile, restored }))))(
+    'distinguishes subsidy categories sharing both option values, mobile=$mobile restored=$restored',
+    ({ mobile, restored }) => {
+      const drafts = useReimbursementDraftStore()
+      const common = { ...candidate, sourceTravelTypeValue: 'P1' }
+      const other = { ...common, processInstanceId: 'other', profileKey: 'other' }
+      drafts.travelApprovals = [
+        { ...other, subsidyTripType: 'short_term_project' },
+        { ...other, processInstanceId: 'same', subsidyTripType: 'long_term_project' },
+        { ...other, processInstanceId: 'legacy' },
+      ]
+      if (restored) {
+        drafts.currentDraft = restoredDraft()
+        drafts.reimbursementOptions = {
+          templateConfigVersion: 1, reimbursementProcessCode: 'PROC-R', companyOptions: [], budgetCodeOptions: [],
+          travelProfiles: [{
+            profileKey: selection.profileKey, displayName: '境内', processCode: 'PROC-TRAVEL',
+            schemaFingerprint: 'a'.repeat(64), travelTypeOption: candidate.travelTypeOption,
+            travelTypeMappings: { P1: candidate.travelTypeOption },
+            subsidyTripTypeMappings: { P1: 'long_term_project' },
+          }],
+        }
+      } else drafts.travelApprovals.push({ ...common, subsidyTripType: 'long_term_project' })
+      const wrapper = mount(TravelApprovalSelector, {
+        props: { modelValue: [selection], linkedApprovals: restored ? [{ ...linked, sourceTravelTypeValue: 'P1' }] : [], mobile },
+        global: { plugins: [ElementPlus] },
+      })
+      const rows = wrapper.findAllComponents({ name: 'ElCheckbox' })
+      expect(rows.map(row => row.props('disabled'))).toEqual([true, false, false, false])
+      expect(wrapper.text()).toContain('出差类别与已选审批不同')
+      rows.at(-1)!.vm.$emit('change', false)
+      expect(wrapper.emitted('update:modelValue')).toEqual([[[]]])
+      wrapper.unmount()
+    },
+  )
+
   it('rejects different source categories even when both map to the same reimbursement option', () => {
     const drafts = useReimbursementDraftStore()
     drafts.travelApprovals = [

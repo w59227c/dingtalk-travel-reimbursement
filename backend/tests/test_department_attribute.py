@@ -14,7 +14,8 @@ from test_reimbursement_workspaces import setup
 
 from app.models.reimbursement import ReimbursementDraft, ReimbursementSubmission
 from app.models.session import UserSession
-from app.services.reimbursement_submissions import claim_due_submission, fail_submission_final
+from app.services.reimbursement_submission_leases import claim_due_submission
+from app.services.reimbursement_submissions import fail_submission_final
 
 pytest_plugins = ["test_oa_reimbursement_integration"]
 

@@ -1,6 +1,6 @@
 # 服务器部署
 
-适用于 Linux x86_64/amd64、支持 AVX 且已安装 Docker Compose v2 的服务器。镜像公开可拉取，服务器无需登录 GHCR；OCR 模型、Excel 模板和 Web 配置已包含在镜像中。
+适用于 Linux x86_64/amd64、支持 AVX 且已安装 Docker Compose v2 的服务器。发布镜像已包含 OCR 模型、Excel 模板和 Web 配置。公开镜像可匿名拉取。使用私有镜像时，先为部署主机配置 GHCR 读取权限。
 
 受限网络部署前，请按[生产服务器出口放行清单](NETWORK_EGRESS.md)分别开放应用运行与 Docker 拉取镜像所需的域名和端口。
 
@@ -8,7 +8,23 @@
 
 ## 首次部署
 
-把本目录的 `compose.yaml` 和服务器的私密 `.env` 放在同一目录。
+先用 `docker compose ls` 核对同机已有项目。项目名决定服务和命名卷的归属。下表列出未另行指定项目名时的组合。
+
+| 用途 | Compose 文件与环境样例 | 项目名 |
+| --- | --- | --- |
+| 正式发布镜像 | [compose.yaml](compose.yaml) 与 [16C / 32 GiB 样例](../../.env.production.16c32g.example) | `dingtalk-travel-reimbursement` |
+| 独立测试镜像环境 | [compose.dev.yaml](compose.dev.yaml) 与 [最小生产样例](../../.env.production.example) | `dingtalk-travel-reimbursement-test` |
+| 本地源码开发 | [docker-compose.yml](../../docker-compose.yml) 与 [开发样例](../../.env.example) | `dingtalk-travel-reimbursement-local` |
+
+**源码 Compose 与正式发布镜像的默认项目名相同。** 本地开发的独立项目名来自开发样例的 `COMPOSE_PROJECT_NAME`。同机测试必须另用项目名、两份独立数据卷和空闲端口。已有测试主机升级时如需复用旧测试卷，固定传入 `-p 原项目名` 或设置原 `COMPOSE_PROJECT_NAME`，先确认它不属于正式项目。
+
+测试服务器仍以生产模式启动。`compose.dev.yaml` 固定读取同目录的 `.env`。复制最小生产样例为 `.env` 并填写测试专用的应用和管理员等必填配置。此组合默认限制后端 3 GiB、128 个进程，Web 128 MiB、64 个进程。复用 16C 样例会覆盖这些限制。
+
+同机测试时在测试目录的 `.env` 里设置 `APP_BIND_ADDRESS=127.0.0.1` 和空闲端口，例如 `APP_PORT=18080`。测试前设置 `DINGTALK_OA_WORKER_ENABLED=false` 和 `ATTENDANCE_CALENDAR_SYNC_ENABLED=false`，再运行 `docker compose -f compose.dev.yaml config --quiet`。后续操作沿用同一文件和项目名。整库恢复另按[整库恢复的开放条件](../OPERATIONS.md#整库恢复的开放条件)执行。
+
+### 配置并启动正式镜像
+
+把本目录的 `compose.yaml` 放入部署目录。首次部署时，将仓库根目录的 `.env.production.16c32g.example` 复制为部署目录的 `.env`。
 
 ```text
 /opt/dingtalk-travel-reimbursement/
@@ -16,15 +32,11 @@
 └── .env
 ```
 
-本目录的 `compose.yaml` 即为 16C / 32 GiB 内存 / 100 GiB 磁盘准备的资源配置；将项目
-根目录的 `.env.production.16c32g.example` 复制为同目录 `.env`。该配置为后端限制 12 核、16 GiB，
-OCR 单槽使用 8 个 CPU 线程并限制为 8 GiB，Web 限制 1 核、256 MiB，持久材料逻辑上限为
-30 GiB；剩余资源保留给宿主系统、Docker、页缓存、备份和突发任务。当前程序只允许一个 OCR
-执行槽，不要把 `OCR_CONCURRENCY` 改成大于 1。测试服务器可单独使用 `compose.dev.yaml` 和 `.env.production.example`，补齐相同的必填配置，并按需限制监听地址。此组合默认给后端 3 GiB 和 128 个进程，Web 128 MiB 和 64 个进程。复用 16C 样例会覆盖这些限制。
+这套配置面向 16 核、32 GiB 内存、100 GiB 磁盘的服务器。后端限制为 12 核、16 GiB，Web 限制为 1 核、256 MiB，持久材料逻辑上限为 30 GiB。OCR 使用 8 个 CPU 线程，工作进程上限为 8 GiB。保持 `OCR_CONCURRENCY=1`。剩余资源留给宿主系统、Docker、页缓存、备份和突发任务。
 
 启动前，在私密 `.env` 中填写同一个钉钉企业内部应用的 `DINGTALK_CLIENT_ID`、`DINGTALK_CLIENT_SECRET`、`DINGTALK_CORP_ID` 和 `DINGTALK_AGENT_ID`，配置至少一个初始管理员 `ADMIN_USER_IDS`，并用 `openssl rand -hex 32` 生成 `SESSION_SECRET`。首次部署保持 `DINGTALK_OA_WORKER_ENABLED=false`。[权限和应用配置](../TECHNICAL_REFERENCE.md#权限和应用配置)
 
-从目标成功发布的 `release.json` 取得 `image_tag`。拉取和启动使用同一个标签，确保前后端来自同一次发布。
+从[目标发布清单](../CI_AND_RELEASE.md#发布标签和清单)取得 `image_tag`。先确认清单中的两个镜像仓库与 Compose 的 `image` 一致，尤其是从其他仓库发布时。拉取和启动使用同一个标签，确保前后端来自同一次发布。
 
 ```bash
 release_tag='<release.json 中的 image_tag>'
@@ -45,7 +57,7 @@ docker compose logs --tail=100 backend web
 
 ### 启用 OA 提交
 
-使用发布镜像时，完成迁移、模板映射与权限预检，并核对待处理任务后，在实际传给后端的环境文件中设置 `DINGTALK_OA_WORKER_ENABLED=true`。默认使用 `.env`，设置 `APP_ENV_FILE` 时使用其指定文件。沿用当前已部署的标签重建容器，使后端读取新配置、Web 重新连接后端。[上线前检查](#上线前检查)
+完成迁移、模板映射与权限预检，并核对待处理任务后，在后端实际读取的环境文件中设置 `DINGTALK_OA_WORKER_ENABLED=true`。正式 `compose.yaml` 默认使用 `.env`。若指定 `APP_ENV_FILE`，在指定文件中修改 worker 设置，端口和容器资源仍由 Compose 读取的变量决定。沿用当前部署的标签重建容器。[上线前检查](#上线前检查)
 
 ```bash
 release_tag='<当前部署的 image_tag>'
@@ -98,6 +110,8 @@ IMAGE_TAG="$release_tag" docker compose config --quiet &&
 移除低内存覆盖配置并重建容器即可恢复基础配置。宿主仍须为操作系统、Web、文件校验进程和页缓存保留内存。以批量业务样本实测宿主 MemAvailable、PSI 和 cgroup OOM 计数。正式服务器继续使用标准模式，低内存配置仅供测试机按需启用。
 
 ## 回滚
+
+新差旅快照在每条关联审批中记录 `categoryRuleVersion=2`，动态出差类别还记录 `sourceTravelTypeLabel`。即使数据库 revision 相同，旧后端也可能拒绝包含这些字段的快照。回滚前应在隔离副本中验证目标版本能读取已有快照并恢复在途任务。保留快照原文和哈希，不能删字段绕过校验。[快照兼容规则](../TECHNICAL_REFERENCE.md#一次创建正式-oa)
 
 先停止接单及 worker，记录当前数据库 revision，并核对目标后端镜像的 `alembic heads`、数据库约束和快照格式兼容性。**不能仅改镜像标签就跨数据库版本回滚**：旧镜像无法识别新 revision，启动时的 `alembic upgrade head` 会失败；部分降级还会因业务记录或审计证据而被明确拒绝。
 
@@ -174,10 +188,10 @@ docker compose up -d --pull never --no-build --wait --wait-timeout 300
 5. 在核对页打开「报销单.xlsx」，检查姓名、部门、预算代码项目、费用行、补助、合计及中文显示。打开「票据汇总.pdf」，检查原件完整、顺序正确。分别从预览工具栏下载 `.xlsx` 和 `.pdf`，核对格式与文件名。境外样本核对管理员设置的每日标准及自动计算总额。用快照重新生成 Excel 时，以关键单元格核对内容。工作簿的时间元数据可能导致整体哈希变化。
 6. 点击一次正式提交，等待最新内容保存和确认，不在处理中另建报销；
 7. 观察状态经过校验、生成、上传、创建和回读，最终成为 `SUBMITTED`；
-8. 打开钉钉 OA，人工确认 10 个表单字段；
+8. 打开钉钉 OA，逐项核对[模板映射与实际值](../TECHNICAL_REFERENCE.md#报销模板固定业务字段)。使用日期区间控件时核对起止日期和时长，已映射报销人或报销部门时一并核对。
 9. 确认关联审批可打开正确出差实例；
 10. 确认附件恰好为票据汇总 PDF、最终 Excel，并逐个预览/下载；检查汇总页数、发票与关联材料顺序、图像完整性和实际打印可读性；
-11. 使用同一键、不同键、刷新页面和另一浏览器只做读取恢复，确认都返回同一 `submissionId/processInstanceId`，钉钉只有一张 OA；
+11. 刷新页面，再用同一办理身份从另一浏览器打开原单。通过[只读查询](../API_REFERENCE.md#正式提交和恢复)核对提交编号和审批实例均未变化，确认钉钉只有一张 OA。不要在正式演练中再次发送提交请求。
 12. 确认服务器本地副本随后被安全清理，OA 中远端附件仍可正常访问；
 13. 在受控业务界面核对审批业务编号和实例 ID。验收记录只保留版本、测试时间和脱敏的检查结果，排查时用请求编号关联。日志和验收记录不得包含审批标识、凭据、员工信息、生产材料哈希或票据正文。
 

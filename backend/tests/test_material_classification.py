@@ -25,7 +25,8 @@ from app.ocr.parsers import ReceiptParserRegistry
 from app.ocr.types import InvoiceQrEvidence, OcrLine, ParseContext
 from app.ocr.waybills import waybill_details
 from app.schemas.reimbursements import ReimbursementDraftInput
-from app.services.reimbursement_drafts import DraftActor, validate_draft_file_references
+from app.services.reimbursement_drafts import DraftActor
+from app.services.reimbursement_evidence import validate_draft_file_references
 from app.services.reimbursement_files import recognize_draft_file
 
 ITINERARY = (

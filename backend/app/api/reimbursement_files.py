@@ -38,6 +38,7 @@ from app.services.file_coordination import (
 )
 from app.services.general_approvals import verify_general_approvals
 from app.services.general_reimbursement import refresh_general_catalog
+from app.services.material_deadline import material_deadline
 from app.services.multipart_uploads import parse_upload_files
 from app.services.oa_template_profiles import load_fresh_submission_catalog
 from app.services.ocr_service import OcrService
@@ -50,6 +51,7 @@ from app.services.process_jobs import (
 )
 from app.services.reimbursement_approval_scope import verify_delegated_saved_approvals
 from app.services.reimbursement_context import (
+    get_reimbursement_reader,
     get_reimbursement_session,
     require_reimbursement_csrf,
     restore_reimbursement_context,
@@ -60,13 +62,12 @@ from app.services.reimbursement_drafts import (
     require_owned_draft,
     require_previewable_draft,
 )
+from app.services.reimbursement_evidence import active_draft_originals, verify_draft_originals
 from app.services.reimbursement_files import (
     begin_draft_file_delete,
     begin_draft_files_clear,
     complete_draft_file_delete,
     complete_draft_files_clear,
-    generate_draft_bundle_preview,
-    generate_draft_excel_preview,
     list_draft_files,
     map_reimbursement_storage_error,
     persist_draft_upload,
@@ -76,6 +77,10 @@ from app.services.reimbursement_files import (
     serialize_draft_file,
     update_draft_file,
     validate_expense_source_conversion,
+)
+from app.services.reimbursement_preview import (
+    generate_draft_bundle_preview,
+    generate_draft_excel_preview,
 )
 from app.services.reimbursement_quota import (
     ReimbursementQuotaCoordinator,
@@ -138,7 +143,7 @@ def get_files(
     draft_id: str,
     request: Request,
     database: Annotated[Session, Depends(get_db)],
-    current: Annotated[CurrentSession, Depends(get_reimbursement_session)],
+    current: Annotated[CurrentSession, Depends(get_reimbursement_reader)],
     history: bool = False,
 ) -> dict[str, object]:
     # Keep the file list and its draft revision in one SQLite read snapshot.
@@ -215,7 +220,7 @@ async def upload_file(
     coordinator: SessionFileCoordinator = request.app.state.file_coordinator
     uploads = []
     try:
-        async with coordinator.async_upload_lease(session_id_hash):
+        async with material_deadline("upload"), coordinator.async_upload_lease(session_id_hash):
             require_fresh_active_file_session(session_factory, settings, session_id_hash)
             budget = new_upload_budget(settings, session_id_hash, 1)
             uploads = await parse_upload_files(
@@ -268,7 +273,7 @@ def preview_file(
     file_id: str,
     request: Request,
     database: Annotated[Session, Depends(get_db)],
-    current: Annotated[CurrentSession, Depends(get_reimbursement_session)],
+    current: Annotated[CurrentSession, Depends(get_reimbursement_reader)],
 ) -> Response:
     actor = draft_actor(current)
     try:
@@ -452,10 +457,12 @@ async def patch_file(
     database: Annotated[Session, Depends(get_db)],
     current: Annotated[CurrentSession, Depends(require_reimbursement_csrf)],
 ) -> dict[str, object]:
+    # Conversion rolls back the read transaction before file validation.
+    actor = draft_actor(current)
     if body.role is ReimbursementDraftFileRole.EXPENSE_SOURCE:
         await validate_expense_source_conversion(
             database=database,
-            actor=draft_actor(current),
+            actor=actor,
             draft_id=draft_id,
             file_id=file_id,
             expected_revision=body.expected_revision,
@@ -465,7 +472,7 @@ async def patch_file(
         )
     result = update_draft_file(
         database,
-        actor=draft_actor(current),
+        actor=actor,
         draft_id=draft_id,
         file_id=file_id,
         expected_revision=body.expected_revision,
@@ -567,7 +574,6 @@ async def recognize_file(
     current: Annotated[CurrentSession, Depends(require_reimbursement_csrf)],
 ) -> dict[str, object]:
     actor = draft_actor(current)
-    session_id_hash = current.record.session_id_hash
     # The durable OCR service opens short transactions around state changes;
     # do not retain the authentication read transaction during OCR.
     database.rollback()
@@ -585,7 +591,6 @@ async def recognize_file(
             staging=request.app.state.reimbursement_staging,
             ocr_service=ocr_service,
             allow_upload_overlap=body.allow_upload_overlap,
-            session_id_hash=session_id_hash,
             request_id=request_id_for(request),
         )
     file_data = serialize_draft_file(result.file)
@@ -716,12 +721,25 @@ async def create_excel_preview_ticket(
     history: bool = False,
 ) -> dict[str, object]:
     actor = history_draft_actor(database, current, draft_id) if history else draft_actor(current)
-    require_previewable_draft(
+    draft = require_previewable_draft(
         database,
         draft_id=draft_id,
         actor=actor,
         expected_revision=body.expected_revision,
     )
+    if draft.status != "LOCKED":
+        login = SessionIdentity.from_record(current.record)
+        originals = active_draft_originals(database, draft_id)
+        database.rollback()
+        await anyio.to_thread.run_sync(
+            verify_draft_originals, request.app.state.reimbursement_staging, originals,
+        )
+        login.require_active(database)
+        require_previewable_draft(
+            database, draft_id=draft_id, actor=actor, expected_revision=body.expected_revision,
+        )
+        if active_draft_originals(database, draft_id) != originals:
+            raise ApiError("REIMBURSEMENT_PREVIEW_CHANGED", "报销材料已更新，请重新预览", 409)
     # Mutable OA options and approval ownership are checked by the actual download.
     token = issue_excel_preview_ticket(
         draft_id=draft_id,
@@ -974,6 +992,7 @@ async def _generate_checked_excel(
         draft_id=draft_id,
         expected_revision=expected_revision,
         settings=request.app.state.settings,
+        staging=request.app.state.reimbursement_staging,
         session_factory=request.app.state.database_session_factory,
         as_pdf=as_pdf,
         ocr_recovery_session=login if recover_interrupted_ocr and not locked else None,

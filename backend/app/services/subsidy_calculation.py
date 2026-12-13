@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
 from datetime import date
 
@@ -52,10 +53,14 @@ def require_travel_dates(
     periods: list[tuple[date, date]],
     subsidy_trips: list[TripInput],
     expense_dates: Iterable[date | None],
+    *,
+    has_payable_subsidy: bool,
 ) -> None:
     """Use the full span for subsidy bounds only, after checking the actual trips."""
-    if not subsidy_trips:
+    # A zero rate or an explicitly empty attendance selection still has trips.
+    if not subsidy_trips or not has_payable_subsidy:
         require_expense_date_overlap(periods, expense_dates)
+    if not subsidy_trips:
         return
     approval_start = min(start for start, _end in periods)
     approval_end = max(end for _start, end in periods)
@@ -117,19 +122,31 @@ def require_attendance_calendars(database: Session, trips: list[TripInput]) -> N
         )
 
 
+# A shared suffix such as 长/短期 contains only one complete duration word.
+_COMBINED_DURATION = re.compile(r"长期?[\W_及和或与暨]*短|短期?[\W_及和或与暨]*长")
+
+
 def subsidy_purpose_for_travel_type(
     label: str,
     source_label: str | None = None,
+    *,
+    legacy_duration: bool = False,
 ) -> TripPurpose | None:
     """Keep the approved long/short category, including older collapsed OA mappings."""
 
     if source_label:
-        source_purpose = subsidy_purpose_for_travel_type(source_label)
+        source_purpose = subsidy_purpose_for_travel_type(
+            source_label, legacy_duration=legacy_duration
+        )
         if source_purpose is not None:
             return source_purpose
     normalized = "".join(label.split())
     long_term = "长期" in normalized
     short_term = "短期" in normalized
+    if not legacy_duration and (
+        (long_term and short_term) or _COMBINED_DURATION.search(normalized)
+    ):
+        long_term = short_term = False
     if "境外" in normalized:
         if long_term:
             return TripPurpose.LONG_TERM_OVERSEAS
@@ -158,6 +175,9 @@ def calculate_trip_subsidies(
     if not trips:
         return []
     for trip in trips:
+        # A containing approval can hide either endpoint when the rows are merged.
+        if (trip.end_date, trip.end_time) < (trip.start_date, trip.start_time):
+            raise ApiError("INVALID_DATE_RANGE", "结束时间不能早于开始时间", 422)
         if trip.trip_type is TripPurpose.SAME_CITY_PROJECT:
             if trip.attendance_dates is None:
                 raise ApiError("ATTENDANCE_DATES_REQUIRED", "请核对并选择市内出差的出勤日期", 422)

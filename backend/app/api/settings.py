@@ -42,6 +42,7 @@ from app.services.reimbursement_delegation_policy import (
 from app.services.sessions import (
     CurrentSession,
     get_current_session,
+    get_read_session,
     has_admin_access,
     require_admin,
     require_admin_csrf,
@@ -133,7 +134,7 @@ class SettingsWrite(BaseModel):
 @router.get("/settings")
 def get_application_settings(
     database: Annotated[Session, Depends(get_db)],
-    _current: Annotated[CurrentSession, Depends(get_current_session)],
+    _current: Annotated[CurrentSession, Depends(get_read_session)],
 ) -> dict[str, object]:
     return success(get_expense_settings(database).as_api_dict())
 

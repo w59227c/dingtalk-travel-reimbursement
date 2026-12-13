@@ -435,7 +435,7 @@ describe('SettingsAdminView receipt keywords', () => {
 
   it.each([false, true])('locks the keyword editor and preserves queued edits during save, mobile=%s', async (mobile) => {
     vi.mocked(listReceiptKeywords).mockResolvedValue([])
-    vi.mocked(updateReceiptKeyword).mockResolvedValue({ id: 1, keyword: '合成较新关键词', categoryId: 'office', categoryName: '办公费' })
+    vi.mocked(updateReceiptKeyword).mockResolvedValue({ id: 1, revision: 'new', keyword: '合成较新关键词', categoryId: 'office', categoryName: '办公费' })
     let finish!: (value: never) => void
     vi.mocked(createReceiptKeyword).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
     const wrapper = mount(SettingsAdminView, { props: { mobile }, global: { plugins: [adminPinia(), ElementPlus], stubs: { RouterLink: true } } })
@@ -456,7 +456,7 @@ describe('SettingsAdminView receipt keywords', () => {
       // A model event queued just before disabling must survive the response.
       card.getComponent({ name: 'ElInput' }).vm.$emit('update:modelValue', '合成较新关键词')
       await flushPromises()
-      finish({ id: 1, keyword: '合成原关键词', categoryId: 'office', categoryName: '办公费' } as never)
+      finish({ id: 1, revision: 'first', keyword: '合成原关键词', categoryId: 'office', categoryName: '办公费' } as never)
       await flushPromises()
       expect(card.get('.el-dialog').isVisible()).toBe(true)
       expect(card.get<HTMLInputElement>('.el-dialog input').element.value).toBe('合成较新关键词')
@@ -465,7 +465,7 @@ describe('SettingsAdminView receipt keywords', () => {
       await card.findAll('button').find(b => b.text().trim() === '保存')!.trigger('click')
       await flushPromises()
       expect(createReceiptKeyword).toHaveBeenCalledOnce()
-      expect(updateReceiptKeyword).toHaveBeenLastCalledWith(1, { keyword: '合成较新关键词', categoryId: 'office' })
+      expect(updateReceiptKeyword).toHaveBeenLastCalledWith(1, 'first', { keyword: '合成较新关键词', categoryId: 'office' })
       expect(card.get('.el-dialog').isVisible()).toBe(false)
     } finally { wrapper.unmount() }
   })
@@ -494,7 +494,7 @@ describe('SettingsAdminView receipt keywords', () => {
   })
 
   it.each([false, true])('confirms a saved keyword with a lost response without creating it again, mobile=%s', async (mobile) => {
-    const saved = { id: 12, keyword: '合成回读关键词', categoryId: 'office', categoryName: '办公费' }
+    const saved = { id: 12, revision: 'read', keyword: '合成回读关键词', categoryId: 'office', categoryName: '办公费' }
     vi.mocked(listReceiptKeywords).mockReset().mockResolvedValueOnce([]).mockResolvedValue([saved])
     vi.mocked(createReceiptKeyword).mockRejectedValueOnce(new Error('合成响应丢失'))
     const wrapper = mount(SettingsAdminView, { props: { mobile }, global: { plugins: [adminPinia(), ElementPlus], stubs: { RouterLink: true } } })
@@ -886,7 +886,7 @@ describe('SettingsAdminView receipt keywords', () => {
       { id: 'subsidy', name: '出差补助', order: 3, manualSelectable: false },
     ])
     const builtin = {
-      id: 10,
+      id: 10, revision: 'r10',
       keyword: '酒店',
       categoryId: 'office' as const,
       categoryName: '办公费',
@@ -896,14 +896,14 @@ describe('SettingsAdminView receipt keywords', () => {
       .mockResolvedValueOnce([
         builtin,
         {
-          id: 1,
+          id: 1, revision: 'r1',
           keyword: '文具',
           categoryId: 'office',
           categoryName: '办公费',
         },
       ])
     vi.mocked(createReceiptKeyword).mockResolvedValue({
-      id: 1,
+      id: 1, revision: 'r1',
       keyword: '文具',
       categoryId: 'office',
       categoryName: '办公费',
@@ -1013,11 +1013,49 @@ describe('SettingsAdminView receipt keywords', () => {
     wrapper.unmount()
   })
 
+  it.each([false, true])('retains a stale keyword edit without reusing a replacement revision, mobile=%s', async mobile => {
+    const original = { id: 1, revision: 'r1', keyword: '原有关键词', categoryId: 'office', categoryName: '办公费' }
+    const current = { ...original, revision: 'r2', keyword: '新的关键词' }
+    vi.mocked(listReceiptKeywords).mockReset().mockResolvedValueOnce([original]).mockResolvedValue([current])
+    const conflict = (requestId: string) => ({ isAxiosError: true, response: { status: 409,
+      data: { requestId, error: { code: 'RECEIPT_KEYWORD_CHANGED', message: '分类关键词已变化' } } } })
+    vi.mocked(updateReceiptKeyword).mockReset().mockRejectedValueOnce(conflict('synthetic-stale-edit'))
+    vi.mocked(deleteReceiptKeyword).mockReset().mockRejectedValueOnce(conflict('synthetic-stale-delete'))
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as Awaited<ReturnType<typeof ElMessageBox.confirm>>)
+    const wrapper = mount(SettingsAdminView, {
+      props: { mobile }, global: { plugins: [adminPinia(), ElementPlus], stubs: { RouterLink: true } },
+    })
+    try {
+      await flushPromises()
+      const card = wrapper.getComponent(ReceiptKeywordSettingsCard)
+      await card.get('[aria-label="修改关键词 原有关键词"]').trigger('click')
+      await card.get('.el-dialog input').setValue('本页待保存')
+      const action = (name: string) => card.findAll('.el-dialog button').find(button => button.text().trim() === name)!
+      await action('保存').trigger('click')
+      await flushPromises()
+      expect(updateReceiptKeyword).toHaveBeenCalledWith(1, 'r1', { keyword: '本页待保存', categoryId: 'office' })
+      expect(card.get<HTMLInputElement>('.el-dialog input').element.value).toBe('本页待保存')
+      expect(card.get('.el-dialog').text()).toContain('重新选择')
+      expect(card.get('.el-dialog').text()).toContain('synthetic-stale-edit')
+      expect(card.findAll('.el-dialog [aria-label="复制请求编号"]')).toHaveLength(1)
+      expect(action('保存').attributes('disabled')).toBeDefined()
+      await action('取消').trigger('click')
+      await flushPromises()
+      await card.get('[aria-label="删除关键词 新的关键词"]').trigger('click')
+      await flushPromises()
+      expect(deleteReceiptKeyword).toHaveBeenCalledWith(1, 'r2')
+      expect(card.text()).toContain('未删除')
+      expect(card.get('.settings-card-feedback').text()).toContain('synthetic-stale-delete')
+      expect(card.findAll('.settings-card-feedback [aria-label="复制请求编号"]')).toHaveLength(1)
+      expect(listReceiptKeywords).toHaveBeenCalledTimes(3)
+    } finally { confirm.mockRestore(); wrapper.unmount() }
+  })
+
   it.each([false, true])('groups, adds, moves and deletes transport keywords, mobile=%s', async (mobile) => {
     const mappings = [
-      { id: 21, keyword: '客运服务费', categoryId: 'local_transport' as const, categoryName: '市内交通费', transportType: 'other' as const },
-      { id: 22, keyword: '滴滴畅行', categoryId: 'local_transport' as const, categoryName: '市内交通费', transportType: 'ride_hailing' as const },
-      { id: 23, keyword: '出租车', categoryId: 'local_transport' as const, categoryName: '市内交通费', transportType: 'taxi' as const },
+      { id: 21, revision: 'r21', keyword: '客运服务费', categoryId: 'local_transport' as const, categoryName: '市内交通费', transportType: 'other' as const },
+      { id: 22, revision: 'r22', keyword: '滴滴畅行', categoryId: 'local_transport' as const, categoryName: '市内交通费', transportType: 'ride_hailing' as const },
+      { id: 23, revision: 'r23', keyword: '出租车', categoryId: 'local_transport' as const, categoryName: '市内交通费', transportType: 'taxi' as const },
     ]
     vi.mocked(listReceiptKeywords).mockReset().mockResolvedValue(mappings)
     const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as Awaited<ReturnType<typeof ElMessageBox.confirm>>)
@@ -1043,10 +1081,10 @@ describe('SettingsAdminView receipt keywords', () => {
     typeSelect.vm.$emit('update:modelValue', 'taxi')
     await wrapper.findAll('.el-dialog button').find((button) => button.text().trim() === '保存')!.trigger('click')
     await flushPromises()
-    expect(updateReceiptKeyword).toHaveBeenCalledWith(22, { keyword: '滴滴畅行', categoryId: 'local_transport', transportType: 'taxi' })
+    expect(updateReceiptKeyword).toHaveBeenCalledWith(22, 'r22', { keyword: '滴滴畅行', categoryId: 'local_transport', transportType: 'taxi' })
     await wrapper.get('button[aria-label="删除关键词 滴滴畅行"]').trigger('click')
     await flushPromises()
-    expect(deleteReceiptKeyword).toHaveBeenCalledWith(22)
+    expect(deleteReceiptKeyword).toHaveBeenCalledWith(22, 'r22')
     confirm.mockRestore()
     wrapper.unmount()
   })

@@ -6,13 +6,13 @@ from collections.abc import Callable
 
 import httpx
 import pytest
+from conftest import create_test_app
 from fastapi.testclient import TestClient
 
 from app.core.errors import ApiError
 from app.core.logging import JsonFormatter
 from app.core.request_diagnostics import RequestDiagnostics, diagnostic_scope, record_diagnostic
 from app.core.request_id import bind_request_id, reset_request_id
-from app.database.base import Base
 from app.integrations.dingtalk.client import DingTalkOpenAPIClient, DingTalkOpenAPIError
 from app.integrations.dingtalk.storage import (
     ApprovalAttachment,
@@ -26,7 +26,6 @@ from app.integrations.dingtalk.storage import (
     DingTalkStorageUploadError,
     DingTalkStorageUploadStateError,
 )
-from app.main import create_app
 
 SIGNED_UPLOAD_URL = "https://zjk-dualstack.trans.dingtalk.com/upload/object-1"
 
@@ -154,12 +153,11 @@ def test_application_owns_separate_openapi_and_signed_upload_clients(
 ) -> None:
     openapi_transport = TrackingTransport()
     upload_transport = TrackingTransport()
-    application = create_app(
+    application = create_test_app(
         settings_factory(),
         dingtalk_transport=openapi_transport,
         dingtalk_upload_transport=upload_transport,
     )
-    Base.metadata.create_all(application.state.database_engine)
 
     with TestClient(application):
         assert isinstance(application.state.dingtalk_storage, DingTalkStorageClient)
@@ -771,6 +769,64 @@ async def test_refreshed_ticket_is_bound_to_put_and_used_by_commit(settings_fact
 
     assert attachment.file_id == "file-1"
     assert calls == {"upload_info": 2, "signed_put": 1, "commit": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interruption", ["put", "replacement_ticket", "ticket_timeout", None])
+async def test_replacing_a_ticket_requires_authority_and_preserves_the_put_limit(
+    settings_factory, interruption, monkeypatch,
+) -> None:
+    calls = []
+    elapsed = 0
+
+    async def openapi_handler(request):
+        if request.url.path.endswith("/token"):
+            return token_response()
+        assert request.url.path.endswith("/files/uploadInfos/query")
+        calls.append("replacement_ticket" if calls else "ticket")
+        if interruption == "ticket_timeout" and calls[-1] == "replacement_ticket":
+            loop = asyncio.get_running_loop()
+            clock = loop.time
+            with monkeypatch.context() as patch:
+                patch.setattr(loop, "time", lambda: clock() + 121)
+                await asyncio.sleep(0.01)
+                pytest.fail("a replacement ticket exceeded the configured upload timeout")
+        return httpx.Response(200, json=upload_info_payload(expiration_seconds=90))
+
+    def put(_request):
+        nonlocal elapsed
+        calls.append("put")
+        elapsed = 100
+        return httpx.Response(503)
+
+    async def check_authority():
+        if calls[-1] == interruption:
+            raise RuntimeError("lost lease")
+
+    api, storage = storage_clients(settings_factory, openapi_handler, put, clock=lambda: elapsed)
+    try:
+        prepared = await storage.prepare_upload(
+            space=ApprovalSpace("space-1"), union_id="union-1",
+            file=ApprovalFile("票据.pdf", "pdf", b"synthetic file"),
+        )
+        expected = (
+            RuntimeError if interruption in {"put", "replacement_ticket"}
+            else DingTalkStorageUploadError
+        )
+        with pytest.raises(expected):
+            await storage.put_prepared_upload(prepared=prepared, before_request=check_authority)
+        with pytest.raises(DingTalkStorageUploadStateError):
+            await storage.commit_prepared_upload(prepared=prepared)
+    finally:
+        await storage.close()
+        await api.close()
+
+    if interruption == "put":
+        assert calls == ["ticket", "put"]
+    elif interruption in {"replacement_ticket", "ticket_timeout"}:
+        assert calls == ["ticket", "put", "replacement_ticket"]
+    else:
+        assert calls == ["ticket", "put", "replacement_ticket", "put", "put"]
 
 
 @pytest.mark.asyncio

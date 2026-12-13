@@ -21,8 +21,10 @@ from app.integrations.dingtalk.workflow import (
     FormComponent,
     FormOption,
     FormSchema,
+    RelatedTemplatePolicy,
     schema_fingerprint,
 )
+from app.models.oa_template_profile import OaTemplateProfile
 from app.models.reimbursement import (
     ReimbursementDraft,
     ReimbursementDraftFile,
@@ -58,6 +60,7 @@ from app.services.oa_template_profiles import (
     OaTemplateCatalogContract,
     ReimbursementTemplateContract,
     TravelTemplateContract,
+    _serialize_travel_profiles,
 )
 from app.services.reimbursement_drafts import DraftActor, validate_and_calculate_input
 from app.services.reimbursement_staging import StagingArea
@@ -88,7 +91,10 @@ def _component(
         unit=None,
         options=options,
         parent_component_id=None,
-        related_template_policy=None,
+        related_template_policy=(
+            RelatedTemplatePolicy(mode="RESTRICTED", process_codes=("PROC-TRAVEL",))
+            if component_type == "RelateField" else None
+        ),
     )
 
 
@@ -163,6 +169,31 @@ def _catalog() -> OaTemplateCatalogContract:
             ),
         ),
     )
+
+
+def seed_snapshot_catalog(database) -> None:
+    """Persist the confirmed template used by synthetic travel submission fixtures."""
+    if database.get(OaTemplateProfile, "reimbursement") is not None:
+        return
+    catalog = _catalog()
+    template = catalog.reimbursement
+    schema = template.schema
+    database.add(OaTemplateProfile(
+        profile_key="reimbursement",
+        process_code=template.process_code,
+        config_version=catalog.config_version,
+        template_name=schema.template_name,
+        schema_fingerprint=schema.fingerprint,
+        confirmed_schema_fingerprint=schema.fingerprint,
+        schema_json=json.dumps(schema.as_dict()),
+        mapping_json=json.dumps(template.mappings),
+        allowed_travel_process_codes_json=json.dumps(
+            [p.process_code for p in catalog.travel_profiles]
+        ),
+        travel_profiles_json=_serialize_travel_profiles(list(catalog.travel_profiles)),
+        compatibility_status="COMPATIBLE",
+        confirmed_by_user_id="synthetic-admin",
+    ))
 
 
 def _draft_input(

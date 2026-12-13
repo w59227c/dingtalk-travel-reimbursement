@@ -41,7 +41,7 @@ def open_workspace(
     # another explicit choice. A lost response may safely reopen the survivor.
     database.rollback()
     database.connection().exec_driver_sql("BEGIN IMMEDIATE")
-    actor.require_current_delegation(database)
+    actor.require_current_access(database)
     drafts = database.scalars(_workspace_drafts(actor, kind=kind)).all()
     chosen = next((d for d in drafts if d.id == draft_id), None)
     chosen_revision = candidates.get(draft_id) if candidates is not None else expected_revision

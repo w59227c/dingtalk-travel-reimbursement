@@ -1,5 +1,6 @@
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { watch } from 'vue'
 
 import { downloadBlob } from '@/api/excel'
 import { ReportedApiError } from '@/api/errors'
@@ -8,6 +9,7 @@ import {
   deleteReimbursementDraft,
   deleteReimbursementDraftFile,
   getReimbursementDraft,
+  getReimbursementAttachmentPreview,
   getReimbursementDraftExcelPreview,
   getNativeExcelPreviewFailure,
   getOaReimbursementOptions,
@@ -39,6 +41,7 @@ vi.mock('@/api/reimbursements', () => ({
   deleteReimbursementDraft: vi.fn(),
   deleteReimbursementDraftFile: vi.fn(),
   getReimbursementDraft: vi.fn(),
+  getReimbursementAttachmentPreview: vi.fn(),
   getReimbursementDraftExcelPreview: vi.fn(),
   getNativeExcelPreviewFailure: vi.fn(),
   getOaReimbursementOptions: vi.fn(),
@@ -1694,6 +1697,84 @@ describe('persistent reimbursement draft store', () => {
     expect(store.downloadingPreview).toBe(false)
   })
 
+  it('keeps the newer native preview busy when a superseded download completes and honors cancellation', async () => {
+    const store = useReimbursementDraftStore()
+    store.currentDraft = draft()
+    const download = deferred<Awaited<ReturnType<typeof getReimbursementDraftExcelPreview>>>()
+    const ticket = deferred<Awaited<ReturnType<typeof requestReimbursementDraftExcelPreviewTicket>>>()
+    vi.mocked(getReimbursementDraftExcelPreview).mockReturnValueOnce(download.promise)
+    vi.mocked(requestReimbursementDraftExcelPreviewTicket).mockReturnValueOnce(ticket.promise)
+    const cancel = new AbortController()
+    const first = store.downloadExcelPreview()
+    const second = store.openExcelPreviewInDingTalk(false, cancel.signal)
+    expect(vi.mocked(getReimbursementDraftExcelPreview).mock.calls[0]![2]?.signal?.aborted).toBe(true)
+    download.resolve({ blob: new Blob(), filename: 'superseded.xlsx' })
+    await first
+    expect(downloadBlob).not.toHaveBeenCalled()
+    expect(store.downloadingPreview).toBe(true)
+    cancel.abort()
+    ticket.resolve({ downloadUrl: '/synthetic.xlsx', downloadToken: 'cancelled-ticket', fileType: 'xlsx' })
+    await expect(second).rejects.toMatchObject({ name: 'AbortError' })
+    expect(downloadAndOpenDingTalkDocument).not.toHaveBeenCalled()
+    expect(getNativeExcelPreviewFailure).not.toHaveBeenCalled()
+    expect(store.downloadingPreview).toBe(false)
+    expect(store.mutationError).toBe('')
+  })
+
+  it('ignores a late native failure report after opening an attachment preview', async () => {
+    const store = useReimbursementDraftStore()
+    store.currentDraft = draft()
+    const checking = deferred<void>()
+    const report = deferred<ReportedApiError>()
+    const attachment = deferred<Blob>()
+    vi.mocked(requestReimbursementDraftExcelPreviewTicket).mockResolvedValueOnce({
+      downloadUrl: '/synthetic.xlsx', downloadToken: 'synthetic-ticket', fileType: 'xlsx',
+    })
+    vi.mocked(downloadAndOpenDingTalkDocument).mockRejectedValueOnce(new Error('下载失败'))
+    vi.mocked(getNativeExcelPreviewFailure).mockImplementationOnce(() => {
+      checking.resolve()
+      return report.promise
+    })
+    vi.mocked(getReimbursementAttachmentPreview).mockReturnValueOnce(attachment.promise)
+    const native = store.openExcelPreviewInDingTalk()
+    await checking.promise
+    const current = store.readAttachmentPreview('bundle', new AbortController().signal)
+    report.resolve(new ReportedApiError('REIMBURSEMENT_DRAFT_REVISION_CONFLICT', '旧预览冲突', 'old-preview'))
+    await expect(native).rejects.toMatchObject({ name: 'AbortError' })
+    expect(store.downloadingPreview).toBe(true)
+    expect(getReimbursementDraft).not.toHaveBeenCalled()
+    expect(store.mutationError).toBe('')
+    const pdf = new Blob()
+    attachment.resolve(pdf)
+    await expect(current).resolves.toBe(pdf)
+    expect(store.downloadingPreview).toBe(false)
+  })
+
+  it.each(['attachment', 'native'])('handles cancellation triggered by adopting a newer revision during %s preview', async mode => {
+    const store = useReimbursementDraftStore()
+    store.currentDraft = draft()
+    const dialog = new AbortController()
+    const stop = watch(() => store.currentDraft?.revision, () => dialog.abort(), { flush: 'sync' })
+    const conflict = new ReportedApiError('REIMBURSEMENT_DRAFT_REVISION_CONFLICT', '报销已更新', 'preview-conflict')
+    vi.mocked(getReimbursementDraft).mockResolvedValueOnce(draft('draft-1', 2))
+    vi.mocked(listReimbursementDraftFiles).mockResolvedValueOnce({ draftId: 'draft-1', revision: 2, items: [] })
+    try {
+      if (mode === 'attachment') {
+        vi.mocked(getReimbursementAttachmentPreview).mockRejectedValueOnce(conflict)
+        await expect(store.readAttachmentPreview('excel', dialog.signal)).rejects.toBe(conflict)
+      } else {
+        vi.mocked(requestReimbursementDraftExcelPreviewTicket).mockRejectedValueOnce(conflict)
+        await expect(store.openExcelPreviewInDingTalk(false, dialog.signal)).rejects.toBe(conflict)
+      }
+      expect(dialog.signal.aborted).toBe(true)
+      expect(store.currentDraft?.revision).toBe(2)
+      expect(store.downloadingPreview).toBe(false)
+      expect(store.revisionConflict).toBe(mode === 'attachment')
+      if (mode === 'attachment') expect(store.mutationError).toContain('请求编号 preview-conflict')
+      else expect(store.mutationError).toBe('')
+    } finally { stop() }
+  })
+
   it('opens a mobile Excel ticket with DingTalk native APIs and no browser navigation', async () => {
     vi.mocked(createReimbursementDraft).mockResolvedValue(draft())
     vi.mocked(requestReimbursementDraftExcelPreviewTicket).mockResolvedValue({
@@ -1963,7 +2044,48 @@ describe('persistent reimbursement draft store', () => {
     expect(store.busy).toBe(false)
   })
 
-  it('refreshes only revision after failed batch upload and reloads files only after both lanes settle', async () => {
+  it.each(['unavailable', 'changed-purpose', 'unchanged'] as const)(
+    'does not trust a newer revision from initial OCR without matching the batch readback (%s)', async outcome => {
+      const store = useReimbursementDraftStore()
+      store.currentDraft = draft()
+      const batch = store.beginFilePipeline()
+      const file = { ...serverFile('a'), ocrStatus: 'COMPLETE' as const }
+      vi.mocked(uploadReimbursementDraftFile).mockResolvedValueOnce({ draftId: 'draft-1', revision: 2, file: serverFile('a') })
+      vi.mocked(recognizeReimbursementDraftFile).mockResolvedValueOnce({ draftId: 'draft-1', revision: 3, file })
+      await store.uploadFile(new File(['a'], 'a.jpg'), 'ATTACHMENT_ONLY', 'other', true, batch)
+      await store.recognizeFile('a', undefined, batch)
+      expect(store.currentDraft.revision).toBe(2)
+      vi.mocked(getReimbursementDraft).mockResolvedValueOnce(draft('draft-1', 3))
+      if (outcome === 'unavailable') vi.mocked(listReimbursementDraftFiles).mockRejectedValueOnce(new Error('清单暂不可用'))
+      else vi.mocked(listReimbursementDraftFiles).mockResolvedValueOnce({
+        draftId: 'draft-1', revision: 3,
+        items: [outcome === 'changed-purpose' ? { ...file, role: 'ATTACHMENT_ONLY' } : file],
+      })
+      expect(await store.finishFilePipeline(batch)).toBe(outcome === 'unchanged')
+      expect(store.revisionConflict).toBe(outcome !== 'unchanged')
+      expect(store.currentDraft.revision).toBe(outcome === 'unchanged' ? 3 : 2)
+      expect(store.busy).toBe(false)
+    },
+  )
+
+  it('keeps a failed batch retryable when only in-flight progress changes at the same revision', async () => {
+    const store = useReimbursementDraftStore()
+    store.currentDraft = draft()
+    const batch = store.beginFilePipeline()
+    const file = new File(['a'], 'a.jpg')
+    const pending = [{ id: 'writing', name: 'b.jpg', status: 'WRITING' as const }]
+    vi.mocked(uploadReimbursementDraftFile).mockRejectedValueOnce(new Error('上传超时'))
+    vi.mocked(getReimbursementDraft).mockResolvedValue(draft())
+    vi.mocked(listReimbursementDraftFiles).mockResolvedValueOnce({
+      draftId: 'draft-1', revision: 1, items: [], pendingUploads: pending,
+    })
+    await expect(store.uploadFile(file, 'ATTACHMENT_ONLY', 'other', true, batch)).rejects.toThrow('上传超时')
+    expect(await store.finishFilePipeline(batch)).toBe(true)
+    expect(store.revisionConflict).toBe(false)
+    expect(store.pendingUploads).toEqual(pending)
+  })
+
+  it('keeps a failed upload revision local to its batch until both lanes settle and files are verified', async () => {
     const store = useReimbursementDraftStore()
     store.currentDraft = draft()
     const pipeline = store.beginFilePipeline()
@@ -1978,14 +2100,16 @@ describe('persistent reimbursement draft store', () => {
     await store.uploadFile(new File(['a'], 'a.jpg'), 'ATTACHMENT_ONLY', 'other', true, pipeline)
     const recognizing = store.recognizeFile('a', undefined, pipeline).catch(() => undefined)
     await expect(store.uploadFile(new File(['b'], 'b.jpg'), 'ATTACHMENT_ONLY', 'other', true, pipeline)).rejects.toThrow('上传中断')
-    expect(store.currentDraft!.revision).toBe(3)
+    expect(store.currentDraft!.revision).toBe(2)
     expect(listReimbursementDraftFiles).not.toHaveBeenCalled()
     await store.uploadFile(new File(['c'], 'c.jpg'), 'ATTACHMENT_ONLY', 'other', true, pipeline)
     expect(vi.mocked(uploadReimbursementDraftFile).mock.calls[2]![1]).toBe(3)
+    expect(store.currentDraft!.revision).toBe(2)
     ocrA.reject(new Error('识别失败'))
     await recognizing
     expect(listReimbursementDraftFiles).not.toHaveBeenCalled()
     await expect(store.finishFilePipeline(pipeline)).resolves.toBe(true)
+    expect(store.currentDraft!.revision).toBe(4)
     expect(listReimbursementDraftFiles).toHaveBeenCalledOnce()
     expect(store.files.find((file) => file.id === 'a')!.ocrStatus).toBe('FAILED')
     expect(uploadReimbursementDraftFile).toHaveBeenCalledTimes(3)

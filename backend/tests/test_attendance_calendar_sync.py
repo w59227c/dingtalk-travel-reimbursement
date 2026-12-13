@@ -7,11 +7,13 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-from test_attendance_calendar import NOTICE, admin, items, save
+from test_attendance_calendar import CROSS_NOTICE, NOTICE, admin, items, save
 
 from app.core.errors import ApiError
+from app.models.setting import Setting
 from app.services import attendance_calendar_sync as sync_module
 from app.services.attendance_calendar import (
+    attendance_calendar,
     delete_calendar,
 )
 from app.services.attendance_calendar_sync import AttendanceCalendarSync
@@ -42,6 +44,38 @@ def worker(client):
 
 def job(service, year, now):
     return next(item for item in service.status(now)["items"] if item["year"] == year)
+
+
+def test_incomplete_saved_notice_cannot_stop_recheck_or_change_other_year_defaults(
+    client_factory, monkeypatch,
+):
+    client, headers = admin(client_factory)
+    now = datetime(2019, 1, 15, tzinfo=UTC)
+    service = worker(client)
+    assert save(client, headers, CROSS_NOTICE).status_code == 200
+    assert service._claim(2019, now, False) is None
+    # Simulate a pre-fix notice that marked its target year complete with just New Year.
+    with service.session_factory() as database:
+        stored = database.get(Setting, "attendance_calendar:2019")
+        record = json.loads(stored.value)
+        record["noticeParts"]["2019"]["days"] = record["days"] = record["days"][:1]
+        stored.value = json.dumps(record)
+        database.commit()
+        assert attendance_calendar(database) == {"years": [], "days": {}}
+
+    assert not any(item["complete"] for item in items(client))
+    assert job(service, 2019, now)["status"] != "completed"
+    path = "/api/admin/attendance-calendars/2019/edit"
+    editor = client.get(path).json()["data"]["correction"]
+    assert editor["ranges"][0]["startDate"] == "2018-12-29"
+    fetch = AsyncMock(return_value=annual(2019))
+    monkeypatch.setattr(sync_module, "fetch_holiday_cn", fetch)
+    asyncio.run(worker(client).tick(now))
+    fetch.assert_awaited_once_with(2019)
+    assert job(service, 2019, now)["status"] == "completed"
+    assert [item["year"] for item in items(client)] == [2019]
+    with service.session_factory() as database:
+        assert attendance_calendar(database)["years"] == [2019]
 
 
 def test_november_boundary_stops_after_success_and_survives_restart(client_factory, monkeypatch):

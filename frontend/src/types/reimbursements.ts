@@ -152,10 +152,17 @@ export interface ReimbursementRelatedApprovalSummary {
   endDate: string
 }
 
+type DraftTotals = (ExpenseTotals & { totalExceeded?: false })
+  | (Omit<ExpenseTotals, 'totalAmount' | 'uppercaseAmount'> & {
+    totalExceeded: true
+    totalAmount: null
+    uppercaseAmount: null
+  })
+
 export interface ReimbursementDraft extends ReimbursementDraftSummary {
   template: ReimbursementDraftTemplateBinding
   input: ReimbursementDraftInput
-  totals: ExpenseTotals
+  totals: DraftTotals
   attachmentMode?: 'excel_only' | 'bundle_and_excel'
   submittedDetails?: { employeeName: string; companyLabel: string; budgetLabel: string; travelTypeLabel: string; subjectLabels?: Record<string, string> }
   relatedApprovals: ReimbursementRelatedApproval[]

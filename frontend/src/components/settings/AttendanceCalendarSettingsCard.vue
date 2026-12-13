@@ -72,6 +72,9 @@ watch(correction, () => {
 }, { deep: true, flush: 'sync' })
 const totalDays = computed(() => preview.value?.sections.reduce((value, item) => ({ rest: value.rest + item.restDates.length, work: value.work + item.workDates.length }), { rest: 0, work: 0 }))
 function counts(days: AttendanceCalendarDay[]): string { return `放假 ${days.filter((day) => !day.working).length} 天 · 补班 ${days.filter((day) => day.working).length} 天` }
+function hasAnnualSource(item: AttendanceCalendarYear): boolean {
+  return item.complete || item.sourceYears.includes(item.year)
+}
 function dateRanges(dates: string[]): { start: string; end: string; label: string }[] {
   const label = (date: string) => Number(date.slice(0, 4)) === preview.value?.year ? date.slice(5) : date
   return calendarRanges(dates.map((date) => ({ date, working: false, name: '' }))).map((range) => {
@@ -489,9 +492,9 @@ async function remove(item: AttendanceCalendarYear): Promise<void> {
         <div class="calendar-year-info">
           <strong>{{ item.year }} 年 <el-tag
             v-if="!item.complete"
-            type="info"
+            :type="hasAnnualSource(item) ? 'warning' : 'info'"
             size="small"
-          >仅跨年补充</el-tag></strong><small>{{ counts(item.days) }}<template v-if="item.legacy"> · 旧版安排</template></small>
+          >{{ hasAnnualSource(item) ? '待补齐' : '仅跨年补充' }}</el-tag></strong><small>{{ counts(item.days) }}<template v-if="item.legacy"> · 旧版安排</template></small>
         </div>
         <div class="calendar-year-actions">
           <el-button
@@ -504,7 +507,7 @@ async function remove(item: AttendanceCalendarYear): Promise<void> {
           >
             查看
           </el-button><el-button
-            v-if="item.complete"
+            v-if="hasAnnualSource(item)"
             link
             type="primary"
             class="settings-card-action"
@@ -514,7 +517,7 @@ async function remove(item: AttendanceCalendarYear): Promise<void> {
           >
             修改
           </el-button><el-button
-            v-if="item.complete"
+            v-if="hasAnnualSource(item)"
             link
             type="danger"
             class="settings-card-action"
@@ -909,6 +912,11 @@ async function remove(item: AttendanceCalendarYear): Promise<void> {
         </template>
       </template>
       <template v-else-if="viewed">
+        <ActionableAlert
+          v-if="!viewed.complete && hasAnnualSource(viewed)"
+          type="warning"
+          message="本年节假日安排不完整，暂不用于出勤计算。请核对放假日期的年份并补齐安排。"
+        />
         <p class="calendar-intro">
           {{ viewed.noticeTitle || (viewed.legacy ? '旧版已保存安排，可粘贴完整年度通知重新核对。' : `来自 ${viewed.sourceYears.join('、')} 年通知的跨年日期，该年尚未完整维护。`) }}
         </p>
@@ -934,14 +942,14 @@ async function remove(item: AttendanceCalendarYear): Promise<void> {
       </div>
       <template #footer>
         <div class="notice-footer">
-          <span>{{ mode === 'view' ? viewed?.complete ? '可修改原年度安排，保存前需核对差异' : '跨年日期请到对应来源年度修改' : mode === 'paste' ? '解析不会修改已保存的安排' : mode === 'correct' ? '请完整核对全年放假与补班安排' : preview?.unchanged ? '内容一致，已有日历无需更新' : '确认保存后生效，已有出勤选择保持不变' }}</span><div>
+          <span>{{ mode === 'view' ? viewed && hasAnnualSource(viewed) ? '可修改原年度安排，保存前需核对差异' : '跨年日期请到对应来源年度修改' : mode === 'paste' ? '解析不会修改已保存的安排' : mode === 'correct' ? '请完整核对全年放假与补班安排' : preview?.unchanged ? '内容一致，已有日历无需更新' : '确认保存后生效，已有出勤选择保持不变' }}</span><div>
             <el-button
               :disabled="busy"
               @click="close()"
             >
               {{ mode === 'view' ? '关闭' : '取消' }}
             </el-button><el-button
-              v-if="mode === 'view' && viewed?.complete"
+              v-if="mode === 'view' && viewed && hasAnnualSource(viewed)"
               type="primary"
               :disabled="busy"
               @click="edit(viewed)"

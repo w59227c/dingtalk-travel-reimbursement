@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
+import { gunzipSync } from 'node:zlib'
 import { chromium } from 'playwright'
 import { localRoute, ownedProcess } from './runner-support.mjs'
 
@@ -206,7 +207,7 @@ async function inlineReimbursementFeedback(page, mobile, png) {
   try {
     await page.goto(mobile ? '/m' : '/')
     await openKind(page, 'travel', mobile)
-    const row = page.locator('.el-table__row:visible, .expense-mobile-card:visible').filter({ hasText: '合成原票.png' })
+    const row = page.locator('.expense-table-row:visible, .expense-mobile-card:visible').filter({ hasText: '合成原票.png' })
     await row.getByTestId('edit-expense-item').click()
     const editor = page.getByRole('dialog', { name: '编辑费用明细', exact: true })
     const amount = editor.getByLabel('金额（元）', { exact: true })
@@ -284,7 +285,7 @@ async function railwayPaymentProof(page, mobile) {
   for (const kind of ['travel', 'general']) {
     currentCase = `railway-payment-proof-${kind}-${page.viewportSize().width}`
     await openKind(page, kind, mobile)
-    const row = page.locator('.el-table__row:visible, .expense-mobile-card:visible')
+    const row = page.locator('.expense-table-row:visible, .expense-mobile-card:visible')
       .filter({ hasText: '合成原票.png' })
     await row.locator('[aria-label="来源票据"]').getByRole('button', { name: '编辑', exact: true }).waitFor()
     await row.getByTestId('edit-expense-item').click()
@@ -382,7 +383,8 @@ async function reviewSourceReceipt(page, mobile) {
   }
   await page.setViewportSize(viewport)
 
-  const tableRows = page.locator('.expense-table .el-table__row:visible')
+  if (mobile) assert.equal(await page.locator('.expense-table').count(), 0)
+  const tableRows = page.locator('.expense-table .expense-table-row:visible')
   const cards = page.locator('.expense-mobile-card:visible')
   const rows = mobile ? cards : tableRows
   await rows.filter({ hasText: '合成原票.png' }).waitFor()
@@ -399,10 +401,20 @@ async function reviewSourceReceipt(page, mobile) {
       assert.equal(titleFontSize, '13px')
       await assertColor(sourceRow.locator('.mobile-expense-meta'), 'color', supportingTextColor)
     } else {
-      await page.waitForFunction(() => {
-        const body = document.querySelector('.expense-table .el-table__body-wrapper .el-scrollbar__wrap')
-        return body && body.scrollWidth <= body.clientWidth + 1
-      })
+      const table = await page.locator('table.expense-table').evaluate(element => ({
+        layout: getComputedStyle(element).tableLayout,
+        overflow: element.scrollWidth - element.clientWidth,
+        widths: [...element.tHead.rows[0].cells].map(cell => cell.getBoundingClientRect().width),
+        actions: getComputedStyle(element.tBodies[0].rows[0].cells[4]).position,
+        amountAlignment: getComputedStyle(element.tHead.rows[0].cells[3]).textAlign,
+      }))
+      assert.equal(table.layout, 'fixed')
+      assert(table.overflow <= 1)
+      const [category, date, description, amount, actions] = table.widths
+      assert.deepEqual([category, date, amount, actions], [144, 120, 120, 145])
+      assert(description >= 200)
+      assert.equal(table.actions, 'sticky')
+      assert.equal(table.amountAlignment, 'right')
       await assertColor(sourceRow.locator('.expense-summary-cell > span'), 'color', supportingTextColor)
     }
     const buttons = sourceRow.locator('.expense-desktop-actions button, .expense-item-card__actions button')
@@ -719,7 +731,7 @@ async function resizeItineraryEditor(page, context, mobile, draft, csrfToken, pn
   try {
     await page.goto(route)
     await openKind(page, 'travel', mobile)
-    const edit = page.locator(mobile ? '.expense-mobile-card:visible' : '.expense-table .el-table__row:visible')
+    const edit = page.locator(mobile ? '.expense-mobile-card:visible' : '.expense-table .expense-table-row:visible')
       .filter({ hasText: '合成原票.png' }).getByTestId('edit-expense-item')
     const dialog = page.getByRole('dialog', { name: '编辑费用明细', exact: true })
     const showItineraries = async () => {
@@ -808,8 +820,14 @@ async function resizeItineraryEditor(page, context, mobile, draft, csrfToken, pn
       element.getBoundingClientRect().height <= parseFloat(getComputedStyle(element).lineHeight) + 1,
     ), 'A short matched route stays on one line at 320px')
     await page.setViewportSize(viewport)
+    // The resize observer replaces the tabbed editor with a split view on desktop.
+    // Target the new control, and verify the query survived the transition.
+    await dialog.getByRole(mobile ? 'tab' : 'region', { name: '费用明细', exact: true }).waitFor()
+    assert.equal(await search.inputValue(), '示例西站')
     await search.clear()
+    assert.equal(await search.inputValue(), '')
     await shownRoute.filter({ hasText: /示例东区火车站/ }).waitFor()
+    assert(await checkbox.isChecked())
     await dialog.getByRole('button', { name: '取消', exact: true }).click()
     await dialog.waitFor({ state: 'hidden' })
     await showItineraries()
@@ -896,6 +914,10 @@ async function resizeItineraryEditor(page, context, mobile, draft, csrfToken, pn
     } finally {
       await page.unroute(draftUrl, linkedItinerary)
     }
+  } catch (error) {
+    // Capture the editor before fixture cleanup navigates away.
+    await page.screenshot({ path: join(root, `${currentCase}-editor.private.png`), animations: 'disabled' }).catch(() => {})
+    throw error
   } finally {
     await page.unroute(files, itineraryAliases)
     const latest = await data(await context.request.get(draft.path))
@@ -2279,6 +2301,32 @@ async function unknownRoute(page, mobile) {
   console.log(`PASS ${currentCase}`)
 }
 
+// Count what the cold workspace actually loads, including module preloads and
+// any early dynamic imports. The fixture server itself serves uncompressed files.
+async function checkStartupAssets(page, resources) {
+  const entry = await page.locator('script[type=module][src]').evaluate(script => script.src)
+  const sizes = { entry: 0, scripts: 0, styles: 0 }
+  for (const url of resources) {
+    const { origin, pathname } = new URL(url)
+    if (origin !== new URL(page.url()).origin || !/\.(m?js|css)$/.test(pathname)) continue
+    assert.match(pathname, /^\/assets\/[^/]+$/, 'Expected a local Vite asset')
+    const asset = join(repository, 'frontend/dist', pathname)
+    const bytes = await readFile(asset)
+    let size = bytes.length
+    if (size >= 1024) {
+      const compressed = await readFile(`${asset}.gz`)
+      assert(gunzipSync(compressed).equals(bytes), `Stale gzip asset: ${pathname}`)
+      size = compressed.length
+    }
+    if (url === entry) sizes.entry = size
+    sizes[pathname.endsWith('.css') ? 'styles' : 'scripts'] += size
+  }
+  console.log(`Startup assets (${page.viewportSize().width}px, built gzip bytes)`, sizes)
+  assert(sizes.entry > 0 && sizes.entry <= 250_000, 'Check the main script and its new dependencies')
+  assert(sizes.scripts <= 375_000, 'Check scripts loaded before the first workspace action')
+  assert(sizes.styles > 0 && sizes.styles <= 55_000, 'Check initial stylesheets')
+}
+
 async function stableReimbursementHeader(page, mobile, draftPath) {
   currentCase = `reimbursement-header-stability-${page.viewportSize().width}`
   const readiness = '**/api/ready'
@@ -2304,6 +2352,13 @@ async function stableReimbursementHeader(page, mobile, draftPath) {
   })
   await page.route(readiness, readinessRoute)
   await page.route(draftPath, draft)
+  // Listen outside the page. The retry scenarios install a clock that also
+  // replaces the context's Performance API on the 320px page.
+  const resources = new Set()
+  const trackAsset = request => {
+    if (['script', 'stylesheet'].includes(request.resourceType())) resources.add(request.url())
+  }
+  page.on('request', trackAsset)
   try {
     await page.goto(mobile ? '/m' : '/')
     const actions = page.locator('.hero-links').filter({ hasText: '系统设置' })
@@ -2383,6 +2438,7 @@ async function stableReimbursementHeader(page, mobile, draftPath) {
     assert(await page.evaluate(previous => window.scrollY >= previous - 70, readingPosition), 'Tab stays near the reading position')
     await page.evaluate(top => window.scrollTo({ top, behavior: 'instant' }), originalScroll)
     await assertStable('ready')
+    await checkStartupAssets(page, resources)
     assertStablePosition(await elementTop(basics), loadingCardTop, 'Basic information after the connection check')
     await page.mouse.move(0, 0)
     assert.equal(await page.locator('meta[name="theme-color"]').getAttribute('content'), '#409eff')
@@ -2396,6 +2452,7 @@ async function stableReimbursementHeader(page, mobile, draftPath) {
     }
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
   } finally {
+    page.off('request', trackAsset)
     releaseCheck()
     failCheckAgain.resolve()
     retryCheck.resolve()
@@ -2666,6 +2723,46 @@ async function stableReturnToPersonal(page, mobile) {
     await page.unroute(switchPath, change)
     if (mobile) await page.unroute(readinessPath, unavailable)
     await page.goto(mobile ? '/m' : '/')
+  }
+  console.log(`PASS ${currentCase}`)
+}
+
+async function settingsEntryRecovery(page, mobile) {
+  currentCase = `${mobile ? 'mobile' : 'desktop'}-settings-entry-recovery`
+  const origin = new URL(page.url()).origin
+  const home = mobile ? '/m' : '/'
+  const original = page.viewportSize()
+  const asset = '**/assets/SettingsAdminView-*.js'
+  const identity = '**/api/me'
+  const rejectIdentity = localRoute(origin, route => route.fulfill(
+    failure(503, 'DINGTALK_CONNECTION_FAILED', '合成身份读取失败', 'settings-entry-identity')))
+  const missing = localRoute(origin, route => route.fulfill({ status: 404, contentType: 'text/plain', body: 'Not found' }))
+  const settings = page.getByRole('link', { name: '系统设置', exact: true })
+  const saved = page.getByTestId('autosave-status').getByText('已保存', { exact: true })
+  const notice = page.getByTestId('settings-entry-error')
+  try {
+    await page.setViewportSize({ width: 320, height: 568 })
+    await page.goto(home)
+    await saved.waitFor()
+    await page.route(identity, rejectIdentity, { times: 1 })
+    await settings.click()
+    await notice.getByText(/settings-entry-identity/).waitFor()
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
+    await page.route(asset, missing, { times: 1 })
+    await notice.getByRole('button', { name: '重试进入设置', exact: true }).click()
+    const refresh = notice.getByRole('button', { name: '刷新页面', exact: true })
+    await refresh.waitFor()
+    assert.equal(new URL(page.url()).pathname, home)
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
+    await Promise.all([page.waitForEvent('domcontentloaded'), refresh.click()])
+    await saved.waitFor()
+    assert.equal(await notice.count(), 0)
+    await settings.click()
+    await page.waitForURL(origin + (mobile ? '/m/settings' : '/admin/settings'))
+  } finally {
+    await page.unroute(identity, rejectIdentity)
+    await page.unroute(asset, missing)
+    await page.setViewportSize(original)
   }
   console.log(`PASS ${currentCase}`)
 }
@@ -3446,7 +3543,11 @@ async function requestDiagnostics(page, context, mobile, csrfToken) {
     const viewport = page.viewportSize()
     if (viewport.width === 320) await page.setViewportSize({ ...viewport, height: 568 })
     const refresh = card.getByRole('button', { name: '刷新列表', exact: true })
-    await refresh.scrollIntoViewIfNeeded()
+    // Finish the select transition and viewport change before measuring. A
+    // fractional pixel at the viewport edge can make click() scroll again.
+    await page.locator('.el-select__popper:visible').first().waitFor({ state: 'hidden' })
+    await refresh.evaluate(button => button.scrollIntoView({ block: 'center', behavior: 'instant' }))
+    await refresh.click({ trial: true })
     const status = card.locator('.diagnostic-browser__feedback')
     const idle = await status.boundingBox()
     const idleText = await status.getByRole('status').boundingBox()
@@ -3456,7 +3557,7 @@ async function requestDiagnostics(page, context, mobile, csrfToken) {
     const retry = card.getByRole('button', { name: '重试读取', exact: true })
     await retry.waitFor()
     const retryBox = await retry.boundingBox()
-    assert.deepEqual(retryBox, refreshBox)
+    assert.deepEqual(retryBox, refreshBox, 'The refresh button stays in place after a failed request')
     assert(await retry.evaluate(button => {
       const box = button.getBoundingClientRect()
       return [box.top + 2, box.bottom - 2].every(y =>
@@ -3467,7 +3568,7 @@ async function requestDiagnostics(page, context, mobile, csrfToken) {
     const pending = card.locator('.diagnostic-browser__refresh[aria-busy="true"]')
     await pending.waitFor()
     assert(await retry.evaluate(button => button === document.activeElement))
-    assert.deepEqual(await retry.boundingBox(), refreshBox)
+    assert.deepEqual(await retry.boundingBox(), refreshBox, 'The retry button stays in place during a request')
     await card.getByText('合成日志刷新失败', { exact: true }).waitFor()
     failLogRetry.resolve()
     await card.getByText('browser-list-timeout-2', { exact: true }).waitFor()
@@ -4542,7 +4643,7 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
   assert.deepEqual(labels.map(label => label.trim()), ['关联费用', '编辑', '删除'])
   assert(await actions.evaluate(el => el.scrollWidth <= el.clientWidth + 1))
   await page.unroute(filesPath, listFixture)
-  const optional = page.locator(mobile ? '.expense-mobile-card:visible' : '.expense-table .el-table__row:visible')
+  const optional = page.locator(mobile ? '.expense-mobile-card:visible' : '.expense-table .expense-table-row:visible')
     .filter({ hasText: '合成原票费用' })
   await optional.getByTestId('payment-proof-group').getByTestId('edit-reimbursement-material').click()
   const materialEditor = page.getByRole('dialog', { name: '编辑', exact: true })
@@ -4568,7 +4669,7 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
   await optionalEditor.waitFor({ state: 'hidden' })
   assert.deepEqual((await data(await context.request.get(draft.path))).input.items[1].paymentProofFileIds, [draft.proofId])
   await page.setViewportSize(originalViewport)
-  const edit = page.locator(mobile ? '.expense-mobile-card:visible' : '.expense-table .el-table__row:visible')
+  const edit = page.locator(mobile ? '.expense-mobile-card:visible' : '.expense-table .expense-table-row:visible')
     .getByTestId('payment-proof-group').getByTestId('edit-reimbursement-material').first()
   await edit.focus()
   await edit.press('Enter')
@@ -4805,6 +4906,10 @@ async function retiredBudgetRecovery(page, context, mobile, draft, csrfToken, ap
     await page.getByText('原预算代码已停用，请重新选择', { exact: true }).first().waitFor({ state: 'attached' })
     if (mobile) await page.locator('.mobile-step-nav button').first().click()
     const budget = page.getByRole('combobox', { name: '预算代码', exact: true })
+    assert.equal(await budget.getAttribute('aria-invalid'), 'true')
+    const descriptions = await budget.evaluate(input =>
+      (input.getAttribute('aria-describedby') ?? '').split(/\s+/).map(id => document.getElementById(id)?.textContent.trim()))
+    assert(descriptions.includes('原预算代码已停用，请重新选择'))
     await budget.click()
     await page.getByRole('option', { name: replacement.label, exact: true }).click({ trial: true })
     await page.keyboard.press('Escape')
@@ -4832,7 +4937,7 @@ async function saveBeforeLeaving(page, context, mobile, kind, draft) {
   await openKind(page, kind, mobile)
   const edit = async () => {
     if (mobile) await page.locator('.mobile-step-nav').getByRole('button', { name: /费用材料/ }).click()
-    const rows = page.locator(mobile ? '.expense-mobile-card:visible' : '.expense-table .el-table__row:visible')
+    const rows = page.locator(mobile ? '.expense-mobile-card:visible' : '.expense-table .expense-table-row:visible')
     await rows.first().getByTestId('edit-expense-item').click()
     const dialog = page.getByRole('dialog', { name: '编辑费用明细' })
     await dialog.waitFor()
@@ -5231,6 +5336,7 @@ async function run(signal) {
   try {
     const session = await data(await context.request.post('/api/auth/mock'))
     await unknownRoute(page, mobile)
+    await settingsEntryRecovery(page, mobile)
     await stableReimbursementHeader(page, mobile, fixture.drafts.travel.path)
     await stableDelegationOnReload(page)
     if (!mobile) await concurrentWorkspaceNotices(page, fixture.drafts.travel.path)

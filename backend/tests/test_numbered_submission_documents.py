@@ -5,13 +5,14 @@ from threading import Barrier
 
 import pytest
 from sqlalchemy import select
-from test_oa_reimbursement_payload import _source
+from test_oa_reimbursement_payload import _source, seed_snapshot_catalog
 from test_reimbursement_submissions import _create, _new_ready_draft
 from test_subsidy_only_migration import seed_verifying
 
 from app.database.base import Base
 from app.database.session import create_database_engine, create_session_factory
 from app.models.reimbursement import ReimbursementDraft, ReimbursementSubmission, utc_now
+from app.models.setting import Setting
 from app.services.oa_reimbursement_payload import (
     build_snapshot,
     parse_snapshot,
@@ -30,6 +31,10 @@ def database(tmp_path):
     Base.metadata.create_all(engine)
     try:
         with create_session_factory(engine)() as session:
+            seed_snapshot_catalog(session)
+            # The numbering fixture's short project snapshot was priced at 180 per day.
+            session.add(Setting(key="subsidy_short_term_project_per_day", value="180.00"))
+            session.commit()
             yield session
     finally:
         engine.dispose()

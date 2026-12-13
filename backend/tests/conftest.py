@@ -5,8 +5,8 @@ from pathlib import Path
 
 import httpx
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import text
 
 from app.core.config import Settings
 from app.database.base import Base
@@ -79,6 +79,23 @@ def settings_factory(tmp_path: Path):
     return factory
 
 
+def create_test_app(settings: Settings, **kwargs) -> FastAPI:
+    """Create the current application schema before running the real lifespan."""
+    application = create_app(settings, **kwargs)
+    engine = application.state.database_engine
+    Base.metadata.create_all(engine)
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "CREATE TABLE IF NOT EXISTS alembic_version "
+            "(version_num VARCHAR(32) NOT NULL PRIMARY KEY)"
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO alembic_version (version_num) "
+            "SELECT '20261203_0033' WHERE NOT EXISTS (SELECT 1 FROM alembic_version)"
+        )
+    return application
+
+
 @pytest.fixture
 def client_factory(settings_factory):
     clients: list[TestClient] = []
@@ -90,24 +107,12 @@ def client_factory(settings_factory):
         ocr_engine: LocalOcrEngine | None = None,
         **settings_overrides: object,
     ) -> TestClient:
-        application = create_app(
+        application = create_test_app(
             settings_factory(**settings_overrides),
             dingtalk_transport=transport,
             dingtalk_upload_transport=upload_transport,
             ocr_engine=ocr_engine,
         )
-        Base.metadata.create_all(application.state.database_engine)
-        with application.state.database_engine.begin() as connection:
-            connection.execute(
-                text(
-                    "CREATE TABLE IF NOT EXISTS alembic_version "
-                    "(version_num VARCHAR(32) NOT NULL PRIMARY KEY)"
-                )
-            )
-            connection.execute(text("DELETE FROM alembic_version"))
-            connection.execute(
-                text("INSERT INTO alembic_version (version_num) VALUES ('20261203_0033')")
-            )
         client = TestClient(application)
         client.__enter__()
         clients.append(client)

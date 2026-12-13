@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from io import BytesIO
 
 import pytest
@@ -16,6 +17,7 @@ from app.models.session import UserSession
 from app.ocr.engine import FakeOcrEngine
 from app.ocr.parsers import ReceiptParserRegistry
 from app.ocr.types import OcrLine, ParseContext, ReceiptKeywordRule
+from app.services import material_deadline
 from app.services.process_jobs import ProcessJobBusy
 
 PATH = "/api/admin/receipts/diagnose"
@@ -48,6 +50,22 @@ def no_uploads(client):
     assert not list(client.app.state.settings.temp_dir.rglob("*.pdf"))
     assert not list(client.app.state.settings.temp_dir.rglob("*.part"))
     assert not list((client.app.state.settings.temp_dir / ".spool").glob("*.spool"))
+
+
+def test_exact_file_limit_allows_long_utf8_filename_at_minimum_request_size(client_factory):
+    content = _image_bytes()
+    client, token = setup(
+        client_factory,
+        upload_max_file_bytes=len(content),
+        upload_max_request_bytes=len(content) + 1536,
+    )
+    response = client.post(
+        PATH,
+        headers={"X-CSRF-Token": token},
+        files={"files[]": ("𠀀" * 251 + ".png", content, "image/png")},
+    )
+    assert response.status_code == 200, response.text
+    no_uploads(client)
 
 
 @pytest.mark.parametrize("rolled", [False, True])
@@ -168,6 +186,24 @@ def test_failure_and_lost_authorization_discard_text_and_clean_upload(
     )
     assert "diagnostic" not in response.json().get("data", {})
     assert TEXT not in response.text
+    no_uploads(client)
+
+
+def test_diagnostic_total_deadline_cleans_upload_and_releases_session(client_factory, monkeypatch):
+    client, token = setup(client_factory)
+
+    async def slow(*args, **kwargs):
+        await asyncio.sleep(1)
+        return {"diagnostic": {}}
+
+    with monkeypatch.context() as patch:
+        patch.setattr(material_deadline, "PROCESSING_SECONDS", 0.2)
+        patch.setattr(client.app.state.ocr_service, "recognize_material_file", slow)
+        response = post(client, token)
+    assert response.status_code == 504
+    assert response.json()["error"]["code"] == "OCR_TIMEOUT"
+    no_uploads(client)
+    assert post(client, token).status_code == 200
     no_uploads(client)
 
 

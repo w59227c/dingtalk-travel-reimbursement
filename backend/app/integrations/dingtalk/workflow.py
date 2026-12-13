@@ -12,6 +12,7 @@ from app.integrations.dingtalk.client import (
     ACTIONABLE_DINGTALK_READ_ERRORS,
     MAX_OA_PROCESS_INSTANCE_ID_LENGTH,
     MAX_WORKFLOW_IDENTIFIER_LENGTH,
+    DingTalkEmptyWorkflowDetail,
     DingTalkOpenAPIClient,
     DingTalkOpenAPIError,
     dingtalk_failure_cause,
@@ -552,6 +553,17 @@ def normalize_process_instance_summary(
     process_instance_id: str,
     payload: dict[str, Any],
 ) -> WorkflowApprovalSummary:
+    # Only an absent detail can be read again automatically. Partial instances,
+    # explicit errors and contradictory identifiers still fail strict parsing.
+    if not payload or (
+        _successful_read_response(payload.get("success"))
+        and payload.keys() <= {"success", "result", "requestId"}
+        and payload.get("result") in (None, {})
+    ):
+        error = DingTalkEmptyWorkflowDetail(http_status=200)
+        original = _instance_detail_error()
+        error.code, error.message = original.code, original.message
+        raise error
     if not _successful_read_response(payload.get("success")):
         raise _instance_detail_error()
     result = payload.get("result")

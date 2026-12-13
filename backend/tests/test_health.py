@@ -5,6 +5,7 @@ import threading
 from pathlib import Path
 
 import pytest
+from conftest import create_test_app
 from fastapi.testclient import TestClient
 from sqlalchemy import event
 
@@ -12,7 +13,6 @@ from app.core.config import Settings
 from app.core.logging import JsonFormatter
 from app.core.request_diagnostics import SystemIssue
 from app.core.request_id import current_request_id
-from app.main import create_app
 from app.services.reimbursement_quota import ReimbursementQuotaCoordinator
 from app.services.reimbursement_staging import StagingLayoutError
 
@@ -20,6 +20,7 @@ from app.services.reimbursement_staging import StagingLayoutError
 def make_test_settings(tmp_path: Path) -> Settings:
     return Settings(
         app_env="test",
+        attendance_calendar_sync_enabled=False,
         database_url=f"sqlite:///{tmp_path / 'test.db'}",
         temp_dir=tmp_path / "receipts",
         reimbursement_staging_dir=tmp_path / "reimbursement-staging",
@@ -29,7 +30,7 @@ def make_test_settings(tmp_path: Path) -> Settings:
 def test_health_returns_success_envelope_and_request_id(tmp_path: Path) -> None:
     settings = make_test_settings(tmp_path)
 
-    application = create_app(settings)
+    application = create_test_app(settings)
     with TestClient(application) as client:
         response = client.get("/api/health")
 
@@ -48,16 +49,15 @@ def test_temporary_file_cleanup_records_startup_failure_and_recovers_on_restart(
     from app.services.temp_files import cleanup_expired_temp_files
 
     settings = make_test_settings(tmp_path)
-    settings.attendance_calendar_sync_enabled = False
 
     def fail_cleanup(*_args):
         raise PermissionError("synthetic private path")
 
     monkeypatch.setattr("app.main.cleanup_expired_temp_files", fail_cleanup)
-    with pytest.raises(PermissionError), TestClient(create_app(settings)):
+    with pytest.raises(PermissionError), TestClient(create_test_app(settings)):
         pass
     monkeypatch.setattr("app.main.cleanup_expired_temp_files", cleanup_expired_temp_files)
-    app = create_app(settings)
+    app = create_test_app(settings)
     with TestClient(app):
         events = app.state.request_diagnostics.list_system(
             "synthetic-corp", "synthetic-actor", hours=1, before_id=None,
@@ -85,7 +85,7 @@ def test_reimbursement_staging_is_reclaimed_on_startup_and_periodically(
     settings = make_test_settings(tmp_path)
     settings.temp_cleanup_interval_seconds = 1
 
-    with TestClient(create_app(settings)) as client:
+    with TestClient(create_test_app(settings)) as client:
         assert client.get("/api/health").status_code == 200
         assert periodic_call.wait(timeout=3)
 
@@ -110,7 +110,7 @@ def test_interrupted_local_writes_are_reclaimed_once_on_startup(
         raising=False,
     )
 
-    with TestClient(create_app(make_test_settings(tmp_path))) as client:
+    with TestClient(create_test_app(make_test_settings(tmp_path))) as client:
         assert client.get("/api/health").status_code == 200
 
     assert calls == 1
@@ -124,7 +124,7 @@ def test_startup_failure_closes_external_clients_and_database(tmp_path: Path) ->
         reimbursement_staging_dir=tmp_path / "missing-parent" / "staging",
         ocr_enabled=False,
     )
-    application = create_app(settings)
+    application = create_test_app(settings)
     disposed: list[bool] = []
     event.listen(
         application.state.database_engine,
@@ -143,14 +143,14 @@ def test_startup_failure_closes_external_clients_and_database(tmp_path: Path) ->
 
 
 def test_safe_inbound_request_id_is_preserved(tmp_path: Path) -> None:
-    with TestClient(create_app(make_test_settings(tmp_path))) as client:
+    with TestClient(create_test_app(make_test_settings(tmp_path))) as client:
         response = client.get("/api/health", headers={"X-Request-ID": "edge.trace-123:abc"})
 
     assert response.headers["X-Request-ID"] == "edge.trace-123:abc"
 
 
 def test_unsafe_inbound_request_id_is_replaced(tmp_path: Path) -> None:
-    with TestClient(create_app(make_test_settings(tmp_path))) as client:
+    with TestClient(create_test_app(make_test_settings(tmp_path))) as client:
         response = client.get("/api/health", headers={"X-Request-ID": "unsafe value\t"})
 
     assert response.headers["X-Request-ID"] != "unsafe value\t"
@@ -160,7 +160,7 @@ def test_unsafe_inbound_request_id_is_replaced(tmp_path: Path) -> None:
 def test_unknown_api_route_uses_error_envelope(tmp_path: Path) -> None:
     settings = make_test_settings(tmp_path)
 
-    with TestClient(create_app(settings)) as client:
+    with TestClient(create_test_app(settings)) as client:
         response = client.get("/api/not-a-route")
 
     assert response.status_code == 404
@@ -180,7 +180,7 @@ def test_structured_request_log_omits_query_string(tmp_path: Path) -> None:
     request_logger.addHandler(log_handler)
 
     try:
-        with TestClient(create_app(make_test_settings(tmp_path))) as client:
+        with TestClient(create_test_app(make_test_settings(tmp_path))) as client:
             response = client.get("/api/health?authCode=sensitive-value")
     finally:
         request_logger.removeHandler(log_handler)
@@ -195,7 +195,7 @@ def test_structured_request_log_omits_query_string(tmp_path: Path) -> None:
 
 
 def test_unexpected_error_keeps_request_id_and_resets_context(tmp_path: Path) -> None:
-    application = create_app(make_test_settings(tmp_path))
+    application = create_test_app(make_test_settings(tmp_path))
     log_output = io.StringIO()
     log_handler = logging.StreamHandler(log_output)
     log_handler.setFormatter(JsonFormatter())

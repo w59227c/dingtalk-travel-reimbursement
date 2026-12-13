@@ -14,6 +14,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased
 from sqlalchemy.sql.elements import ColumnElement
 
+from app.core.config import reimbursement_output_reserve_bytes
 from app.core.errors import ApiError
 from app.models.reimbursement import (
     RECOVERY_COPY_LEASE,
@@ -42,6 +43,7 @@ from app.services.reimbursement_staging import (
     StagingRecoveryBusy,
     StagingReservation,
 )
+from app.services.sessions import SessionIdentity
 
 _GENERATED_EXCEL_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 _GENERATED_ROLES = {
@@ -83,7 +85,7 @@ class DraftFileOwner:
     draft_id: str
     expected_revision: int
     operator_user_id: str | None = None
-    session_id_hash: str | None = None
+    login: SessionIdentity | None = None
     operator_department_ids: tuple[str, ...] = ()
 
 
@@ -241,7 +243,7 @@ class ReimbursementQuotaCoordinator:
                     raise ReimbursementReservationConflict(
                         "draft ownership, revision, or state changed"
                     )
-                self._admit(database, reserved_bytes)
+                self._admit_originals(database, reserved_bytes)
                 claimed_revision = bump_owned_draft_revision(
                     database,
                     draft_id=draft.id,
@@ -251,7 +253,7 @@ class ReimbursementQuotaCoordinator:
                         department_id=draft.department_id,
                         department_name=draft.department_name,
                         operator_user_id=owner.operator_user_id,
-                        session_id_hash=owner.session_id_hash,
+                        login=owner.login,
                         operator_department_ids=owner.operator_department_ids,
                     ),
                     expected_revision=owner.expected_revision,
@@ -328,7 +330,12 @@ class ReimbursementQuotaCoordinator:
                     raise ReimbursementReservationConflict(
                         "submission ownership, lease, version, or state changed"
                     )
-                self._admit(database, reserved_bytes)
+                # Avoid filling the last workbook slot with another job's PDF.
+                self._admit(
+                    database, reserved_bytes,
+                    keep_free_bytes=self._staging.max_object_bytes
+                    if role is ReimbursementUploadRole.GENERATED_PDF else 0,
+                )
                 database.add(
                     ReimbursementUpload(
                         id=record_id,
@@ -418,12 +425,12 @@ class ReimbursementQuotaCoordinator:
             actor.corp_id != owner.corp_id
             or actor.user_id != owner.user_id
             or actor.operator_user_id != owner.operator_user_id
-            or actor.session_id_hash != owner.session_id_hash
+            or actor.login != owner.login
             or actor.operator_department_ids != owner.operator_department_ids
         ):
             raise ReimbursementReservationConflict("draft file actor does not own reservation")
         with self._write_session() as database:
-            actor.require_current_delegation(database)
+            actor.require_current_access(database)
             record = self._owned_record(database, owner, reservation, now=utc_now())
             if not isinstance(record, ReimbursementDraftFile):
                 raise ReimbursementReservationConflict("reservation is not a draft file")
@@ -592,7 +599,7 @@ class ReimbursementQuotaCoordinator:
 
         with ExitStack() as cleanup_guard:
             with self._write_session() as database:
-                actor.require_current_delegation(database)
+                actor.require_current_access(database)
                 draft = database.scalar(
                     select(ReimbursementDraft).where(
                         ReimbursementDraft.id == normalized_draft_id,
@@ -603,17 +610,6 @@ class ReimbursementQuotaCoordinator:
                 )
                 if draft is None:
                     raise _draft_not_found_error()
-                if draft.recovery_source_draft_id:
-                    try:
-                        cleanup_guard.enter_context(
-                            self._staging.recovery_guard(draft.id, exclusive=True)
-                        )
-                    except StagingRecoveryBusy:
-                        raise ApiError(
-                            "REIMBURSEMENT_RECOVERY_BUSY",
-                            "材料恢复尚未结束，稍后会继续清理",
-                            409,
-                        ) from None
                 if draft.recovery_pending and draft.expires_at > now:
                     raise ApiError(
                         "REIMBURSEMENT_RECOVERY_PENDING", "请先继续恢复材料后再删除", 409
@@ -651,7 +647,6 @@ class ReimbursementQuotaCoordinator:
                     draft.revision = operation_revision
                     draft.updated_at = now
 
-                cleanup: list[_DraftFileCleanup] = []
                 files = database.scalars(
                     select(ReimbursementDraftFile).where(
                         ReimbursementDraftFile.draft_id == draft.id,
@@ -659,6 +654,29 @@ class ReimbursementQuotaCoordinator:
                         != ReimbursementDraftFileStatus.PURGED.value,
                     )
                 ).all()
+                # BEGIN IMMEDIATE excludes new reservations until the delete
+                # intent commits. A nonblocking exclusive lock distinguishes
+                # live writers from interrupted reservations we may discard.
+                if draft.recovery_source_draft_id or any(
+                    file.file_status in {"RESERVED", "WRITING"} for file in files
+                ):
+                    try:
+                        cleanup_guard.enter_context(
+                            self._staging.recovery_guard(draft.id, exclusive=True)
+                        )
+                    except StagingRecoveryBusy:
+                        if not draft.recovery_pending:
+                            raise ApiError(
+                                "REIMBURSEMENT_FILE_BUSY", "材料正在处理，请稍后重试删除", 409
+                            ) from None
+                        raise ApiError(
+                            "REIMBURSEMENT_RECOVERY_BUSY",
+                            "材料恢复尚未结束，稍后会继续清理",
+                            409,
+                        ) from None
+                    except (OSError, ReimbursementStagingError) as exc:
+                        raise _draft_cleanup_error() from exc
+                cleanup: list[_DraftFileCleanup] = []
                 for record in files:
                     if record.file_status == ReimbursementDraftFileStatus.ACTIVE.value:
                         record.file_status = ReimbursementDraftFileStatus.DELETING.value
@@ -676,12 +694,8 @@ class ReimbursementQuotaCoordinator:
             try:
                 for item in cleanup:
                     _delete_draft_file_cleanup(self._staging, item)
-            except ReimbursementStagingError as exc:
-                raise ApiError(
-                    "REIMBURSEMENT_STORAGE_ERROR",
-                    "票据文件删除失败，请重试",
-                    500,
-                ) from exc
+            except (OSError, ReimbursementStagingError) as exc:
+                raise _draft_cleanup_error() from exc
 
             with self._write_session() as database:
                 draft = database.scalar(
@@ -774,7 +788,10 @@ class ReimbursementQuotaCoordinator:
             ).all()
             for record in draft_records:
                 try:
-                    self._staging.discard_reservation(_draft_staging_reservation(record))
+                    with self._staging.recovery_guard(record.draft_id, exclusive=True):
+                        self._staging.discard_reservation(_draft_staging_reservation(record))
+                except StagingRecoveryBusy:
+                    continue
                 except (OSError, ReimbursementStagingError) as exc:
                     _LOGGER.error(
                         "Failed to reclaim interrupted draft file reservation",
@@ -1020,7 +1037,9 @@ class ReimbursementQuotaCoordinator:
                     expected_revision=draft.revision,
                 )
             except (ApiError, ReimbursementQuotaError) as exc:
-                if isinstance(exc, ApiError) and exc.code == "REIMBURSEMENT_RECOVERY_BUSY":
+                if isinstance(exc, ApiError) and exc.code in {
+                    "REIMBURSEMENT_RECOVERY_BUSY", "REIMBURSEMENT_FILE_BUSY",
+                }:
                     continue
                 if on_failure is not None:
                     on_failure(exc)
@@ -1058,9 +1077,11 @@ class ReimbursementQuotaCoordinator:
                 )
             ).all()
             for record in draft_records:
-                reservation = _draft_staging_reservation(record)
                 try:
-                    self._staging.discard_reservation(reservation)
+                    with self._staging.recovery_guard(record.draft_id, exclusive=True):
+                        self._staging.discard_reservation(_draft_staging_reservation(record))
+                except StagingRecoveryBusy:
+                    continue
                 except (OSError, ReimbursementStagingError) as exc:
                     if on_failure is not None:
                         on_failure(exc)
@@ -1234,11 +1255,22 @@ class ReimbursementQuotaCoordinator:
         """
         if not database.in_transaction():
             raise ValueError("recovery reservations require a write transaction")
-        self._admit(database, requested_bytes)
+        if requested_bytes:
+            self._admit_originals(database, requested_bytes)
 
-    def _admit(self, database: Session, requested_bytes: int) -> None:
+    def _admit_originals(self, database: Session, requested_bytes: int) -> None:
+        self._admit(
+            database, requested_bytes,
+            keep_free_bytes=reimbursement_output_reserve_bytes(self._staging.max_object_bytes),
+        )
+
+    def _admit(self, database: Session, requested_bytes: int, *, keep_free_bytes: int) -> None:
         reserved_bytes = int(database.execute(_usage_statement()).scalar_one())
-        if requested_bytes > self._max_bytes - reserved_bytes:
+        if requested_bytes + keep_free_bytes > self._max_bytes - reserved_bytes:
+            _LOGGER.warning(
+                "Reimbursement staging quota insufficient: used=%d available=%d protected=%d",
+                reserved_bytes, max(0, self._max_bytes - reserved_bytes), keep_free_bytes,
+            )
             raise ReimbursementQuotaExceeded(
                 maximum_bytes=self._max_bytes,
                 reserved_bytes=reserved_bytes,
@@ -1437,6 +1469,10 @@ def _delete_draft_file_cleanup(
         # deletable final object.
         return
     raise ReimbursementReservationConflict("draft file is not deletable")
+
+
+def _draft_cleanup_error() -> ApiError:
+    return ApiError("REIMBURSEMENT_STORAGE_ERROR", "票据文件删除失败，请重试", 500)
 
 
 def _draft_not_found_error() -> ApiError:

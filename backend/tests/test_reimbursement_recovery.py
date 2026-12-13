@@ -32,7 +32,8 @@ from app.services.reimbursement_staging import (
     StagingObjectNotFound,
     StagingReservation,
 )
-from app.services.reimbursement_submissions import claim_due_submission, fail_submission_final
+from app.services.reimbursement_submission_leases import claim_due_submission
+from app.services.reimbursement_submissions import fail_submission_final
 
 pytest_plugins = ["test_oa_reimbursement_integration"]
 
@@ -513,6 +514,47 @@ def _interrupt_recovery(client, monkeypatch, *, published=False):
         )
         target_id = target.id
     return identifier, revision, headers, target_id, real_copy
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_resume_rechecks_completed_copies_before_enabling_editing(
+    enabled_manual_worker_client, monkeypatch, missing,
+):
+    client = enabled_manual_worker_client
+    source, revision, headers, target, real_copy = _interrupt_recovery(client, monkeypatch)
+    staging = client.app.state.reimbursement_staging
+    monkeypatch.setattr(staging, "copy", real_copy)
+    with client.app.state.database_session_factory() as database:
+        active = database.scalar(select(ReimbursementDraftFile).where(
+            ReimbursementDraftFile.draft_id == target,
+            ReimbursementDraftFile.file_status == "ACTIVE",
+        ))
+        path = staging.root / active.storage_key
+        file_id = active.id
+    saved = path.read_bytes()
+    if missing:
+        path.unlink()
+    else:
+        damaged = saved[:-1] + bytes([saved[-1] ^ 1])
+        path.write_bytes(damaged)
+    failed = recover(client, source, revision, headers)
+    assert failed.status_code == 409, failed.text
+    assert failed.json()["error"]["code"] == "REIMBURSEMENT_RECOVERY_FILES_UNAVAILABLE"
+    target_url = f"/api/reimbursements/drafts/{target}"
+    pending = client.get(target_url).json()["data"]
+    assert pending["recoveryPending"] is True
+    blocked = client.get(
+        f"{target_url}/excel-preview", params={"expectedRevision": pending["revision"]},
+    )
+    assert blocked.json()["error"]["code"] == "REIMBURSEMENT_RECOVERY_PENDING"
+    if not missing:
+        assert path.read_bytes() == damaged  # Never discard an ACTIVE destination.
+    path.write_bytes(saved)
+    resumed = recover(client, source, revision, headers)
+    assert resumed.status_code == 200, resumed.text
+    assert resumed.json()["data"]["id"] == target
+    assert resumed.json()["data"]["recoveryPending"] is False
+    assert client.get(f"{target_url}/files/{file_id}/content").content == saved
 
 
 def test_other_company_startup_leaves_interrupted_recovery_untouched(

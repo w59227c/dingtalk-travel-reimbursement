@@ -4,6 +4,7 @@ from pathlib import Path
 from shutil import copyfile
 
 import pytest
+from conftest import create_test_app
 from fastapi.testclient import TestClient
 from sqlalchemy import inspect as sqlalchemy_inspect
 from sqlalchemy import text
@@ -34,9 +35,87 @@ def test_database_readiness_accepts_actual_migration_head_and_rejects_old_schema
         assert readiness._database_ready(engine) is False
         command.upgrade(config, "head")
         assert readiness._database_ready(engine) is True
+        with engine.begin() as connection:
+            connection.exec_driver_sql(
+                "DROP TRIGGER trg_reimbursement_submissions_snapshot_immutable"
+            )
+        command.upgrade(config, "head")
+        assert readiness._database_ready(engine) is False
     finally:
         engine.dispose()
         get_settings.cache_clear()
+
+
+@pytest.mark.parametrize("name", [
+    "trg_reimbursement_submissions_snapshot_immutable",
+    "trg_reimbursement_submissions_process_instance_immutable",
+    "trg_reimbursement_submissions_oa_request_immutable",
+    "uq_reimbursement_draft_files_upload_operation",
+])
+def test_ready_rejects_missing_or_changed_database_protection(client_factory, name):
+    client = client_factory()
+    engine = client.app.state.database_engine
+    with engine.connect() as connection:
+        kind, ddl = connection.execute(
+            text("SELECT type, sql FROM sqlite_master WHERE name = :name"), {"name": name}
+        ).one()
+        drop = f"DROP {kind} {name}"
+        connection.exec_driver_sql(drop)
+        connection.commit()
+        assert client.get("/api/ready").status_code == 503
+
+        # Restoring just the name must not fool the guard. Test both the
+        # uniqueness and the predicate, and an inert same-name trigger.
+        if kind == "index":
+            changes = [
+                ddl.replace("UNIQUE ", ""),
+                ddl.split(" WHERE ")[0],
+                ddl.replace("draft_id,", "id,"),
+            ]
+        else:
+            changes = [ddl.replace("WHEN ", "WHEN 0 AND (", 1).replace("BEGIN", ") BEGIN", 1)]
+        for changed in changes:
+            assert changed != ddl
+            connection.exec_driver_sql(changed)
+            connection.commit()
+            response = client.get("/api/ready")
+            assert response.status_code == 503
+            assert response.json()["data"]["checks"]["database"] == "not_ready"
+            assert name not in response.text
+            connection.exec_driver_sql(drop)
+
+        connection.exec_driver_sql(ddl.replace(" ON ", "\nON\n"))
+        connection.commit()
+        assert client.get("/api/ready").status_code == 200
+
+
+@pytest.mark.parametrize("damage", [
+    "DROP TRIGGER trg_reimbursement_submissions_snapshot_immutable",
+    "DROP INDEX uq_reimbursement_draft_files_upload_operation",
+    "ALTER TABLE sessions DROP COLUMN dingtalk_union_id",
+    "UPDATE alembic_version SET version_num = '20260901_0001'",
+])
+def test_startup_rejects_incomplete_restore_before_cleanup_or_worker(
+    client_factory, settings_factory, monkeypatch, damage,
+):
+    client = client_factory()
+    with client.app.state.database_engine.begin() as connection:
+        connection.exec_driver_sql(damage)
+    application = create_app(settings_factory(dingtalk_oa_worker_enabled=True))
+    calls = []
+
+    async def worker(_stop):
+        calls.append("worker")
+
+    monkeypatch.setattr(application.state.oa_reimbursement_worker, "run", worker)
+    monkeypatch.setattr(
+        application.state.reimbursement_quota,
+        "reclaim_interrupted_local_writes",
+        lambda: calls.append("cleanup"),
+    )
+    with pytest.raises(RuntimeError, match="database schema"), TestClient(application):
+        pass
+    assert calls == []
 
 
 def test_related_approval_department_migration_preserves_old_rows_and_guards_evidence(
@@ -269,7 +348,7 @@ def test_ready_fails_closed_for_invalid_template(settings_factory, tmp_path: Pat
     invalid_template = tmp_path / "invalid.xlsx"
     invalid_template.write_bytes(b"not an xlsx")
     settings = settings_factory(excel_template_path=invalid_template)
-    application = create_app(settings)
+    application = create_test_app(settings)
 
     with TestClient(application) as client:
         response = client.get("/api/ready", headers={"X-Request-ID": "ready-check-1"})
@@ -293,7 +372,7 @@ def test_ocr_enabled_requires_local_models_and_locked_packages(settings_factory)
         ocr_detection_model_dir=Path("/missing/detection"),
         ocr_recognition_model_dir=Path("/missing/recognition"),
     )
-    application = create_app(settings)
+    application = create_test_app(settings)
 
     with TestClient(application) as client:
         response = client.get("/api/ready")
@@ -328,7 +407,7 @@ def test_ready_rejects_model_files_with_wrong_sha256(settings_factory, tmp_path:
         ocr_detection_model_dir=detection,
         ocr_recognition_model_dir=recognition,
     )
-    application = create_app(settings)
+    application = create_test_app(settings)
 
     with TestClient(application) as client:
         response = client.get("/api/ready")

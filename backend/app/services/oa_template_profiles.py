@@ -10,6 +10,7 @@ from typing import Final
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
+from starlette.concurrency import run_in_threadpool
 
 from app.core.errors import ApiError
 from app.integrations.dingtalk.workflow import (
@@ -598,67 +599,76 @@ def require_submission_ready_catalog(database: Session) -> OaTemplateCatalogCont
         raise _confirmation_required_error() from None
 
 
+def _submission_catalog_snapshot(
+    factory: sessionmaker[Session],
+) -> tuple[OaTemplateCatalogContract, _CatalogCasState]:
+    with factory() as database:
+        profile = _fresh_profile(database)
+        if profile is None:
+            raise ApiError(
+                "OA_TEMPLATE_NOT_CONFIGURED",
+                "报销审批模板目录尚未配置，请联系管理员",
+                409,
+            )
+        try:
+            contract = _validated_persisted_catalog(profile, require_compatible_status=False)
+        except ApiError:
+            raise _confirmation_required_error() from None
+        return contract, _catalog_cas_state(profile)
+
+
+def _persist_submission_catalog_observation(
+    factory: sessionmaker[Session],
+    contract: OaTemplateCatalogContract,
+    expected_state: _CatalogCasState,
+    refreshed: OaTemplateCatalogContract | None,
+    reason: str | None,
+) -> OaTemplateCatalogContract | None:
+    with factory() as database:
+        observed = (
+            _replace_compatible_catalog(
+                database, expected_state=expected_state, refreshed=refreshed,
+            )
+            if refreshed is not None
+            else _record_catalog_status(
+                database, expected=expected_state, compatibility_status=DRIFTED,
+            )
+        )
+    if not observed:
+        return None
+    if refreshed is None:
+        raise _confirmation_required_error(reason)
+    with factory() as database:
+        current = require_submission_ready_catalog(database)
+        if (
+            current.catalog_revision == expected_state.config_version
+            and current.reimbursement.process_code == contract.reimbursement.process_code
+            and current.allowed_travel_process_codes == contract.allowed_travel_process_codes
+        ):
+            return current
+    return None
+
+
 async def load_fresh_submission_catalog(
     database_session_factory: sessionmaker[Session],
     workflow: DingTalkWorkflowClient,
 ) -> OaTemplateCatalogContract:
     for _attempt in range(_MAX_CONFIG_CAS_ATTEMPTS):
-        with database_session_factory() as snapshot_database:
-            profile = _fresh_profile(snapshot_database)
-            if profile is None:
-                raise ApiError(
-                    "OA_TEMPLATE_NOT_CONFIGURED",
-                    "报销审批模板目录尚未配置，请联系管理员",
-                    409,
-                )
-            try:
-                contract = _validated_persisted_catalog(
-                    profile,
-                    require_compatible_status=False,
-                )
-            except ApiError:
-                raise _confirmation_required_error() from None
-            reimbursement_process_code = contract.reimbursement.process_code
-            expected_state = _catalog_cas_state(profile)
-            travel_process_codes = tuple(
-                profile.process_code for profile in contract.travel_profiles
-            )
-
+        contract, expected_state = await run_in_threadpool(
+            _submission_catalog_snapshot, database_session_factory,
+        )
         reason = None
         try:
             refreshed = await _observe_submission_catalog(contract, workflow)
         except _CatalogMismatch as error:
             refreshed = None
             reason = error.reason
-        compatible = refreshed is not None
-        with database_session_factory() as observation_database:
-            observed = (
-                _replace_compatible_catalog(
-                    observation_database,
-                    expected_state=expected_state,
-                    refreshed=refreshed,
-                )
-                if refreshed is not None
-                else _record_catalog_status(
-                    observation_database,
-                    expected=expected_state,
-                    compatibility_status=DRIFTED,
-                )
-            )
-        if not observed:
-            continue
-        if not compatible:
-            raise _confirmation_required_error(reason)
-
-        with database_session_factory() as final_database:
-            current = require_submission_ready_catalog(final_database)
-            if (
-                current.catalog_revision == expected_state.config_version
-                and current.reimbursement.process_code == reimbursement_process_code
-                and tuple(item.process_code for item in current.travel_profiles)
-                == travel_process_codes
-            ):
-                return current
+        current = await run_in_threadpool(
+            _persist_submission_catalog_observation,
+            database_session_factory, contract, expected_state, refreshed, reason,
+        )
+        if current is not None:
+            return current
     raise _configuration_changed_error()
 
 

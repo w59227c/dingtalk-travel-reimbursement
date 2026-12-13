@@ -6,6 +6,7 @@ from time import monotonic
 from typing import Annotated
 
 import pytest
+from conftest import create_test_app
 from fastapi import Depends
 from fastapi.testclient import TestClient
 from sqlalchemy import select
@@ -15,7 +16,6 @@ from sqlalchemy.orm import Session
 from app.core.config import Settings
 from app.database.base import Base
 from app.database.session import create_database_engine, create_session_factory, get_db
-from app.main import create_app
 from app.models.session import UserSession, utc_now
 from app.models.setting import Setting
 
@@ -23,6 +23,7 @@ from app.models.setting import Setting
 def make_settings(tmp_path: Path, database_name: str) -> Settings:
     return Settings(
         app_env="test",
+        attendance_calendar_sync_enabled=False,
         database_url=f"sqlite:///{tmp_path / database_name}",
         temp_dir=tmp_path / f"{database_name}-temp",
         reimbursement_staging_dir=tmp_path / f"{database_name}-staging",
@@ -57,8 +58,7 @@ def test_sqlite_engine_configures_every_connection_for_integrity_and_contention(
 
 
 def app_with_setting(settings: Settings, value: str):
-    application = create_app(settings)
-    Base.metadata.create_all(application.state.database_engine)
+    application = create_test_app(settings)
     with application.state.database_session_factory() as database:
         database.add(Setting(key="marker", value=value))
         database.commit()
@@ -135,8 +135,7 @@ def test_sqlite_session_expiry_uses_utc_naive_values(tmp_path: Path) -> None:
 
 def test_application_startup_purges_expired_sessions(tmp_path: Path) -> None:
     settings = make_settings(tmp_path, "startup-cleanup.db")
-    application = create_app(settings)
-    Base.metadata.create_all(application.state.database_engine)
+    application = create_test_app(settings)
     now = utc_now()
     with application.state.database_session_factory() as database:
         database.add_all(

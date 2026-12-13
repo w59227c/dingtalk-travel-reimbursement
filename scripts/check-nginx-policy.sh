@@ -11,6 +11,8 @@ for required in \
     "frame-src 'self' blob:" \
     "worker-src 'self' blob:" \
     "application/javascript mjs" \
+    "gzip_static on;" \
+    "gzip_vary on;" \
     "X-Content-Type-Options" \
     "Cache-Control" \
     "client_body_temp_path /var/cache/nginx/client_temp" \
@@ -24,6 +26,23 @@ for required in \
 do
     grep -F "$required" "$config" >/dev/null
 done
+
+if ! awk '
+    /^[[:space:]]*upstream expense_backend \{/ { upstream = 1 }
+    upstream && /^[[:space:]]*resolver_timeout 2s;/ { bounded = 1 }
+    /^[[:space:]]*}/ { upstream = 0 }
+    END { if (!bounded) exit 1 }
+' "$config"; then
+    echo "The backend upstream must retry failed Docker DNS lookups promptly." >&2
+    exit 1
+fi
+
+if ! grep -Eq '^[[:space:]]*proxy_next_upstream[[:space:]]+off;' "$proxy" ||
+    grep -E '^[[:space:]]*proxy_next_upstream[[:space:]]+' "$config" "$proxy" |
+        grep -Ev 'proxy_next_upstream[[:space:]]+off;' >/dev/null; then
+    echo "Nginx must not replay API requests against a different upstream." >&2
+    exit 1
+fi
 
 if ! grep -Eq '^[[:space:]]*error_log[[:space:]]+/dev/null[[:space:]]*;' "$config" || \
     grep -E '^[[:space:]]*error_log[[:space:]]+' "$config" "$proxy" | \

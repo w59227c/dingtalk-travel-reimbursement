@@ -1,6 +1,8 @@
 # CI 与镜像发布
 
-`.github/workflows/docker-publish.yml` 负责测试、构建、验证并发布前后端镜像。工作流不会连接服务器，也不会读取或生成生产 `.env`。
+[`docker-publish.yml`](../.github/workflows/docker-publish.yml) 负责测试、构建、验证并发布前后端镜像。工作流不会连接服务器，也不会读取或生成生产 `.env`。
+
+[`docs.yml`](../.github/workflows/docs.yml) 在 PR 和 `main` 分支推送时独立运行 `make docs-check`。它检查 Git 跟踪的 Markdown 内联链接、仓库内目标和标题锚点，不访问外部网址。仅移动源码也可能影响文档链接。镜像工作流不等待这项检查，合并前应单独查看结果。
 
 ## 触发规则
 
@@ -10,13 +12,17 @@
 | `main` push | 完成相同门禁后，向 GHCR 推送两份带本次发布标签的镜像。两份均校验通过后更新 `main` |
 | 受保护的 `v*` tag | 校验本次发布的两份镜像后更新同名版本标签。未受保护的版本标签会失败 |
 
-仅修改 Markdown 文件的分支推送或 PR 跳过该工作流。`make compose-config-release` 用 16C / 32 GiB 样例检查生产 Compose 和低内存覆盖配置，另用最小样例检查 `compose.dev.yaml` 的后端 3 GiB、128 进程和 Web 128 MiB、64 进程默认限制。
+只改 Markdown 的 PR 或 `main` 推送跳过镜像工作流，没有新的发布清单。发布版本标签时仍须通过镜像门禁。
+
+前端任务执行 `make compose-config-release`。[校验脚本](../scripts/check-deployment-compose.sh)用 16C / 32 GiB 样例检查生产 Compose 和低内存覆盖配置，用最小样例检查 `compose.dev.yaml` 的资源限制。它还核对四套样例的项目名和持久卷互不重合、生产项目名不变、源码部署的数据库目录与挂载点一致、恢复端口只绑定本机。实际部署前仍须[核对项目名和配置](deployment/README.md#首次部署)。
 
 PR 使用 `pull_request` 事件，不使用 `pull_request_target`；第三方 Actions 固定到完整 commit SHA，前后端构建使用独立缓存范围。
 
 ## 前端与双端回归
 
-前端任务安装锁定的前后端依赖和 Chromium，准备 LibreOffice Calc 和中文字体，执行 `make browser-smoke`。测试构建前端并使用临时数据库和合成服务，覆盖桌面 1440 px、移动 390 px 和 320 px。任一组失败都会阻止后续镜像任务。安装与本地复现见[开发文档](DEVELOPMENT.md)。
+前端任务安装锁定的前后端依赖和 Chromium，准备 LibreOffice Calc 和中文字体，执行 `make browser-smoke`。该目标先做类型检查和生产构建，再测试浏览器回归脚本，最后用临时数据库和合成服务验证桌面 1440 px、移动 390 px 和 320 px。任一组失败都会阻止后续镜像任务。[本地复现步骤](DEVELOPMENT.md#组合浏览器回归)
+
+浏览器回归从已登录差旅工作区的资源记录中去重统计脚本和样式，包括预加载依赖。Vite 在构建时为至少 1 KiB 的 JS、MJS 和 CSS 生成 9 级 gzip 副本。测试读取实际副本，逐字节校验解压内容再统计压缩大小，小文件按原始大小计。主入口脚本上限为 250,000 字节，含入口的全部首屏脚本上限为 375,000 字节，样式上限为 55,000 字节。超限时检查新依赖和按需加载范围。钉钉容器环境、管理员设置和打开 PDF 后的额外下载不在这个场景内。
 
 ## 后端测试分片
 
@@ -41,7 +47,7 @@ ghcr.io/<owner>/<repository>-web
 
 推送任务使用 GitHub 自动提供的临时 `GITHUB_TOKEN`。仓库检出使用 `contents: read`，查询本工作流的发布记录使用 `actions: read`，推送镜像使用 `packages: write`。首次发布后应在 GitHub Packages 中确认镜像与仓库的关联及所需可见性。[GitHub 镜像发布指南](https://docs.github.com/en/actions/tutorials/publish-packages/publish-docker-images) · [GHCR 文档](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)
 
-全部成功后，工作流上传 `release.json`，记录源码 commit、模型清单 hash、两份镜像共用的 `image_tag` 和前后端镜像 digest。Actions 上的清单保留 90 天。[服务器更新与备份](deployment/README.md#更新)
+发布成功后，在对应运行的 `release-<完整 commit SHA>-<attempt>` 制品中下载 `release.json`。清单包含源码版本 `revision`、模型清单摘要 `model_manifest_sha256`、共用标签 `image_tag`，以及带 digest 的镜像引用 `backend_image` 和 `web_image`。工作流设置的保留期为 90 天，部署时应随备份保留清单。[服务器更新与备份](deployment/README.md#更新)
 
 ## OCR 模型
 
@@ -59,9 +65,7 @@ ghcr.io/<owner>/<repository>-web
 
 两条镜像流水线都写入合成的环境文件和私密导出样例，检查它们未进入成品。工作流加载最终的 `linux/amd64` 镜像，运行[镜像冒烟脚本](../scripts/smoke-images.sh)验证镜像权限、凭据隔离、空库和旧库迁移、离线 OCR、内存及 Web 代理。代理检查包含后端地址变化后恢复。脚本还在断网的只读后端容器中用 LibreOffice Calc 将合成中文报销单转换为 PDF，并核对中文标题、宽字符和回车分行说明的字符数与末尾标记，以及接近上限的明细金额与合计。标准和低内存 OCR 的核对步骤见[运行与运维](OPERATIONS.md#本地-ocr-制品上架步骤)。冒烟通过后才登录 GHCR 并推送镜像，再核对远端 digest。
 
-冒烟日志中的 `Nginx reconnect timing` 分别记录新网段创建、Web 接入、替代后端开始监听和代理等待的秒数，以及探测次数和恢复结果。替代后端的监听时间在代理探测结束后读取，计时与原有恢复断言分开。
-
-前端 CI 任务执行单测、Lint、Nginx 策略和 Compose 配置检查。类型检查和生产构建由 PR 与发布共用的前端 Dockerfile 执行一次。Chromium 交互回归由本机按改动范围执行。[验证要求](../AGENTS.md#验证要求) · [组合浏览器回归](DEVELOPMENT.md#组合浏览器回归)
+冒烟日志中的 `Nginx reconnect timing` 分别记录新网段创建、Web 接入、替代后端开始监听和代理等待的秒数，以及探测次数和恢复结果。检查保持同一 Web 容器，替代后端使用不同 IP。代理必须返回预期内容，且从替代服务监听到它经代理写完响应的单调时钟耗时 `proxy_wait` 小于 10 秒。该上限只适用于合成恢复测试。镜像检查还对比 JS、MJS 和 CSS 的原始与 gzip 响应，核对解压内容、类型、静态文件长度和缓存协商，确认直接访问压缩副本返回 404，API 就绪响应保持未压缩。
 
 ## 本地复现
 

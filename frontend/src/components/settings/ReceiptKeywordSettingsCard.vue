@@ -5,7 +5,7 @@ import { ElMessageBox } from 'element-plus'
 import { shortNotice } from '@/utils/shortNotice'
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 
-import { apiErrorCode, apiErrorMessage } from '@/api/errors'
+import { apiErrorCode, apiErrorMessage, withApiErrorRequestId } from '@/api/errors'
 import { getExpenseCategories } from '@/api/expenses'
 import {
   createReceiptKeyword,
@@ -24,7 +24,9 @@ const loading = ref(false)
 const saving = ref(false)
 const loadError = ref('')
 const dialogOpen = ref(false)
-const editingKeywordId = ref<number | null>(null)
+const editingKeyword = ref<ReceiptKeywordMapping | null>(null)
+const editingKeywordId = computed(() => editingKeyword.value?.id ?? null)
+const editConflict = ref(false)
 const validationError = ref('')
 const categoryError = ref('')
 const saveError = ref('')
@@ -103,7 +105,8 @@ async function load(): Promise<void> {
 function openCreate(categoryId: string, subgroup: ReceiptKeywordTransportType | WelfareKeywordType = 'other'): void {
   if (saving.value || loading.value || disposed) return
   editorVersion++
-  editingKeywordId.value = null
+  editingKeyword.value = null
+  editConflict.value = false
   validationError.value = ''
   categoryError.value = ''
   saveError.value = ''
@@ -117,7 +120,8 @@ function openCreate(categoryId: string, subgroup: ReceiptKeywordTransportType | 
 function openEdit(mapping: ReceiptKeywordMapping): void {
   if (saving.value || loading.value || disposed) return
   editorVersion++
-  editingKeywordId.value = mapping.id
+  editingKeyword.value = mapping
+  editConflict.value = false
   validationError.value = ''
   categoryError.value = ''
   saveError.value = ''
@@ -142,8 +146,13 @@ function editorSignature(): string {
   return JSON.stringify([editingKeywordId.value, form.keyword, form.categoryId, form.transportType, form.welfareType])
 }
 
+function isStaleKeyword(error: unknown): boolean {
+  const code = apiErrorCode(error)
+  return code === 'RECEIPT_KEYWORD_CHANGED' || code === 'RECEIPT_KEYWORD_NOT_FOUND'
+}
+
 async function save(): Promise<void> {
-  if (saving.value || disposed || !dialogOpen.value) return
+  if (saving.value || disposed || !dialogOpen.value || editConflict.value) return
   const keyword = form.keyword.trim().replace(/\s+/g, ' ')
   if (keyword.length < 2) {
     validationError.value = /^\d$/.test(keyword)
@@ -159,7 +168,7 @@ async function save(): Promise<void> {
   saving.value = true
   saveError.value = ''
   const version = editorVersion, signature = editorSignature()
-  const editedId = editingKeywordId.value
+  const edited = editingKeyword.value
   const existingIds = new Set(keywordMappings.value.map(mapping => mapping.id))
   const input = { keyword, categoryId: form.categoryId,
     ...(form.categoryId === 'local_transport' ? { transportType: form.transportType } : {}),
@@ -168,12 +177,12 @@ async function save(): Promise<void> {
   try {
     let saved: ReceiptKeywordMapping | undefined
     try {
-      saved = editedId === null ? await createReceiptKeyword(input) : await updateReceiptKeyword(editedId, input)
+      saved = edited === null ? await createReceiptKeyword(input) : await updateReceiptKeyword(edited.id, edited.revision, input)
     } catch (error) {
       if (!disposed && version === editorVersion && apiErrorCode(error) === null) {
         try {
           const mappings = await listReceiptKeywords()
-          saved = mappings.find(mapping => (editedId === null ? !existingIds.has(mapping.id) : mapping.id === editedId)
+          saved = mappings.find(mapping => (edited === null ? !existingIds.has(mapping.id) : mapping.id === edited.id)
             && mapping.keyword === input.keyword && mapping.categoryId === input.categoryId
             && mapping.transportType === input.transportType && mapping.welfareType === input.welfareType)
         } catch { /* Keep editing when the save cannot be confirmed. */ }
@@ -187,14 +196,21 @@ async function save(): Promise<void> {
     } else {
       // A model update queued before disabling remains editable, on this same
       // saved row rather than creating a second keyword on the next save.
-      editingKeywordId.value = saved.id
+      editingKeyword.value = saved
       shortNotice.warning('先前关键词已保存，当前输入还有修改，请再次保存')
     }
     await load()
   } catch (error) {
     if (!disposed && version === editorVersion) {
-      if (apiErrorCode(error) === 'RECEIPT_KEYWORD_EXISTS') validationError.value = '该关键词已存在'
-      else saveError.value = apiErrorMessage(error, '分类关键词保存失败，请重试')
+      if (isStaleKeyword(error)) {
+        editConflict.value = true
+        saveError.value = withApiErrorRequestId(
+          '关键词已更改或删除，本次未保存。请保留需要的内容，取消后从最新列表中重新选择。', error,
+        )
+        await load()
+      } else if (apiErrorCode(error) === 'RECEIPT_KEYWORD_EXISTS') {
+        validationError.value = '该关键词已存在'
+      } else saveError.value = apiErrorMessage(error, '分类关键词保存失败，请重试')
     }
   } finally {
     if (!disposed) saving.value = false
@@ -214,13 +230,16 @@ async function remove(mapping: ReceiptKeywordMapping): Promise<void> {
       closeOnClickModal: false,
     })
     if (disposed) return
-    await deleteReceiptKeyword(mapping.id)
+    await deleteReceiptKeyword(mapping.id, mapping.revision)
     if (disposed) return
     shortNotice.success('分类关键词已删除')
     await load()
   } catch (error) {
     if (disposed || error === 'cancel' || error === 'close') return
-    deleteError.value = apiErrorMessage(error, '分类关键词删除失败，请重试')
+    if (isStaleKeyword(error)) {
+      deleteError.value = withApiErrorRequestId('原关键词已变化，本次未删除。请核对最新列表。', error)
+      await load()
+    } else deleteError.value = apiErrorMessage(error, '分类关键词删除失败，请重试')
   } finally {
     if (!disposed) saving.value = false
   }
@@ -467,7 +486,7 @@ async function remove(mapping: ReceiptKeywordMapping): Promise<void> {
       <el-button
         type="primary"
         :loading="saving"
-        :disabled="saving"
+        :disabled="saving || editConflict"
         @click="save"
       >
         保存

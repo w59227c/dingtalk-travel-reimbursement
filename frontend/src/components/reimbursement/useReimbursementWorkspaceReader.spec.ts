@@ -20,7 +20,7 @@ function deferred<T>() {
   const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej })
   return { promise, resolve, reject }
 }
-function draft(overrides: Partial<ReimbursementDraft> = {}): ReimbursementDraft {
+function draft(overrides: Partial<ReturnType<typeof reimbursementDraftFixture>> = {}): ReimbursementDraft {
   return reimbursementDraftFixture({
     id: 'synthetic-current',
     department: { id: '100', name: '合成部门' }, templateConfigVersion: 1,

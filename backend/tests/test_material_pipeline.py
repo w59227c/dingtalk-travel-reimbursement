@@ -20,7 +20,8 @@ from app.ocr.engine import FakeOcrEngine
 from app.ocr.types import OcrLine
 from app.schemas.reimbursements import ReimbursementDraftInput
 from app.services import reimbursement_files
-from app.services.reimbursement_drafts import DraftActor, validate_draft_file_references
+from app.services.reimbursement_drafts import DraftActor
+from app.services.reimbursement_evidence import validate_draft_file_references
 from app.services.reimbursement_files import recognize_draft_file
 
 
