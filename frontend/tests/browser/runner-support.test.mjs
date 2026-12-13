@@ -6,7 +6,26 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
-import { localRoute, ownedProcess } from './runner-support.mjs'
+import { assertPdfPreview, localRoute, ownedProcess } from './runner-support.mjs'
+
+test('preview failures report only HTTP status and a recognized error code', async () => {
+  const response = {
+    status: () => 503,
+    json: async () => ({ error: { code: 'DOCUMENT_PREVIEW_UNAVAILABLE', message: 'private' } }),
+  }
+  await assert.rejects(assertPdfPreview(response, 'preview'), {
+    message: 'preview: HTTP 503 (DOCUMENT_PREVIEW_UNAVAILABLE)',
+  })
+  response.json = async () => ({ error: { code: 'PRIVATE_VALUE' } })
+  await assert.rejects(assertPdfPreview(response, 'preview'), { message: 'preview: HTTP 503' })
+  response.json = async () => { throw new Error('private') }
+  await assert.rejects(assertPdfPreview(response, 'preview'), { message: 'preview: HTTP 503' })
+  response.status = () => 200
+  response.headers = () => ({ 'content-type': 'application/json' })
+  await assert.rejects(assertPdfPreview(response, 'preview'), assert.AssertionError)
+  response.headers = () => ({ 'content-type': 'application/pdf' })
+  await assertPdfPreview(response, 'preview')
+})
 
 test('page routes cannot fetch or mock a matching path at another origin', async () => {
   const origin = 'http://127.0.0.1:43210'

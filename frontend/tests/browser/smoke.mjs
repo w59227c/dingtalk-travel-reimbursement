@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { gunzipSync } from 'node:zlib'
 import { chromium } from 'playwright'
-import { localRoute, ownedProcess } from './runner-support.mjs'
+import { assertPdfPreview, localRoute, ownedProcess } from './runner-support.mjs'
 
 const mode = process.argv[2]
 const profiles = {
@@ -1400,8 +1400,7 @@ async function previewGeneratedAttachments(context, fixture, csrfToken) {
         page.waitForResponse(response => response.url().endsWith(path) && response.request().method() === 'POST'),
         checkDingTalk ? trigger.press('Enter') : trigger.click(),
       ])
-      assert.equal(preview.status(), 200, `Generate ${name} preview at ${width}px`)
-      assert.match(preview.headers()['content-type'] ?? '', /^application\/pdf\b/)
+      await assertPdfPreview(preview, `Generate ${name} preview at ${width}px`)
       const dialog = page.getByRole('dialog', { name, exact: true })
       await dialog.waitFor()
       const reader = dialog.getByTestId('client-pdf-preview')
