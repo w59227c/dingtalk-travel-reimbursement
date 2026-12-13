@@ -627,12 +627,14 @@ async function reviewSourceReceipt(page, mobile) {
   assert.equal(await matchNotice.evaluate(node => getComputedStyle(node).top), firstMessageTop)
   assert.equal(await matchNotice.locator('.el-message__badge:visible').count(), 0)
   const uploadPattern = '**/api/reimbursements/drafts/*/files?*'
-  const requestId = 'upload-77a09b03f487c52ac91dfa496b2de53ab12cd987fe0034a1ef6a0a003'
+  const firstRequestId = 'upload-77a09b03f487c52ac91dfa496b2de53ab12cd987fe0034a1ef6a0a003'
+  const retryRequestId = 'upload-77a09b03f487c52ac91dfa496b2de53ab12cd987fe0034a1ef6a0a004'
   const finishFirstUpload = Promise.withResolvers()
   let uploadAttempts = 0
   await page.route(uploadPattern, localRoute(new URL(page.url()).origin, async route => {
     if (route.request().method() !== 'POST') return route.fallback()
     uploadAttempts += 1
+    const requestId = uploadAttempts === 1 ? firstRequestId : retryRequestId
     if (uploadAttempts === 1) await finishFirstUpload.promise
     return route.fulfill({ status: 504, json: {
       error: { code: 'FILE_UPLOAD_TIMEOUT', message: '文件检查超时，请重试' }, requestId,
@@ -652,10 +654,10 @@ async function reviewSourceReceipt(page, mobile) {
     finishFirstUpload.resolve()
     const failure = dialog.locator('.expense-upload-batch__file, .itinerary-upload-error')
     await failure.getByText('合成行程单.png', { exact: true }).waitFor()
-    await failure.getByText(requestId, { exact: true }).waitFor()
+    await failure.getByText(firstRequestId, { exact: true }).waitFor()
     await dialog.locator('.itinerary-upload-trigger:focus').waitFor()
     await failure.getByRole('button', { name: '复制请求编号' }).click()
-    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), requestId)
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), firstRequestId)
     const retry = failure.getByRole('button', { name: '重试上传', exact: true })
     const remove = failure.getByRole('button', { name: '移除', exact: true })
     const a = await retry.boundingBox(), b = await remove.boundingBox()
@@ -668,8 +670,9 @@ async function reviewSourceReceipt(page, mobile) {
       assert(reference && a.y >= reference.y + reference.height - 1)
     }
     await retry.click()
-    await failure.getByText(requestId, { exact: true }).waitFor()
-    assert.equal(uploadAttempts, 2)
+    // The first error stays visible during retry. Wait for the second response to render.
+    await failure.getByText(retryRequestId, { exact: true }).waitFor()
+    assert.equal(uploadAttempts, 2, 'Expected one itinerary upload and one retry')
     await remove.click()
     await failure.waitFor({ state: 'hidden' })
   } finally {
