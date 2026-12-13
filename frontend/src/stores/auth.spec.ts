@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { getMe, getPublicConfig, selectDepartmentFromTravelApproval } from '@/api/auth'
 import { useAuthStore } from '@/stores/auth'
 import { useReimbursementDraftStore } from '@/stores/reimbursementDraft'
+import { deferred } from '@/tests/deferred'
 import type { AuthSession, ReimbursementDepartmentResolution } from '@/types/auth'
 
 vi.mock('@/api/auth', () => ({
@@ -14,12 +15,6 @@ vi.mock('@/api/auth', () => ({
   logout: vi.fn(),
   selectDepartmentFromTravelApproval: vi.fn(),
 }))
-
-function deferred<T>() {
-  let resolve!: (value: T) => void
-  const promise = new Promise<T>((done) => { resolve = done })
-  return { promise, resolve }
-}
 
 const firstDepartment = { id: '100', name: '合成部门一' }
 const secondDepartment = { id: '200', name: '合成部门二' }

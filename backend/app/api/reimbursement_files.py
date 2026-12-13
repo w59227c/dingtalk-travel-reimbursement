@@ -31,39 +31,19 @@ from app.services.excel_preview_tickets import (
     issue_excel_preview_ticket,
     verify_excel_preview_ticket,
 )
-from app.services.file_coordination import (
+from app.services.materials.file_coordination import (
     SessionFileCoordinator,
     SessionFilesRetired,
     UploadBusy,
 )
-from app.services.general_approvals import verify_general_approvals
-from app.services.general_reimbursement import refresh_general_catalog
-from app.services.material_deadline import material_deadline
-from app.services.multipart_uploads import parse_upload_files
-from app.services.oa_template_profiles import load_fresh_submission_catalog
-from app.services.ocr_service import OcrService
-from app.services.pdf_preview import read_pdf_preview_layout_worker, render_pdf_preview_page_worker
-from app.services.process_jobs import (
-    KillableProcessRunner,
-    ProcessJobBusy,
-    ProcessJobResourceLimit,
-    ProcessJobTimeout,
+from app.services.materials.material_deadline import material_deadline
+from app.services.materials.multipart_uploads import parse_upload_files
+from app.services.materials.ocr_service import OcrService
+from app.services.materials.reimbursement_evidence import (
+    active_draft_originals,
+    verify_draft_originals,
 )
-from app.services.reimbursement_approval_scope import verify_delegated_saved_approvals
-from app.services.reimbursement_context import (
-    get_reimbursement_reader,
-    get_reimbursement_session,
-    require_reimbursement_csrf,
-    restore_reimbursement_context,
-)
-from app.services.reimbursement_drafts import (
-    draft_actor,
-    history_draft_actor,
-    require_owned_draft,
-    require_previewable_draft,
-)
-from app.services.reimbursement_evidence import active_draft_originals, verify_draft_originals
-from app.services.reimbursement_files import (
+from app.services.materials.reimbursement_files import (
     begin_draft_file_delete,
     begin_draft_files_clear,
     complete_draft_file_delete,
@@ -78,17 +58,41 @@ from app.services.reimbursement_files import (
     update_draft_file,
     validate_expense_source_conversion,
 )
-from app.services.reimbursement_preview import (
-    generate_draft_bundle_preview,
-    generate_draft_excel_preview,
-)
-from app.services.reimbursement_quota import (
+from app.services.materials.reimbursement_quota import (
     ReimbursementQuotaCoordinator,
     ReimbursementQuotaError,
 )
-from app.services.reimbursement_staging import (
+from app.services.materials.reimbursement_staging import (
     ReimbursementStaging,
     ReimbursementStagingError,
+)
+from app.services.materials.temp_files import close_upload_file, new_upload_budget
+from app.services.oa.general_approvals import verify_general_approvals
+from app.services.oa.oa_template_profiles import load_fresh_submission_catalog
+from app.services.pdf_preview import read_pdf_preview_layout_worker, render_pdf_preview_page_worker
+from app.services.process_jobs import (
+    KillableProcessRunner,
+    ProcessJobBusy,
+    ProcessJobResourceLimit,
+    ProcessJobTimeout,
+)
+from app.services.reimbursement.general_reimbursement import refresh_general_catalog
+from app.services.reimbursement.reimbursement_approval_scope import verify_delegated_saved_approvals
+from app.services.reimbursement.reimbursement_context import (
+    get_reimbursement_reader,
+    get_reimbursement_session,
+    require_reimbursement_csrf,
+    restore_reimbursement_context,
+)
+from app.services.reimbursement.reimbursement_drafts import (
+    draft_actor,
+    history_draft_actor,
+    require_owned_draft,
+    require_previewable_draft,
+)
+from app.services.reimbursement.reimbursement_preview import (
+    generate_draft_bundle_preview,
+    generate_draft_excel_preview,
 )
 from app.services.sessions import (
     CurrentSession,
@@ -97,7 +101,6 @@ from app.services.sessions import (
     get_current_session,
     require_fresh_active_file_session,
 )
-from app.services.temp_files import close_upload_file, new_upload_budget
 
 router = APIRouter(tags=["reimbursement-files"])
 _EXCEL_PREVIEW_TICKET_LIFETIME = timedelta(seconds=60)

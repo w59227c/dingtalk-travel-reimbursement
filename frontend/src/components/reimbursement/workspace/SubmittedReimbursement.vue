@@ -5,9 +5,9 @@ import { useExpenseStore } from '@/stores/expense'
 import { useReimbursementDraftStore } from '@/stores/reimbursementDraft'
 import type { ReimbursementDraft, ReimbursementSubmission } from '@/types/reimbursements'
 import ExpenseItemsCard from '../ExpenseItemsCard.vue'
-import ExpenseSummaryCard from '../ExpenseSummaryCard.vue'
-import SubmittedReceipt from '../SubmittedReceipt.vue'
-import TripSubsidyCard from '../TripSubsidyCard.vue'
+import ExpenseSummaryCard from '../submission/ExpenseSummaryCard.vue'
+import SubmittedReceipt from '../submission/SubmittedReceipt.vue'
+import TripSubsidyCard from '../approvals/TripSubsidyCard.vue'
 
 const props = defineProps<{
   draft: ReimbursementDraft

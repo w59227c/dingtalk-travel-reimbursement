@@ -24,6 +24,7 @@ import {
   uploadReimbursementDraftFile,
 } from '@/api/reimbursements'
 import { useReimbursementDraftStore } from '@/stores/reimbursementDraft'
+import { deferred } from '@/tests/deferred'
 import {
   deletedReceiptReadbackFixture, manualExpenseInputFixture, reimbursementDraftFixture,
   reimbursementFileFixture, savedExpenseReadbackFixture,
@@ -65,16 +66,6 @@ function draft(id = 'draft-1', revision = 1): ReimbursementDraft {
 
 function serverFile(id = 'file-1'): ReimbursementDraftFile {
   return reimbursementFileFixture({ id })
-}
-
-function deferred<T>() {
-  let resolve!: (value: T) => void
-  let reject!: (reason: unknown) => void
-  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
-    resolve = resolvePromise
-    reject = rejectPromise
-  })
-  return { promise, resolve, reject }
 }
 
 function responseError(code: string, message: string, status = 422): Error {

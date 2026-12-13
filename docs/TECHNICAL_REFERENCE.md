@@ -127,7 +127,7 @@ SQLite 保存草稿、快照、任务与检查点，持久暂存卷保存原件�
 
 ### 报销模板固定业务字段
 
-差旅报销模板可以用三个独立控件分别表示开始日期、结束日期和时长，也可以把这三项全部映射到同一个 `DDDateRangeField`。后者只发送一个控件值。混用日期区间和独立时长会被拒绝。[字段校验](../backend/app/services/oa_template_profiles.py) · [日期区间测试](../backend/tests/test_oa_date_range.py)
+差旅报销模板可以用三个独立控件分别表示开始日期、结束日期和时长，也可以把这三项全部映射到同一个 `DDDateRangeField`。后者只发送一个控件值。混用日期区间和独立时长会被拒绝。[字段校验](../backend/app/services/oa/oa_template_profiles.py) · [日期区间测试](../backend/tests/oa/test_oa_date_range.py)
 
 | 逻辑键 | 页面含义 | 允许的钉钉控件类型 | 值的来源 |
 |---|---|---|---|
@@ -166,7 +166,7 @@ SQLite 保存草稿、快照、任务与检查点，持久暂存卷保存原件�
 
 管理员已确认新模板后，若本次填写内容尚未锁定、也没有正在跟踪的提交，但绑定的 `processCode/configVersion/schemaFingerprint` 与当前配置不同，页面提供“按新表单重新填写”。员工明确确认放弃后准备一笔绑定新配置的空白报销；普通旧草稿文件按废弃规则回收，员工重新填写及上传，避免把未经适配的数据直接带入新表单。
 
-管理员接口见 [OA 模板目录 API](../backend/app/api/oa_templates.py)，字段契约见 [模板适配服务](../backend/app/services/oa_template_profiles.py)。
+管理员接口见 [OA 模板目录 API](../backend/app/api/oa_templates.py)，字段契约见 [模板适配服务](../backend/app/services/oa/oa_template_profiles.py)。
 
 目录读取、检查与保存期间禁用表单；保存成功回包只在本页输入未变化时回填，否则保留后续输入并要求重新检查。保存发生配置版本冲突时不自动读取覆盖，保留全部本地映射并提供“重新加载目录”；管理员确认替换后读取最新目录，取消或读取失败均保留本页输入。
 
@@ -384,7 +384,7 @@ AND 开始、结束日期能从已映射控件准确读取
 
 历史接口按真实会话的企业及冻结发起人 `oaInitiator` 查找 `SUBMITTED` 的 `LOCKED` 记录，旧快照沿用原 `identity`。跨报销类型和部门，按锁定时间及记录 ID 倒序取最近 10 笔。`VERIFYING` 等未成功记录仍在当前工作区处理，列表上限不影响持久保留。查询包括本人办理和为他人发起的报销，被代报人不会因此取得该单的历史访问权限。
 
-[提交状态](../frontend/src/components/reimbursement/OaSubmissionStatus.vue)由[提交 Store](../frontend/src/stores/reimbursementSubmission.ts)管理。[回执](../frontend/src/components/reimbursement/SubmittedReceipt.vue)展示已读取的锁定单据。`restoreForDraft` 对锁定单按草稿查找任务并使用已读 revision，其他状态按已有提交记录协调。相同任务的状态读取可复用进行中的请求，旧回调不能清除新请求。提交与用户主动回查仍分别处理。
+[提交状态](../frontend/src/components/reimbursement/submission/OaSubmissionStatus.vue)由[提交 Store](../frontend/src/stores/reimbursementSubmission.ts)管理。[回执](../frontend/src/components/reimbursement/submission/SubmittedReceipt.vue)展示已读取的锁定单据。`restoreForDraft` 对锁定单按草稿查找任务并使用已读 revision，其他状态按已有提交记录协调。相同任务的状态读取可复用进行中的请求，旧回调不能清除新请求。提交与用户主动回查仍分别处理。
 
 列表返回记录 ID、`lockedAt`、关联张数、`totalAmount`、`budgetLabel`、原部门和类型，代报另含冻结的报销人。OA 回读核验成功后保存 `submittedAt`。[历史查询接口](API_REFERENCE.md#工作区与草稿)使用 `history=true` 读取历史明细、材料元数据、提交结果或申请 Excel 下载。原生下载沿用凭证中的历史范围。详情及原生下载按原单报销人和经办人重建并复核只读范围，金额、预算及科目取已校验的快照。跨部门历史读取不改变现行部门及原有访问权限。
 
@@ -603,7 +603,7 @@ Linux 工作进程遵守宿主硬限制并设置软限制，覆盖虚拟地址�
 
 | 单据 | 数据来源与校验 |
 | --- | --- |
-| 可编辑草稿 | 自动保存保留未完的费用行，只将完整行计入金额。生成报销单和预览票据汇总时，[草稿校验](../backend/app/services/reimbursement_drafts.py)要求每笔费用完整、补助编辑内容与已保存的计算输入一致。非补助时段未填完时，页面提示补齐 |
+| 可编辑草稿 | 自动保存保留未完的费用行，只将完整行计入金额。生成报销单和预览票据汇总时，[草稿校验](../backend/app/services/reimbursement/reimbursement_drafts.py)要求每笔费用完整、补助编辑内容与已保存的计算输入一致。非补助时段未填完时，页面提示补齐 |
 | 可编辑普通费用 | 实际生成 Excel 时实时核对主体、预算、科目和关联审批。票据汇总的核验范围见[票据汇总 PDF](#票据汇总-pdf) |
 | 锁定单据 | 锁定详情、Excel 和票据汇总都通过 `load_locked_draft_snapshot` 读取并校验提交快照。缺失或校验失败时中止。Excel 还要检查模板，汇总 PDF 仍需原件可用 |
 
@@ -617,7 +617,7 @@ Linux 工作进程遵守宿主硬限制并设置软限制，覆盖虚拟地址�
 
 经 CSRF 校验的 Excel 预览 POST 在同一写事务中复核 Session、代报授权、草稿版本和状态，通过后才将中断的识别任务记为失败，保留重新识别入口。事务结束后再读取预览内容并生成文件。取消预览时等待已启动的恢复事务结束。GET 下载和生成后校验不修改识别状态。
 
-[预览服务](../backend/app/services/reimbursement_preview.py)使用已保存的 revision。报销单和票据汇总预览共用可编辑代报草稿的审批抄送复核。两种页内 PDF 预览共用一个预览槽，在生成工作簿或合并材料前占用。直接下载原格式 Excel 不占用这个槽。
+[预览服务](../backend/app/services/reimbursement/reimbursement_preview.py)使用已保存的 revision。报销单和票据汇总预览共用可编辑代报草稿的审批抄送复核。两种页内 PDF 预览共用一个预览槽，在生成工作簿或合并材料前占用。直接下载原格式 Excel 不占用这个槽。
 
 - 打印时，LibreOffice 在独立配置和临时目录中将保留 A4 与打印区域的工作簿副本转换成一页宽的 PDF。仅打印副本为百万元及以上的明细和合计设置两位小数、较小字号和自动缩放，扩行后按实际合计行处理。原工作簿保留数值和样式。
 - 票据汇总在独立进程中合并，沿用[文件校验资源限额](#文件校验与资源限制)。转换、合并超时或客户端断开时终止对应进程。取消工作簿生成或打印副本写入时，等待已启动的线程结束。转换进程回收后再清理临时目录和释放槽位。
@@ -729,7 +729,7 @@ Linux 工作进程遵守宿主硬限制并设置软限制，覆盖虚拟地址�
 
 新提交生成版本 13 快照，冻结附件编号；差旅继续冻结市内出勤日期并沿用版本 10 的 `attachmentMode`：`excel_only` 仅用于无费用明细、无原始材料且有效补助合计大于 0 的报销；`bundle_and_excel` 要求有原始材料。锁定草稿的读取结果从已校验的快照返回该模式，桌面端和移动端据此展示附件说明，本地材料清理不改变说明。保留手工费用的票据材料关联和多张手工汇总的付款凭证豁免；解析时按冻结的每日标准重新计算出勤日期或半天天数、排除并集及金额并核验审批类别。继续读取已锁定的版本 6–10 快照，保留原金额、旧类别、付款凭证关联和规范 JSON；重新校验时适用当前的火车票豁免。版本 6 禁止携带新类别或排除信息。未知版本、字段缺失或 SHA-256 不一致均停止后台提交并进入安全失败路径。
 
-[日期区间控件](#报销模板固定业务字段)提交两个 `YYYY-MM-DD` 字符串组成的 JSON 数组。读取出差审批和[核对 OA 回读](#回读才算成功)时，允许第三项为起止日期之差或含首尾的自然日数，格式为整数或对应的十进制字符串。例如 9 月 1 日至 3 日可返回 `2` 或 `"3"`。两端日期必须有效且顺序正确，时长不符或多出其他项时拒绝该值。[日期区间解析](../backend/app/services/oa_date_range.py)
+[日期区间控件](#报销模板固定业务字段)提交两个 `YYYY-MM-DD` 字符串组成的 JSON 数组。读取出差审批和[核对 OA 回读](#回读才算成功)时，允许第三项为起止日期之差或含首尾的自然日数，格式为整数或对应的十进制字符串。例如 9 月 1 日至 3 日可返回 `2` 或 `"3"`。两端日期必须有效且顺序正确，时长不符或多出其他项时拒绝该值。[日期区间解析](../backend/app/services/oa/oa_date_range.py)
 
 OA 表头覆盖所有审批的最早开始至最晚结束，补助只计算实际获批区间，中间空档不补。来源“出差类型”按每张实例转换为报销选项：商务 → 境内商务，内部长期/短期、境外长期/短期及项目类别均保留完整长短期类别用于补助；OA 字段仍采用已确认映射的精确选项。多选仍要求来源类别、转换后的类别、公司和预算一致。预算对应只忽略空白，歧义或名称不一致不按编号强配。
 
@@ -1183,11 +1183,11 @@ OA worker 在同一 `oa-` 编号下记录处理尝试、已保存的阶段变更
 ### 实现入口
 
 - [提交路由](../backend/app/api/reimbursement_submissions.py)
-- [不可变 payload](../backend/app/services/oa_reimbursement_payload.py)
-- [材料引用与 OCR 证据](../backend/app/services/reimbursement_evidence.py) · [Excel 和 PDF 预览](../backend/app/services/reimbursement_preview.py) · [Excel 生成](../backend/app/services/excel_generator.py)
-- [提交状态与事务](../backend/app/services/reimbursement_submissions.py) · [共用写入条件](../backend/app/services/reimbursement_submission_guards.py) · [上传与远端清理检查点](../backend/app/services/reimbursement_submission_uploads.py)
-- [后台编排](../backend/app/services/oa_reimbursement.py) · [任务与续租](../backend/app/services/oa_submission_job.py) · [租约与中断恢复](../backend/app/services/reimbursement_submission_leases.py) · [钉盘上传](../backend/app/services/oa_submission_uploads.py) · [数据库和生成文件](../backend/app/services/oa_submission_state.py)
-- [冻结材料与请求构造](../backend/app/services/oa_submission_materials.py) · [OA 回读比对](../backend/app/services/oa_submission_readback.py) · [人工恢复与复核](../backend/app/services/reimbursement_submission_review.py) · [本地文件清理](../backend/app/services/reimbursement_submission_cleanup.py)
+- [不可变 payload](../backend/app/services/oa/oa_reimbursement_payload.py)
+- [材料引用与 OCR 证据](../backend/app/services/materials/reimbursement_evidence.py) · [Excel 和 PDF 预览](../backend/app/services/reimbursement/reimbursement_preview.py) · [Excel 生成](../backend/app/services/excel_generator.py)
+- [提交状态与事务](../backend/app/services/submission/reimbursement_submissions.py) · [共用写入条件](../backend/app/services/submission/reimbursement_submission_guards.py) · [上传与远端清理检查点](../backend/app/services/submission/reimbursement_submission_uploads.py)
+- [后台编排](../backend/app/services/oa/oa_reimbursement.py) · [任务与续租](../backend/app/services/oa/oa_submission_job.py) · [租约与中断恢复](../backend/app/services/submission/reimbursement_submission_leases.py) · [钉盘上传](../backend/app/services/oa/oa_submission_uploads.py) · [数据库和生成文件](../backend/app/services/oa/oa_submission_state.py)
+- [冻结材料与请求构造](../backend/app/services/oa/oa_submission_materials.py) · [OA 回读比对](../backend/app/services/oa/oa_submission_readback.py) · [人工恢复与复核](../backend/app/services/submission/reimbursement_submission_review.py) · [本地文件清理](../backend/app/services/submission/reimbursement_submission_cleanup.py)
 - [报销页面](../frontend/src/views/ReimburseView.vue)
 - [提交状态 store](../frontend/src/stores/reimbursementSubmission.ts)
 
@@ -1204,7 +1204,7 @@ OA worker 在同一 `oa-` 编号下记录处理尝试、已保存的阶段变更
 | worker 与恢复清理 | 开关、租约续期、上传重试、明确拒绝及不确定结果、人工核对边界、安全恢复和孤儿回收。成功单核验附件关联和终态后清理本地材料。孤儿及明确失败材料按生命周期清理，结果未知时保留证据。 |
 | 双端交互 | 保存和切换、材料预览与关联、失败重试及迟到响应隔离。桌面、手机和窄屏的操作及防跳动按前端清单验收。[前端验收清单](FRONTEND_UI_GUIDELINES.md#桌面手机与评审) |
 
-本地闭环使用 SQLite 和实际 PDF/Excel 生成，通过模拟钉钉验证一次创建、严格回读、纯补助附件、重试和清理。[OA 集成测试](../backend/tests/test_oa_reimbursement_integration.py) · [历史快照样本](../backend/tests/fixtures/reimbursement_snapshots/README.md)
+本地闭环使用 SQLite 和实际 PDF/Excel 生成，通过模拟钉钉验证一次创建、严格回读、纯补助附件、重试和清理。[OA 集成测试](../backend/tests/oa/test_oa_reimbursement_integration.py) · [历史快照样本](../backend/tests/fixtures/reimbursement_snapshots/README.md)
 
 ### 真实环境验收范围
 

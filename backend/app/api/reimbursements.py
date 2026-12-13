@@ -34,9 +34,20 @@ from app.schemas.reimbursements import (
 )
 from app.schemas.responses import DraftData, DraftReadData, OpenWorkspaceData, WorkspaceData
 from app.services.dingtalk import DepartmentIdentity
-from app.services.general_approvals import saved_approval_incomplete_reasons
-from app.services.oa_template_profiles import require_submission_ready_catalog
-from app.services.reimbursement_context import (
+from app.services.materials.reimbursement_files import map_reimbursement_storage_error
+from app.services.materials.reimbursement_quota import (
+    ReimbursementQuotaCoordinator,
+    ReimbursementQuotaError,
+)
+from app.services.materials.reimbursement_staging import ReimbursementStagingError
+from app.services.oa.general_approvals import saved_approval_incomplete_reasons
+from app.services.oa.oa_template_profiles import require_submission_ready_catalog
+from app.services.oa.travel_approvals import (
+    TravelApprovalQueryWindow,
+    TravelApprovalSelection,
+    reverify_travel_approval_selection,
+)
+from app.services.reimbursement.reimbursement_context import (
     REIMBURSEMENT_CONTEXT_HEADER,
     get_reimbursement_reader,
     require_reimbursement_command,
@@ -44,7 +55,7 @@ from app.services.reimbursement_context import (
     restore_reimbursement_context,
     with_reimbursement_department,
 )
-from app.services.reimbursement_drafts import (
+from app.services.reimbursement.reimbursement_drafts import (
     CatalogBinding,
     _store_related_approvals,
     _workspace_drafts,
@@ -61,14 +72,7 @@ from app.services.reimbursement_drafts import (
     require_owned_draft,
     update_reimbursement_draft,
 )
-from app.services.reimbursement_files import map_reimbursement_storage_error
-from app.services.reimbursement_quota import ReimbursementQuotaCoordinator, ReimbursementQuotaError
-from app.services.reimbursement_recovery import (
-    recover_failed_reimbursement,
-    workspace_reimbursements,
-)
-from app.services.reimbursement_staging import ReimbursementStagingError
-from app.services.reimbursement_workspaces import (
+from app.services.reimbursement.reimbursement_workspaces import (
     actor_for_draft,
     correct_general_department,
     open_workspace,
@@ -80,10 +84,9 @@ from app.services.sessions import (
     get_current_session,
     get_read_session,
 )
-from app.services.travel_approvals import (
-    TravelApprovalQueryWindow,
-    TravelApprovalSelection,
-    reverify_travel_approval_selection,
+from app.services.submission.reimbursement_recovery import (
+    recover_failed_reimbursement,
+    workspace_reimbursements,
 )
 
 router = APIRouter(tags=["reimbursement-drafts"])

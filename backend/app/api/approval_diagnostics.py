@@ -10,9 +10,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from app.core.errors import ApiError
 from app.core.request_id import request_id_for
 from app.schemas.common import success
-from app.services.approval_diagnostics import diagnose_travel_approval
+from app.services.oa.approval_diagnostics import diagnose_travel_approval
+from app.services.oa.travel_approvals import requested_query_window
 from app.services.sessions import CurrentSession, require_admin_csrf
-from app.services.travel_approvals import requested_query_window
 
 router = APIRouter(tags=["approval-diagnostics"])
 

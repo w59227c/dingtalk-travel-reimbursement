@@ -7,6 +7,7 @@ import {
   listReimbursementDraftFiles, listWorkspaceReimbursements, openReimbursementWorkspace,
 } from '@/api/reimbursements'
 import { useReimbursementDraftStore } from '@/stores/reimbursementDraft'
+import { deferred } from '@/tests/deferred'
 import { authSessionFixture, draftFileListFixture, emptyTravelInputFixture, reimbursementDraftFixture, reimbursementFileFixture } from '@/tests/fixtures/reimbursements'
 import type { AuthSession } from '@/types/auth'
 import type { ReimbursementDraft, ReimbursementKind } from '@/types/reimbursements'
@@ -14,12 +15,6 @@ import { emptyReimbursementInput, useReimbursementWorkspaceReader } from './useR
 
 vi.mock('@/api/reimbursements')
 
-function deferred<T>() {
-  let resolve!: (value: T) => void
-  let reject!: (reason: unknown) => void
-  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej })
-  return { promise, resolve, reject }
-}
 function draft(overrides: Partial<ReturnType<typeof reimbursementDraftFixture>> = {}): ReimbursementDraft {
   return reimbursementDraftFixture({
     id: 'synthetic-current',

@@ -60,8 +60,8 @@ docker compose exec -T backend python - <<'PY'
 import asyncio
 from datetime import datetime
 from zoneinfo import ZoneInfo
-from app.services.attendance_calendar_sync import fetch_holiday_cn
-from app.services.holiday_calendar_import import parse_calendar_content
+from app.services.calendar.attendance_calendar_sync import fetch_holiday_cn
+from app.services.calendar.holiday_calendar_import import parse_calendar_content
 
 year = datetime.now(ZoneInfo("Asia/Shanghai")).year
 content = asyncio.run(fetch_holiday_cn(year))

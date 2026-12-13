@@ -11,7 +11,7 @@ from app.core.request_diagnostics import SystemIssue
 from app.core.request_id import request_id_for
 from app.database.session import get_db
 from app.schemas.common import success
-from app.services.attendance_calendar import (
+from app.services.calendar.attendance_calendar import (
     MAX_BODY_BYTES,
     NoticeApply,
     NoticeInput,
@@ -21,7 +21,7 @@ from app.services.attendance_calendar import (
     list_calendars,
     preview_notice,
 )
-from app.services.attendance_calendar_sync import MESSAGES
+from app.services.calendar.attendance_calendar_sync import MESSAGES
 from app.services.sessions import CurrentSession, require_admin, require_admin_csrf
 
 router = APIRouter(tags=["attendance-calendars"])

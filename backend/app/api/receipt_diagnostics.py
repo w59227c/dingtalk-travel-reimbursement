@@ -9,22 +9,26 @@ from app.core.errors import ApiError
 from app.core.ocr_stages import capture_ocr_stages
 from app.core.request_id import request_id_for
 from app.schemas.common import single_file_upload, success
-from app.services.file_coordination import FileOperationBusy, SessionFilesRetired, UploadBusy
-from app.services.material_deadline import material_deadline
-from app.services.multipart_uploads import parse_upload_files
-from app.services.receipt_keywords import load_receipt_keyword_rules
+from app.services.materials.file_coordination import (
+    FileOperationBusy,
+    SessionFilesRetired,
+    UploadBusy,
+)
+from app.services.materials.material_deadline import material_deadline
+from app.services.materials.multipart_uploads import parse_upload_files
+from app.services.materials.receipt_keywords import load_receipt_keyword_rules
+from app.services.materials.temp_files import (
+    close_upload_file,
+    delete_session_file,
+    new_upload_budget,
+    store_upload,
+)
 from app.services.sessions import (
     CurrentSession,
     get_current_session,
     has_admin_access,
     require_admin_csrf,
     require_fresh_active_file_session,
-)
-from app.services.temp_files import (
-    close_upload_file,
-    delete_session_file,
-    new_upload_budget,
-    store_upload,
 )
 
 router = APIRouter(tags=["receipt-diagnostics"])

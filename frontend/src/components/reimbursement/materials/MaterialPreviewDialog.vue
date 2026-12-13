@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import MaterialPreviewContent from '../MaterialPreviewContent.vue'
-import { useMaterialPreview } from '../useMaterialPreview'
+import MaterialPreviewContent from '../preview/MaterialPreviewContent.vue'
+import { useMaterialPreview } from '../preview/useMaterialPreview'
 import { useReimbursementDraftStore } from '@/stores/reimbursementDraft'
 import type { ReimbursementDraftFile } from '@/types/reimbursements'
 

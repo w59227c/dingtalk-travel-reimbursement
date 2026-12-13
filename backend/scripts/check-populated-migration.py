@@ -15,7 +15,7 @@ from alembic.script import ScriptDirectory
 from sqlalchemy.engine import make_url
 
 from app.core.config import get_settings
-from app.services.temp_files import spool_directory
+from app.services.materials.temp_files import spool_directory
 
 _DRAFT = "synthetic-migration-draft"
 _FILE_COUNT = 100

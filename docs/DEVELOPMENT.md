@@ -2,6 +2,28 @@
 
 从源码首次启动见[项目 README](../README.md#本地启动)。联调前先[选择运行模式](#选择本地运行模式)。本文命令在仓库根目录执行。生产环境按[服务器部署](deployment/README.md)使用发布镜像。
 
+## 代码与测试目录
+
+前端报销页的入口是 [ReimburseView.vue](../frontend/src/views/ReimburseView.vue)。下表的前端目录相对于 `frontend/src/components/reimbursement/`，后端目录相对于 `backend/app/services/`。
+
+| 改动内容 | 前端 | 后端 |
+| --- | --- | --- |
+| 当前单、代报、保存与回读 | `workspace/` | `reimbursement/` |
+| 选择审批、核对出勤与补助 | `approvals/` | `oa/` 查询审批，`calendar/` 维护日历，`reimbursement/` 计算补助 |
+| 上传、识别与关联材料 | `materials/` | `materials/`，票面解析在 `backend/app/ocr/` |
+| 预览原件、费用单与票据汇总 | `preview/` | `reimbursement/` 校验预览内容，`materials/` 处理附件，共用渲染程序在服务根目录 |
+| 核对与提交、异常恢复 | `submission/` 展示状态，`workspace/` 协调操作 | `submission/` 负责本地提交、恢复与清理，`oa/` 负责钉钉审批创建与回查 |
+
+前端单测与被测文件放在一起，跨页面流程在 `frontend/src/views/` 回归。后端测试在 `backend/tests/` 下按上述五个服务目录归类。票面识别、数据库迁移和系统级检查分别放在 `ocr/`、`migrations/` 和 `system/`。共用文件位置由 [tests.paths](../backend/tests/paths.py) 提供，合成样本放在 `fixtures/`。
+
+编写后端测试时，优先从 `tests.helpers` 复用以下数据和准备步骤。
+
+- [OA 审批与存储](../backend/tests/helpers/oa.py)提供模拟工作流、草稿和提交任务。[普通费用审批](../backend/tests/helpers/general_oa.py)提供普通费用与采购审批模板，浏览器冒烟服务也从这里加载模拟工作流。[提交快照](../backend/tests/helpers/snapshots.py)用于构造差旅输入、审批和附件。
+- [材料上传](../backend/tests/helpers/materials.py)负责准备草稿和上传文件，[票据生成器](../backend/tests/helpers/receipts.py)在内存中生成 PDF 和图片。
+- [考勤日历](../backend/tests/helpers/attendance.py)提供年度通知和日历初始化步骤。[迁移配置](../backend/tests/helpers/migrations.py)每次创建独立的 Alembic 配置。
+
+[conftest.py](../backend/tests/conftest.py) 中的 `enabled_manual_worker_client` 在应用启动时启用 OA 任务处理，同时让后台循环等待。测试可以显式调用 `run_once()` 控制任务执行时机。
+
 ## 避免重复回归
 
 - **先确定规则及受影响的入口。** 写清哪些已有行为要保住，再顺着调用方查桌面与手机、首次操作与重试、保存与恢复、预览与提交中受影响的路径。沿用负责该规则的校验或状态来源。前端复用业务判断，界面按各自场景呈现。
@@ -58,6 +80,8 @@
 前端报销测试共享[合成数据](../frontend/src/tests/fixtures/reimbursements.ts)中的草稿、材料、
 会话和提交回执构造器。每次构造独立复制数据；嵌套字段覆盖会替换整个字段，测试须明确
 提供所需的来源票据、手工费用、补助编辑状态及办理身份，避免依赖其他用例修改过的对象。
+[网约车样本](../frontend/src/tests/fixtures/rideHailing.ts)为费用核对和行程匹配测试分别生成发票、费用及行程单。
+验证异步回包顺序时，用 [deferred](../frontend/src/tests/deferred.ts) 为每次请求创建独立的 Promise。
 保存与删除回读使用独立的后端序列化样例，保留空值、默认值、十进制表示和空引用省略；
 不得用前端规范比较函数生成预期结果。响应丢失和真实并发差异仍分别验证。
 

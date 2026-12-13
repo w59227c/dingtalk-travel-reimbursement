@@ -14,31 +14,31 @@ from app.domain.approval_dates import APPROVAL_QUERY_DAYS
 from app.integrations.dingtalk.workflow import DingTalkWorkflowClient
 from app.models.reimbursement import ReimbursementKind
 from app.schemas.common import success
-from app.services.attendance_calendar import attendance_calendar
-from app.services.general_approval_query_policy import (
+from app.services.calendar.attendance_calendar import attendance_calendar
+from app.services.oa.general_approval_query_policy import (
     GeneralApprovalQueryPolicy,
     get_general_approval_query_policy,
 )
-from app.services.general_approvals import general_approval_date_range
-from app.services.general_reimbursement import (
-    general_options,
-    get_general_catalog,
-    subject_category,
-)
-from app.services.oa_template_profiles import (
+from app.services.oa.general_approvals import general_approval_date_range
+from app.services.oa.oa_template_profiles import (
     OaTemplateCatalogContract,
     require_submission_ready_catalog,
 )
-from app.services.reimbursement_context import (
-    get_reimbursement_reader,
-    require_live_reimbursement_actor,
-)
-from app.services.sessions import CurrentSession, SessionIdentity, get_read_session
-from app.services.travel_approvals import (
+from app.services.oa.travel_approvals import (
     list_current_user_travel_approvals,
     requested_query_window,
     runtime_options,
 )
+from app.services.reimbursement.general_reimbursement import (
+    general_options,
+    get_general_catalog,
+    subject_category,
+)
+from app.services.reimbursement.reimbursement_context import (
+    get_reimbursement_reader,
+    require_live_reimbursement_actor,
+)
+from app.services.sessions import CurrentSession, SessionIdentity, get_read_session
 
 router = APIRouter(tags=["oa-reimbursements"])
 

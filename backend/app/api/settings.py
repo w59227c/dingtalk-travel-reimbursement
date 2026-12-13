@@ -23,7 +23,7 @@ from app.services.application_settings import (
     normalize_admin_departments,
     update_expense_settings,
 )
-from app.services.general_approval_query_policy import (
+from app.services.oa.general_approval_query_policy import (
     MAX_EXCLUDED_TEMPLATES,
     PROCESS_CODE_PATTERN,
     cache_enterprise_directory,
@@ -31,8 +31,8 @@ from app.services.general_approval_query_policy import (
     read_cached_enterprise_directory,
     update_general_approval_query_policy,
 )
-from app.services.general_approvals import read_general_approval_directory
-from app.services.reimbursement_delegation_policy import (
+from app.services.oa.general_approvals import read_general_approval_directory
+from app.services.reimbursement.reimbursement_delegation_policy import (
     MAX_DELEGATION_GRANTS,
     DelegationPolicy,
     get_delegation_policy,

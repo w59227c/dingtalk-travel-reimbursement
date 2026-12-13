@@ -16,7 +16,7 @@ from app.schemas.common import json_responses, success
 from app.schemas.responses import DepartmentDirectoryData
 from app.services.department_directory import DepartmentDirectory
 from app.services.dingtalk import DingTalkService
-from app.services.reimbursement_delegation_policy import normalize_directory_id
+from app.services.reimbursement.reimbursement_delegation_policy import normalize_directory_id
 from app.services.sessions import (
     CurrentSession,
     get_current_session,

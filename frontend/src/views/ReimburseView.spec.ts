@@ -7,7 +7,6 @@ import {
   baseInput,
   coworker,
   coworkerDepartment,
-  deferred,
   linkedApproval,
   mountView,
   observeScrollIntoView,
@@ -26,6 +25,7 @@ import { ElMessageBox } from 'element-plus'
 import { flushPromises } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
+import { deferred } from '@/tests/deferred'
 import {
   noSubsidyReceiptInputFixture as canonicalNoSubsidyInput,
   reimbursementDraftFixture as makeDraft,

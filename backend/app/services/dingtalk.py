@@ -209,7 +209,9 @@ class DingTalkService:
 
     async def search_employee_entries(self, query: str) -> list[EmployeeSearchMatch]:
         from app.integrations.dingtalk.client import DingTalkOpenAPIError
-        from app.services.reimbursement_delegation_policy import normalize_directory_id
+        from app.services.reimbursement.reimbursement_delegation_policy import (
+            normalize_directory_id,
+        )
 
         try:
             try:

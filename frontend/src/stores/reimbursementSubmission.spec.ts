@@ -11,6 +11,7 @@ import {
   REIMBURSEMENT_SUBMISSION_PROGRESS_LABELS,
   useReimbursementSubmissionStore,
 } from '@/stores/reimbursementSubmission'
+import { deferred } from '@/tests/deferred'
 import type {
   ReimbursementSubmission,
   ReimbursementSubmissionStatus,
@@ -22,16 +23,6 @@ vi.mock('@/api/reimbursements', () => ({
   recheckOaReimbursementSubmission: vi.fn(),
   submitOaReimbursement: vi.fn(),
 }))
-
-function deferred<T>() {
-  let resolve!: (value: T) => void
-  let reject!: (reason: unknown) => void
-  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
-    resolve = resolvePromise
-    reject = rejectPromise
-  })
-  return { promise, resolve, reject }
-}
 
 function task(
   status: ReimbursementSubmissionStatus = 'QUEUED',

@@ -9,6 +9,7 @@ from app.schemas.expenses import (
     MAX_EXPENSE_ITEMS_HARD_LIMIT,
     ExpenseLineBase,
     TripInput,
+    validate_trip_selection,
 )
 from app.schemas.primitives import StrictCalendarDate
 
@@ -62,9 +63,5 @@ class ExcelGenerateRequest(BaseModel):
 
     @model_validator(mode="after")
     def reject_mixed_trip_shapes(self) -> ExcelGenerateRequest:
-        if self.trip is not None and self.trips:
-            raise ValueError("use either trip or trips")
-        ids = [item.related_approval_id for item in self.trips]
-        if any(value is None for value in ids) or len(ids) != len(set(ids)):
-            raise ValueError("trips require unique relatedApprovalId values")
+        validate_trip_selection(self.trip, self.trips)
         return self

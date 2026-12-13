@@ -11,12 +11,12 @@ from app.domain.categories import EXPENSE_CATEGORIES
 from app.domain.expenses import calculate_expense_totals
 from app.schemas.common import success
 from app.schemas.expenses import TotalsRequest
-from app.services.reimbursement_context import (
+from app.services.reimbursement.reimbursement_context import (
     get_reimbursement_reader,
     require_reimbursement_command,
 )
+from app.services.reimbursement.subsidy_calculation import calculate_trip_subsidies, request_trips
 from app.services.sessions import CurrentSession
-from app.services.subsidy_calculation import calculate_trip_subsidies, request_trips
 
 router = APIRouter(tags=["reimbursement"])
 

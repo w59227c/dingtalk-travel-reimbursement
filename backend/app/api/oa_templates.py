@@ -12,13 +12,17 @@ from app.database.session import get_db
 from app.integrations.dingtalk.workflow import DingTalkWorkflowClient, FormOption
 from app.models.oa_template_profile import OaTemplateProfile
 from app.schemas.common import success
-from app.services.general_reimbursement import PROFILE_KEY, confirm_general_catalog, schema_bindings
-from app.services.oa_template_profiles import (
+from app.services.oa.oa_template_profiles import (
     TravelProfileConfirmation,
     TravelProfileInspection,
     confirm_template_catalog,
     current_template_catalog,
     inspect_template_catalog,
+)
+from app.services.reimbursement.general_reimbursement import (
+    PROFILE_KEY,
+    confirm_general_catalog,
+    schema_bindings,
 )
 from app.services.sessions import (
     CurrentSession,

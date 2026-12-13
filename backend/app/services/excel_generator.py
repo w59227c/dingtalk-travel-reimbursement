@@ -36,7 +36,7 @@ from app.excel.template_contract import (
 )
 from app.schemas.excel import ExcelExpenseItemInput
 from app.schemas.expenses import TripInput
-from app.services.subsidy_description import (
+from app.services.reimbursement.subsidy_description import (
     CURRENT_ATTENDANCE_DESCRIPTION_FORMAT,
     AttendanceDescriptionFormat,
     subsidy_explanation,

@@ -14,7 +14,6 @@ from pathlib import Path
 import httpx
 import uvicorn
 from alembic import command
-from alembic.config import Config
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -26,6 +25,8 @@ from app.core.request_id import current_request_id
 from app.integrations.dingtalk.approval_summary import ApprovalSummaryField
 from app.integrations.dingtalk.workflow import WorkflowInstanceIdPage, WorkflowVisibleTemplate
 from app.services.dingtalk import DepartmentIdentity
+from tests.helpers.migrations import migration_config
+from tests.paths import REPOSITORY_ROOT
 
 
 class SmokeSettings(Settings):
@@ -65,22 +66,18 @@ def create_smoke_app(root: Path, dist: Path):
         # Keep the module-level app and Alembic away from the developer's .env and data.
         from app.main import create_app
 
-        migration = Config()
-        migration.set_main_option(
-            "script_location", str(Path(__file__).resolve().parents[1] / "migrations")
-        )
-        command.upgrade(migration, "head")
+        command.upgrade(migration_config(), "head")
     finally:
         config.get_settings = previous
 
-    from test_general_reimbursement import (
+    from tests.helpers.general_oa import (
         PURCHASE_CODE,
         PURCHASE_INSTANCE,
         GeneralWorkflow,
         configure_profiles,
     )
-    from test_oa_reimbursement_integration import TRAVEL_INSTANCE_ID, TRAVEL_PROCESS_CODE
-    from test_receipt_bundle import image_bytes, pdf_bytes
+    from tests.helpers.oa import TRAVEL_INSTANCE_ID, TRAVEL_PROCESS_CODE
+    from tests.helpers.receipts import image_bytes, pdf_bytes
 
     approval_reads = {"lists": 0, "details": 0}
 
@@ -236,7 +233,7 @@ def main():
     parser.add_argument("--root", type=Path, required=True)
     args = parser.parse_args()
     root = args.root.resolve()
-    dist = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+    dist = REPOSITORY_ROOT / "frontend" / "dist"
     application = create_smoke_app(root, dist)
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))

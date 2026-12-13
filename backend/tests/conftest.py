@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from hashlib import sha256
 from pathlib import Path
 
@@ -13,6 +14,10 @@ from app.database.base import Base
 from app.main import create_app
 from app.ocr import itinerary_worker
 from app.ocr.types import LocalOcrEngine
+from app.services.oa.oa_reimbursement import DurableOAReimbursementWorker
+from tests.paths import TEMPLATE_PATH
+
+pytest.register_assert_rewrite("tests.helpers")
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -57,10 +62,7 @@ def settings_factory(tmp_path: Path):
             "database_url": f"sqlite:///{tmp_path / 'phase2.db'}",
             "temp_dir": tmp_path / "receipts",
             "reimbursement_staging_dir": tmp_path / "reimbursement-staging",
-            "excel_template_path": Path(__file__).parents[1]
-            / "app"
-            / "templates"
-            / "expense_template.xlsx",
+            "excel_template_path": TEMPLATE_PATH,
             "dingtalk_client_id": "client-id",
             "dingtalk_client_secret": "client-secret",
             "dingtalk_corp_id": "corp-fixed",
@@ -122,6 +124,16 @@ def client_factory(settings_factory):
 
     for client in reversed(clients):
         client.__exit__(None, None, None)
+
+
+@pytest.fixture
+def enabled_manual_worker_client(client_factory, monkeypatch) -> TestClient:
+    async def wait_for_manual_worker(_self, stop: asyncio.Event) -> None:
+        # These tests execute run_once explicitly against local OA boundaries.
+        await stop.wait()
+
+    monkeypatch.setattr(DurableOAReimbursementWorker, "run", wait_for_manual_worker)
+    return client_factory(auth_mock_enabled=True, dingtalk_oa_worker_enabled=True)
 
 
 def mock_login(client: TestClient) -> dict[str, object]:

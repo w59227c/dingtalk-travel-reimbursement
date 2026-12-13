@@ -19,13 +19,19 @@ from app.schemas.reimbursements import ReimbursementDraftInput, RelatedApprovalS
 from app.schemas.responses import AuthSessionData
 from app.services.application_settings import get_admin_department_ids, get_app_title
 from app.services.dingtalk import DepartmentIdentity, DingTalkIdentity, DingTalkService
-from app.services.file_coordination import (
+from app.services.materials.file_coordination import (
     FileOperationBusy,
     SessionFileCoordinator,
     SessionFilesRetired,
 )
-from app.services.oa_template_profiles import require_submission_ready_catalog
-from app.services.reimbursement_context import (
+from app.services.materials.temp_files import delete_session_files
+from app.services.oa.oa_template_profiles import require_submission_ready_catalog
+from app.services.oa.travel_approvals import (
+    TravelApprovalQueryWindow,
+    TravelApprovalSelection,
+    reverify_travel_approval_selection,
+)
+from app.services.reimbursement.reimbursement_context import (
     REIMBURSEMENT_CONTEXT_HEADER,
     begin_reimbursement_context,
     can_delegate_reimbursements,
@@ -37,18 +43,17 @@ from app.services.reimbursement_context import (
     validate_reimbursement_operator,
     with_reimbursement_department,
 )
-from app.services.reimbursement_delegation_policy import (
+from app.services.reimbursement.reimbursement_delegation_policy import (
     normalize_directory_id,
     require_delegation_permission_for_session,
 )
-from app.services.reimbursement_drafts import (
+from app.services.reimbursement.reimbursement_drafts import (
     CatalogBinding,
     VerifiedInitialTravel,
     create_reimbursement_draft,
     require_empty_travel_workspace,
 )
-from app.services.reimbursement_recovery import workspace_reimbursements
-from app.services.reimbursement_workspaces import workspace_actor
+from app.services.reimbursement.reimbursement_workspaces import workspace_actor
 from app.services.sessions import (
     CurrentSession,
     SessionIdentity,
@@ -61,12 +66,7 @@ from app.services.sessions import (
     selectable_departments,
     session_payload,
 )
-from app.services.temp_files import delete_session_files
-from app.services.travel_approvals import (
-    TravelApprovalQueryWindow,
-    TravelApprovalSelection,
-    reverify_travel_approval_selection,
-)
+from app.services.submission.reimbursement_recovery import workspace_reimbursements
 
 router = APIRouter(tags=["authentication"])
 logger = logging.getLogger(__name__)

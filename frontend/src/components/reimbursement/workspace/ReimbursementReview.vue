@@ -5,8 +5,8 @@ import { useReimbursementDraftStore } from '@/stores/reimbursementDraft'
 import type { ExpenseMaterialFocus } from '@/utils/expenseReview'
 import type { reimbursementOutputAvailability } from '../reimbursementOperationPolicy'
 import { attachmentLabels, type ReviewAttachmentKind, type ReviewMaterials } from './useReimbursementReviewMaterials'
-import ExpenseSummaryCard from '../ExpenseSummaryCard.vue'
-import ReimbursementReviewOverview from '../ReimbursementReviewOverview.vue'
+import ExpenseSummaryCard from '../submission/ExpenseSummaryCard.vue'
+import ReimbursementReviewOverview from '../submission/ReimbursementReviewOverview.vue'
 import ReviewMaterialChecklist from './ReviewMaterialChecklist.vue'
 
 const props = defineProps<{

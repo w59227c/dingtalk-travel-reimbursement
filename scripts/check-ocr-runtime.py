@@ -19,10 +19,10 @@ from PIL import Image
 from app.core.config import Settings
 from app.domain.categories import ExpenseCategory
 from app.ocr.model_artifacts import model_directory_ready
-from app.services.ocr_service import OcrService
+from app.services.materials.ocr_service import OcrService
+from app.services.materials.temp_files import StoredFile
+from app.services.materials.warm_ocr_process import WarmOcrProcess
 from app.services.process_jobs import KillableProcessRunner
-from app.services.temp_files import StoredFile
-from app.services.warm_ocr_process import WarmOcrProcess
 
 SUPPORTED_DEVELOPMENT_PLATFORM = ("Darwin", "arm64")
 SUPPORTED_PRODUCTION_PLATFORM = ("Linux", "x86_64")

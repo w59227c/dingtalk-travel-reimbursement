@@ -46,34 +46,34 @@ from app.integrations.dingtalk.storage import DingTalkStorageClient
 from app.integrations.dingtalk.workflow import DingTalkWorkflowClient
 from app.ocr.engine import FakeOcrEngine
 from app.ocr.types import LocalOcrEngine
-from app.services.attendance_calendar_sync import AttendanceCalendarSync
+from app.services.calendar.attendance_calendar_sync import AttendanceCalendarSync
 from app.services.department_directory import DepartmentDirectory
 from app.services.dingtalk import DingTalkService
 from app.services.excel_preview_tickets import NativeExcelPreviewFailures
-from app.services.file_coordination import SessionFileCoordinator
-from app.services.general_approval_browser import GeneralApprovalBrowser
-from app.services.multipart_uploads import prepare_spool_directory
-from app.services.oa_reimbursement import (
+from app.services.materials.file_coordination import SessionFileCoordinator
+from app.services.materials.multipart_uploads import prepare_spool_directory
+from app.services.materials.ocr_service import OcrService
+from app.services.materials.reimbursement_ocr_state import install_ocr_recovery_diagnostics
+from app.services.materials.reimbursement_quota import ReimbursementQuotaCoordinator
+from app.services.materials.reimbursement_staging import ReimbursementStaging
+from app.services.materials.temp_files import cleanup_expired_temp_files
+from app.services.materials.warm_ocr_process import WarmOcrProcess
+from app.services.oa.general_approval_browser import GeneralApprovalBrowser
+from app.services.oa.oa_reimbursement import (
     DurableOAReimbursementWorker,
     OAReimbursementProcessor,
 )
-from app.services.oa_submission_materials import SnapshotSubmissionMaterializer
-from app.services.oa_submission_state import DatabaseSubmissionState
-from app.services.ocr_service import OcrService
+from app.services.oa.oa_submission_materials import SnapshotSubmissionMaterializer
+from app.services.oa.oa_submission_state import DatabaseSubmissionState
 from app.services.process_jobs import KillableProcessRunner
 from app.services.readiness import database_schema_issue
-from app.services.reimbursement_ocr_state import install_ocr_recovery_diagnostics
-from app.services.reimbursement_options_reader import ReimbursementOptionsReader
-from app.services.reimbursement_quota import ReimbursementQuotaCoordinator
-from app.services.reimbursement_staging import ReimbursementStaging
-from app.services.reimbursement_submission_cleanup import LinkedLocalFileMaintenance
+from app.services.reimbursement.reimbursement_options_reader import ReimbursementOptionsReader
 from app.services.sessions import (
     SessionCleanupGate,
     purge_expired_sessions,
     read_diagnostic_identity,
 )
-from app.services.temp_files import cleanup_expired_temp_files
-from app.services.warm_ocr_process import WarmOcrProcess
+from app.services.submission.reimbursement_submission_cleanup import LinkedLocalFileMaintenance
 
 logger = logging.getLogger(__name__)
 

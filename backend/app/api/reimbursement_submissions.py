@@ -19,13 +19,12 @@ from app.models.reimbursement import ReimbursementSubmission, ReimbursementSubmi
 from app.schemas.common import json_responses, success
 from app.schemas.reimbursement_submissions import SubmitReimbursementRequest
 from app.schemas.responses import SubmissionData
-from app.services.general_approvals import (
+from app.services.oa.general_approvals import (
     GENERAL_PREFLIGHT_TIMEOUT_SECONDS,
     general_submission_prewrite_deadline,
     verify_general_submission_approvals,
 )
-from app.services.general_reimbursement import refresh_general_catalog
-from app.services.oa_reimbursement_payload import (
+from app.services.oa.oa_reimbursement_payload import (
     ReimbursementSnapshot,
     SnapshotOaInitiator,
     build_snapshot,
@@ -38,26 +37,19 @@ from app.services.oa_reimbursement_payload import (
     snapshot_sha256,
     total_changed_error,
 )
-from app.services.oa_submission_readback import matches_checkpointed_instance
-from app.services.oa_template_profiles import load_fresh_submission_catalog
-from app.services.reimbursement_approval_scope import verify_delegated_saved_approvals
-from app.services.reimbursement_context import (
+from app.services.oa.oa_submission_readback import matches_checkpointed_instance
+from app.services.oa.oa_template_profiles import load_fresh_submission_catalog
+from app.services.reimbursement.general_reimbursement import refresh_general_catalog
+from app.services.reimbursement.reimbursement_approval_scope import verify_delegated_saved_approvals
+from app.services.reimbursement.reimbursement_context import (
     get_reimbursement_reader,
     require_reimbursement_command,
     require_reimbursement_csrf,
 )
-from app.services.reimbursement_drafts import draft_actor, history_draft_actor, require_owned_draft
-from app.services.reimbursement_recovery import failed_recovery_availability
-from app.services.reimbursement_submission_review import (
-    admin_confirm_manual_review_not_created,
-    admin_instance_recovery_candidate,
-    admin_resume_manual_review_with_instance,
-    request_submission_recheck,
-)
-from app.services.reimbursement_submissions import (
-    create_or_get_submission,
-    find_owned_submission_for_draft,
-    require_owned_submission,
+from app.services.reimbursement.reimbursement_drafts import (
+    draft_actor,
+    history_draft_actor,
+    require_owned_draft,
 )
 from app.services.sessions import (
     AdminAuthorization,
@@ -66,6 +58,18 @@ from app.services.sessions import (
     get_current_session,
     require_admin_authorization,
     selectable_departments,
+)
+from app.services.submission.reimbursement_recovery import failed_recovery_availability
+from app.services.submission.reimbursement_submission_review import (
+    admin_confirm_manual_review_not_created,
+    admin_instance_recovery_candidate,
+    admin_resume_manual_review_with_instance,
+    request_submission_recheck,
+)
+from app.services.submission.reimbursement_submissions import (
+    create_or_get_submission,
+    find_owned_submission_for_draft,
+    require_owned_submission,
 )
 
 router = APIRouter(tags=["reimbursement-submissions"])

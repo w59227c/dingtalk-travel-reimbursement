@@ -136,16 +136,6 @@ export const activeFile = reimbursementFileFixture({
   name: '打车发票.pdf', mediaType: 'application/pdf', sizeBytes: 128, ocrStatus: 'COMPLETE',
 })
 
-export function deferred<T>() {
-  let resolve!: (value: T) => void
-  let reject!: (reason: unknown) => void
-  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
-    resolve = resolvePromise
-    reject = rejectPromise
-  })
-  return { promise, resolve, reject }
-}
-
 export const ExpenseItemsCardStub = defineComponent({
   name: 'ExpenseItemsCard',
   props: {

@@ -22,8 +22,8 @@ from app.models.reimbursement import (
 )
 from app.ocr.model_artifacts import model_directory_ready
 from app.services.excel_generator import load_validated_template
-from app.services.reimbursement_staging import StagingArea
-from app.services.temp_files import temp_storage_has_capacity, temp_storage_quota_status
+from app.services.materials.reimbursement_staging import StagingArea
+from app.services.materials.temp_files import temp_storage_has_capacity, temp_storage_quota_status
 
 
 @dataclass(frozen=True, slots=True)

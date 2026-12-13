@@ -176,6 +176,15 @@ class TripInput(BaseModel):
         return TripType(self.trip_type.value)
 
 
+def validate_trip_selection(trip: TripInput | None, trips: list[TripInput]) -> None:
+    """Accept a legacy trip or one trip per approval, never both."""
+    if trip is not None and trips:
+        raise ValueError("use either trip or trips")
+    ids = [item.related_approval_id for item in trips]
+    if any(value is None for value in ids) or len(ids) != len(set(ids)):
+        raise ValueError("trips require unique relatedApprovalId values")
+
+
 class ExpenseLineBase(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
@@ -237,11 +246,7 @@ class TotalsRequest(BaseModel):
 
     @model_validator(mode="after")
     def reject_mixed_trip_shapes(self) -> TotalsRequest:
-        if self.trip is not None and self.trips:
-            raise ValueError("use either trip or trips")
-        ids = [item.related_approval_id for item in self.trips]
-        if any(value is None for value in ids) or len(ids) != len(set(ids)):
-            raise ValueError("trips require unique relatedApprovalId values")
+        validate_trip_selection(self.trip, self.trips)
         return self
 
     @field_validator("items")

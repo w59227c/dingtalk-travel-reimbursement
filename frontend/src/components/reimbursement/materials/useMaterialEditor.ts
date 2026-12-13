@@ -1,6 +1,6 @@
 import { ElMessageBox } from 'element-plus'
 import { computed, ref, watch, type Ref } from 'vue'
-import { useMaterialPreview } from '../useMaterialPreview'
+import { useMaterialPreview } from '../preview/useMaterialPreview'
 import { useExpenseStore } from '@/stores/expense'
 import { useReimbursementDraftStore } from '@/stores/reimbursementDraft'
 import type { ExpenseItem } from '@/types/expenses'

@@ -1,6 +1,6 @@
 import {
   ExpenseItemsCardStub, ExpenseSummaryCardStub, TripSubsidyCardStub, TravelApprovalSelectorStub,
-  activeFile, coworkerDepartment, deferred, linkedApproval, mountView,
+  activeFile, coworkerDepartment, linkedApproval, mountView,
   selection, server, sessions, setupReimburseViewTest, visibleButton,
 } from './ReimburseView.test-support'
 import ElementPlus, { ElMessageBox } from 'element-plus'
@@ -20,6 +20,7 @@ import {
   replaceReimbursementRelatedApprovals, updateReimbursementDraft,
   updateReimbursementDraftFile, uploadReimbursementDraftFile,
 } from '@/api/reimbursements'
+import { deferred } from '@/tests/deferred'
 import { draftFileListFixture, noSubsidyReceiptInputFixture, reimbursementDraftFixture, reimbursementFileFixture, savedExpenseReadbackFixture } from '@/tests/fixtures/reimbursements'
 import type { ReimbursementDraft } from '@/types/reimbursements'
 

@@ -59,7 +59,7 @@ ghcr.io/<owner>/<repository>-web
 
 ## `.env` 处理
 
-构建镜像不需要 `.env`。根目录、后端和前端构建上下文均排除 `.env`、`.env.*` 及本地模型压缩包；工作流还放入测试标记并检查最终镜像配置、历史层和前端静态文件，防止环境文件或凭据进入镜像。
+构建镜像不需要 `.env`。Web 镜像以仓库根目录为构建上下文，使用[根目录的过滤规则](../.dockerignore)。后端镜像以 `backend/` 为构建上下文，使用[后端的过滤规则](../backend/.dockerignore)。两者都排除 `.env`、`.env.*` 和项目的本地模型压缩包。工作流还会放入测试标记，检查最终镜像配置、历史层和前端静态文件，防止环境文件或凭据进入镜像。
 
 钉钉凭据、`SESSION_SECRET`、端口和其他运行参数属于部署环境，应在运行容器时通过环境变量或受保护的 `env_file` 提供。仓库中的环境示例文件只提供键名与安全默认值；Compose 的 `.env` 插值与容器环境注入的区别见 [Docker 环境变量指南](https://docs.docker.com/compose/how-tos/environment-variables/set-environment-variables/)。由于 Actions 不执行部署，不需要配置 GitHub Environment、SSH key、生产 Secrets 或 `DEPLOY_ENABLED`。
 

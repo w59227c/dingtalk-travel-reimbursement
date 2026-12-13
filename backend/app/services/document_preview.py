@@ -18,7 +18,7 @@ from openpyxl import load_workbook
 
 from app.core.errors import ApiError
 from app.excel.template_contract import EXCEL_TEMPLATE
-from app.services.temp_files import WORKBOOK_PREVIEW_PREFIX
+from app.services.materials.temp_files import WORKBOOK_PREVIEW_PREFIX
 
 _preview_slot = Lock()
 _workbook_timeout = 25

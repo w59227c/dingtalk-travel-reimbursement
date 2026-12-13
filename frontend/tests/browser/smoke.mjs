@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { createWriteStream } from 'node:fs'
 import { chmod, mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { delimiter, dirname, join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { gunzipSync } from 'node:zlib'
@@ -26,10 +26,10 @@ await chmod(root, 0o700)
 const log = createWriteStream(join(root, 'server.private.log'), { mode: 0o600 })
 const ownedServer = ownedProcess('uv', [
   'run', '--frozen', '--extra', 'dev', '--extra', 'ocr',
-  'python', 'tests/browser_smoke_server.py', '--root', root,
+  'python', '-m', 'tests.browser_smoke_server', '--root', root,
 ], {
   cwd: backend,
-  env: { ...process.env, PYTHONPATH: [backend, join(backend, 'tests')].join(delimiter) },
+  env: { ...process.env, PYTHONPATH: backend },
   stdio: ['ignore', 'pipe', 'pipe'],
 })
 const server = ownedServer.child

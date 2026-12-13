@@ -1,5 +1,5 @@
 import {
-  ExpenseSummaryCardStub, activeFile, coworkerDepartment, deferred, linkedApproval, mountView, options, selection,
+  ExpenseSummaryCardStub, activeFile, coworkerDepartment, linkedApproval, mountView, options, selection,
   server, sessions, setupReimburseViewTest, visibleButton,
 } from './ReimburseView.test-support'
 import { flushPromises, type VueWrapper } from '@vue/test-utils'
@@ -11,6 +11,7 @@ import {
   listOaTravelApprovals, listReimbursementDraftFiles, replaceReimbursementRelatedApprovals, updateReimbursementDraft,
   updateReimbursementDraftFile, uploadReimbursementDraftFile,
 } from '@/api/reimbursements'
+import { deferred } from '@/tests/deferred'
 import { noSubsidyReceiptInputFixture, reimbursementFileFixture, savedExpenseReadbackFixture } from '@/tests/fixtures/reimbursements'
 import type { ReimbursementDraft } from '@/types/reimbursements'
 

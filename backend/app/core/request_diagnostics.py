@@ -694,7 +694,8 @@ class DiagnosticLogHandler(logging.Handler):
         "app.integrations.dingtalk.client", "app.integrations.dingtalk.usage",
     })
     _SOURCE_LOGGERS = frozenset({
-        "app.services.general_approval_browser", "app.services.reimbursement_options_reader",
+        "app.services.oa.general_approval_browser",
+        "app.services.reimbursement.reimbursement_options_reader",
     })
     logger_names = _DINGTALK_LOGGERS | _SOURCE_LOGGERS
 

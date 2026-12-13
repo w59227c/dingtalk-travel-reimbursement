@@ -1,5 +1,5 @@
 import { computed, nextTick, reactive, ref, watch } from 'vue'
-import { useMaterialPreview } from '../useMaterialPreview'
+import { useMaterialPreview } from '../preview/useMaterialPreview'
 import { type ProofKind, useExpenseMaterialPicker } from '../useExpenseMaterialPicker'
 import { type ManualReceiptTarget } from './materialUploadBatch'
 import { apiErrorMessage } from '@/api/errors'

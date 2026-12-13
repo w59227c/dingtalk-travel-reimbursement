@@ -72,16 +72,6 @@ export function draft(revision = 1, id = 'draft-1'): ReimbursementDraft {
   }
 }
 
-export function deferred<T>() {
-  let resolve!: (value: T) => void
-  let reject!: (reason: unknown) => void
-  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
-    resolve = resolvePromise
-    reject = rejectPromise
-  })
-  return { promise, resolve, reject }
-}
-
 export function serverFile(
   id: string,
   name: string,

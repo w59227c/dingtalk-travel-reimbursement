@@ -1,6 +1,5 @@
 import {
   confirmProofSelection,
-  deferred,
   draft,
   editorItineraryLabel,
   materialEditor,
@@ -33,6 +32,7 @@ import ActionableAlert from '@/components/ActionableAlert.vue'
 import { useExpenseStore } from '@/stores/expense'
 import { useAuthStore } from '@/stores/auth'
 import { useReimbursementDraftStore } from '@/stores/reimbursementDraft'
+import { deferred } from '@/tests/deferred'
 import type { ItineraryOcrResult } from '@/types/receipts'
 import { receiptOcrResult } from '@/types/reimbursements'
 import type { ReimbursementDraft, ReimbursementDraftFile } from '@/types/reimbursements'

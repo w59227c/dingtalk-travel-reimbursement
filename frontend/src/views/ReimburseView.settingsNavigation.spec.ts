@@ -1,6 +1,6 @@
 import {
   ExpenseItemsCardStub, ExpenseSummaryCardStub, TripSubsidyCardStub, TravelApprovalSelectorStub,
-  deferred, server, sessions, setupReimburseViewTest, visibleButton,
+  server, sessions, setupReimburseViewTest, visibleButton,
 } from './ReimburseView.test-support'
 import ElementPlus from 'element-plus'
 import { flushPromises, mount } from '@vue/test-utils'
@@ -14,6 +14,7 @@ import { updateReimbursementDraft, uploadReimbursementDraftFile } from '@/api/re
 import { useAuthStore } from '@/stores/auth'
 import { useExpenseStore } from '@/stores/expense'
 import { useReimbursementDraftStore } from '@/stores/reimbursementDraft'
+import { deferred } from '@/tests/deferred'
 import { noSubsidyReceiptInputFixture } from '@/tests/fixtures/reimbursements'
 
 vi.mock('@/views/SettingsAdminView.vue', () => { throw new Error('Synthetic missing settings chunk') })

@@ -15,7 +15,7 @@ from app.database.session import get_db
 from app.domain.categories import CATEGORY_BY_ID, ExpenseCategory
 from app.models.receipt_keyword import ReceiptKeywordMapping
 from app.schemas.common import success
-from app.services.receipt_keywords import (
+from app.services.materials.receipt_keywords import (
     MAX_RECEIPT_KEYWORD_MAPPINGS,
     normalize_receipt_keyword,
     receipt_keyword_snapshot,

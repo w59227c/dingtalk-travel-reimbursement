@@ -168,7 +168,7 @@ from app.domain.expenses import calculate_expense_totals
 from app.schemas.reimbursements import ReimbursementDraftInput
 from app.services.document_preview import render_workbook_pdf
 from app.services.excel_generator import ResolvedProject, generate_expense_workbook
-from app.services.reimbursement_drafts import complete_expense_items
+from app.services.reimbursement.reimbursement_drafts import complete_expense_items
 
 # Exercise word wrapping, hard line breaks and currency width using the image fonts.
 spaced = [
