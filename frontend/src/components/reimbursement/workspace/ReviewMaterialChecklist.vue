@@ -187,8 +187,12 @@ watch([materialChecklistGroups, props.sessionScope, () => drafts.currentDraft?.i
 .material-checklist-group :deep(.el-alert__title) { font-weight: 600; }
 .material-checklist-detail { display: block; color: var(--expense-warning-text-color); font-weight: 400; }
 .material-checklist-group :deep(.el-alert__icon) { align-self: start; }
-.material-checklist-list { display: grid; gap: 4px; margin-block-start: 4px; }
+.material-checklist-list { display: grid; gap: 2px; margin-block-start: 4px; }
 .material-checklist-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; }
+.material-checklist-row + .material-checklist-row {
+  border-block-start: 1px solid var(--el-color-warning-light-8);
+  padding-block-start: 2px;
+}
 .material-checklist-detail-part { display: inline-block; max-inline-size: 100%; }
 @container actionable-alert (width < 360px) {
   .material-checklist-row .el-button { min-height: 36px; align-self: start; }

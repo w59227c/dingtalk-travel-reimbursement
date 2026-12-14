@@ -227,43 +227,57 @@ describe('subsidies across approval changes', () => {
     },
   )
 
-  it.each([false, true].flatMap(mobile => [false, true].map(hasId => ({ mobile, hasId }))))(
-    'keeps a legacy selection through clear, reload and relink until explicitly restarted, mobile=$mobile hasId=$hasId',
-    async ({ mobile, hasId }) => {
+  it.each([false, true].flatMap(mobile => [
+    { hasId: false, single: false }, { hasId: true, single: false },
+    { hasId: false, single: true }, { hasId: true, single: true },
+  ].map(legacy => ({ mobile, ...legacy }))))(
+    'keeps legacy attendance through removal, reload and relink, mobile=$mobile hasId=$hasId single=$single',
+    async ({ mobile, hasId, single }) => {
       vi.useFakeTimers()
       cityCalendar([2026])
+      const originalId = hasId || single ? 'old-A' : undefined
       const trip = { tripType: 'same_city_project' as const, startDate: linkedApproval.startDate, startTime: '09:00',
         endDate: linkedApproval.endDate, endTime: '18:00', attendanceDates: [linkedApproval.startDate],
         ...(hasId ? { relatedApprovalId: 'old-A' } : {}) }
-      server.draft = reimbursementDraftFixture({ relatedApprovalCount: 2,
-        relatedApprovals: ['old-A', 'old-B'].map(processInstanceId => ({ ...linkedApproval, processInstanceId })),
+      const ids = single ? ['old-A'] : ['old-A', 'old-B']
+      server.draft = reimbursementDraftFixture({ relatedApprovalCount: ids.length,
+        relatedApprovals: ids.map(processInstanceId => ({ ...linkedApproval, processInstanceId })),
         input: { ...baseInput, accountingSourceVerified: true, trip,
           editingState: hasId ? { includeSubsidy: true, trip: { ...trip, relatedApprovalId: undefined }, trips: [] } : undefined } })
       // The approval transaction can persist the review marker before the first
       // autosave. A historical input may have had no editingState at all.
-      vi.mocked(replaceReimbursementRelatedApprovals).mockImplementationOnce(async (_id, revision) => {
+      const removeLast = async (_id: string, revision: number) => {
         server.draft = { ...server.draft, revision: revision + 1, relatedApprovals: [], relatedApprovalCount: 0,
-          input: { ...server.draft.input, companyValue: '', budgetCodeValue: '', accountingSourceVerified: false,
-            editingState: { includeSubsidy: true, legacySubsidyReviewRequired: true, trips: [],
-              trip: { ...trip, relatedApprovalId: null, policyConfirmed: false, confirmedEffectiveDays: '', noSubsidyException: false } },
+          input: { ...server.draft.input, companyValue: '', budgetCodeValue: '', accountingSourceVerified: false, trip: null,
+            editingState: { includeSubsidy: false, legacySubsidyReviewRequired: true, trips: [],
+              trip: { ...trip, relatedApprovalId: originalId ?? null, policyConfirmed: false, confirmedEffectiveDays: '', noSubsidyException: false } },
           } as unknown as ReimbursementDraftInput }
         return server.draft
-      })
-      vi.spyOn(ElMessageBox, 'confirm').mockResolvedValueOnce('confirm' as never)
-        .mockRejectedValueOnce('cancel').mockResolvedValueOnce('confirm' as never)
+      }
+      const confirm = vi.spyOn(ElMessageBox, 'confirm')
+      confirm.mockRejectedValueOnce('cancel').mockResolvedValueOnce('confirm' as never)
       const original = await open(mobile)
       try {
-        await visibleButton(original.wrapper, '清空已选审批').trigger('click')
+        if (!single) await select(original.wrapper, [server.draft.relatedApprovals[0]!])
+        vi.mocked(replaceReimbursementRelatedApprovals).mockImplementationOnce(removeLast)
+        original.wrapper.getComponent(TravelApprovalSelectorStub).vm.$emit('update:modelValue', [])
         await autosave()
         expect(server.draft.relatedApprovals).toEqual([])
         expect(original.wrapper.find('[data-testid="autosave-error"]').exists()).toBe(false)
         expect(server.draft.input.editingState?.legacySubsidyReviewRequired).toBe(true)
+        expect(original.expense.includeSubsidy).toBe(false)
+        expect(original.expense.legacySubsidyReviewRequired).toBe(true)
+        expect(original.expense.trip.relatedApprovalId).toBe(originalId)
+        expect(server.draft.input.editingState?.includeSubsidy).toBe(false)
         expect(server.draft.input.editingState?.trip).toMatchObject(trip)
       } finally { original.wrapper.unmount() }
       const reopened = await open(mobile)
       try {
         await autosave()
         await select(reopened.wrapper, [linkedApproval])
+        expect(reopened.expense.includeSubsidy).toBe(false)
+        await reopened.wrapper.get('[role="switch"][aria-label="申请出差补助"]').trigger('click')
+        await autosave()
         expect(reopened.expense.tripPayloads()).toEqual([])
         expect(reopened.expense.policyInputError).toContain('核对旧稿')
         expect(server.draft.input.editingState?.trip).toMatchObject(trip)
@@ -303,4 +317,56 @@ describe('subsidies across approval changes', () => {
       expect(wrapper.find('[data-testid="restart-legacy-subsidy"]').exists()).toBe(true)
     } finally { wrapper.unmount() }
   })
+
+  it.each([false, true].flatMap(mobile => [
+    { linked: false, active: false }, { linked: false, active: true }, { linked: true, active: false },
+  ].map(state => ({ mobile, ...state }))))(
+    'reviews detached business hours with a same-date approval, mobile=$mobile linked=$linked active=$active',
+    async ({ mobile, linked, active }) => {
+      vi.useFakeTimers()
+      const approval = { ...linkedApproval, subsidyTripType: 'business' as const }
+      const trip = { tripType: 'business' as const, startDate: approval.startDate, startTime: '18:00',
+        endDate: approval.endDate, endTime: '09:00' }
+      // This is a saved draft from before approvals could retain the old trip's source.
+      server.draft = reimbursementDraftFixture({
+        relatedApprovalCount: linked ? 1 : 0, relatedApprovals: linked ? [approval] : [],
+        input: { ...baseInput, accountingSourceVerified: linked, trip: active ? trip : null, trips: [],
+          editingState: active ? undefined : { includeSubsidy: false, trip, trips: [] } },
+      })
+      const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValueOnce('confirm' as never)
+      const { wrapper, expense } = await open(mobile)
+      try {
+        expect(expense.includeSubsidy).toBe(active)
+        if (!active) expect(expense.displaySubsidyTotal).toBe('0.00')
+        if (!linked) {
+          vi.mocked(replaceReimbursementRelatedApprovals).mockImplementationOnce(async (_id, revision) => {
+            server.draft = { ...server.draft, revision: revision + 1, relatedApprovalCount: 1,
+              relatedApprovals: [approval], input: { ...server.draft.input, accountingSourceVerified: true,
+                editingState: { includeSubsidy: active, legacySubsidyReviewRequired: true, trip, trips: [] } },
+            }
+            return server.draft
+          })
+          wrapper.getComponent(TravelApprovalSelectorStub).vm.$emit('update:modelValue', [selection])
+          await autosave()
+          expect(wrapper.find('[data-testid="autosave-error"]').exists()).toBe(false)
+          expect(expense.legacySubsidyReviewRequired).toBe(true)
+        }
+        if (!active) await wrapper.get('[role="switch"][aria-label="申请出差补助"]').trigger('click')
+        await vi.dynamicImportSettled()
+        await autosave()
+        expect(expense.tripPayloads()).toEqual([])
+        expect(server.draft.input.editingState).toMatchObject({ legacySubsidyReviewRequired: true, trip })
+        expect(wrapper.text()).toContain(`${approval.startDate} 下午 至 ${approval.endDate} 上午`)
+        await wrapper.get('[data-testid="restart-legacy-subsidy"]').trigger('click')
+        await autosave()
+        expect(expense.tripPayloads()).toMatchObject([{
+          relatedApprovalId: approval.processInstanceId, startTime: '09:00', endTime: '18:00',
+        }])
+        expect(server.draft.input.editingState).not.toHaveProperty('legacySubsidyReviewRequired')
+      } finally {
+        wrapper.unmount()
+        confirm.mockRestore()
+      }
+    },
+  )
 })

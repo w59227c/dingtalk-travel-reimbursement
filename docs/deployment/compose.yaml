@@ -2,7 +2,7 @@ name: dingtalk-travel-reimbursement
 
 services:
   backend:
-    image: ghcr.io/w59227c/dingtalk-travel-reimbursement-backend:${IMAGE_TAG:-main}
+    image: ghcr.io/w59227c/dingtalk-travel-reimbursement-backend:${IMAGE_TAG:?Set IMAGE_TAG to the release manifest image_tag}
     platform: linux/amd64
     env_file:
       - ${APP_ENV_FILE:-.env}
@@ -43,7 +43,7 @@ services:
     restart: unless-stopped
 
   web:
-    image: ghcr.io/w59227c/dingtalk-travel-reimbursement-web:${IMAGE_TAG:-main}
+    image: ghcr.io/w59227c/dingtalk-travel-reimbursement-web:${IMAGE_TAG:?Set IMAGE_TAG to the release manifest image_tag}
     platform: linux/amd64
     depends_on:
       backend:

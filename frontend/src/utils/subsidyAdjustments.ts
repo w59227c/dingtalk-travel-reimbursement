@@ -1,5 +1,6 @@
 import type { ExcludedPeriodInput, SubsidyAdjustmentType, TripInput } from '@/types/expenses'
 import { tripPeriodFromTime } from '@/utils/tripPeriod'
+import { parseCalendarDate } from '@/utils/calendarDate'
 
 export const INCOMPLETE_SUBSIDY_PERIOD = '请补齐每个非补助时段的日期和出发时段'
 
@@ -19,9 +20,9 @@ export function adjustmentPayload(value: ExcludedPeriodInput): ExcludedPeriodInp
 
 export function subsidyHalfDayIndex(day: string | undefined, clock: string | undefined): number | null {
   const period = tripPeriodFromTime(clock)
-  if (!day || day.startsWith('0000') || !/^\d{4}-\d{2}-\d{2}$/.test(day) || !period) return null
-  const parsed = new Date(`${day}T00:00:00Z`)
-  if (!Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== day) return null
+  if (!period || day?.startsWith('0000')) return null
+  const parsed = parseCalendarDate(day)
+  if (!parsed) return null
   return parsed.getTime() / 86_400_000 * 2 + (period === 'afternoon' ? 1 : 0)
 }
 

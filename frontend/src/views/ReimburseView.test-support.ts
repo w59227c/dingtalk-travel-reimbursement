@@ -248,12 +248,27 @@ function installServerMocks(): void {
   vi.mocked(replaceReimbursementRelatedApprovals).mockImplementation(
     async (_draftId, expectedRevision, selections) => {
       const hasSelection = selections.length > 0
+      const cleared = !hasSelection && server.draft.relatedApprovals.length > 0
+      const input = { ...server.draft.input, companyValue: hasSelection ? '北京' : '',
+        budgetCodeValue: hasSelection ? 'DEMO-001' : '', accountingSourceVerified: hasSelection }
+      if (cleared) {
+        const legacy = input.trip ?? input.trips?.[0]
+        if (input.editingState) {
+          input.editingState = { ...input.editingState, includeSubsidy: false }
+        } else if (legacy) {
+          input.editingState = { includeSubsidy: false, trip: legacy, trips: input.trips ?? [] }
+        }
+        input.trip = null
+        delete input.trips
+      }
+      const totals = server.draft.totals
       server.draft = {
         ...server.draft,
         status: 'DRAFT',
         revision: expectedRevision + 1,
         relatedApprovalCount: selections.length,
-        input: { ...server.draft.input, companyValue: hasSelection ? '北京' : '', budgetCodeValue: hasSelection ? 'DEMO-001' : '', accountingSourceVerified: hasSelection },
+        input,
+        totals: cleared ? { ...totals, subsidy: null, subsidies: [], subsidyTotal: '0.00', totalAmount: totals.expenseTotal } : totals,
         relatedApprovals: hasSelection ? [linkedApproval] : [],
         relatedApprovalSummary: hasSelection
           ? { count: 1, startDate: linkedApproval.startDate, endDate: linkedApproval.endDate }

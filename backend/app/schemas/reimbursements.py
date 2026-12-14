@@ -8,6 +8,7 @@ from pydantic import (
     ConfigDict,
     Field,
     StringConstraints,
+    TypeAdapter,
     field_validator,
     model_validator,
 )
@@ -22,10 +23,17 @@ from app.domain.money import (
 from app.domain.subsidy import MAX_ATTENDANCE_DATES, AdjustmentType
 from app.models.reimbursement import ReimbursementKind
 from app.schemas.excel import ExcelGenerateRequest, ManualProjectInput, SelectedProjectInput
-from app.schemas.expenses import MAX_EXPENSE_ITEMS_HARD_LIMIT, TripPurpose
+from app.schemas.expenses import (
+    MAX_CONFIRMED_EFFECTIVE_DAYS,
+    MAX_EXPENSE_ITEMS_HARD_LIMIT,
+    TripPurpose,
+)
 from app.schemas.primitives import DecimalString, StrictCalendarDate
 
 MAX_RELATED_APPROVALS = 20
+_LEGACY_EFFECTIVE_DAYS = TypeAdapter(
+    Annotated[DecimalString, Field(ge=0, le=MAX_CONFIRMED_EFFECTIVE_DAYS)]
+)
 CURRENT_OCR_DISPOSITION_VERSION = 1
 RailType = Literal["high_speed", "emu", "regular", "unknown"]
 
@@ -81,7 +89,7 @@ class ReimbursementEditingTripInput(BaseModel):
         max_length=100,
         exclude_if=lambda value: not value,
     )
-    confirmed_effective_days: str = Field(default="", alias="confirmedEffectiveDays", max_length=32)
+    confirmed_effective_days: str = Field(default="", alias="confirmedEffectiveDays")
     no_subsidy_exception: bool = Field(default=False, alias="noSubsidyException")
     manual_subsidy_amount: str | None = Field(
         default=None,
@@ -89,6 +97,15 @@ class ReimbursementEditingTripInput(BaseModel):
         max_length=32,
         exclude_if=lambda value: value is None,
     )
+
+    @field_validator("confirmed_effective_days")
+    @classmethod
+    def allow_exact_legacy_effective_days(cls, value: str) -> str:
+        # Long values can come from old calculation input. Preserve their precision
+        # while keeping the edit field's normal length limit for unfinished text.
+        if len(value) > 32:
+            _LEGACY_EFFECTIVE_DAYS.validate_python(value)
+        return value
 
 
 class ReimbursementEditingStateInput(BaseModel):

@@ -220,7 +220,7 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     await flushPromises()
     if (mobile) await wrapper.get('button[aria-label="筛选审批"]').trigger('click')
     expect(wrapper.get('.travel-query-help').text()).toContain('默认最近 30 天，单次最多 30 天')
-    expect(wrapper.get('.travel-query-help').text()).toContain('最近 365 个自然日')
+    expect(wrapper.get('.travel-query-help').text()).toContain('可查近 365 天')
     expect(listGeneralApprovals).toHaveBeenCalledTimes(1)
     const picker = wrapper.getComponent({ name: 'ElDatePicker' })
     expect(picker.props('modelValue')).toEqual(['2026-10-27', '2026-11-25'])

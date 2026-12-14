@@ -3,17 +3,12 @@ import { isCurrentItineraryOcrResult, type OcrReceiptCandidate } from '@/types/r
 import { receiptOcrResult, type ReimbursementDraftFile } from '@/types/reimbursements'
 import { isActiveProof } from './expenseProofs'
 import { moneyToCents } from './money'
+import { parseCalendarDate } from './calendarDate'
 
 export type ExpenseReviewField = 'category' | 'date' | 'description' | 'amount' | 'itinerary'
 export interface ExpenseReviewHint { code: string; field: ExpenseReviewField; message: string }
 const DATE_PLACEHOLDERS = ['INVOICE_DATE_USED_AS_OCCURRENCE', 'QR_ISSUE_DATE_USED']
 const DERIVED_WARNINGS = ['ITINERARY_AMOUNT_MISMATCH', 'ITINERARY_DATE_MISMATCH', 'ITINERARY_IDENTIFIER_MISMATCH']
-
-function calendarDate(value: string | undefined | null): boolean {
-  if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false
-  const date = new Date(`${value}T00:00:00Z`)
-  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value
-}
 
 function itineraryEvidence(item: ExpenseItem, files: readonly ReimbursementDraftFile[], source: OcrReceiptCandidate | null, allowPurged: boolean) {
   const ids = item.itineraryFileIds ?? []
@@ -45,7 +40,7 @@ function itineraryEvidence(item: ExpenseItem, files: readonly ReimbursementDraft
     })
   })
   const dates = new Set(trips.map(trip => trip.date))
-  const date = dates.size === 1 && calendarDate(trips[0]?.date) ? trips[0]!.date : null
+  const date = dates.size === 1 && parseCalendarDate(trips[0]?.date) ? trips[0]!.date : null
   // A multi-trip PDF can be shared by several expenses: its whole total is not
   // proof of the amount belonging to any one expense.
   const singleTripFiles = clean.every(result => result.trips.length === 1
@@ -66,7 +61,7 @@ export function expenseReviewWarnings(item: ExpenseItem, files: readonly Reimbur
     && !['CURRENCY_REQUIRES_REVIEW', 'MISSING_ORIGINAL_AMOUNT', 'AMBIGUOUS_ORIGINAL_AMOUNT',
       'FOREIGN_CURRENCY_REQUIRES_CONFIRMATION', 'FOREIGN_CURRENCY_REQUIRES_CNY_AMOUNT'].includes(code)))
   if (source?.status === 'failed') warnings.add('MANUAL_REVIEW_REQUIRED')
-  const validDate = calendarDate(item.date)
+  const validDate = parseCalendarDate(item.date)
   const completeDate = validDate && Boolean(item.displayDate.trim())
   const amount = moneyToCents(item.amount)
   const proof = itineraryEvidence(item, files, source, sourceFile?.status === 'PURGED')

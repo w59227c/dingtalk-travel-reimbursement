@@ -57,6 +57,12 @@
   margin-top: 14px;
 }
 
+.el-empty.approval-query-empty {
+  --el-empty-padding: 16px 0;
+  --el-empty-description-margin-top: 8px;
+  --el-empty-bottom-margin-top: 10px;
+}
+
 .travel-approval-list {
   display: grid;
   gap: 10px;
@@ -75,6 +81,15 @@
   padding: 13px 14px;
   border: 1px solid var(--el-border-color);
   border-radius: 10px;
+  line-height: 1.45;
+}
+
+/* Align the visible box with the first title line while keeping the full click area. */
+.travel-approval-row > :deep(.el-checkbox) {
+  box-sizing: border-box;
+  align-items: flex-start;
+  padding-block-start: calc((1lh - var(--el-checkbox-input-height)) / 2);
+  font-size: inherit;
 }
 
 /* Keep the native focus target inside the part of the checkbox the user can click. */
@@ -99,7 +114,6 @@
   min-width: 0;
   gap: 5px;
   color: var(--el-text-color-regular);
-  line-height: 1.45;
 }
 
 .approval-business-id { font-size: var(--expense-font-size-meta); }

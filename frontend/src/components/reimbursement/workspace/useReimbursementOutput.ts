@@ -50,7 +50,7 @@ export function useReimbursementOutput(
     mobileStep, materialStep, reimbursementPage, restoreWorkspaceFocus, selectMobileStep,
   } = viewport
 
-  const { materialSubmissionIssues, hasActiveMaterials, hasValidSubsidy, excelOnlySubmission,
+  const { materialSubmissionIssues, hasActiveMaterials, hasValidSubsidy, hasClaimContent, excelOnlySubmission,
     missingMaterialsByItem, missingMaterialItems } = materials
 
   const generalApprovalOpen = ref(false)
@@ -71,7 +71,8 @@ export function useReimbursementOutput(
   let attachmentTrigger: HTMLElement | null = null
 
   function showAttachmentPreview(kind: ReviewAttachmentKind, trigger: HTMLElement | null): void {
-    if (attachmentPreview.value || !drafts.currentDraft) return
+    const draft = drafts.currentDraft
+    if (attachmentPreview.value || !draft || (!hasClaimContent.value && draft.status !== 'LOCKED')) return
     attachmentTrigger = trigger
     attachmentPreview.value = { name: attachmentLabels[kind], kind }
     attachmentPreviewVisible.value = true
@@ -103,7 +104,7 @@ export function useReimbursementOutput(
     accountingChanged: Boolean(accountingOptionsChanged.value), approvalReconfirmationRequired: needsApprovalReconfirmation.value,
     approvalVerificationPending: relatedApprovalVerificationPending.value,
     companySelected: Boolean(companyValue.value), budgetSelected: Boolean(budgetCodeValue.value),
-    expenseCount: expense.items.length, itemReadinessError: expense.itemReadinessError,
+    expenseCount: expense.items.length, hasValidSubsidy: hasValidSubsidy.value, itemReadinessError: expense.itemReadinessError,
     subsidyInputError: subsidyInputError.value, subsidyCalculationReason: expense.subsidyCalculationReason,
     serviceReason: submissionServiceReason.value, hasActiveMaterials: hasActiveMaterials.value,
     pendingUploadCount: drafts.pendingUploads.length, materialIssueCount: materialSubmissionIssues.value.length,
@@ -133,6 +134,9 @@ export function useReimbursementOutput(
     const issue = (message: string, step: number, itemId?: string, fileId?: string) => ({ message, step, itemId, fileId })
     if (localUploadFailureReason.value) return { message: localUploadFailureReason.value, step: materialStep.value, upload: 'failed' }
     if (generalCompanyError.value || generalBudgetError.value) return issue(generalCompanyError.value || generalBudgetError.value, 0)
+    if (!hasClaimContent.value) {
+      return issue(isGeneral.value ? '请添加费用明细' : '请添加费用明细或申请有效的出差补助', materialStep.value)
+    }
     if (!companyOptions.value.some((option) => option.value === companyValue.value)) {
       return issue(isGeneral.value ? '请选择报销主体' : '请选择所属公司', 0)
     }
@@ -142,9 +146,6 @@ export function useReimbursementOutput(
     }
     if (expense.subsidyCalculationReason) return issue(expense.subsidyCalculationReason, 1)
     if (!isGeneral.value && expense.items.length && (expense.categoryLoadError || !expense.categories.length)) return issue('请先加载费用类别', materialStep.value)
-    if (!expense.items.length && !hasValidSubsidy.value) {
-      return issue(isGeneral.value ? '请添加费用明细' : '请添加费用明细或申请有效的出差补助', materialStep.value)
-    }
     if (expense.itemReadinessError) return issue(expense.itemReadinessError, materialStep.value)
     if (materialSubmissionIssues.value.length) {
       const material = materialSubmissionIssues.value[0]!
@@ -183,7 +184,11 @@ export function useReimbursementOutput(
   async function confirmAndSubmit(): Promise<void> {
     if (submissionButtonReason.value) return
     const error = validateSubmission()
-    if (error) { shortNotice.warning(error.message); await revealValidationIssue(error); return }
+    if (error) {
+      shortNotice.warning(error.message)
+      await revealValidationIssue(error)
+      return
+    }
     const scope = sessionScope(), draftId = drafts.currentDraft?.id
     const acceptsSubmit = () => isCurrentDraft(scope, draftId)
     const confirmedInput = inputSignature(currentFormInput.value)

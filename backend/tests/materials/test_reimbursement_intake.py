@@ -105,7 +105,9 @@ def test_budget_option_ignores_client_project_and_full_label_reaches_excel(
     )
     client = client_factory(auth_mock_enabled=True)
     headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
-    response = _create(client, headers, {**_input(), "project": {"mode": "selected", "id": 999999}})
+    response = _create(client, headers, {
+        **_input(), "trip": None, "project": {"mode": "selected", "id": 999999},
+    })
     assert response.status_code == 201, response.text
     data = response.json()["data"]
     assert data["input"]["project"] is None

@@ -1,6 +1,6 @@
 import axios from 'axios'
 import { defineStore } from 'pinia'
-import { computed, reactive, ref } from 'vue'
+import { computed, reactive, ref, shallowRef } from 'vue'
 
 import { calculateTotals, getExpenseCategories } from '@/api/expenses'
 import { apiErrorCode, withApiErrorRequestId } from '@/api/errors'
@@ -9,6 +9,7 @@ import type {
   ExpenseItem,
   ExpenseTotals,
   ExcludedPeriodInput,
+  SubsidyResult,
   TripInput,
   TripType,
 } from '@/types/expenses'
@@ -26,7 +27,7 @@ import { MAX_REIMBURSEMENT_CENTS, centsToMoney, moneyToCents } from '@/utils/mon
 import { DEFAULT_RECEIPT_LIMITS } from '@/utils/receiptFiles'
 import { inputSignature } from '@/utils/reimbursementInput'
 import { TRIP_PERIOD_TIME, tripPeriodFromTime } from '@/utils/tripPeriod'
-import { carrySubsidyAdjustments, groupOverlappingSubsidyTrips } from '@/utils/subsidyTripGroups'
+import { carrySubsidyAdjustments, groupOverlappingSubsidyTrips, subsidyGroupSignature, type SubsidyTripGroup } from '@/utils/subsidyTripGroups'
 import { adjustmentPayload, adjustmentValidationError } from '@/utils/subsidyAdjustments'
 import { attendanceInputError, missingAttendanceYears, syncCityAttendance } from '@/utils/attendanceDates'
 import { subsidyWindow } from '@/utils/subsidyWindow'
@@ -136,6 +137,8 @@ export const useExpenseStore = defineStore('expense', () => {
   const categoriesLoading = ref(false)
   const categoryLoadError = ref('')
   const totals = ref<ExpenseTotals | null>(null)
+  const subsidyPreviews = shallowRef(new Map<string, { signature: string; result: SubsidyResult }>())
+  const subsidyPreviewFailures = shallowRef(new Set<string>())
   const calculating = ref(false)
   const calculationError = ref('')
   let calculationVersion = 0
@@ -167,8 +170,7 @@ export const useExpenseStore = defineStore('expense', () => {
     if (pendingAdjustmentGroups.value.length) return '审批变更后，请先核对原补助调整'
     const groups = groupOverlappingSubsidyTrips(subsidyTrips.value.length ? subsidyTrips.value : [trip])
     for (const [groupIndex, group] of groups.entries()) {
-      const error = (trip.tripType === 'same_city_project' && attendanceInputError(group, attendanceCalendar.value))
-        || adjustmentValidationError(group)
+      const error = subsidyGroupInputError(group)
       if (error) return error.includes('重叠') ? `补助 ${groupIndex + 1} 的${error}` : error
     }
     return ''
@@ -271,6 +273,24 @@ export const useExpenseStore = defineStore('expense', () => {
     calculatedSignature.value = ''
   }
 
+  function subsidyGroupInputError(group: SubsidyTripGroup): string {
+    return (trip.tripType === 'same_city_project' && attendanceInputError(group, attendanceCalendar.value))
+      || adjustmentValidationError(group)
+  }
+
+  function replaceSubsidyPreviews(calculation: ExpenseTotals | null, partialGroups?: SubsidyTripGroup[]): void {
+    const previews = new Map(partialGroups ? subsidyPreviews.value : undefined)
+    const groups = partialGroups ?? groupOverlappingSubsidyTrips(subsidyTrips.value)
+    const results = calculation?.subsidies ?? (calculation?.subsidy ? [calculation.subsidy] : [])
+    for (const group of groups) {
+      const result = results.find(row => row.relatedApprovalId
+        && group.trips.some(trip => trip.relatedApprovalId === row.relatedApprovalId))
+        ?? (groups.length === 1 && !results[0]?.relatedApprovalId ? results[0] : undefined)
+      if (result) previews.set(group.key, { signature: subsidyGroupSignature(group), result })
+    }
+    subsidyPreviews.value = previews
+  }
+
   function calculationSignature(payload: TripInput | readonly TripInput[] | null): string {
     return JSON.stringify({
       trips: Array.isArray(payload) ? payload : payload ? [payload] : [],
@@ -294,54 +314,31 @@ export const useExpenseStore = defineStore('expense', () => {
     if (!includeSubsidy.value) return []
     if (['project', 'internal', 'overseas'].includes(trip.tripType)) return []
     if (excludedPeriodInputError.value) return []
-    function exclusions(values: ExcludedPeriodInput[] | undefined): Pick<TripInput, 'excludedPeriods'> {
-      return values?.length ? { excludedPeriods: values.map(adjustmentPayload) } : {}
-    }
-    if (subsidyTrips.value.length) {
-      return subsidyTrips.value.flatMap((item) => {
-        const startPeriod = tripPeriodFromTime(item.startTime)
-        const endPeriod = tripPeriodFromTime(item.endTime)
-        if (!item.relatedApprovalId || !item.startDate || !item.endDate || !startPeriod || !endPeriod) {
-          return []
-        }
-        const payload: TripInput = {
-          relatedApprovalId: item.relatedApprovalId,
-          tripType: trip.tripType,
-          startDate: item.startDate,
-          startTime: TRIP_PERIOD_TIME[startPeriod],
-          endDate: item.endDate,
-          endTime: TRIP_PERIOD_TIME[endPeriod],
-          ...exclusions(item.excludedPeriods),
-        }
-        if (trip.tripType === 'same_city_project') {
-          payload.policyConfirmed = Boolean(item.policyConfirmed)
-          payload.attendanceDates = [...item.attendanceDates!].sort()
-          payload.startTime = '09:00'
-          payload.endTime = '18:00'
-        }
-        return [payload]
-      })
-    }
-    const startPeriod = tripPeriodFromTime(trip.startTime)
-    const endPeriod = tripPeriodFromTime(trip.endTime)
-    if (
-      !trip.startDate ||
-      !trip.endDate ||
-      !startPeriod ||
-      !endPeriod
-    ) return []
+    return subsidyTrips.value.length ? subsidyTrips.value.flatMap(approvalTripPayload) : subsidyPayload(trip)
+  }
+
+  function approvalTripPayload(item: TripInput): TripInput[] {
+    return item.relatedApprovalId ? subsidyPayload(item, item.relatedApprovalId) : []
+  }
+
+  function subsidyPayload(item: TripInput, relatedApprovalId?: string): TripInput[] {
+    const startPeriod = tripPeriodFromTime(item.startTime)
+    const endPeriod = tripPeriodFromTime(item.endTime)
+    if (!item.startDate || !item.endDate || !startPeriod || !endPeriod) return []
     // Normalize both ends so exact source times cannot conflict within the same half-day.
     const payload: TripInput = {
+      ...(relatedApprovalId ? { relatedApprovalId } : {}),
       tripType: trip.tripType,
-      startDate: trip.startDate,
+      startDate: item.startDate,
       startTime: TRIP_PERIOD_TIME[startPeriod],
-      endDate: trip.endDate,
+      endDate: item.endDate,
       endTime: TRIP_PERIOD_TIME[endPeriod],
-      ...exclusions(trip.excludedPeriods),
+      ...(item.excludedPeriods?.length ? { excludedPeriods: item.excludedPeriods.map(adjustmentPayload) } : {}),
     }
     if (trip.tripType === 'same_city_project') {
-      payload.policyConfirmed = trip.policyConfirmed
-      payload.attendanceDates = [...trip.attendanceDates!].sort()
+      if (!item.attendanceDates) return []
+      payload.policyConfirmed = Boolean(item.policyConfirmed)
+      payload.attendanceDates = [...item.attendanceDates].sort()
       payload.startTime = '09:00'
       payload.endTime = '18:00'
     }
@@ -663,13 +660,16 @@ export const useExpenseStore = defineStore('expense', () => {
     const matches = (item: TripInput) => approval
       && (!item.relatedApprovalId || item.relatedApprovalId === approval.processInstanceId)
       && item.startDate === approval.startDate && item.endDate === approval.endDate
+    const hasOldInput = draft.input.trip || persistedTrip?.startDate || persistedTrip?.endDate
+      || persistedTrip?.attendanceDates !== undefined || persistedTrip?.excludedPeriods?.length
+    // Older saves could detach a single trip without recording its source.
     const pendingReview = draft.input.editingState?.legacySubsidyReviewRequired
+      || (approval && draft.input.editingState?.includeSubsidy === false
+        && !draft.input.trip && !persistedTrip?.relatedApprovalId && hasOldInput)
     if (single && !pendingReview && persistedTrip && approval && matches(persistedTrip)
       && (!draft.input.trip || matches(draft.input.trip))) {
       persistedTrips = [{ ...persistedTrip, relatedApprovalId: approval.processInstanceId }]
     }
-    const hasOldInput = draft.input.trip || persistedTrip?.startDate || persistedTrip?.endDate
-      || persistedTrip?.attendanceDates !== undefined || persistedTrip?.excludedPeriods?.length
     // An empty approval list can also be the result of clearing a legacy draft.
     // Re-linking a matching date range must not silently confirm the old input.
     legacySubsidyReviewRequired.value = Boolean(single && !persistedTrips.length && (pendingReview
@@ -787,6 +787,8 @@ export const useExpenseStore = defineStore('expense', () => {
     calculationVersion += 1
     const signature = calculationSignature(subsidyTrips.value.length ? tripPayloads() : tripPayload())
     calculatedSignature.value = totals.value ? signature : ''
+    replaceSubsidyPreviews(policyInputError.value ? null : totals.value)
+    subsidyPreviewFailures.value = new Set()
     exceededTotal.value = draft.totals.totalExceeded && !recovered.length
       ? { signature, message: TOTAL_LIMIT_ERROR } : null
   }
@@ -858,12 +860,15 @@ export const useExpenseStore = defineStore('expense', () => {
     const payload = subsidyTrips.value.length ? tripPayloads() : tripPayload()
     const version = ++calculationVersion
     calculatedSignature.value = ''
+    subsidyPreviewFailures.value = new Set()
     exceededTotal.value = null
     calculationError.value = includeSubsidy.value ? policyInputError.value : ''
     if (includeSubsidy.value && (policyInputError.value || !payload || (Array.isArray(payload)
       && payload.length !== subsidyTrips.value.length))) {
       totals.value = null
       calculating.value = false
+      if (!legacySubsidyReviewRequired.value && !pendingAdjustmentGroups.value.length
+        && !['project', 'internal', 'overseas'].includes(trip.tripType)) await refreshSubsidyPreviews(version)
       return
     }
     if (itemReadinessError.value) {
@@ -882,6 +887,7 @@ export const useExpenseStore = defineStore('expense', () => {
       if (acceptsResult()) {
         totals.value = result
         calculatedSignature.value = signature
+        replaceSubsidyPreviews(result)
       }
     } catch (error) {
       if (!acceptsResult()) return
@@ -901,6 +907,30 @@ export const useExpenseStore = defineStore('expense', () => {
     }
   }
 
+  async function refreshSubsidyPreviews(version: number): Promise<void> {
+    // This request fills only the editable cards. It can never make the whole draft current.
+    const groups = () => groupOverlappingSubsidyTrips(subsidyTrips.value)
+    const signatures = new Map<string, string>()
+    const payload = groups().flatMap(group => {
+      const signature = subsidyGroupSignature(group)
+      if (subsidyPreviews.value.get(group.key)?.signature === signature || subsidyGroupInputError(group)) return []
+      const rows = group.trips.flatMap(approvalTripPayload)
+      if (rows.length !== group.trips.length) return []
+      signatures.set(group.key, signature)
+      return rows
+    })
+    if (!payload.length) return
+    calculating.value = true
+    const result = await calculateTotals(payload, []).catch(() => null)
+    if (version === calculationVersion) {
+      calculating.value = false
+      const matching = groups().filter(group => signatures.get(group.key) === subsidyGroupSignature(group)
+        && !subsidyGroupInputError(group))
+      if (result) replaceSubsidyPreviews(result, matching)
+      else subsidyPreviewFailures.value = new Set(matching.map(group => group.key))
+    }
+  }
+
   const calculationsCurrent = computed(() => {
     if (snapshotLocked.value) return totals.value !== null
     const payload = subsidyTrips.value.length ? tripPayloads() : tripPayload()
@@ -911,7 +941,8 @@ export const useExpenseStore = defineStore('expense', () => {
     )
   })
   const pendingTotalLabel = computed(() => missingCalendarYears.value.length ? '待核对'
-    : includeSubsidy.value && !calculationsCurrent.value ? calculating.value ? '计算中…' : '待计算' : '')
+    : includeSubsidy.value && !calculationsCurrent.value
+      ? calculating.value && !policyInputError.value ? '计算中…' : '待计算' : '')
   const displayTotalLabel = computed(() => {
     if (expenseLimitError.value) return '超出上限'
     return pendingTotalLabel.value || (displayTotal.value === null ? '超出上限' : `¥${displayTotal.value}`)
@@ -972,7 +1003,11 @@ export const useExpenseStore = defineStore('expense', () => {
   }
 
   function setSubsidyIncluded(value: boolean): void {
+    calculationVersion += 1
+    calculating.value = false
     includeSubsidy.value = value
+    if (!value) subsidyPreviews.value = new Map()
+    subsidyPreviewFailures.value = new Set()
     invalidateCalculations()
     calculationError.value = ''
   }
@@ -1010,6 +1045,8 @@ export const useExpenseStore = defineStore('expense', () => {
     items.value = []
     dismissedOcrFileIds.value = []
     includeSubsidy.value = false
+    subsidyPreviews.value = new Map()
+    subsidyPreviewFailures.value = new Set()
     ocrUnavailable.value = false
     invalidateCalculations()
     calculating.value = false
@@ -1035,6 +1072,9 @@ export const useExpenseStore = defineStore('expense', () => {
     categoriesLoading,
     categoryLoadError,
     totals,
+    subsidyPreviews,
+    subsidyPreviewFailures,
+    subsidyGroupInputError,
     calculating,
     calculationError,
     projectCalendarDays,

@@ -35,14 +35,7 @@ const auth = useAuthStore()
     <div>
       <div class="hero-meta">
         <p class="eyebrow">
-          <span>钉钉工作台应用</span>
-          <span
-            v-if="auth.session?.user.userId && !mobile"
-            class="current-user-id"
-            :title="`当前 userId：${auth.session.user.userId}`"
-          >
-            userId：{{ auth.session.user.userId }}
-          </span>
+          钉钉工作台应用
         </p>
         <div class="hero-links">
           <RouterLink
@@ -187,15 +180,7 @@ p.reimbursement-switch-note {
 .hero-link:is(:disabled, .is-disabled):not(.is-loading) { color: var(--el-disabled-text-color); cursor: not-allowed; text-decoration: none; }
 .hero-link:hover:not(:disabled, .is-disabled, .is-loading) { color: var(--expense-action-hover-color); text-decoration: underline; text-underline-offset: 3px; }
 .hero-title { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; margin: 4px 0 12px; }
-.hero-title h1 { margin: 0; }
-.eyebrow { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.current-user-id {
-  color: var(--el-text-color-secondary);
-  font-size: var(--expense-font-size-meta);
-  font-weight: 400;
-  letter-spacing: 0;
-  overflow-wrap: anywhere;
-}
+.hero-title h1 { margin: 0; font-size: clamp(26px, 4vw, 36px); }
 .hero--mobile .hero-meta { gap: 8px; }
 .hero--mobile .hero-links { flex: none; flex-wrap: nowrap; gap: 10px; }
 .hero--mobile .hero-link { min-height: 40px; padding-block: 8px; }

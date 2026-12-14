@@ -205,12 +205,14 @@ def test_printed_description_reaches_the_last_line(client_factory, tmp_path):
     result = generate(client_factory(), {
         "project": {"mode": "manual", "text": "合成项目"},
         "items": [
-            item(description=description)
+            item(description=description, display_date="2026/06/30")
             for description in ("W" * 497 + "END", "x\r" * 44 + "FINISH", *SPACED_DESCRIPTIONS)
         ],
     })
     pdf = asyncio.run(render_workbook_pdf(result.content, tmp_path))
-    text = "".join("".join(p.extract_text().split()) for p in PdfReader(BytesIO(pdf)).pages)
+    pages = [page.extract_text() for page in PdfReader(BytesIO(pdf)).pages]
+    assert sum(page.count("2026/06/30") for page in pages) == 2 + len(SPACED_DESCRIPTIONS)
+    text = "".join("".join(page.split()) for page in pages)
     assert text.count("W") == 497 and "END" in text
     assert text.count("x") == 44 and "FINISH" in text
     assert text.count("A") == sum(value.count("A") for value in SPACED_DESCRIPTIONS)
@@ -218,15 +220,29 @@ def test_printed_description_reaches_the_last_line(client_factory, tmp_path):
     assert "DONE" in text
 
 
-def test_print_copy_formats_large_amounts_in_extended_sheet_only(client_factory, tmp_path):
+def test_print_copy_formats_fonts_dates_and_large_amounts_only(client_factory, tmp_path):
     result = generate(client_factory(), {
         "project": {"mode": "manual", "text": "合成项目"},
-        "items": [item(amount="1.00") for _ in range(51)] + [item(amount="999999999948.99")],
+        "items": [item(amount="1.00", display_date="2026/06/30") for _ in range(51)] + [
+            item(amount="999999999948.99", display_date="06/30 至 07/01"),
+        ],
     })
     path = tmp_path / "print.xlsx"
     _write_preview_workbook(result.content, path)
     original = open_result(result).active
     printed = load_workbook(path).active
+    for address in ("B1", "C2", "G2", "C4", "D4", "G56"):
+        assert original[address].font.name == "微软雅黑"
+        assert printed[address].font.name == "Noto Sans CJK SC"
+        assert printed[address].font.b == original[address].font.b
+    assert original["F2"].value == "报销项目"
+    assert printed["F2"].value == "报销\n项目"
+    for address in ("C3", "C4", "H4", "H56"):
+        assert original[address].alignment.wrap_text
+        assert not printed[address].alignment.wrap_text
+        assert printed[address].alignment.shrink_to_fit
+    assert printed["C4"].value == original["C4"].value == "2026/06/30"
+    assert printed["C55"].value == "06/30 至 07/01" and printed["C55"].alignment.wrap_text
     assert printed["G4"].number_format == original["G4"].number_format
     assert printed.page_setup.fitToWidth == 1
     for address, value in (("G55", 999999999948.99), ("G56", 999999999999.99)):

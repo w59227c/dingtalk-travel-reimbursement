@@ -97,9 +97,9 @@
 | `GET /api/reimbursements/drafts` | 按 `offset` 和 `limit` 分页读取元数据，默认从 0 开始取 50 笔，每页最多 100 笔。恢复当前单使用 `/workspace` |
 | `GET /api/reimbursements/submission-history` | 跨部门读取当前登录人发起的最近 10 笔 `SUBMITTED` 记录，返回原部门及冻结汇总 |
 | `GET /api/reimbursements/drafts/{draftId}` | 恢复填写内容、计算结果和已关联审批 |
-| `PUT /api/reimbursements/drafts/{draftId}` | 按 `expectedRevision` 自动保存完整或未完成的输入 |
+| `PUT /api/reimbursements/drafts/{draftId}` | 按 `expectedRevision` 自动保存完整或未完成的输入。无关联审批且已关闭补助的差旅草稿忽略表单携带的旧计补输入 |
 | `DELETE /api/reimbursements/drafts/{draftId}?expectedRevision=` | 删除未锁定草稿及其本地文件。上传仍在写入时返回 `409 / REIMBURSEMENT_FILE_BUSY`，等本次处理结束后重新读取版本再删除 |
-| `PUT /api/reimbursements/drafts/{draftId}/related-approvals` | 按查询窗口复核，按请求顺序原子替换并返回关联审批。`selections: []` 配合 `expectedRevision` 整组清空，保留原部门 |
+| `PUT /api/reimbursements/drafts/{draftId}/related-approvals` | 按查询窗口复核，按请求顺序原子替换并返回关联审批。核验失败时仍可提交原顺序的已保存审批严格子集，剩余审批标记待核验。新增审批、更改查询凭据或重新核验全部审批仍须通过完整核验。无关联审批的旧单段补助重新关联时标记待核对。移除最后一张以 `selections: []` 携带 `expectedRevision`，在同一事务关闭补助并清除计补输入，保留原部门 |
 | `GET /api/reimbursements/drafts/{draftId}/general-approvals` | 读取已关联的普通费用审批摘要。重复传 `instanceId` 可指定子集，部分失败时信封附带 `failures` 和 `requestId` |
 | `PUT /api/reimbursements/drafts/{draftId}/general-approvals` | 传 `expectedRevision` 和 `instanceIds`，复核后替换普通费用关联审批 |
 | `POST /api/reimbursements/drafts/{draftId}/review` | 实时刷新对应报销模板，校验选项及材料原件，普通费用另复核关联审批的归属和可读取性，通过后标记 `REVIEW_READY` |

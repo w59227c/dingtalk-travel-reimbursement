@@ -651,18 +651,18 @@ def test_delegated_list_and_save_require_executed_cc_to_current_operator(
     assert response.status_code == 201, response.text
     draft = response.json()["data"]
 
-    def save(instance_id):
+    def save(*instance_ids, revision=draft["revision"]):
         return operator.put(
             f"/api/reimbursements/drafts/{draft['id']}/related-approvals",
             headers=headers,
             json={
-                "expectedRevision": draft["revision"],
+                "expectedRevision": revision,
                 "selections": [
                     {
                         "profileKey": "domestic",
                         "processInstanceId": instance_id,
                         "queryWindow": listing["queryWindow"],
-                    }
+                    } for instance_id in instance_ids
                 ],
             },
         )
@@ -703,3 +703,24 @@ def test_delegated_list_and_save_require_executed_cc_to_current_operator(
     assert resumed.json()["data"]["status"] == "DRAFT"
     assert resumed.json()["data"]["revision"] == revision
     assert set(delegation_api.listed_origins) == {EMPLOYEE}
+
+    delegation_api.approvals.update({
+        key: _approval(key, recipient=OPERATOR) for key in ("yes", "another")
+    })
+    linked = save("yes", "another", revision=revision)
+    assert linked.status_code == 200, linked.text
+    for key in ("yes", "another"):
+        delegation_api.approvals[key] = _approval(key, recipient=SECOND_OPERATOR)
+    removed = save("another", revision=linked.json()["data"]["revision"])
+    assert removed.status_code == 200, removed.text
+    retained = removed.json()["data"]
+    assert [row["processInstanceId"] for row in retained["relatedApprovals"]] == ["another"]
+    assert retained["input"]["accountingSourceVerified"] is False
+    blocked = operator.post(
+        f"{draft_path}/excel-preview-ticket", headers=headers,
+        json={"expectedRevision": retained["revision"]},
+    )
+    assert blocked.status_code == 409, blocked.text
+    cleared = save(revision=retained["revision"])
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["data"]["relatedApprovals"] == []

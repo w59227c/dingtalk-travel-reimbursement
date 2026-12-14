@@ -26,6 +26,7 @@ const showReason = computed(() => {
   return !activity.initializing && !activity.switchingEmployee && !activity.saving && !delegationMaterialStatus.value
     && (availability.switchBlockReason || (!revoked && availability.switchRecheckReason))
 })
+const waiting = computed(() => showReason.value && props.availability.waitingForOperation)
 </script>
 
 <template>
@@ -33,6 +34,7 @@ const showReason = computed(() => {
     v-if="auth.session?.canDelegateReimbursements || auth.session?.operator"
     class="reimbursement-subject"
     aria-label="为谁报销"
+    :data-waiting="waiting || undefined"
   >
     <div class="reimbursement-subject__panel">
       <div class="reimbursement-subject__identity">
@@ -45,7 +47,10 @@ const showReason = computed(() => {
         <strong data-testid="reimbursement-subject-name">{{ auth.session?.operator
           ? `正在为${auth.session.user.name}报销` : '为本人报销' }}</strong>
       </div>
-      <div class="reimbursement-subject__actions">
+      <div
+        class="reimbursement-subject__actions"
+        :title="waiting ? switchReason : undefined"
+      >
         <el-button
           v-if="auth.session?.canDelegateReimbursements"
           type="primary"
@@ -109,5 +114,23 @@ const showReason = computed(() => {
 }
 .reimbursement-subject__actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
 .reimbursement-subject__actions > .el-button { margin: 0; }
+.reimbursement-subject[data-waiting] .reimbursement-subject__actions > .el-button:first-child { position: relative; }
+.reimbursement-subject[data-waiting] .reimbursement-subject__actions > .el-button:first-child :deep(span) { opacity: 0; }
+.reimbursement-subject[data-waiting] .reimbursement-subject__actions > .el-button:first-child::after {
+  content: '请稍候';
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: var(--expense-supporting-text-color);
+}
 .reimbursement-switch-note { color: var(--el-text-color-secondary); margin: 0; }
+.reimbursement-subject[data-waiting] .reimbursement-switch-note {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
 </style>

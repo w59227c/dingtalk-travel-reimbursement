@@ -1,5 +1,4 @@
 import { inputSignature } from '@/utils/reimbursementInput'
-import { ElMessageBox } from 'element-plus'
 import { computed, ref, watch } from 'vue'
 import { useReimbursementSaveCoordinator } from '@/components/reimbursement/useReimbursementSaveCoordinator'
 import { apiErrorCode, apiErrorMessage } from '@/api/errors'
@@ -26,8 +25,8 @@ export function useReimbursementSaving(
   const drafts = useReimbursementDraftStore()
   const { sessionScope, isCurrentDraft, isGeneral, trackedSubmission } = session
   const {
-    formReadOnly, localMaterialWorkPending, changingDepartment, initializingWorkspace,
-    delegationRevoked, applyDelegationDenial, bindingApprovalDepartment, workspaceGuards, saving, saveError,
+    formReadOnly, changingDepartment, initializingWorkspace,
+    delegationRevoked, applyDelegationDenial, workspaceGuards, saving, saveError,
     saveRequiresReload, expiredDraftId, unavailableDraftId, confirmingDraftReload,
     verifyingRelatedApprovals, relatedApprovalRetry,
   } = activity
@@ -82,9 +81,8 @@ export function useReimbursementSaving(
     }
   }
 
-  function approvalClearScope(): string {
-    const draft = drafts.currentDraft
-    return JSON.stringify([sessionScope(), draft?.id, draft?.revision, selectedRelatedApprovals.value])
+  function lastApprovalScope(draft = drafts.currentDraft): string {
+    return JSON.stringify([sessionScope(), draft?.id, draft?.revision, draft?.relatedApprovals])
   }
 
   function acceptApprovalReadback(draft: ReimbursementDraft): boolean {
@@ -93,7 +91,7 @@ export function useReimbursementSaving(
     if (!matchesSavedApprovals(draft.relatedApprovals)
       && relatedSignature(draft.relatedApprovals.map(approvalSelection)) !== relatedSignature(selectedRelatedApprovals.value)) {
       saveRequiresReload.value = true
-      // A failed clear must still show which approvals are on the server.
+      // A failed removal of the last approval must show the server's choices.
       if (selectedRelatedApprovals.value.length) return false
     }
     acceptAuthoritativeRelatedApprovals()
@@ -107,7 +105,8 @@ export function useReimbursementSaving(
     targetSignature: string,
     draftId: string,
     scope: string,
-    clearScope?: string,
+    isRemoval: boolean,
+    lastRemovalScope?: string,
   ): 'accepted' | 'restored' | 'conflict' | 'stale' {
     const draft = drafts.currentDraft
     if (
@@ -117,10 +116,10 @@ export function useReimbursementSaving(
     ) return 'stale'
     if (!acceptApprovalReadback(draft)) return 'conflict'
     if (relatedSignature(selectedRelatedApprovals.value) === targetSignature
-      && (targetSignature === relatedSignature([]) || draft.input.accountingSourceVerified === true)) return 'accepted'
+      && (isRemoval || draft.input.accountingSourceVerified === true)) return 'accepted'
     // A failed removal may have loaded another tab's choices. An empty target
     // alone is never permission to remove the newly loaded approvals.
-    if (clearScope && clearScope !== approvalClearScope()) {
+    if (lastRemovalScope && lastRemovalScope !== lastApprovalScope()) {
       saveRequiresReload.value = true
       return 'conflict'
     }
@@ -129,13 +128,17 @@ export function useReimbursementSaving(
 
   async function verifyRelatedApprovals(
     selections: ReimbursementRelatedApprovalSelection[],
-    confirmedRevision?: number,
+    recheckRemoval = false,
   ): Promise<'accepted' | 'restored' | 'conflict' | 'stale'> {
     const requestedSelections = cloneRelatedApprovalSelections(selections)
     const targetSignature = relatedSignature(requestedSelections)
-    const clearScope = requestedSelections.length ? undefined : approvalClearScope()
     const original = drafts.currentDraft
     if (!original) return 'stale'
+    const remainingIds = new Set(requestedSelections.map(selection => selection.processInstanceId))
+    const isRemoval = requestedSelections.length < original.relatedApprovals.length
+      && targetSignature === relatedSignature(original.relatedApprovals
+        .filter(approval => remainingIds.has(approval.processInstanceId)).map(approvalSelection))
+    let lastRemovalScope = isRemoval && !requestedSelections.length ? lastApprovalScope(original) : undefined
     const draftId = original.id
     const originalScope = saveScope(original, drafts.files, drafts.pendingUploads)
     const scope = sessionScope()
@@ -145,7 +148,7 @@ export function useReimbursementSaving(
 
     // Even a rejected request may have reached the server. Use the same readback for both outcomes.
     function finishVerification(failure?: { error: unknown }) {
-      const result = reconcileRelatedApprovalsFromServer(targetSignature, draftId, scope, clearScope)
+      const result = reconcileRelatedApprovalsFromServer(targetSignature, draftId, scope, isRemoval, lastRemovalScope)
       if (result === 'conflict' || result === 'stale') return result
       const message = drafts.mutationError
       drafts.mutationError = ''
@@ -153,7 +156,7 @@ export function useReimbursementSaving(
         const reason = failure
           ? message || (failure.error instanceof Error ? failure.error.message : '出差审批核验失败，请重新选择或重试')
           : '所选出差审批未保存，请重新选择或重试'
-        relatedApprovalRetry.value = { selections: requestedSelections, clearScope, message: reason }
+        relatedApprovalRetry.value = { selections: requestedSelections, lastRemovalScope, message: reason }
         if (failure) void refreshOptionsAfterError(failure.error)
       }
       return result
@@ -178,19 +181,21 @@ export function useReimbursementSaving(
           saveRequiresReload.value = true
           return 'conflict'
         }
+        // The queue can advance to this page's acknowledged expense save.
+        if (lastRemovalScope) lastRemovalScope = lastApprovalScope(current)
         if (saveError.value && inputDirty.value) {
           // The preceding expense write was not confirmed. Keep this unsent
           // choice for explicit retry without applying its accounting fields.
-          if (clearScope) {
+          if (lastRemovalScope) {
             if (!acceptApprovalReadback(current)) return 'conflict'
             if (!current.relatedApprovals.length) return 'restored'
           }
           relatedApprovalRetry.value = {
-            selections: requestedSelections, clearScope, queued: true, message: '出差审批尚未核验，请重试保存',
+            selections: requestedSelections, lastRemovalScope, queued: true, message: '出差审批尚未核验，请重试保存',
           }
           return 'restored'
         }
-        await drafts.saveRelatedApprovals(requestedSelections, confirmedRevision)
+        await drafts.saveRelatedApprovals(requestedSelections, recheckRemoval ? current.revision : undefined)
         return finishVerification()
       })
     } catch (error) {
@@ -216,6 +221,12 @@ export function useReimbursementSaving(
     if (verifyingRelatedApprovals.value || formReadOnly.value) return
     const retry = relatedApprovalRetry.value
     if (!retry || (saveError.value && !retry.queued)) return flushAutosave().catch(() => undefined)
+    const removalBase = retry.lastRemovalScope ? drafts.currentDraft : undefined
+    if (retry.lastRemovalScope && retry.lastRemovalScope !== lastApprovalScope(removalBase)) {
+      relatedApprovalRetry.value = null
+      shortNotice.warning('报销单已变化，请核对后重新选择审批')
+      return
+    }
     if (retry.queued && inputDirty.value) {
       const scope = sessionScope()
       const draftId = drafts.currentDraft?.id
@@ -223,17 +234,13 @@ export function useReimbursementSaving(
       catch { return }
       if (!isCurrentDraft(scope, draftId) || retry !== relatedApprovalRetry.value
         || inputDirty.value || formReadOnly.value || verifyingRelatedApprovals.value) return
-    }
-    if (retry.retryDepartment) return retry.retryDepartment()
-    if (retry.clearScope) {
-      if (retry.clearScope !== approvalClearScope()) {
-        relatedApprovalRetry.value = null
-        shortNotice.warning('报销单已变化，请核对后重新选择审批')
+      if (retry.lastRemovalScope && retry.lastRemovalScope !== lastApprovalScope()) {
+        saveRequiresReload.value = true
         return
       }
-      if (selectedRelatedApprovals.value.length > 1) return clearRelatedApprovals()
     }
-    await verifyRelatedApprovals(retry.selections, retry.clearScope ? drafts.currentDraft?.revision : undefined)
+    if (retry.retryDepartment) return retry.retryDepartment()
+    await verifyRelatedApprovals(retry.selections, Boolean(retry.lastRemovalScope))
   }
   const fileOperationPause = new Error('请等待材料处理完成后重试')
 
@@ -272,9 +279,19 @@ export function useReimbursementSaving(
           if (inputDirty.value) {
             if (saveBlockedByMaterials.value) throw fileOperationPause
             const snapshot = beginSave()
-            await drafts.saveDraft(snapshot)
+            const retry = relatedApprovalRetry.value
+            const base = drafts.currentDraft
+            const pendingRemoval = retry?.lastRemovalScope === lastApprovalScope(base) ? retry : null
+            const previousScope = pendingRemoval && saveScope(base, drafts.files, drafts.pendingUploads)
+            const saved = await drafts.saveDraft(snapshot)
             if (!isCurrentDraft(scope, draftId)) return
             acknowledgeSave(snapshot)
+            // Only our acknowledged expense save may advance the removal retry.
+            if (pendingRemoval && pendingRemoval === relatedApprovalRetry.value && matchesSavedInput(saved.input)
+              && sameDepartment(base.department, saved.department)
+              && saveScope(saved, drafts.files, drafts.pendingUploads) === previousScope) {
+              pendingRemoval.lastRemovalScope = lastApprovalScope(saved)
+            }
           }
         }
       } catch (error) {
@@ -289,31 +306,6 @@ export function useReimbursementSaving(
       } finally { if (isCurrentDraft(scope, draftId)) saving.value = false }
     })
   }
-  const clearingApprovalsBlocked = computed(() => formReadOnly.value || isGeneral.value
-    || selectedRelatedApprovals.value.length < 2 || verifyingRelatedApprovals.value
-    || bindingApprovalDepartment.value || localMaterialWorkPending.value || drafts.busy || saving.value)
-
-  async function clearRelatedApprovals(): Promise<void> {
-    const draft = drafts.currentDraft
-    if (!draft || clearingApprovalsBlocked.value) return
-    const { id, revision } = draft
-    const scope = sessionScope()
-    const clearScope = approvalClearScope()
-    try {
-      await ElMessageBox.confirm(
-        '将移除全部已选审批和带入的公司、预算代码。原单、部门、费用和材料会保留，重选审批后请重新核对补助。',
-        '清空已选审批？',
-        { confirmButtonText: '清空审批', cancelButtonText: '取消', type: 'warning' },
-      )
-    } catch { return }
-    if (!isCurrentDraft(scope, id)) return
-    if (clearingApprovalsBlocked.value || approvalClearScope() !== clearScope) {
-      shortNotice.warning('本次未清空审批，请核对报销单后重新操作')
-      return
-    }
-    await verifyRelatedApprovals([], revision)
-  }
-
   watch(currentFormInput, scheduleAutosave, { deep: true })
   watch(selectedRelatedApprovals, () => {
     if (!relatedApprovalRetry.value?.queued) scheduleAutosave()
@@ -347,8 +339,8 @@ export function useReimbursementSaving(
   }
 
   return {
-    generalApprovalError, clearingApprovalsBlocked, saveGeneralApprovalSelection,
-    verifyRelatedApprovals, reconfirmRelatedApprovals, retrySave, clearRelatedApprovals, flushAutosave,
+    generalApprovalError, saveGeneralApprovalSelection,
+    verifyRelatedApprovals, reconfirmRelatedApprovals, retrySave, flushAutosave,
     scheduleAutosave, restoreInput, resetSave, fileOperationPause, saveCoordinator,
   }
 }

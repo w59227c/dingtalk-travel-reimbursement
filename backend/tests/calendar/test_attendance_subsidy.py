@@ -450,9 +450,11 @@ def test_pending_edits_never_enter_a_new_snapshot(pending):
     assert caught.value.code == "REIMBURSEMENT_DRAFT_NOT_READY"
 
 
-@pytest.mark.parametrize("with_editing_state", [True, False])
-def test_clearing_ambiguous_city_approvals_keeps_legacy_review_pending_in_same_revision(
-    client_factory, monkeypatch, with_editing_state,
+@pytest.mark.parametrize("initial_ids, with_editing_state", [
+    (["A", "B"], True), (["A", "B"], False), (["A"], True), (["A"], False),
+])
+def test_clearing_city_approvals_retains_the_legacy_source_in_same_revision(
+    client_factory, monkeypatch, initial_ids, with_editing_state,
 ):
     from tests.reimbursement.test_reimbursement_drafts import (
         FakeTravelWorkflow,
@@ -469,7 +471,10 @@ def test_clearing_ambiguous_city_approvals_keeps_legacy_review_pending_in_same_r
     headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
     client.app.state.dingtalk_workflow = FakeTravelWorkflow(("A", "B", "C"))
     trip = attendance_trip(endDate="2026-09-02", attendanceDates=["2026-09-01"])
-    data = {"items": [], "trip": trip}
+    days = "0.50000000000000000000000000000000000001"
+    if not with_editing_state:
+        trip["confirmedEffectiveDays"] = days
+    data = {"items": [], "trip": {**trip, "relatedApprovalId": "A"}}
     if with_editing_state:
         data["editingState"] = {"includeSubsidy": True, "trip": trip}
     draft_id = _create(client, headers, data).json()["data"]["id"]
@@ -483,15 +488,25 @@ def test_clearing_ambiguous_city_approvals_keeps_legacy_review_pending_in_same_r
         assert response.status_code == 200, response.text
         assert response.json()["data"]["revision"] == revision + 1
 
-    link(1, ["A", "B"])
+    link(1, initial_ids)
     link(2, [])
     editing = client.get(base).json()["data"]["input"]["editingState"]
     assert editing["legacySubsidyReviewRequired"] is True
+    assert editing["includeSubsidy"] is False
     assert editing["trip"]["attendanceDates"] == ["2026-09-01"]
+    assert editing["trip"]["relatedApprovalId"] == "A"
+    if not with_editing_state:
+        assert editing["trip"]["confirmedEffectiveDays"] == days
     link(3, ["C"])
     restored = client.get(base).json()["data"]
     assert restored["input"]["editingState"] == editing
     assert restored["totals"]["subsidies"] == []
-    blocked = client.post(f"{base}/review", json={"expectedRevision": 4}, headers=headers)
+    enabled = client.put(
+        base, headers=headers, json={"expectedRevision": 4, "input": {
+            **restored["input"], "editingState": {**editing, "includeSubsidy": True},
+        }},
+    )
+    assert enabled.status_code == 200, enabled.text
+    blocked = client.post(f"{base}/review", json={"expectedRevision": 5}, headers=headers)
     assert blocked.status_code == 409, blocked.text
     assert "旧稿" in blocked.json()["error"]["message"]

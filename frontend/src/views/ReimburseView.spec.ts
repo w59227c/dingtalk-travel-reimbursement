@@ -1456,17 +1456,18 @@ describe('ReimburseView single-form OA flow', () => {
     } finally { wrapper.unmount() }
   })
 
-  it('shows the current userId unobtrusively in the page header', async () => {
-    const { wrapper } = await mountView()
+  it.each([false, true])('keeps the internal userId out of the page header, mobile=%s', async mobile => {
+    const { wrapper } = await mountView(undefined, false, mobile)
 
-    expect(wrapper.find('.current-user-id').text()).toContain('synthetic-user')
+    const header = wrapper.get('[data-testid="reimbursement-workspace-start"]')
+    expect(header.text()).toContain('钉钉工作台应用')
+    expect(header.text()).not.toContain('synthetic-user')
     wrapper.unmount()
   })
 
   it('renders the /m presentation as four mobile steps while reusing the same expense editor', async () => {
     const { wrapper } = await mountView(undefined, false, true)
 
-    expect(wrapper.find('.current-user-id').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('基础服务已就绪')
     expect(wrapper.get('.hero-links').text()).toContain('系统设置')
     expect(wrapper.get('.hero-links a').attributes('data-to')).toBe('/m/settings')
@@ -2112,32 +2113,56 @@ describe('ReimburseView single-form OA flow', () => {
     wrapper.unmount()
   })
 
-  it('derives read-only accounting from approvals and clears it without losing expenses or subsidy edits', async () => {
+  it.each([false, true].flatMap(mobile => [false, true].map(responseLost => ({ mobile, responseLost }))))(
+    'turns off subsidy after the last approval is removed, mobile=$mobile responseLost=$responseLost', async ({ mobile, responseLost }) => {
+    vi.useFakeTimers()
     server.draft.input = { ...server.draft.input, companyValue: '', budgetCodeValue: '' }
-    const { wrapper, expense } = await mountView()
-    const selector = wrapper.findComponent(TravelApprovalSelectorStub)
-    const basics = wrapper.get('[data-testid="reimbursement-basics-card"]')
-    expect(basics.findComponent(TravelApprovalSelectorStub).exists()).toBe(true)
-    expect(basics.text().indexOf('基本信息')).toBeLessThan(basics.text().indexOf('关联出差审批'))
-    selector.vm.$emit('update:modelValue', [selection])
-    await vi.waitFor(() => expect(replaceReimbursementRelatedApprovals).toHaveBeenCalledTimes(1), { timeout: 2000 })
-    await flushPromises()
-    expect(wrapper.get('[data-testid="derived-accounting-summary"]').text()).toContain('北京分公司')
-    expect(wrapper.get('[data-testid="derived-accounting-summary"]').text()).toContain('DEMO-001 · 示例项目')
-    const items = JSON.parse(JSON.stringify(expense.items))
-    expense.includeSubsidy = true
-    expense.trip.startDate = '2026-09-01'
-    expense.trip.endDate = ''
-    selector.vm.$emit('update:modelValue', [])
-    await vi.waitFor(() => expect(replaceReimbursementRelatedApprovals).toHaveBeenCalledTimes(2), { timeout: 2000 })
-    await flushPromises()
-    expect(wrapper.get('[data-testid="derived-accounting-summary"]').text()).toContain('选择出差审批后自动填入')
-    expect(expense.items).toEqual(items)
-    expect(expense.includeSubsidy).toBe(true)
-    expect(expense.trip.startDate).toBe('2026-09-01')
-    await saveCurrent(wrapper)
-    expect(wrapper.get('[data-testid="autosave-status"]').text()).toBe('已保存')
-    wrapper.unmount()
+    const { wrapper, expense, drafts } = await mountView(undefined, false, mobile)
+    try {
+      const selector = wrapper.findComponent(TravelApprovalSelectorStub)
+      const basics = wrapper.get('[data-testid="reimbursement-basics-card"]')
+      expect(basics.findComponent(TravelApprovalSelectorStub).exists()).toBe(true)
+      expect(basics.text().indexOf('基本信息')).toBeLessThan(basics.text().indexOf('关联出差审批'))
+      selector.vm.$emit('update:modelValue', [selection])
+      await flushPromises()
+      expect(replaceReimbursementRelatedApprovals).toHaveBeenCalledOnce()
+      expect(wrapper.get('[data-testid="derived-accounting-summary"]').text()).toContain('北京分公司')
+      expect(wrapper.get('[data-testid="derived-accounting-summary"]').text()).toContain('DEMO-001 · 示例项目')
+      const items = JSON.parse(JSON.stringify(expense.items))
+      expense.setSubsidyIncluded(true)
+      const group = groupOverlappingSubsidyTrips(expense.subsidyTrips)[0]!
+      expect(updateSubsidyWindow(group, 'startDate', '2026-09-01')).toBe('')
+      await nextTick()
+      await vi.advanceTimersByTimeAsync(650)
+      expect(server.draft.input.editingState?.includeSubsidy).toBe(true)
+      server.draft.totals = { ...server.draft.totals, expenseTotal: '100.00', subsidyTotal: '100.00', totalAmount: '200.00' }
+      if (responseLost) {
+        const persistRelatedApprovals = vi.mocked(replaceReimbursementRelatedApprovals).getMockImplementation()!
+        vi.mocked(replaceReimbursementRelatedApprovals).mockImplementationOnce(async (...args) => {
+          await persistRelatedApprovals(...args)
+          throw new Error('已写入关联审批，但响应超时')
+        })
+      }
+      selector.vm.$emit('update:modelValue', [])
+      await flushPromises()
+      expect(replaceReimbursementRelatedApprovals).toHaveBeenCalledTimes(2)
+      const accounting = wrapper.get('[data-testid="derived-accounting-summary"]')
+      expect(accounting.get('h2').text()).toBe('审批信息')
+      expect(accounting.get('header p').text()).toBe('关联出差审批后自动带入以下信息。')
+      expect(accounting.findAll('dd').map(value => value.text())).toEqual(['—', '—', '—', '—'])
+      expect(expense.items).toEqual(items)
+      expect(expense.includeSubsidy).toBe(false)
+      expect(expense.displaySubsidyTotal).toBe('0.00')
+      expect(drafts.currentDraft?.totals).toMatchObject({
+        expenseTotal: '100.00', totalAmount: '100.00', subsidyTotal: '0.00', subsidy: null, subsidies: [],
+      })
+      expect(drafts.revisionConflict).toBe(false)
+      await vi.advanceTimersByTimeAsync(650)
+      await flushPromises()
+      expect(server.draft.input.editingState?.includeSubsidy).toBe(false)
+      expect(server.draft.input.trips ?? []).toEqual([])
+      expect(wrapper.get('[data-testid="autosave-status"]').text()).toBe('已保存')
+    } finally { wrapper.unmount() }
   })
 
   it.each([false, true])(
@@ -2145,7 +2170,7 @@ describe('ReimburseView single-form OA flow', () => {
     async (mobile) => {
       vi.useFakeTimers()
       server.draft.input = { ...server.draft.input, companyValue: '', budgetCodeValue: '' }
-      const { wrapper, drafts } = await mountView(undefined, false, mobile)
+      const { wrapper, drafts } = await mountView(auth => { auth.session = sessions.personal }, false, mobile)
       drafts.travelApprovals = [{
         ...linkedApproval,
         originatorDepartmentId: '100',
@@ -2173,6 +2198,10 @@ describe('ReimburseView single-form OA flow', () => {
       expect(wrapper.findComponent(TravelApprovalSelectorStub).props('busy')).toBe(true)
       expect(wrapper.findComponent(TravelApprovalSelectorStub).props('readonly')).toBe(false)
       expect(replaceReimbursementRelatedApprovals).toHaveBeenCalledOnce()
+      const subject = wrapper.get('.reimbursement-subject')
+      expect(subject.get('.reimbursement-subject__actions').attributes('title')).toBe('请等待当前操作完成')
+      expect(subject.attributes('data-waiting')).toBe('true')
+      expect(subject.get('.reimbursement-switch-note').text()).toBe('请等待当前操作完成')
 
       server.draft = makeDraft({
         revision: 2,
@@ -2192,6 +2221,7 @@ describe('ReimburseView single-form OA flow', () => {
       })
       pendingSave.resolve(server.draft)
       await flushPromises()
+      expect(subject.attributes('data-waiting')).toBeUndefined()
 
       expect(wrapper.findComponent(TravelApprovalSelectorStub).props('busy')).toBe(false)
       expect(summary.find('[data-testid="related-approval-verification-status"]').exists()).toBe(false)
@@ -3087,148 +3117,116 @@ describe('ReimburseView single-form OA flow', () => {
     } finally { wrapper.unmount() }
   })
 
-  it.each([false, true])('clears expired travel approvals together only after confirmation, mobile=%s', async (mobile) => {
-    const queryWindow = { from: '2025-12-13', to: '2026-01-05' }
-    server.draft.relatedApprovals = ['A', 'B'].map(processInstanceId => ({
-      ...linkedApproval, processInstanceId, queryWindow: {
-        startTimeMs: Date.parse(queryWindow.from + 'T00:00:00+08:00'),
-        endTimeMs: Date.parse(queryWindow.to + 'T23:59:59.999+08:00'),
-      },
-    }))
-    server.draft.relatedApprovalCount = 2
-    server.draft.input.accountingSourceVerified = true
-    const { wrapper } = await mountView(undefined, false, mobile)
+  it.each([false, true])('removes approvals individually when the remaining proof is expired, mobile=%s', async (mobile) => {
+    const first = { ...linkedApproval, processInstanceId: 'A', title: '合成审批 A' }
+    const second = { ...linkedApproval, processInstanceId: 'B', title: '合成审批 B' }
+    server.draft = makeDraft({ relatedApprovals: [first, second], relatedApprovalCount: 2,
+      input: { ...canonicalNoSubsidyInput(), accountingSourceVerified: true } })
+    const { wrapper, drafts, expense } = await mountView(undefined, false, mobile, false, true)
     try {
-      vi.mocked(replaceReimbursementRelatedApprovals).mockRejectedValueOnce(new Error('审批查询窗口已过期'))
-      const picker = wrapper.findComponent(TravelApprovalSelectorStub)
-      picker.vm.$emit('update:modelValue', [{ ...selection, processInstanceId: 'A', queryWindow }])
+      const panel = wrapper.get('[data-testid="travel-approval-section"]')
+      const remove = (title: string) => panel.findAll('.travel-approval-row')
+        .find(row => row.text().includes(title))!.get<HTMLInputElement>('input[type="checkbox"]').setValue(false)
+      const count = panel.get('.travel-approval-count')
+      const originalItems = expense.buildDraftExpenseItems()
+      const originalFiles = structuredClone(server.files)
+      expect(count.text()).toBe('已选 2 张')
+      expect(panel.findAll('button').some(button => button.text() === '清空已选审批')).toBe(false)
+
+      vi.mocked(replaceReimbursementRelatedApprovals).mockImplementationOnce(async (_id, revision) => {
+        server.draft = { ...server.draft, revision: revision + 1, relatedApprovals: [second], relatedApprovalCount: 1,
+          input: { ...server.draft.input, accountingSourceVerified: false } }
+        return server.draft
+      })
+      await remove(first.title)
       await flushPromises()
-      expect(picker.props('modelValue')).toHaveLength(2)
-      vi.spyOn(ElMessageBox, 'confirm').mockRejectedValueOnce('cancel').mockResolvedValueOnce('confirm' as never)
-      await visibleButton(wrapper, '清空已选审批').trigger('click')
+      expect(count.text()).toBe('已选 1 张')
+      expect(drafts.currentDraft?.relatedApprovals).toEqual([second])
+      expect(wrapper.text()).not.toContain('所选出差审批未保存')
+      expect(wrapper.text()).toContain('重新确认出差审批')
+      expect(replaceReimbursementRelatedApprovals).toHaveBeenLastCalledWith('draft-1', 1,
+        [expect.objectContaining({ processInstanceId: second.processInstanceId })], expect.anything())
+
+      await remove(second.title)
       await flushPromises()
-      expect(replaceReimbursementRelatedApprovals).toHaveBeenCalledOnce()
-      const { id, revision } = server.draft
-      await visibleButton(wrapper, '清空已选审批').trigger('click')
-      await flushPromises()
-      expect(replaceReimbursementRelatedApprovals).toHaveBeenLastCalledWith(id, revision, [], { signal: expect.any(AbortSignal) })
-      expect(picker.props('modelValue')).toEqual([])
-      expect(wrapper.text()).not.toContain('审批查询窗口已过期')
-      expect(server.draft.id).toBe(id)
+      expect(count.text()).toBe('已选 0 张')
+      expect(replaceReimbursementRelatedApprovals).toHaveBeenLastCalledWith('draft-1', 2, [], expect.anything())
+      expect(expense.buildDraftExpenseItems()).toEqual(originalItems)
+      expect(drafts.files).toEqual(originalFiles)
     } finally { wrapper.unmount() }
   })
 
-  it.each([false, true].flatMap(mobile => ['one', 'multiple', 'empty', 'revision', 'unchanged'].map(outcome => ({ mobile, outcome }))))(
-    'ties a failed bulk clear retry to the original approvals and revision, mobile=$mobile outcome=$outcome', async ({ mobile, outcome }) => {
-      vi.useFakeTimers()
-      const approvals = (ids: string[]) => ids.map(processInstanceId => ({ ...linkedApproval, processInstanceId }))
-      server.draft = makeDraft({ relatedApprovals: approvals(['A', 'B']), relatedApprovalCount: 2,
+  it.each([false, true].flatMap(mobile => [false, true].map(changed => ({ mobile, changed }))))(
+    'retries removing the last approval only if the saved selection is unchanged, mobile=$mobile changed=$changed',
+    async ({ mobile, changed }) => {
+      server.draft = makeDraft({ relatedApprovals: [linkedApproval], relatedApprovalCount: 1,
         input: { ...canonicalNoSubsidyInput(), accountingSourceVerified: true } })
-      const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
       const { wrapper } = await mountView(undefined, false, mobile)
       try {
-        const ids = outcome === 'one' ? ['C'] : outcome === 'multiple' ? ['C', 'D'] : outcome === 'empty' ? [] : ['A', 'B']
-        vi.mocked(getReimbursementDraft).mockImplementationOnce(async () => {
-          server.draft = { ...server.draft, revision: outcome === 'unchanged' ? 1 : 2,
-            relatedApprovalCount: ids.length, relatedApprovals: approvals(ids),
-            input: ids.length ? server.draft.input : { ...server.draft.input, companyValue: '', budgetCodeValue: '', accountingSourceVerified: false } }
-          throw new Error('读取超时')
-        })
-        await visibleButton(wrapper, '清空已选审批').trigger('click')
-        await flushPromises()
         const picker = wrapper.getComponent(TravelApprovalSelectorStub)
-        expect(picker.props('modelValue')).toEqual(ids.map(processInstanceId => ({ ...selection, processInstanceId })))
-        expect(replaceReimbursementRelatedApprovals).not.toHaveBeenCalled()
-        if (outcome === 'unchanged') {
+        vi.mocked(replaceReimbursementRelatedApprovals).mockImplementationOnce(async () => {
+          if (changed) {
+            server.draft = { ...server.draft, revision: 2, relatedApprovalCount: 2,
+              relatedApprovals: [linkedApproval, { ...linkedApproval, processInstanceId: 'concurrent-approval' }] }
+          }
+          throw new Error('合成请求超时')
+        })
+        picker.vm.$emit('update:modelValue', [])
+        await flushPromises()
+        expect(replaceReimbursementRelatedApprovals).toHaveBeenCalledOnce()
+        expect(picker.props('modelValue')).toHaveLength(changed ? 2 : 1)
+        if (changed) {
+          expect(wrapper.text()).not.toContain('重试保存')
+          await visibleButton(wrapper, '核对最新报销内容').trigger('click')
+          await flushPromises()
+          expect(picker.props('modelValue')).toHaveLength(2)
+          expect(replaceReimbursementRelatedApprovals).toHaveBeenCalledOnce()
+        } else {
           await visibleButton(wrapper, '重试保存').trigger('click')
           await flushPromises()
-          expect(confirm).toHaveBeenCalledTimes(2)
-          expect(replaceReimbursementRelatedApprovals).toHaveBeenCalledWith('draft-1', 1, [], expect.anything())
+          expect(replaceReimbursementRelatedApprovals).toHaveBeenCalledTimes(2)
           expect(picker.props('modelValue')).toEqual([])
-        } else {
-          expect(wrapper.text()).not.toContain('重试保存')
-          if (ids.length) {
-            await vi.advanceTimersByTimeAsync(1300)
-            expect(updateReimbursementDraft).not.toHaveBeenCalled()
-            await visibleButton(wrapper, '核对最新报销内容').trigger('click')
-            await flushPromises()
-            expect(picker.props('modelValue')).toEqual(ids.map(processInstanceId => ({ ...selection, processInstanceId })))
-          }
-          expect(replaceReimbursementRelatedApprovals).not.toHaveBeenCalled()
         }
-        expect(wrapper.find('[data-testid="autosave-error"]').exists()).toBe(false)
       } finally { wrapper.unmount() }
     },
   )
 
-  it.each([false, true].flatMap(mobile => ['confirm', 'cancel'].map(action => ({ mobile, action }))))(
-    'keeps preview available after autosave advances the revision during a clear dialog, mobile=$mobile action=$action', async ({ mobile, action }) => {
+  it.each([false, true].flatMap(mobile => [false, true].map(expenseFailed => ({ mobile, expenseFailed }))))(
+    'retries last-approval removal on the acknowledged expense revision, mobile=$mobile expenseFailed=$expenseFailed',
+    async ({ mobile, expenseFailed }) => {
       vi.useFakeTimers()
-      server.draft = makeDraft({ relatedApprovals: ['A', 'B'].map(processInstanceId => ({ ...linkedApproval, processInstanceId })),
-        relatedApprovalCount: 2, input: { ...canonicalNoSubsidyInput(), accountingSourceVerified: true } })
-      const confirmation = deferred<Awaited<ReturnType<typeof ElMessageBox.confirm>>>()
-      vi.spyOn(ElMessageBox, 'confirm').mockReturnValueOnce(confirmation.promise)
-      const notice = vi.spyOn(shortNotice, 'warning')
-      const { wrapper, expense, drafts } = await mountView(undefined, false, mobile, true)
+      server.draft = makeDraft({ relatedApprovals: [linkedApproval], relatedApprovalCount: 1,
+        input: { ...canonicalNoSubsidyInput(), accountingSourceVerified: true } })
+      const { wrapper, expense } = await mountView(undefined, false, mobile)
       try {
-        expense.items[0]!.description = '确认清空期间保存'
-        await visibleButton(wrapper, '清空已选审批').trigger('click')
+        const gate = deferred<void>()
+        const save = vi.mocked(updateReimbursementDraft).getMockImplementation()!
+        vi.mocked(updateReimbursementDraft).mockImplementationOnce(async (...args) => {
+          await gate.promise
+          return save(...args)
+        })
+        if (!expenseFailed) {
+          vi.mocked(replaceReimbursementRelatedApprovals).mockRejectedValueOnce(new Error('合成审批保存超时'))
+        }
+        expense.items[0]!.description = '本页保存的费用说明'
+        await nextTick()
         await vi.advanceTimersByTimeAsync(650)
-        expect(server.draft.revision).toBe(2)
-        if (action === 'confirm') confirmation.resolve('confirm' as never)
-        else confirmation.reject('cancel')
-        await flushPromises()
-        expect(wrapper.find('[data-testid="autosave-error"]').exists()).toBe(false)
-        expect(wrapper.get('[data-testid="autosave-status"]').text()).toBe('已保存')
-        if (action === 'confirm') expect(notice).toHaveBeenCalledWith(expect.stringContaining('核对'))
-        expect(replaceReimbursementRelatedApprovals).not.toHaveBeenCalled()
-        await openReviewStep(wrapper, mobile)
-        const preview = vi.spyOn(drafts, 'readAttachmentPreview').mockResolvedValue(undefined)
-        const trigger = wrapper.get<HTMLButtonElement>(`[data-testid="${mobile ? 'mobile-excel-preview-button' : 'excel-preview-button'}"]`)
-        expect(trigger.element.disabled).toBe(false)
-        await trigger.trigger('click')
-        await flushPromises()
-        expect(preview).toHaveBeenCalledExactlyOnceWith('excel', expect.any(AbortSignal))
         expect(updateReimbursementDraft).toHaveBeenCalledOnce()
-      } finally { wrapper.unmount() }
-    },
-  )
-
-  it.each([false, true].flatMap(mobile => ['changed', 'lost'].map(outcome => ({ mobile, outcome }))))(
-    'checks the revision and reconciles a bulk approval clear, mobile=$mobile outcome=$outcome', async ({ mobile, outcome }) => {
-      server.draft.relatedApprovals = ['A', 'B'].map(processInstanceId => ({ ...linkedApproval, processInstanceId }))
-      server.draft.relatedApprovalCount = 2
-      server.draft.input.accountingSourceVerified = true
-      server.files = [activeFile]
-      const { wrapper, drafts } = await mountView(undefined, false, mobile)
-      try {
-        const { department, input, revision } = server.draft
-        vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
-        if (outcome === 'changed') {
-          server.draft = { ...server.draft, revision: revision + 1,
-            relatedApprovalCount: 3, relatedApprovals: [...server.draft.relatedApprovals, linkedApproval] }
-        } else {
-          vi.mocked(replaceReimbursementRelatedApprovals).mockImplementationOnce(async () => {
-            server.draft = { ...server.draft, revision: revision + 1, relatedApprovalCount: 0, relatedApprovals: [],
-              input: { ...input, accountingSourceVerified: false, companyValue: '', budgetCodeValue: '' } }
-            throw new Error('Synthetic clear response lost')
-          })
-        }
-        await visibleButton(wrapper, '清空已选审批').trigger('click')
+        const picker = wrapper.getComponent(TravelApprovalSelectorStub)
+        picker.vm.$emit('update:modelValue', [])
         await flushPromises()
-        const selected = wrapper.findComponent(TravelApprovalSelectorStub).props('modelValue')
-        if (outcome === 'changed') {
-          expect(replaceReimbursementRelatedApprovals).not.toHaveBeenCalled()
-          expect(selected).toHaveLength(3)
-          expect(drafts.revisionConflict).toBe(true)
-        } else {
-          expect(replaceReimbursementRelatedApprovals).toHaveBeenCalledOnce()
-          expect(selected).toEqual([])
-          expect(wrapper.text()).not.toContain('所选出差审批未保存')
-        }
-        expect(drafts.currentDraft?.department).toEqual(department)
-        expect(drafts.currentDraft?.input.items).toEqual(input.items)
-        expect(drafts.files.map(file => file.id)).toEqual([activeFile.id])
+        expect(replaceReimbursementRelatedApprovals).not.toHaveBeenCalled()
+        if (expenseFailed) gate.reject(new Error('合成费用保存失败'))
+        else gate.resolve(undefined)
+        await flushPromises()
+        expect(picker.props('modelValue')).toHaveLength(1)
+
+        await visibleButton(wrapper, '重试保存').trigger('click')
+        await flushPromises()
+        expect(replaceReimbursementRelatedApprovals).toHaveBeenCalledTimes(expenseFailed ? 1 : 2)
+        expect(replaceReimbursementRelatedApprovals).toHaveBeenLastCalledWith('draft-1', 2, [], expect.anything())
+        expect(picker.props('modelValue')).toEqual([])
+        expect(server.draft.input.items[0]?.description).toBe('本页保存的费用说明')
       } finally { wrapper.unmount() }
     },
   )

@@ -76,7 +76,7 @@ def create_smoke_app(root: Path, dist: Path):
         GeneralWorkflow,
         configure_profiles,
     )
-    from tests.helpers.oa import TRAVEL_INSTANCE_ID, TRAVEL_PROCESS_CODE
+    from tests.helpers.oa import TRAVEL_INSTANCE_ID, TRAVEL_INSTANCE_ID_2, TRAVEL_PROCESS_CODE
     from tests.helpers.receipts import image_bytes, pdf_bytes
 
     approval_reads = {"lists": 0, "details": 0}
@@ -95,6 +95,11 @@ def create_smoke_app(root: Path, dist: Path):
             return await self.list_enterprise_templates()
 
         async def list_process_instance_ids(self, *, process_code, next_token, **query):
+            if (
+                process_code == TRAVEL_PROCESS_CODE
+                and current_request_id().startswith("synthetic-travel-recovery")
+            ):
+                return WorkflowInstanceIdPage((TRAVEL_INSTANCE_ID, TRAVEL_INSTANCE_ID_2), None)
             if process_code != PURCHASE_CODE:
                 return await super().list_process_instance_ids(
                     process_code=process_code, next_token=next_token, **query
@@ -123,7 +128,7 @@ def create_smoke_app(root: Path, dist: Path):
                     result=result,
                 )
             instance = await super().get_process_instance(instance_id)
-            if instance_id == TRAVEL_INSTANCE_ID:
+            if instance_id in (TRAVEL_INSTANCE_ID, TRAVEL_INSTANCE_ID_2):
                 # Keep both categories in the browser's default 30-day query.
                 created = self.approval_time - timedelta(days=7)
                 today = self.approval_time.date()
@@ -131,8 +136,14 @@ def create_smoke_app(root: Path, dist: Path):
                     "travel-start-id": (today - timedelta(days=3)).isoformat(),
                     "travel-end-id": (today - timedelta(days=1)).isoformat(),
                 }
+                if current_request_id() == "synthetic-travel-recovery-unmapped":
+                    values["travel-company-id"] = "合成未映射公司"
                 return replace(
                     instance,
+                    title=(
+                        "合成同日期出差审批"
+                        if instance_id == TRAVEL_INSTANCE_ID_2 else instance.title
+                    ),
                     created_at=created.isoformat(),
                     finished_at=(created + timedelta(hours=1)).isoformat(),
                     form_values=tuple(

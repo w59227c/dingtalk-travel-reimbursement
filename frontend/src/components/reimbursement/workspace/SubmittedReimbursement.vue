@@ -20,7 +20,7 @@ const props = defineProps<{
   attachmentNames: string[]
   previewDisabledReason: string
   previewPending?: boolean
-  approvals: Array<{ processInstanceId: string; title: string; startDate: string; endDate: string }>
+  approvals: Array<{ processInstanceId: string; startDate: string; endDate: string }>
 }>()
 const emit = defineEmits<{ retry: []; reload: [] }>()
 const expense = useExpenseStore()

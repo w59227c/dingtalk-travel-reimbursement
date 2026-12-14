@@ -9,10 +9,9 @@ import tempfile
 from contextvars import copy_context
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
-from functools import partial
 from hashlib import sha256
 from pathlib import Path
-from typing import BinaryIO
+from threading import Event
 from uuid import uuid4
 
 import anyio
@@ -81,7 +80,6 @@ from app.services.materials.reimbursement_quota import (
 from app.services.materials.reimbursement_staging import (
     ReimbursementStaging,
     ReimbursementStagingError,
-    StagedObject,
     StagingIntegrityError,
     StagingLayoutError,
     StagingLimitExceeded,
@@ -554,43 +552,63 @@ async def persist_draft_upload(
             "pageCount": page_count,
             "manualAssociation": True,
         }
-    # Claim the revision under the directory guard. Cleanup that finished first
-    # invalidates the claim, and a live writer keeps its reservation until it
-    # has finalized or discarded the exact attempt, including on cancellation.
-    with staging.recovery_guard(draft_id):
-        reservation = quota.reserve_draft_file(
-            owner,
-            sort_order=sort_order,
-            processing_role=processing_role,
-            attachment_kind=attachment_kind.value,
-            upload_operation_id=upload_operation_id,
-            ocr_result_json=json.dumps(metadata) if metadata else None,
-            original_name=upload_type.original_name,
-            extension=upload_type.extension,
-            media_type=upload_type.media_type,
-            reserved_bytes=size_bytes,
-            expires_at=utc_now() + timedelta(minutes=settings.upload_ttl_minutes),
-        )
-        try:
-            quota.mark_writing(owner, reservation)
-            upload.file.seek(0)
-            staged = await _write_staging_cancellation_safe(
-                staging,
-                reservation,
-                upload.file,
-                expected_size=size_bytes,
-            )
-            new_revision, file = quota.finalize_draft_file(
-                owner,
-                reservation,
-                staged,
-                actor=actor,
-            )
-        except BaseException:
-            _abandon_upload_without_masking_error(quota, owner, reservation)
-            raise
+    cancelled = Event()
 
-    return DraftFileMutationResult(revision=new_revision, file=_snapshot(file))
+    def persist() -> DraftFileMutationResult:
+        # Keep the directory guard and all quota transactions in the same
+        # worker until the attempt has been finalized or discarded.
+        with staging.recovery_guard(draft_id):
+            if cancelled.is_set():
+                raise asyncio.CancelledError
+            reservation = quota.reserve_draft_file(
+                owner,
+                sort_order=sort_order,
+                processing_role=processing_role,
+                attachment_kind=attachment_kind.value,
+                upload_operation_id=upload_operation_id,
+                ocr_result_json=json.dumps(metadata) if metadata else None,
+                original_name=upload_type.original_name,
+                extension=upload_type.extension,
+                media_type=upload_type.media_type,
+                reserved_bytes=size_bytes,
+                expires_at=utc_now() + timedelta(minutes=settings.upload_ttl_minutes),
+            )
+            try:
+                if cancelled.is_set():
+                    raise asyncio.CancelledError
+                quota.mark_writing(owner, reservation)
+                if cancelled.is_set():
+                    raise asyncio.CancelledError
+                upload.file.seek(0)
+                staged = staging.write_stream(
+                    reservation.staging, upload.file, expected_size=size_bytes,
+                )
+                if cancelled.is_set():
+                    raise asyncio.CancelledError
+                new_revision, file = quota.finalize_draft_file(
+                    owner, reservation, staged, actor=actor,
+                )
+            except BaseException:
+                _abandon_upload_without_masking_error(quota, owner, reservation)
+                raise
+            return DraftFileMutationResult(revision=new_revision, file=_snapshot(file))
+
+    # A shielded Task can still be cancelled at shutdown. Keep the actual
+    # executor Future so the spool and admission stay live until cleanup ends.
+    writer = asyncio.get_running_loop().run_in_executor(None, copy_context().run, persist)
+    try:
+        return await asyncio.shield(writer)
+    except asyncio.CancelledError:
+        cancelled.set()
+        with anyio.CancelScope(shield=True):
+            while not writer.done():
+                try:
+                    await asyncio.wait((writer,))
+                except asyncio.CancelledError:
+                    continue
+            if not writer.cancelled():
+                writer.exception()
+        raise
 
 
 async def validate_expense_source_conversion(
@@ -1281,35 +1299,6 @@ def _sha256_file(path: Path) -> str:
         while chunk := source.read(1024 * 1024):
             digest.update(chunk)
     return digest.hexdigest()
-
-
-async def _write_staging_cancellation_safe(
-    staging: ReimbursementStaging,
-    reservation: QuotaReservation,
-    source: BinaryIO,
-    *,
-    expected_size: int,
-) -> StagedObject:
-    # Shutdown cancels all Tasks, including a shielded to_thread wrapper.
-    # Keep the executor Future so completion still means the writer stopped.
-    write = partial(
-        staging.write_stream, reservation.staging, source, expected_size=expected_size,
-    )
-    writer = asyncio.get_running_loop().run_in_executor(None, copy_context().run, write)
-    try:
-        return await asyncio.shield(writer)
-    except asyncio.CancelledError:
-        # Repeated cancellation must not release the directory guard while
-        # the thread can still publish the final object.
-        with anyio.CancelScope(shield=True):
-            while not writer.done():
-                try:
-                    await asyncio.wait((writer,))
-                except asyncio.CancelledError:
-                    continue
-            if not writer.cancelled():
-                writer.exception()
-        raise
 
 
 def _abandon_upload_without_masking_error(

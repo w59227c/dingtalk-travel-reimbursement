@@ -76,6 +76,7 @@ export async function restoreFocusAfterRowRemoval(options: {
   rowLabel?: string
   removedIndex: number
   fallback: string | readonly string[]
+  scroll?: 'nearest' | false
 }): Promise<void> {
   const { trigger, list, rowHeading, rowLabel, removedIndex, fallback } = options
   if (!list || trigger !== document.activeElement) return
@@ -87,6 +88,7 @@ export async function restoreFocusAfterRowRemoval(options: {
     ?? (list.matches('[tabindex="-1"]') ? list : undefined)
   if (!target) return
   target.focus({ preventScroll: true })
+  if (options.scroll === false) return
   const label = (rowLabel ? target.querySelector<HTMLElement>(rowLabel) : null) ?? target
   for (let container = label.parentElement; container && container !== document.body; container = container.parentElement) {
     if (isVerticalScroller(container)) revealInScrollContainer(label, container)
@@ -95,7 +97,7 @@ export async function restoreFocusAfterRowRemoval(options: {
   const box = label.getBoundingClientRect()
   const dialogBody = label.closest('.el-dialog__body')?.getBoundingClientRect()
   if (box.top < Math.max(top, dialogBody?.top ?? top) || box.bottom > Math.min(bottom, dialogBody?.bottom ?? bottom)) {
-    label.scrollIntoView?.({ block: 'center', inline: 'nearest' })
+    label.scrollIntoView?.({ block: options.scroll ?? 'center', inline: 'nearest' })
   }
 }
 

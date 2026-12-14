@@ -91,8 +91,7 @@ const {
 } = activity
 const { companyValue, budgetCodeValue, generalApprovalIds, selectedRelatedApprovals, formDirty } = form
 const {
-  generalApprovalError, clearingApprovalsBlocked, saveGeneralApprovalSelection,
-  reconfirmRelatedApprovals, retrySave, clearRelatedApprovals,
+  generalApprovalError, saveGeneralApprovalSelection, reconfirmRelatedApprovals, retrySave,
 } = savingFlow
 const {
   displayedCompanyLabel, displayedBudgetLabel, selectedTravelTypeLabel, selectedSubsidyApprovals,
@@ -467,18 +466,10 @@ onBeforeUnmount(() => submission.abort())
                   :busy="drafts.processingFiles || verifyingRelatedApprovals || bindingApprovalDepartment"
                   @update:model-value="updateRelatedApprovals"
                 />
-                <el-button
-                  v-if="!isGeneral && selectedRelatedApprovals.length > 1 && !formReadOnly"
-                  type="danger"
-                  plain
-                  :disabled="clearingApprovalsBlocked"
-                  @click="clearRelatedApprovals"
-                >
-                  清空已选审批
-                </el-button>
                 <TravelAccountingSummary
                   v-if="!isGeneral"
                   :mobile="props.mobile"
+                  :has-approval="selectedRelatedApprovals.length > 0"
                   :company="displayedCompanyLabel"
                   :budget="displayedBudgetLabel"
                   :travel-type="selectedTravelTypeLabel"

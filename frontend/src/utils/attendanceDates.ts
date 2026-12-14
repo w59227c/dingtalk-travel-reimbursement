@@ -3,14 +3,10 @@ import type { AttendanceCalendar } from '@/types/attendance'
 import type { TripInput } from '@/types/expenses'
 import { adjustmentType } from '@/utils/subsidyAdjustments'
 import { subsidyWindow } from '@/utils/subsidyWindow'
+import { parseCalendarDate as attendanceDate } from '@/utils/calendarDate'
 
 export const MAX_ATTENDANCE_DATES = 3660
-
-export function attendanceDate(day: string): Date | null {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return null
-  const date = new Date(`${day}T00:00:00Z`)
-  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === day ? date : null
-}
+export { attendanceDate }
 
 function attendanceRange(start: string, end: string, workdaysOnly?: AttendanceCalendar): string[] {
   const first = attendanceDate(start), last = attendanceDate(end)

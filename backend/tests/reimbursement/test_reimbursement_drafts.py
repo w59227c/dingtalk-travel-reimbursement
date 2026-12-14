@@ -205,6 +205,17 @@ def _selection(instance_id: str = "travel-1") -> dict[str, object]:
     }
 
 
+def _save_trip_after_linking(client, headers, linked, trip):
+    draft = linked.json()["data"]
+    saved = client.put(
+        f"/api/reimbursements/drafts/{draft['id']}",
+        headers=headers,
+        json={"expectedRevision": draft["revision"], "input": {**draft["input"], "trip": trip}},
+    )
+    assert saved.status_code == 200, saved.text
+    return saved.json()["data"]["revision"]
+
+
 def _travel_instance(
     instance_id: str = "travel-1",
     *,
@@ -1748,7 +1759,9 @@ def test_draft_read_keeps_approval_snapshot_during_concurrent_association(
     latest = client.get(path).json()["data"]
     assert latest["revision"] == 2
     assert latest["relatedApprovals"][0]["processInstanceId"] == "travel-1"
-    assert latest["totals"]["subsidyTotal"] == earlier["totals"]["subsidyTotal"]
+    assert latest["input"]["editingState"]["legacySubsidyReviewRequired"] is True
+    assert latest["totals"]["subsidyTotal"] == "0.00"
+    assert earlier["totals"]["subsidyTotal"] == "200.00"
     with client.app.state.database_session_factory() as database:
         assert database.get(Setting, "subsidy_business_per_day") is None
 
@@ -1790,13 +1803,50 @@ def test_related_accounting_cannot_be_overridden_and_clear_preserves_work(
     )
     assert saved.status_code == 200, saved.text
     assert saved.json()["data"]["input"] == derived
+    path = f"/api/reimbursements/drafts/{draft_id}"
+    stale = client.put(
+        f"{path}/related-approvals",
+        json={"expectedRevision": 2, "selections": []},
+        headers=headers,
+    )
+    assert stale.status_code == 409, stale.text
+    assert client.get(path).json()["data"]["input"]["trip"] == derived["trip"]
     cleared = client.put(
         f"/api/reimbursements/drafts/{draft_id}/related-approvals",
         json={"expectedRevision": 3, "selections": []},
         headers=headers,
     )
     assert cleared.status_code == 200, cleared.text
-    assert cleared.json()["data"]["input"] == _without_accounting(derived)
+    data = cleared.json()["data"]
+    assert data["input"]["trip"] is None
+    assert not data["input"].get("trips")
+    assert data["input"]["editingState"]["includeSubsidy"] is False
+    assert data["input"]["editingState"]["trip"]["startDate"] == derived["trip"]["startDate"]
+    assert data["input"]["items"] == derived["items"]
+    assert (data["input"]["companyValue"], data["input"]["budgetCodeValue"]) == ("", "")
+    assert data["totals"]["subsidyTotal"] == "0.00"
+    assert data["totals"]["totalAmount"] == data["totals"]["expenseTotal"]
+    assert client.get(path).json()["data"]["input"] == data["input"]
+    stale_subsidy = {
+        **derived,
+        "editingState": {**data["input"]["editingState"], "includeSubsidy": True},
+        "items": [{**derived["items"][0], "description": "取消审批后补充的费用说明"}],
+    }
+    updated = client.put(
+        path, json={"expectedRevision": data["revision"], "input": stale_subsidy}, headers=headers,
+    )
+    assert updated.status_code == 200, updated.text
+    updated_data = updated.json()["data"]
+    assert updated_data["input"] == {**data["input"], "items": stale_subsidy["items"]}
+    assert updated_data["totals"] == data["totals"]
+    assert client.get(path).json()["data"]["input"] == updated_data["input"]
+    relinked = client.put(
+        f"{path}/related-approvals",
+        json={"expectedRevision": updated_data["revision"], "selections": [_selection()]},
+        headers=headers,
+    )
+    assert relinked.status_code == 200, relinked.text
+    assert relinked.json()["data"]["input"]["editingState"]["includeSubsidy"] is False
     with client.app.state.database_session_factory() as database:
         assert database.get(ReimbursementDraftFile, file_id) is not None
 
@@ -2058,7 +2108,7 @@ def test_review_requires_verified_approval_and_active_file_then_marks_ready(
     client = client_factory(auth_mock_enabled=True)
     login = mock_login(client)
     headers = {"X-CSRF-Token": login["csrfToken"]}
-    draft_id = _create(client, headers).json()["data"]["id"]
+    draft_id = _create(client, headers, {**_input(), "trip": None}).json()["data"]["id"]
 
     no_prerequisites = client.post(
         f"/api/reimbursements/drafts/{draft_id}/review",
@@ -2124,7 +2174,7 @@ def test_review_requires_an_exact_disposition_for_each_terminal_ocr_file(
     client = client_factory(auth_mock_enabled=True)
     login = mock_login(client)
     headers = {"X-CSRF-Token": login["csrfToken"]}
-    draft_id = _create(client, headers).json()["data"]["id"]
+    draft_id = _create(client, headers, {**_input(), "trip": None}).json()["data"]["id"]
     client.app.state.dingtalk_workflow = FakeTravelWorkflow()
     related = client.put(
         f"/api/reimbursements/drafts/{draft_id}/related-approvals",
@@ -2147,7 +2197,7 @@ def test_review_requires_an_exact_disposition_for_each_terminal_ocr_file(
     assert missing.status_code == 409
     assert missing.json()["error"]["code"] == "REIMBURSEMENT_DRAFT_NOT_READY"
 
-    dismissed = _input()
+    dismissed = {**_input(), "trip": None}
     dismissed["dismissedOcrFileIds"] = [file_id]
     saved = client.put(
         f"/api/reimbursements/drafts/{draft_id}",
@@ -2174,7 +2224,7 @@ def test_review_blocks_unrecognized_expense_source_but_not_plain_attachment(
     client = client_factory(auth_mock_enabled=True)
     login = mock_login(client)
     headers = {"X-CSRF-Token": login["csrfToken"]}
-    draft_id = _create(client, headers).json()["data"]["id"]
+    draft_id = _create(client, headers, {**_input(), "trip": None}).json()["data"]["id"]
     client.app.state.dingtalk_workflow = FakeTravelWorkflow()
     related = client.put(
         f"/api/reimbursements/drafts/{draft_id}/related-approvals",
@@ -2220,6 +2270,7 @@ def test_review_rejects_related_approval_with_disjoint_trip_dates(
     login = mock_login(client)
     headers = {"X-CSRF-Token": login["csrfToken"]}
     draft_input = _input()
+    trip = draft_input.pop("trip")
     draft_input["items"][0]["date"] = "2026-08-10"
     draft_input["items"][0]["displayDate"] = "2026-08-10"
     draft_id = _create(client, headers, draft_input).json()["data"]["id"]
@@ -2233,11 +2284,12 @@ def test_review_rejects_related_approval_with_disjoint_trip_dates(
         headers=headers,
     )
     assert related.status_code == 200, related.text
+    revision = _save_trip_after_linking(client, headers, related, trip)
     _add_active_file(client, draft_id)
 
     reviewed = client.post(
         f"/api/reimbursements/drafts/{draft_id}/review",
-        json={"expectedRevision": 2},
+        json={"expectedRevision": revision},
         headers=headers,
     )
 
@@ -2254,7 +2306,7 @@ def test_review_requires_selected_approvals_to_cover_the_subsidy_period(
     client = client_factory(auth_mock_enabled=True)
     login = mock_login(client)
     headers = {"X-CSRF-Token": login["csrfToken"]}
-    draft_id = _create(client, headers).json()["data"]["id"]
+    draft_id = _create(client, headers, {**_input(), "trip": None}).json()["data"]["id"]
     client.app.state.dingtalk_workflow = FakeTravelWorkflow(
         start_date="2026-09-02",
         end_date="2026-09-03",
@@ -2265,11 +2317,12 @@ def test_review_requires_selected_approvals_to_cover_the_subsidy_period(
         headers=headers,
     )
     assert related.status_code == 200, related.text
+    revision = _save_trip_after_linking(client, headers, related, _input()["trip"])
     _add_active_file(client, draft_id)
 
     reviewed = client.post(
         f"/api/reimbursements/drafts/{draft_id}/review",
-        json={"expectedRevision": 2},
+        json={"expectedRevision": revision},
         headers=headers,
     )
 
@@ -2298,7 +2351,10 @@ def test_related_approval_order_survives_grouped_window_lookup(client_factory, m
         assert [row["processInstanceId"] for row in rows] == ["A", "B", "C"]
 
 
-def test_expired_approval_group_can_be_cleared_atomically(client_factory, monkeypatch) -> None:
+@pytest.mark.parametrize("failure", ["expired", "unmapped_company"])
+def test_unverifiable_approvals_can_be_removed_individually(
+    client_factory, monkeypatch, failure,
+) -> None:
     catalog = _catalog_with_travel()
     _install_catalog(monkeypatch, catalog)
     today = date(2027, 7, 29)
@@ -2308,26 +2364,145 @@ def test_expired_approval_group_can_be_cleared_atomically(client_factory, monkey
     )
     client = client_factory(auth_mock_enabled=True)
     headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
-    client.app.state.dingtalk_workflow = FakeTravelWorkflow(("A", "B"))
-    draft_id = _create(client, headers, _input()).json()["data"]["id"]
+    class Workflow(FakeTravelWorkflow):
+        lose_mapping = False
+
+        async def get_process_instance(self, instance_id):
+            instance = await super().get_process_instance(instance_id)
+            if not self.lose_mapping:
+                return instance
+            return replace(instance, form_values=tuple(
+                replace(field, value="合成未映射公司")
+                if field.component_id == "source-company" else field
+                for field in instance.form_values
+            ))
+
+    workflow = Workflow(("A", "B"))
+    client.app.state.dingtalk_workflow = workflow
+    draft_id = _create(client, headers, {**_input(), "trip": None}).json()["data"]["id"]
     base = f"/api/reimbursements/drafts/{draft_id}"
 
-    def save(revision, ids):
+    def save(revision, ids, *, modify_window=False):
+        selections = [_selection(key) for key in ids]
+        if modify_window:
+            selections[0] = dict(
+                selections[0], queryWindow={"from": "2026-07-28", "to": "2026-08-18"},
+            )
         return client.put(
             f"{base}/related-approvals",
-            json={"expectedRevision": revision, "selections": [_selection(key) for key in ids]},
+            json={"expectedRevision": revision, "selections": selections},
             headers=headers,
         )
 
     assert save(1, ["A", "B"]).status_code == 200
-    today += timedelta(days=1)
-    assert save(2, ["A"]).status_code == 422
-    assert save(2, ["B"]).status_code == 422
-    assert save(1, []).status_code == 409
-    cleared = save(2, [])
+    if failure == "expired":
+        today += timedelta(days=1)
+    else:
+        workflow.lose_mapping = True
+    assert save(2, ["A", "B"]).status_code == 422
+    assert save(2, ["B"], modify_window=True).status_code == 422
+    assert save(2, ["C"]).status_code == (422 if failure == "expired" else 409)
+    assert save(1, ["B"]).status_code == 409
+    removed = save(2, ["B"])
+    assert removed.status_code == 200, removed.text
+    result = removed.json()["data"]
+    assert [row["processInstanceId"] for row in result["relatedApprovals"]] == ["B"]
+    assert result["input"]["accountingSourceVerified"] is False
+    assert result["input"]["companyValue"]
+    for action in ("excel-preview-ticket", "excel-preview", "review"):
+        response = client.post(f"{base}/{action}", json={"expectedRevision": 3}, headers=headers)
+        assert response.status_code == 409, action
+        assert "重新确认关联出差审批" in response.json()["error"]["message"]
+    cleared = save(3, [])
     assert cleared.status_code == 200
     assert cleared.json()["data"]["relatedApprovals"] == []
-    assert client.get(base).json()["data"]["revision"] == 3
+    assert client.get(base).json()["data"]["revision"] == 4
+
+
+@pytest.mark.parametrize(("travel_type", "edits", "matched"), [
+    ("境内市内项目出差（长/短期）", {
+        "tripType": "same_city_project", "attendanceDates": ["2026-09-01"],
+    }, True),
+    ("境内商务出差", {"startTime": "13:00"}, True),
+    ("境内商务出差", {"startTime": "13:00", "endDate": "2026-09-03"}, False),
+])
+def test_clearing_last_approval_preserves_legacy_subsidy_for_review(
+    client_factory, monkeypatch, travel_type, edits, matched,
+):
+    catalog = _catalog_with_travel(travel_type=travel_type)
+    _install_catalog(monkeypatch, catalog)
+    client = client_factory(auth_mock_enabled=True)
+    install_calendar(client)
+    headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
+    client.app.state.dingtalk_workflow = FakeTravelWorkflow(("A", "B"))
+    data = _input()
+    data["trip"].update(edits)
+    draft_id = _create(client, headers, {**data, "trip": None}).json()["data"]["id"]
+    base = f"/api/reimbursements/drafts/{draft_id}"
+
+    def select(revision, *ids):
+        response = client.put(f"{base}/related-approvals", headers=headers, json={
+            "expectedRevision": revision, "selections": [_selection(key) for key in ids],
+        })
+        assert response.status_code == 200, response.text
+        return response.json()["data"]
+
+    linked = select(1, "A")
+    saved = client.put(base, headers=headers, json={
+        "expectedRevision": linked["revision"], "input": data,
+    })
+    assert saved.status_code == 200, saved.text
+    cleared = select(saved.json()["data"]["revision"])
+    state = cleared["input"]["editingState"]
+    assert state["includeSubsidy"] is False
+    assert state["legacySubsidyReviewRequired"] is True
+    assert state["trip"].get("relatedApprovalId") == ("A" if matched else None)
+    assert {key: state["trip"][key] for key in edits} == edits
+    assert cleared["totals"]["subsidyTotal"] == "0.00"
+    relinked = select(cleared["revision"], "B")
+    assert relinked["input"]["editingState"] == state
+    assert client.get(base).json()["data"]["input"]["editingState"] == state
+
+
+@pytest.mark.parametrize("include_subsidy", [False, True])
+def test_first_approval_marks_detached_legacy_subsidy_for_review(
+    client_factory, monkeypatch, include_subsidy,
+):
+    _install_catalog(monkeypatch, _catalog_with_travel())
+    client = client_factory(auth_mock_enabled=True)
+    headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
+    client.app.state.dingtalk_workflow = FakeTravelWorkflow(("B",))
+    data = _input()
+    trip = data["trip"]
+    trip["startTime"] = "13:00"
+    if not include_subsidy:
+        data.pop("trip")
+        data["editingState"] = {"includeSubsidy": False, "trip": trip}
+    created = _create(client, headers, data)
+    assert created.status_code == 201, created.text
+    draft_id = created.json()["data"]["id"]
+    result = client.put(
+        f"/api/reimbursements/drafts/{draft_id}/related-approvals",
+        headers=headers,
+        json={"expectedRevision": 1, "selections": [_selection("B")]},
+    )
+    assert result.status_code == 200, result.text
+    draft = result.json()["data"]
+    state = draft["input"]["editingState"]
+    assert state["legacySubsidyReviewRequired"] is True
+    assert state["includeSubsidy"] is include_subsidy
+    assert state["trip"].get("relatedApprovalId") is None
+    assert state["trip"]["startTime"] == "13:00"
+    assert draft["totals"]["subsidyTotal"] == "0.00"
+    restored = client.get(f"/api/reimbursements/drafts/{draft_id}").json()["data"]
+    assert restored["input"] == draft["input"]
+    if include_subsidy:
+        blocked = client.post(
+            f"/api/reimbursements/drafts/{draft_id}/excel-preview-ticket",
+            headers=headers, json={"expectedRevision": draft["revision"]},
+        )
+        assert blocked.status_code == 409, blocked.text
+        assert "核对旧稿补助" in blocked.json()["error"]["message"]
 
 
 def test_unlinked_city_attendance_cannot_be_previewed(client_factory, monkeypatch):
@@ -2365,10 +2540,13 @@ def test_ambiguous_legacy_city_attendance_requires_per_approval_review(client_fa
         headers=headers,
     )
     assert linked.status_code == 200, linked.text
+    original = linked.json()["data"]["input"]["editingState"]["trip"]
+    assert original["attendanceDates"] == ["2026-09-01"]
     for action in ("excel-preview-ticket", "review"):
         response = client.post(f"{base}/{action}", json={"expectedRevision": 2}, headers=headers)
         assert response.status_code == 409, action
-        assert response.json()["error"]["code"] == "REIMBURSEMENT_SUBSIDY_APPROVAL_MISMATCH"
+        assert response.json()["error"]["code"] == "REIMBURSEMENT_DRAFT_NOT_READY"
+        assert "核对旧稿补助" in response.json()["error"]["message"]
     trip = data.pop("trip")
     data["trips"] = [
         dict(trip, relatedApprovalId="A"),
@@ -2413,7 +2591,7 @@ def test_dynamic_approval_label_controls_subsidy_preview_and_review(client_facto
     data = _input()
     data["trip"]["tripType"] = "short_term_project"
     data["items"] = []
-    draft_id = _create(client, headers, data).json()["data"]["id"]
+    draft_id = _create(client, headers, {**data, "trip": None}).json()["data"]["id"]
     base = f"/api/reimbursements/drafts/{draft_id}"
     linked = client.put(
         f"{base}/related-approvals",
@@ -2422,15 +2600,20 @@ def test_dynamic_approval_label_controls_subsidy_preview_and_review(client_facto
     )
     assert linked.status_code == 200, linked.text
     assert linked.json()["data"]["relatedApprovals"][0]["sourceTravelTypeValue"] == source.value
+    revision = _save_trip_after_linking(client, headers, linked, data["trip"])
     for action in ("excel-preview", "review"):
-        response = client.post(f"{base}/{action}", json={"expectedRevision": 2}, headers=headers)
+        response = client.post(
+            f"{base}/{action}", json={"expectedRevision": revision}, headers=headers,
+        )
         assert response.status_code == 409
         assert response.json()["error"]["code"] == "REIMBURSEMENT_SUBSIDY_TRAVEL_TYPE_MISMATCH"
     data["trip"]["tripType"] = "long_term_project"
-    saved = client.put(base, headers=headers, json={"expectedRevision": 2, "input": data})
+    saved = client.put(base, headers=headers, json={"expectedRevision": revision, "input": data})
     assert saved.status_code == 200, saved.text
     for action in ("excel-preview", "review"):
-        response = client.post(f"{base}/{action}", json={"expectedRevision": 3}, headers=headers)
+        response = client.post(
+            f"{base}/{action}", json={"expectedRevision": revision + 1}, headers=headers,
+        )
         assert response.status_code == 200, response.text
     assert response.json()["data"]["totals"]["subsidyTotal"] == "300.00"
 
@@ -2489,7 +2672,7 @@ def test_legacy_subsidy_cannot_bridge_an_unapproved_day(client_factory, monkeypa
     headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
     data = _input()
     data["trip"]["endDate"] = "2026-09-03"
-    draft_id = _create(client, headers, data).json()["data"]["id"]
+    draft_id = _create(client, headers, {**data, "trip": None}).json()["data"]["id"]
     client.app.state.dingtalk_workflow = SeparateDays(("travel-1", "travel-2"))
     base = f"/api/reimbursements/drafts/{draft_id}"
     linked = client.put(
@@ -2498,9 +2681,12 @@ def test_legacy_subsidy_cannot_bridge_an_unapproved_day(client_factory, monkeypa
         headers=headers,
     )
     assert linked.status_code == 200, linked.text
+    revision = _save_trip_after_linking(client, headers, linked, data["trip"])
     _add_active_file(client, draft_id)
     for action in ("review", "excel-preview", "attachment-preview/bundle"):
-        response = client.post(f"{base}/{action}", json={"expectedRevision": 2}, headers=headers)
+        response = client.post(
+            f"{base}/{action}", json={"expectedRevision": revision}, headers=headers,
+        )
         assert response.status_code == 409, action
         assert response.json()["error"]["code"] == "REIMBURSEMENT_TRAVEL_DATE_MISMATCH"
     assert client.get(base).json()["data"]["status"] == "DRAFT"
@@ -2562,7 +2748,7 @@ def test_review_recovers_stale_running_ocr_and_keeps_linked_material(
     client = client_factory(auth_mock_enabled=True)
     login = mock_login(client)
     headers = {"X-CSRF-Token": login["csrfToken"]}
-    draft_id = _create(client, headers).json()["data"]["id"]
+    draft_id = _create(client, headers, {**_input(), "trip": None}).json()["data"]["id"]
     client.app.state.dingtalk_workflow = FakeTravelWorkflow()
     related = client.put(
         f"/api/reimbursements/drafts/{draft_id}/related-approvals",
@@ -2618,7 +2804,7 @@ def test_review_rejects_running_file_work_and_catalog_relation_drift_atomically(
     client = client_factory(auth_mock_enabled=True)
     login = mock_login(client)
     headers = {"X-CSRF-Token": login["csrfToken"]}
-    draft_id = _create(client, headers).json()["data"]["id"]
+    draft_id = _create(client, headers, {**_input(), "trip": None}).json()["data"]["id"]
     client.app.state.dingtalk_workflow = FakeTravelWorkflow()
     related = client.put(
         f"/api/reimbursements/drafts/{draft_id}/related-approvals",

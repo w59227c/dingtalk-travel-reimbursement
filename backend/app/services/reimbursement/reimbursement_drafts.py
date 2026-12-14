@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -257,6 +258,11 @@ def require_previewable_draft(
         editable_input = _stored_input(draft)
         require_preview_support_links(database, draft_id=draft.id, draft_input=editable_input)
         require_confirmed_subsidy_edits(editable_input)
+        if (
+            draft.kind == "travel" and _stored_related_ids(draft)
+            and not editable_input.accounting_source_verified
+        ):
+            raise draft_not_ready_error("请重新确认关联出差审批，以核验所属公司和预算代码")
         if draft.kind == "travel" and (
             editable_input.trip or editable_input.trips or _stored_related_ids(draft)
         ):
@@ -751,6 +757,15 @@ def update_reimbursement_draft(
             "project": stored_input.project if has_related else None,
         }
     )
+    if draft.kind == "travel" and not has_related and not _has_active_subsidy(stored_input):
+        # Once the approval transaction has disabled subsidy, a later ordinary
+        # save may update expenses but cannot reintroduce the old subsidy input.
+        state = draft_input.editing_state
+        if state is None or _has_active_subsidy(draft_input):
+            state = stored_input.editing_state
+        draft_input = draft_input.model_copy(
+            update={"trip": None, "trips": [], "editing_state": state}
+        )
     draft_input = apply_ocr_evidence(database, draft_id=draft.id, draft_input=draft_input)
     calculation = validate_and_calculate_input(
         database,
@@ -1013,17 +1028,38 @@ async def replace_related_approvals(
     # CurrentSession, draft ownership and catalog are immutable snapshots now.
     # Release the shared auth/catalog read transaction before remote pagination.
     database.rollback()
-    verified = (
-        await reverify_travel_approval_selection(
-            workflow,
-            catalog,
-            current_user_id=actor.user_id,
-            selections=domain_selections,
-            required_cc_user_id=actor.operator_user_id,
-        )
-        if domain_selections
-        else None
-    )
+    verified = None
+    unverified_remaining_ids: list[str] = []
+    if domain_selections:
+        try:
+            verified = await reverify_travel_approval_selection(
+                workflow,
+                catalog,
+                current_user_id=actor.user_id,
+                selections=domain_selections,
+                required_cc_user_id=actor.operator_user_id,
+            )
+        except ApiError:
+            # Employees can remove a checkbox even if a remaining saved approval
+            # can no longer be verified. An ordered, strict subset of the saved
+            # proofs can be retained for editing with output blocked.
+            saved = _ordered_approvals(database, draft_id)
+            requested = {item.process_instance_id for item in domain_selections}
+            remaining = [row for row in saved if row.process_instance_id in requested]
+            saved_proofs = [
+                (row.process_instance_id, row.travel_profile_key,
+                 row.listed_from_ms, row.listed_to_ms)
+                for row in remaining
+            ]
+            requested_proofs = [
+                (item.process_instance_id, item.profile_key,
+                 item.query_window.start_time_ms, item.query_window.end_time_ms)
+                for item in domain_selections
+            ]
+            if len(remaining) >= len(saved) or saved_proofs != requested_proofs:
+                raise
+            unverified_remaining_ids = [row.process_instance_id for row in remaining]
+            database.rollback()
     # Re-derive this ordinary field for every saved selection, including removals.
     # Ambiguous or historical sources retain the current value for manual choice.
     department = None
@@ -1039,6 +1075,7 @@ async def replace_related_approvals(
         expected_revision=expected_revision,
         expected_binding=binding,
         verified=verified,
+        unverified_remaining_ids=unverified_remaining_ids,
         target_actor=replace(
             actor, department_id=department.id, department_name=department.name
         ) if department is not None else None,
@@ -1595,6 +1632,7 @@ def _store_related_approvals(
     changed_at: datetime,
     target_actor: DraftActor | None = None,
     bind_department_for: UserSession | None = None,
+    unverified_remaining_ids: Sequence[str] = (),
 ) -> dict[str, object]:
     # Serialize the post-lookup login check with logout and the draft CAS.
     database.connection().exec_driver_sql("BEGIN IMMEDIATE")
@@ -1617,9 +1655,19 @@ def _store_related_approvals(
         department_name=current_draft.department_name,
     )
     approvals = verified.approvals if verified is not None else ()
-    instance_ids = [item.instance.instance_id for item in approvals]
-    draft_input = _preserve_legacy_city_review(database, current_draft)
-    derived_input = _travel_accounting_input(draft_input, verified)
+    instance_ids = list(unverified_remaining_ids) or [
+        item.instance.instance_id for item in approvals
+    ]
+    previous_ids = _stored_related_ids(current_draft)
+    draft_input = _preserve_legacy_subsidy_review(
+        database, current_draft, previous_ids=previous_ids, has_selection=bool(instance_ids),
+    )
+    if not instance_ids and previous_ids:
+        draft_input = _stop_travel_subsidy(draft_input)
+    derived_input = (
+        draft_input.model_copy(update={"accounting_source_verified": False})
+        if unverified_remaining_ids else _travel_accounting_input(draft_input, verified)
+    )
     try:
         bump_owned_draft_revision(
             database,
@@ -1628,11 +1676,14 @@ def _store_related_approvals(
             expected_revision=expected_revision,
             now=changed_at,
         )
-        database.execute(
-            delete(ReimbursementDraftRelatedApproval).where(
-                ReimbursementDraftRelatedApproval.draft_id == draft_id
-            )
+        removed = delete(ReimbursementDraftRelatedApproval).where(
+            ReimbursementDraftRelatedApproval.draft_id == draft_id
         )
+        if unverified_remaining_ids:
+            removed = removed.where(
+                ReimbursementDraftRelatedApproval.process_instance_id.not_in(instance_ids)
+            )
+        database.execute(removed)
         if verified is not None:
             _add_verified_travel_rows(
                 database, draft_id, actor, current_binding, verified, changed_at
@@ -1665,24 +1716,35 @@ def _store_related_approvals(
         raise
 
 
-def _preserve_legacy_city_review(
-    database: Session, draft: ReimbursementDraft,
+def _preserve_legacy_subsidy_review(
+    database: Session, draft: ReimbursementDraft, *,
+    previous_ids: Sequence[str], has_selection: bool,
 ) -> ReimbursementDraftInput:
-    """Keep the prior mismatch when replacing approvals before the first autosave."""
+    """Preserve original single-trip input before an approval change can reassign it."""
     value = _stored_input(draft)
     state = value.editing_state
     if value.trips or (state and (state.trips or state.legacy_subsidy_review_required)):
         return value
     legacy = state.trip if state else value.trip
-    if not legacy or legacy.trip_type != TripPurpose.SAME_CITY_PROJECT:
-        return value
-    if not (
+    if not legacy or not (
         legacy.start_date or legacy.end_date or legacy.related_approval_id
         or legacy.attendance_dates is not None or legacy.excluded_periods or value.trip
-    ) or not _stored_related_ids(draft):
+    ):
         return value
-    approvals = _ordered_approvals(database, draft.id)
-    if len(approvals) == 1:
+    removing_last = bool(previous_ids) and not has_selection
+    # Older drafts can have a saved single trip after their approvals were
+    # removed, even when the old calculation input is still active.
+    linking_unbound_trip = not previous_ids and has_selection
+    if not (removing_last or linking_unbound_trip or (
+        previous_ids and legacy.trip_type == TripPurpose.SAME_CITY_PROJECT
+    )):
+        return value
+    approvals = _ordered_approvals(database, draft.id) if previous_ids else []
+    original_id = None
+    if (
+        len(previous_ids) == len(approvals) == 1
+        and approvals[0].process_instance_id == previous_ids[0]
+    ):
         approval = approvals[0]
         if all(
             str(item.start_date) == approval.travel_start_date.isoformat()
@@ -1690,14 +1752,18 @@ def _preserve_legacy_city_review(
             and item.related_approval_id in (None, approval.process_instance_id)
             for item in (legacy, value.trip) if item
         ):
-            return value
+            if not removing_last:
+                return value
+            original_id = approval.process_instance_id
     if state is None and value.trip is not None:
         state = ReimbursementEditingStateInput.model_validate({
             "includeSubsidy": True, "trip": _canonical_trip(value.trip),
         })
-    return value.model_copy(update={
-        "editing_state": state.model_copy(update={"legacy_subsidy_review_required": True}),
-    })
+    return value.model_copy(update={"editing_state": state.model_copy(update={
+        "legacy_subsidy_review_required": True,
+        "trip": state.trip.model_copy(update={"related_approval_id": original_id})
+        if original_id else state.trip,
+    })})
 
 
 def _travel_accounting_input(
@@ -1709,6 +1775,36 @@ def _travel_accounting_input(
         "budget_code_value": verified.budget_code_option.value if verified else "",
         "project": BudgetProjectInput(mode="manual", text=verified.budget_code_option.label)
         if verified else None,
+    })
+
+
+def _has_active_subsidy(value: ReimbursementDraftInput) -> bool:
+    state = value.editing_state
+    return bool(value.trip or value.trips or (state and state.include_subsidy))
+
+
+def _stop_travel_subsidy(value: ReimbursementDraftInput) -> ReimbursementDraftInput:
+    state = value.editing_state
+    first_trip = value.trip or (value.trips[0] if value.trips else None)
+    if state is None and first_trip is not None:
+        state = ReimbursementEditingStateInput.model_validate({
+            "includeSubsidy": False,
+            "trip": _canonical_trip(first_trip),
+            "trips": [_canonical_trip(trip) for trip in value.trips],
+        })
+    original_id = value.trip.related_approval_id if value.trip else None
+    if state and not state.trips and (state.trip.related_approval_id or original_id):
+        # Once the active trip is removed, this is the only copy of the original approval.
+        state = state.model_copy(update={
+            "legacy_subsidy_review_required": True,
+            "trip": state.trip.model_copy(
+                update={"related_approval_id": state.trip.related_approval_id or original_id}
+            ),
+        })
+    return value.model_copy(update={
+        "trip": None,
+        "trips": [],
+        "editing_state": state.model_copy(update={"include_subsidy": False}) if state else None,
     })
 
 
@@ -1752,6 +1848,8 @@ def _canonical_trip(trip: TripInput) -> dict[str, object]:
     value = trip.model_dump(mode="json", by_alias=True, exclude_none=True, exclude_defaults=True)
     value["startTime"] = trip.start_time.strftime("%H:%M")
     value["endTime"] = trip.end_time.strftime("%H:%M")
+    if trip.confirmed_effective_days is not None:
+        value["confirmedEffectiveDays"] = format(trip.confirmed_effective_days, "f")
     return value
 
 

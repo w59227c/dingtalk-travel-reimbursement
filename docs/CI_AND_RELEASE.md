@@ -14,7 +14,7 @@
 
 只改 Markdown 的 PR 或 `main` 推送跳过镜像工作流，没有新的发布清单。发布版本标签时仍须通过镜像门禁。
 
-前端任务执行 `make compose-config-release`。[校验脚本](../scripts/check-deployment-compose.sh)用 16C / 32 GiB 样例检查生产 Compose 和低内存覆盖配置，用最小样例检查 `compose.dev.yaml` 的资源限制。它还核对四套样例的项目名和持久卷互不重合、生产项目名不变、源码部署的数据库目录与挂载点一致、恢复端口只绑定本机。实际部署前仍须[核对项目名和配置](deployment/README.md#首次部署)。
+前端任务执行 `make compose-config-release`。[校验脚本](../scripts/check-deployment-compose.sh)用 16C / 32 GiB 样例检查生产 Compose 和低内存覆盖配置，用最小样例检查 `compose.dev.yaml` 的资源限制。脚本预先导出旧标签，按部署手册使用 `env -u IMAGE_TAG`，验证发布配置从 `.env` 读取标签，前后端同标签，缺少标签时报错。脚本还核对四套样例的项目名和持久卷互不重合、生产项目名不变、源码部署的数据库目录与挂载点一致、恢复端口只绑定本机。实际部署前仍须核对项目名和配置。[首次部署](deployment/README.md#首次部署)
 
 PR 使用 `pull_request` 事件，不使用 `pull_request_target`；第三方 Actions 固定到完整 commit SHA，前后端构建使用独立缓存范围。
 

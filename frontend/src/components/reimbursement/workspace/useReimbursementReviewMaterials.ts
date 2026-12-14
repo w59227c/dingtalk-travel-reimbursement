@@ -32,6 +32,7 @@ export function useReimbursementReviewMaterials() {
 
   const hasValidSubsidy = computed(() => expense.includeSubsidy && !expense.policyInputError
     && expense.calculationsCurrent && Number(expense.totals?.subsidyTotal ?? 0) > 0)
+  const hasClaimContent = computed(() => expense.items.length > 0 || hasValidSubsidy.value)
   const hasActiveMaterials = computed(() => drafts.files.some((file) => file.status === 'ACTIVE'))
   const excelOnlySubmission = computed(() => !expense.items.length
     && hasValidSubsidy.value && !hasActiveMaterials.value)
@@ -42,7 +43,7 @@ export function useReimbursementReviewMaterials() {
     if (draft?.status === 'LOCKED') {
       return draft.attachmentMode === 'excel_only' ? ['excel'] : ['bundle', 'excel']
     }
-    if (awaitingMaterialUpload.value || (!expense.items.length && !hasValidSubsidy.value)) return []
+    if (awaitingMaterialUpload.value || !hasClaimContent.value) return []
     if (hasActiveMaterials.value) return ['bundle', 'excel']
     return excelOnlySubmission.value ? ['excel'] : []
   })
@@ -51,13 +52,14 @@ export function useReimbursementReviewMaterials() {
     missing: missingMaterialItems.value,
     issues: materialSubmissionIssues.value,
     attachments: attachmentKinds.value,
+    hasClaimContent: hasClaimContent.value,
     hasActiveMaterials: hasActiveMaterials.value,
     awaitingUpload: awaitingMaterialUpload.value,
   }))
 
   return {
     reviewMaterials, attachmentNames, awaitingMaterialUpload, hasActiveMaterials,
-    hasValidSubsidy, excelOnlySubmission, missingMaterialsByItem, missingMaterialItems, materialSubmissionIssues,
+    hasValidSubsidy, hasClaimContent, excelOnlySubmission, missingMaterialsByItem, missingMaterialItems, materialSubmissionIssues,
   }
 }
 

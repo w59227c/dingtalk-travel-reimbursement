@@ -45,9 +45,10 @@ const attachmentPendingHint = computed(() => {
   if (props.materials.awaitingUpload) {
     return !props.readonly && drafts.pendingUploads.length ? '' : '材料上传完成后会显示附件清单。'
   }
-  if (expense.items.length) return '请先上传报销材料。'
-  return props.overview.general ? '填写费用明细后会显示附件清单。' : '填写费用明细或核对出差补助后会显示附件清单。'
+  return expense.items.length ? '请先上传报销材料。' : ''
 })
+const showPreview = computed(() => props.materials.hasClaimContent || props.materials.attachments.length > 0)
+const showAttachments = computed(() => showPreview.value || Boolean(attachmentPendingHint.value))
 </script>
 
 <template>
@@ -64,7 +65,7 @@ const attachmentPendingHint = computed(() => {
     :preview-disabled-reason="availability.previewReason"
     :preview-disabled-description-id="materialPreviewNotice ? materialPreviewNoticeId : undefined"
     :preview-pending="availability.previewPending"
-    :preview-active="active"
+    :preview-active="active && showPreview"
     :before-preview="mobile || readonly ? undefined : preparePreview"
     :open-document-preview="(kind, trigger) => emit('preview', kind, trigger)"
   >
@@ -81,8 +82,12 @@ const attachmentPendingHint = computed(() => {
         @locate="emit('locate', $event)"
       />
       <div class="review-submission-controls">
-        <div class="submission-actions">
+        <div
+          v-if="showAttachments || !mobile"
+          class="submission-actions"
+        >
           <div
+            v-if="showAttachments"
             class="submission-attachments"
             data-testid="submission-attachments"
           >
@@ -112,7 +117,7 @@ const attachmentPendingHint = computed(() => {
               {{ attachmentPendingHint }}
             </p>
             <el-button
-              v-if="!materials.attachments.includes('excel')"
+              v-if="showPreview && !materials.attachments.includes('excel')"
               type="primary"
               link
               :disabled="previewDisabled"
@@ -127,6 +132,7 @@ const attachmentPendingHint = computed(() => {
           </div>
           <el-button
             v-if="!props.mobile"
+            class="review-submit-button"
             type="primary"
             size="large"
             data-oa-submit-action
@@ -157,6 +163,7 @@ const attachmentPendingHint = computed(() => {
   padding-top: 14px;
   border-top: 1px solid var(--el-border-color-lighter);
 }
+.review-submit-button { margin-inline-start: auto; }
 .submission-attachments { color: var(--el-text-color-regular); font-size: var(--expense-font-size-supporting); line-height: 1.6; }
 .submission-attachments strong { color: var(--el-text-color-primary); }
 .submission-attachments ul { margin: 4px 0 0; padding-left: 18px; }

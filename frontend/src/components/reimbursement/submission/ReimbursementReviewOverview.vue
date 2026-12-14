@@ -29,11 +29,17 @@ const emit = defineEmits<{ approvals: [] }>()
         查看关联审批
       </el-button>
     </header>
+    <p
+      v-if="!general && !approvalCount"
+      class="review-overview__approval-hint"
+    >
+      尚未关联出差审批
+    </p>
     <dl>
-      <div><dt>{{ general ? '报销主体' : '所属公司' }}</dt><dd>{{ company || (general ? '待选择' : '尚未关联审批') }}</dd></div>
+      <div><dt>{{ general ? '报销主体' : '所属公司' }}</dt><dd>{{ company || (general ? '待选择' : '—') }}</dd></div>
       <div><dt>报销部门</dt><dd>{{ department }}</dd></div>
       <div>
-        <dt>预算代码</dt><dd>{{ budget || (general ? '待选择' : '尚未关联审批') }}</dd>
+        <dt>预算代码</dt><dd>{{ budget || (general ? '待选择' : '—') }}</dd>
       </div>
       <template v-if="general">
         <div><dt>关联审批单</dt><dd>{{ approvalCount ? `已关联 ${approvalCount} 张` : '未关联' }}</dd></div>
@@ -52,7 +58,7 @@ const emit = defineEmits<{ approvals: [] }>()
           >
             <span class="review-overview__date">{{ period.startDate }}</span><template v-if="period.startDate !== period.endDate">{{ ' ' }}<span class="review-overview__date">至 {{ period.endDate }}</span></template>
           </span>
-          <span v-if="!periods.length">尚未关联审批</span>
+          <span v-if="!periods.length">—</span>
           <small v-if="approvalCount">已关联 {{ approvalCount }} 张审批</small>
         </dd>
       </div>
@@ -64,6 +70,11 @@ const emit = defineEmits<{ approvals: [] }>()
 .review-overview { margin-bottom: 16px; padding: 14px 16px; border: 1px solid var(--el-border-color-light); border-radius: 12px; background: var(--el-color-white); }
 header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 h3 { margin: 0; font-size: var(--expense-font-size-emphasis); }
+.review-overview__approval-hint {
+  margin: 4px 0 0;
+  color: var(--expense-supporting-text-color);
+  font-size: var(--expense-font-size-supporting);
+}
 dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 32px; margin: 12px 0 0; }
 dl > div { min-width: 0; }
 dt { margin-bottom: 4px; color: var(--el-text-color-secondary); line-height: 1.6; }

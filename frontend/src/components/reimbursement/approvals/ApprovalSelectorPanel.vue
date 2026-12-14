@@ -71,7 +71,10 @@ watch(pageCount, (count) => { page.value = Math.min(page.value, count) })
       :class="{ 'travel-approval-heading--mobile': mobile, 'travel-approval-heading--collapsed': !expanded }"
     >
       <div class="travel-approval-heading-row">
-        <h2 :id="headingId">
+        <h2
+          :id="headingId"
+          tabindex="-1"
+        >
           {{ title }}
         </h2>
         <div class="travel-approval-heading-actions">
@@ -80,6 +83,7 @@ watch(pageCount, (count) => { page.value = Math.min(page.value, count) })
             class="travel-approval-count"
             :type="selectedIds.size ? 'primary' : 'info'"
             effect="light"
+            :disable-transitions="!general"
           >
             已选 {{ selectedIds.size }} 张
           </el-tag>
@@ -180,8 +184,9 @@ watch(pageCount, (count) => { page.value = Math.min(page.value, count) })
       />
       <el-empty
         v-else-if="rows.length === 0"
+        class="approval-query-empty"
         :description="emptyDescription"
-        :image-size="72"
+        :image-size="48"
         :tabindex="general ? -1 : undefined"
       >
         <slot name="empty-actions" />

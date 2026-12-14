@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import signal
 import subprocess
 from collections.abc import Awaitable, Callable
@@ -15,6 +16,7 @@ from typing import TypeVar
 
 import anyio
 from openpyxl import load_workbook
+from openpyxl.cell.cell import Cell
 
 from app.core.errors import ApiError
 from app.excel.template_contract import EXCEL_TEMPLATE
@@ -23,6 +25,8 @@ from app.services.materials.temp_files import WORKBOOK_PREVIEW_PREFIX
 _preview_slot = Lock()
 _workbook_timeout = 25
 _workbook_pdf_max_bytes = 20 * 1024 * 1024
+_preview_font = "Noto Sans CJK SC"
+_full_date = re.compile(r"\d{4}[/\-]\d{1,2}[/\-]\d{1,2}")
 _PreviewResult = TypeVar("_PreviewResult")
 
 
@@ -60,6 +64,13 @@ async def run_preview_workbook_step(write: Callable[[], _PreviewResult]) -> _Pre
     return result
 
 
+def _fit_preview_text(cell: Cell) -> None:
+    alignment = copy(cell.alignment)
+    alignment.wrap_text = False
+    alignment.shrink_to_fit = True
+    cell.alignment = alignment
+
+
 def _write_preview_workbook(workbook: bytes, path: Path) -> None:
     preview = load_workbook(BytesIO(workbook))
     try:
@@ -67,6 +78,26 @@ def _write_preview_workbook(workbook: bytes, path: Path) -> None:
         sheet.sheet_properties.pageSetUpPr.fitToPage = True
         sheet.page_setup.fitToWidth = 1
         sheet.page_setup.fitToHeight = 0
+
+        # Use the same installed face for Chinese and numerals, retaining the template's weights.
+        for row in sheet.iter_rows():
+            for cell in row:
+                if cell.value is not None:
+                    font = copy(cell.font)
+                    font.name = _preview_font
+                    font.scheme = None
+                    cell.font = font
+
+        if sheet["F2"].value == "报销项目":
+            sheet["F2"] = "报销\n项目"
+        _fit_preview_text(sheet["C3"])
+        for cell in sheet[EXCEL_TEMPLATE.date_column][EXCEL_TEMPLATE.detail_start_row - 1:]:
+            if isinstance(cell.value, str) and _full_date.fullmatch(cell.value):
+                _fit_preview_text(cell)
+        for cell in sheet[EXCEL_TEMPLATE.currency_column]:
+            if cell.value == "人民币":
+                _fit_preview_text(cell)
+
         # The total moves when detail rows expand. The last numeric amount is
         # always the total, including on a subsidy-only sheet.
         amounts = [
@@ -77,10 +108,7 @@ def _write_preview_workbook(workbook: bytes, path: Path) -> None:
             if abs(cell.value) < 1_000_000:
                 continue
             cell.number_format = '"¥"0.00' if cell is amounts[-1] else "0.00"
-            alignment = copy(cell.alignment)
-            alignment.wrap_text = False
-            alignment.shrink_to_fit = True
-            cell.alignment = alignment
+            _fit_preview_text(cell)
             font = copy(cell.font)
             font.sz = 8
             cell.font = font

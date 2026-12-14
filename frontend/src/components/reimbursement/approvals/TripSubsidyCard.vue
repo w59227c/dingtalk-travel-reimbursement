@@ -1,25 +1,34 @@
 <script setup lang="ts">
+import { ArrowDown } from '@element-plus/icons-vue'
 import RequestErrorMessage from '@/components/RequestErrorMessage.vue'
 import { ElMessageBox } from 'element-plus'
-import { computed, ref, useId } from 'vue'
+import { computed, defineAsyncComponent, h, nextTick, ref, shallowRef, useId, watch } from 'vue'
 import { vDescribeFieldInputs } from '@/components/describeFieldInputs'
 
 import ActionableAlert from '@/components/ActionableAlert.vue'
 import { useExpenseStore } from '@/stores/expense'
 import { useReimbursementDraftStore } from '@/stores/reimbursementDraft'
-import type { ExcludedPeriodInput, SubsidyResult, TripInput, TripType } from '@/types/expenses'
+import type { ExcludedPeriodInput, TripInput, TripType } from '@/types/expenses'
 import { dateRangePopperOptions } from '@/utils/dateRangePopper'
+import { localCalendarDate as calendarDay } from '@/utils/calendarDate'
 import { adjustmentType, INCOMPLETE_SUBSIDY_PERIOD, subsidyHalfDayIndex } from '@/utils/subsidyAdjustments'
 import { resetSubsidyWindow, subsidyAbsenceIssue, subsidyWindow, updateSubsidyWindow, updateSubsidyWindowRange } from '@/utils/subsidyWindow'
-import { groupOverlappingSubsidyTrips, type SubsidyTripGroup } from '@/utils/subsidyTripGroups'
-import { TRIP_PERIOD_TIME, tripPeriodFromTime, type TripDayPeriod } from '@/utils/tripPeriod'
-import { groupAttendanceDates, pendingWorkdays, setGroupAttendanceDates } from '@/utils/attendanceDates'
+import { groupOverlappingSubsidyTrips, subsidyGroupSignature, type SubsidyTripGroup } from '@/utils/subsidyTripGroups'
+import { TRIP_PERIOD_TIME, tripPeriodFromTime as period, type TripDayPeriod } from '@/utils/tripPeriod'
+import { attendanceDate, groupAttendanceDates, pendingWorkdays, setGroupAttendanceDates } from '@/utils/attendanceDates'
+import { shortNotice } from '@/utils/shortNotice'
 import { restoreFocusAfterRowRemoval } from '@/utils/visibleAction'
 import AttendanceDatesPicker from './AttendanceDatesPicker.vue'
 
+const SubsidyRecoveryDetails = defineAsyncComponent({
+  loader: () => import('./SubsidyRecoveryDetails.vue'),
+  timeout: 15_000,
+  loadingComponent: () => h('p', { role: 'status' }, '正在加载原补助记录…'),
+  errorComponent: () => h('p', { role: 'alert' }, '原补助记录加载失败。请等报销保存后刷新页面。'),
+})
+
 interface SubsidyApproval {
   processInstanceId: string
-  title: string
   startDate: string
   endDate: string
 }
@@ -49,6 +58,52 @@ const excludedEndpoints = [
 const expense = useExpenseStore()
 const drafts = useReimbursementDraftStore()
 const absenceErrorId = useId()
+const subsidyTitleId = useId()
+const subsidyStatusId = useId()
+const calculationHelpId = useId()
+const calculationHelpOpen = ref(false)
+const calculationHelp = shallowRef<typeof import('./subsidyHelp')['subsidyHelp']>()
+const removalClearance = ref(0)
+
+function remainingScroll(): number {
+  const page = document.documentElement
+  return Math.max(0, page.scrollHeight - page.clientHeight - page.scrollTop)
+}
+
+watch(() => removalClearance.value > 0, (holding, _, cleanup) => {
+  if (!holding) return
+  const releaseUnusedSpace = () => {
+    removalClearance.value = Math.max(0, removalClearance.value - Math.floor(remainingScroll()))
+  }
+  window.addEventListener('scroll', releaseUnusedSpace, { passive: true })
+  cleanup(() => window.removeEventListener('scroll', releaseUnusedSpace))
+})
+
+watch(() => expense.includeSubsidy, (included) => {
+  if (!included) {
+    calculationHelpOpen.value = false
+    removalClearance.value = 0
+  }
+})
+
+async function toggleCalculationHelp(): Promise<void> {
+  calculationHelpOpen.value = !calculationHelpOpen.value
+  if (!calculationHelpOpen.value || calculationHelp.value) return
+  try {
+    calculationHelp.value = (await import('./subsidyHelp')).subsidyHelp
+  } catch {
+    calculationHelpOpen.value = false
+    shortNotice.error('计算说明加载失败，请重试')
+  }
+}
+const subsidyStatus = computed(() => {
+  if (!props.approvals.length) return expense.includeSubsidy
+    ? '补助待关联审批，重新关联后请核对'
+    : '关联出差审批后可申请补助'
+  return expense.includeSubsidy ? '' : '本单不申请出差补助'
+})
+const showSubsidyBody = computed(() => props.approvals.length > 0
+  && (expense.includeSubsidy || !props.approvalTripType))
 type AbsenceField = 'dates' | 'startTime' | 'endTime'
 
 function absenceFieldErrorId(groupIndex: number, rowIndex: number, field: AbsenceField | 'range'): string {
@@ -58,28 +113,35 @@ function absenceFieldErrorId(groupIndex: number, rowIndex: number, field: Absenc
 async function refreshCalendar(): Promise<void> {
   await drafts.loadReimbursementOptions()
 }
-const subsidyGroups = computed(() => groupOverlappingSubsidyTrips(expense.subsidyTrips))
-// Keep default Date references stable while the range picker is open.
-const absenceCalendarStarts = computed<Map<ExcludedPeriodInput, Date | undefined>>((previous) => {
-  const starts = new Map<ExcludedPeriodInput, Date | undefined>()
+const subsidyGroups = computed(() => groupOverlappingSubsidyTrips(expense.subsidyTrips).map((group, index) => ({
+  ...group, preview: subsidyPreview(group, index), window: subsidyWindow(group),
+  absences: group.excludedPeriods.filter((item) => adjustmentType(item) === 'temporary_absence'),
+})))
+// Keep the same row and calendar reference while editing or removing its neighbors.
+const absenceCalendars = computed((previous: Map<ExcludedPeriodInput, { key: symbol; date?: Date }> | undefined) => {
+  const calendars = new Map<ExcludedPeriodInput, { key: symbol; date?: Date }>()
   for (const group of subsidyGroups.value) {
-    const window = subsidyWindow(group)
-    for (const absence of group.excludedPeriods.filter((item) => adjustmentType(item) === 'temporary_absence')) {
+    const window = group.window
+    for (const absence of group.absences) {
       const departureDay = absence.startDate ?? ''
-      const day = parseCalendarDay(window.startDate) && parseCalendarDay(window.endDate)
-        && parseCalendarDay(departureDay) && departureDay >= window.startDate && departureDay <= window.endDate
+      const day = attendanceDate(window.startDate) && attendanceDate(window.endDate)
+        && attendanceDate(departureDay) && departureDay >= window.startDate && departureDay <= window.endDate
         ? departureDay : window.startDate
       const existing = previous?.get(absence)
-      starts.set(absence, existing && calendarDay(existing) === day ? existing : parseCalendarDay(day))
+      calendars.set(absence, {
+        key: existing?.key ?? Symbol(),
+        date: existing?.date && calendarDay(existing.date) === day ? existing.date
+          : attendanceDate(day) ? new Date(`${day}T00:00:00`) : undefined,
+      })
     }
   }
-  return starts
+  return calendars
 })
 const absenceFeedback = computed(() => {
   const issues = new Map<ExcludedPeriodInput, Partial<Record<AbsenceField | 'range', string>>>()
   if (props.readonly) return issues
   for (const group of subsidyGroups.value) {
-    for (const absence of group.excludedPeriods.filter((item) => adjustmentType(item) === 'temporary_absence')) {
+    for (const absence of group.absences) {
       if (attendanceMode(group)) {
         issues.set(absence, { range: '旧时段，请核对后删除' })
         continue
@@ -107,11 +169,9 @@ const subsidyInputNotice = computed(() => {
   const error = expense.policyInputError
   if (error !== INCOMPLETE_SUBSIDY_PERIOD) return error
   const hasLocalFieldError = [...absenceFeedback.value.values()].some(issue => issue.dates || issue.startTime || issue.endTime)
-  const hasIncompleteBoundary = subsidyGroups.value.some(group => {
-    const window = subsidyWindow(group)
-    return subsidyHalfDayIndex(window.startDate, window.startTime) === null
-      || subsidyHalfDayIndex(window.endDate, window.endTime) === null
-  })
+  const hasIncompleteBoundary = subsidyGroups.value.some(({ window }) =>
+    subsidyHalfDayIndex(window.startDate, window.startTime) === null
+    || subsidyHalfDayIndex(window.endDate, window.endTime) === null)
   if (hasLocalFieldError && !hasIncompleteBoundary) return ''
   return error
 })
@@ -131,7 +191,7 @@ async function restartSubsidy(): Promise<void> {
     await ElMessageBox.confirm(
       pending.length
         ? '将清除下列原行程的补助日期调整和非补助时段。请按当前审批重新核对并填写。'
-        : '将清除旧稿中的出勤日期和非补助时段。请按当前审批逐项核对并填写补助。',
+        : '将清除旧稿中的补助日期、出发与返回时段、出勤日期和非补助时段。请按当前审批逐项核对并填写补助。',
       '重新填写补助？',
       { confirmButtonText: '重新填写', cancelButtonText: '取消', type: 'warning' },
     )
@@ -146,6 +206,7 @@ function updateAttendance(group: SubsidyTripGroup, dates: string[]): void {
   if (!props.readonly) setGroupAttendanceDates(group, dates)
 }
 const subsidyCalculationError = computed(() => {
+  if (expense.subsidyPreviewFailures.size) return '部分补助金额计算失败，请重试'
   if (!expense.includeSubsidy || !expense.calculationError || expense.itemReadinessError) return ''
   if (expense.calculationError === expense.policyInputError) return ''
   return expense.calculationError
@@ -169,14 +230,6 @@ function tripTypeName(type: TripType | null | undefined): string {
   return type ? tripTypeNames[type] : '未识别出差类别'
 }
 
-function approvalFor(item: TripInput): SubsidyApproval | undefined {
-  return props.approvals.find((approval) => approval.processInstanceId === item.relatedApprovalId)
-}
-
-function period(time: string | undefined): TripDayPeriod | undefined {
-  return tripPeriodFromTime(time)
-}
-
 const windowErrors = ref<Record<string, string>>({})
 
 function restoreApprovalDates(group: SubsidyTripGroup): void {
@@ -191,7 +244,7 @@ function setWindow(group: SubsidyTripGroup, field: 'startTime' | 'endTime', valu
 }
 
 function dateRange(startDate?: string, endDate?: string): [string, string] | null {
-  return startDate && endDate && parseCalendarDay(startDate) && parseCalendarDay(endDate) && startDate <= endDate
+  return startDate && endDate && attendanceDate(startDate) && attendanceDate(endDate) && startDate <= endDate
     ? [startDate, endDate] : null
 }
 
@@ -200,19 +253,9 @@ function setWindowRange(group: SubsidyTripGroup, value: [string, string] | null)
   windowErrors.value[group.key] = updateSubsidyWindowRange(group, value)
 }
 
-function calendarDay(date: Date): string {
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
-}
-
-function parseCalendarDay(value: string): Date | undefined {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return undefined
-  const date = new Date(`${value}T00:00:00`)
-  return Number.isFinite(date.getTime()) && calendarDay(date) === value ? date : undefined
-}
-
 function disabledDate(bounds: Pick<TripInput, 'startDate' | 'endDate'>, date: Date): boolean {
   const day = calendarDay(date)
-  return !parseCalendarDay(bounds.startDate) || !parseCalendarDay(bounds.endDate)
+  return !attendanceDate(bounds.startDate) || !attendanceDate(bounds.endDate)
     || day < bounds.startDate || day > bounds.endDate
 }
 
@@ -236,7 +279,7 @@ function disabledExcludedPeriod(
   if (candidate < Math.max(bounds[0]!, bounds[2]!) || candidate > Math.min(bounds[1]!, bounds[3]!)) return true
   if (field === 'endTime') {
     const departureDay = absence.startDate ?? ''
-    if (day && parseCalendarDay(departureDay) && day < departureDay) return true
+    if (day && attendanceDate(departureDay) && day < departureDay) return true
     const departure = subsidyHalfDayIndex(absence.startDate, absence.startTime)
     if (departure !== null && candidate < departure) return true
   }
@@ -256,16 +299,32 @@ function addExcludedPeriod(group: SubsidyTripGroup): void {
 
 function removeExcludedPeriod(group: SubsidyTripGroup, excluded: ExcludedPeriodInput, index: number, event: MouseEvent): void {
   if (props.readonly) return
+  const trigger = event.currentTarget as HTMLElement
+  const list = trigger.closest<HTMLElement>('.subsidy-item')
+  const page = document.documentElement
+  const scrollTop = page.scrollTop
   for (const trip of group.trips) {
-    trip.excludedPeriods = trip.excludedPeriods?.filter((item) => item !== excluded)
+    const periods = trip.excludedPeriods
+    if (!periods?.includes(excluded)) continue
+    const remaining = periods.filter((item) => item !== excluded)
+    trip.excludedPeriods = remaining.length ? remaining : undefined
   }
-  const trigger = event.currentTarget
+  expense.calculationError = ''
+  // The deletion can also remove validation messages. Measure the actual layout before paint.
+  if (event.detail && scrollTop) void nextTick(async () => {
+    const missing = Math.ceil(scrollTop + page.clientHeight - page.scrollHeight)
+    if (missing <= 0) return
+    removalClearance.value += missing
+    await nextTick()
+    page.scrollTop = scrollTop
+  })
   void restoreFocusAfterRowRemoval({
     trigger,
-    list: trigger instanceof HTMLElement ? trigger.closest<HTMLElement>('.subsidy-item') : null,
+    list,
     rowHeading: '.excluded-period__title',
     removedIndex: index,
     fallback: attendanceMode(group) ? '.subsidy-item__heading > div' : '.excluded-periods__add',
+    scroll: event.detail === 0 ? 'nearest' : false,
   })
 }
 
@@ -285,11 +344,32 @@ function setExcludedRange(group: SubsidyTripGroup, excluded: ExcludedPeriodInput
   Object.assign(excluded, { startDate, endDate })
 }
 
-function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | null {
+function subsidyPreview(group: SubsidyTripGroup, index: number) {
   const subsidies = expense.totals?.subsidies
-  return subsidies?.find((result) => result.relatedApprovalId === group.primaryRelatedApprovalId)
-    ?? subsidies?.[index]
-    ?? (expense.subsidyTrips.length === 1 ? expense.totals?.subsidy ?? null : null)
+  const previous = expense.subsidyPreviews.get(group.key)
+  const changed = previous ? previous.signature !== subsidyGroupSignature(group) : !expense.calculationsCurrent
+  const result = previous?.result ?? (props.readonly || !expense.subsidyPreviews.size
+    ? subsidies?.find(row => group.trips.some(trip => trip.relatedApprovalId === row.relatedApprovalId))
+      ?? subsidies?.[index]
+      ?? (expense.subsidyTrips.length === 1 ? expense.totals?.subsidy : null)
+    : null)
+  if (props.readonly && !result) return null
+  const attendance = attendanceMode(group)
+  const needsReview = !props.readonly && expense.subsidyGroupInputError(group)
+  const pending = result && !props.readonly && !needsReview && changed
+  const failed = expense.subsidyPreviewFailures.has(group.key)
+    || (pending && !expense.policyInputError && (expense.calculationError || expense.expenseLimitError))
+  return {
+    fields: {
+      days: attendance ? `出勤 ${result ? Number(result.effectiveDays) : '—'} 天` : `审批自然日 ${result?.calendarDays ?? '—'} 天`,
+      effective: attendance ? '' : `有效 ${result?.effectiveDays ?? '—'} 天`,
+      deduction: !attendance && result?.excludedDays !== undefined
+        ? `原补助 ${(Number(result.effectiveDays) + Number(result.excludedDays)).toFixed(1)} 天 · 扣除 ${result.excludedDays} 天` : '',
+      rate: result ? `¥${result.dailyRate} / 天` : '—',
+    },
+    amount: needsReview ? '待核对' : result ? `补助 ¥${result.total}` : '待计算',
+    status: failed ? '未更新' : pending ? '计算中…' : '',
+  }
 }
 </script>
 
@@ -297,10 +377,26 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
   <el-card
     shadow="never"
     class="content-card reimbursement-card"
+    :class="{ 'subsidy-card--compact': !showSubsidyBody }"
+    :style="{ marginBlockEnd: removalClearance ? `${removalClearance}px` : '' }"
   >
     <template #header>
-      <div class="subsidy-card-header">
-        <strong>出差补助（可选）</strong>
+      <div
+        class="subsidy-card-header"
+        role="group"
+        :aria-labelledby="subsidyTitleId"
+        :aria-describedby="subsidyStatus ? subsidyStatusId : undefined"
+      >
+        <div>
+          <strong :id="subsidyTitleId">出差补助（可选）</strong>
+          <p
+            v-if="subsidyStatus"
+            :id="subsidyStatusId"
+            class="subsidy-card-status"
+          >
+            {{ subsidyStatus }}
+          </p>
+        </div>
         <el-switch
           :model-value="expense.includeSubsidy"
           :disabled="props.readonly || (!expense.includeSubsidy
@@ -310,121 +406,82 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
         />
       </div>
     </template>
-    <details
-      v-if="expense.includeSubsidy"
-      class="subsidy-help"
-    >
-      <summary>补助计算说明</summary>
-      <p v-if="subsidyGroups.some(attendanceMode)">
-        市内出差按实际出勤日期计，每个选中日期计 1 天，不区分上午下午。首次按管理员维护的放假调休日历默认选择工作日，可补选加班日期或取消未出勤日期。
-      </p>
-      <p v-else>
-        补助日期可在审批范围内调整；出发日上午计 1 天、下午计 0.5 天，返回日上午计 0.5 天、下午计 1 天，同日最多计 1 天。中途离开可添加非补助时段，各段不能重叠。
-      </p>
-    </details>
     <el-form
+      v-if="showSubsidyBody"
       label-position="top"
       :disabled="props.readonly"
     >
       <el-alert
-        v-if="!props.approvals.length"
-        title="请先关联已通过的出差审批"
-        description="系统按审批日期生成补助时段；不连续时分别计算，日期重叠时自动合并。"
-        type="info"
-        :closable="false"
-      />
-      <el-alert
-        v-else-if="!props.approvalTripType"
+        v-if="!props.approvalTripType"
         title="未能识别关联审批的出差类别"
         description="请让管理员检查出差审批模板的类别映射后再申请补助。"
         type="warning"
         :closable="false"
       />
-      <el-alert
-        v-else-if="!expense.includeSubsidy"
-        title="本单不申请出差补助"
-        type="info"
-        :closable="false"
-      />
-
-      <div v-else-if="expense.pendingAdjustmentGroups.length">
+      <div v-else-if="expense.pendingAdjustmentGroups.length || expense.legacySubsidyReviewRequired">
         <el-alert
-          title="请核对原补助调整"
-          description="原行程已分段或剩余审批可保存的调整数量不足。请重新勾选原审批，或核对后重新填写下列行程的调整。"
+          :title="expense.pendingAdjustmentGroups.length ? '请核对原补助调整' : '请先核对旧稿补助'"
+          :description="expense.pendingAdjustmentGroups.length
+            ? '原行程已分段或剩余审批可保存的调整数量不足。请重新勾选原审批，或核对后重新填写下列行程的调整。'
+            : '旧行程无法对应到一张审批。请核对原记录后，按当前审批重新填写。'"
           type="warning"
           :closable="false"
         />
-        <details
-          v-for="group in expense.pendingAdjustmentGroups"
-          :key="group.key"
+        <SubsidyRecoveryDetails
+          :pending-groups="expense.pendingAdjustmentGroups"
+          :legacy-trip="expense.trip"
         >
-          <summary>
-            原行程 {{ group.startDate }} {{ period(group.startTime) === 'afternoon' ? '下午' : '上午' }}
-            至 {{ group.endDate }} {{ period(group.endTime) === 'morning' ? '上午' : '下午' }}
-          </summary>
-          <p
-            v-for="(item, index) in group.excludedPeriods"
-            :key="index"
+          <el-button
+            type="primary"
+            plain
+            :data-testid="expense.pendingAdjustmentGroups.length ? 'reset-split-adjustments' : 'restart-legacy-subsidy'"
+            @click="restartSubsidy"
           >
-            <template v-if="item.type === 'late_departure'">
-              延后出发 {{ item.endDate }} {{ item.endTime }}
-            </template>
-            <template v-else-if="item.type === 'early_end'">
-              提前结束 {{ item.startDate }} {{ item.startTime }}
-            </template>
-            <template v-else>
-              中途离开 {{ item.startDate }} {{ item.startTime }} 至 {{ item.endDate }} {{ item.endTime }}
-            </template>
-          </p>
-        </details>
-        <el-button
-          type="primary"
-          plain
-          data-testid="reset-split-adjustments"
-          @click="restartSubsidy"
-        >
-          按当前审批重新填写调整
-        </el-button>
-      </div>
-
-      <div v-else-if="expense.legacySubsidyReviewRequired">
-        <el-alert
-          title="请先核对旧稿补助"
-          description="旧行程无法对应到一张审批。请核对原记录后，按当前审批重新填写。"
-          type="warning"
-          :closable="false"
-        />
-        <p>原行程为 {{ expense.trip.startDate }} 至 {{ expense.trip.endDate }}</p>
-        <details>
-          <summary>查看原出勤日期和非补助时段</summary>
-          <p>{{ expense.trip.attendanceDates?.join('、') ?? '尚未填写出勤日期' }}</p>
-          <p v-if="expense.trip.attendanceDates?.length === 0">
-            未选择任何出勤日
-          </p>
-          <p
-            v-for="(absence, index) in expense.trip.excludedPeriods"
-            :key="index"
-          >
-            {{ absence.startDate }} {{ absence.startTime }} 至 {{ absence.endDate }} {{ absence.endTime }}
-          </p>
-        </details>
-        <el-button
-          type="primary"
-          plain
-          data-testid="restart-legacy-subsidy"
-          @click="restartSubsidy"
-        >
-          按当前审批重新填写
-        </el-button>
+            {{ expense.pendingAdjustmentGroups.length ? '按当前审批重新填写调整' : '按当前审批重新填写' }}
+          </el-button>
+        </SubsidyRecoveryDetails>
       </div>
 
       <template v-else>
-        <el-form-item label="补助规则">
-          <el-input
-            :model-value="tripTypeName(props.approvalTripType)"
-            disabled
-          />
-        </el-form-item>
+        <div class="subsidy-periods-intro">
+          <div class="subsidy-periods-heading">
+            <h3>补助时段</h3>
+            <el-button
+              v-if="subsidyGroups.length"
+              link
+              type="primary"
+              class="subsidy-help-toggle"
+              :class="{ 'subsidy-help-toggle--mobile': props.mobile }"
+              :aria-controls="calculationHelpId"
+              :aria-expanded="calculationHelpOpen"
+              @click="toggleCalculationHelp"
+            >
+              {{ calculationHelpOpen ? '收起计算说明' : '补助计算说明' }}
+              <el-icon
+                aria-hidden="true"
+                :class="{ 'subsidy-help-arrow--open': calculationHelpOpen }"
+              >
+                <ArrowDown />
+              </el-icon>
+            </el-button>
+          </div>
+          <p class="subsidy-category">
+            {{ tripTypeName(props.approvalTripType) }}
+          </p>
+          <dl
+            v-show="subsidyGroups.length && calculationHelpOpen && calculationHelp"
+            :id="calculationHelpId"
+            class="subsidy-help"
+          >
+            <div
+              v-for="[label, explanation] in calculationHelp?.[subsidyGroups.some(attendanceMode) ? 'attendance' : 'halfDays']"
+              :key="label"
+            >
+              <dt>{{ label }}</dt>
+              <dd>{{ explanation }}</dd>
+            </div>
+          </dl>
+        </div>
 
         <article
           v-for="(group, index) in subsidyGroups"
@@ -437,10 +494,13 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
             :class="{ 'subsidy-item__heading--mobile': props.mobile }"
           >
             <div tabindex="-1">
-              <strong>补助 {{ index + 1 }}</strong>
-              <p class="subsidy-approval-title">
-                {{ group.trips.map((item) => approvalFor(item)?.title || '出差审批').join('、') }}
-              </p>
+              <span class="subsidy-item__title">
+                <strong>补助 {{ index + 1 }}</strong>
+                <span
+                  class="subsidy-item__status"
+                  role="status"
+                >{{ group.preview?.status }}</span>
+              </span>
               <small v-if="group.trips.length > 1">由 {{ group.trips.length }} 张审批合并</small>
             </div>
             <span class="subsidy-approval-dates">{{ group.trips.length > 1 ? '合并审批日期' : '审批日期' }}：<time>{{ group.startDate }}</time> 至 <time>{{ group.endDate }}</time></span>
@@ -449,7 +509,7 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
           <div class="subsidy-date-editor">
             <el-form-item label="补助日期范围">
               <el-date-picker
-                :model-value="dateRange(subsidyWindow(group).startDate, subsidyWindow(group).endDate)"
+                :model-value="dateRange(group.window.startDate, group.window.endDate)"
                 type="daterange"
                 :single-panel="props.mobile"
                 popper-class="subsidy-range-popper date-range-popper"
@@ -465,8 +525,8 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
                 :aria-label="`补助 ${index + 1} 日期范围`"
                 @update:model-value="setWindowRange(group, $event)"
               />
-              <small v-if="!dateRange(subsidyWindow(group).startDate, subsidyWindow(group).endDate)">
-                {{ subsidyWindow(group).startDate || '开始待选' }} 至 {{ subsidyWindow(group).endDate || '结束待选' }}
+              <small v-if="!dateRange(group.window.startDate, group.window.endDate)">
+                {{ group.window.startDate || '开始待选' }} 至 {{ group.window.endDate || '结束待选' }}
               </small>
             </el-form-item>
             <el-form-item
@@ -475,7 +535,7 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
               :label="endpoint.periodLabel"
             >
               <el-radio-group
-                :model-value="period(subsidyWindow(group)[endpoint.timeField])"
+                :model-value="period(group.window[endpoint.timeField])"
                 :aria-label="`补助 ${index + 1} ${endpoint.periodLabel}`"
                 @update:model-value="setWindow(group, endpoint.timeField, $event)"
               >
@@ -488,7 +548,7 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
               </el-radio-group>
             </el-form-item>
             <div
-              v-if="group.excludedPeriods.some((item) => adjustmentType(item) !== 'temporary_absence')"
+              v-if="group.absences.length < group.excludedPeriods.length"
               class="subsidy-window-actions"
             >
               <el-button
@@ -512,8 +572,8 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
             :model-value="groupAttendanceDates(group)"
             :pending-workdays="props.readonly ? undefined : pendingWorkdays(group, expense.attendanceCalendar)"
             :calendar="props.readonly ? undefined : expense.attendanceCalendar"
-            :start-date="subsidyWindow(group).startDate"
-            :end-date="subsidyWindow(group).endDate"
+            :start-date="group.window.startDate"
+            :end-date="group.window.endDate"
             :readonly="props.readonly"
             :refreshing="drafts.loadingReimbursementOptions"
             :label="`补助 ${index + 1} 出勤日期`"
@@ -532,7 +592,7 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
           </p>
 
           <section
-            v-if="!attendanceMode(group) || group.excludedPeriods.some((item) => adjustmentType(item) === 'temporary_absence')"
+            v-if="!attendanceMode(group) || group.absences.length"
             class="excluded-periods"
             :class="{ 'excluded-periods--mobile': props.mobile }"
             :aria-label="`补助 ${index + 1} 非补助时段`"
@@ -551,8 +611,8 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
             </div>
 
             <div
-              v-for="(excluded, excludedIndex) in group.excludedPeriods.filter((item) => adjustmentType(item) === 'temporary_absence')"
-              :key="excludedIndex"
+              v-for="(excluded, excludedIndex) in group.absences"
+              :key="absenceCalendars.get(excluded)?.key"
               class="excluded-period"
               :class="{ 'excluded-period--invalid': absenceFeedback.get(excluded)?.range }"
             >
@@ -597,7 +657,7 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
                     start-placeholder="离开日期"
                     end-placeholder="返回日期"
                     :editable="false"
-                    :default-value="absenceCalendarStarts.get(excluded)"
+                    :default-value="absenceCalendars.get(excluded)?.date"
                     :disabled-date="(date: Date) => disabledExcludedDate(group, date)"
                     :aria-label="`补助 ${index + 1} 非补助时段 ${excludedIndex + 1} 日期范围`"
                     @update:model-value="setExcludedRange(group, excluded, $event)"
@@ -655,21 +715,16 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
           </section>
 
           <div
-            v-if="subsidyFor(group, index) && (props.readonly || !expense.policyInputError)"
+            v-if="group.preview"
             class="subsidy-preview"
             role="status"
-            aria-live="polite"
           >
-            <span v-if="!props.readonly && !expense.calculationsCurrent">上次计算，待更新</span>
-            <span v-if="attendanceMode(group)">出勤 {{ Number(subsidyFor(group, index)?.effectiveDays) }} 天</span>
-            <span v-else>审批自然日 {{ subsidyFor(group, index)?.calendarDays }} 天</span>
-            <span v-if="!attendanceMode(group) && subsidyFor(group, index)?.excludedDays !== undefined">
-              原补助 {{ (Number(subsidyFor(group, index)?.effectiveDays) + Number(subsidyFor(group, index)?.excludedDays)).toFixed(1) }} 天
-            </span>
-            <span v-if="!attendanceMode(group) && subsidyFor(group, index)?.excludedDays !== undefined">扣除 {{ subsidyFor(group, index)?.excludedDays }} 天</span>
-            <span v-if="!attendanceMode(group)">有效 {{ subsidyFor(group, index)?.effectiveDays }} 天</span>
-            <span>¥{{ subsidyFor(group, index)?.dailyRate }} / 天</span>
-            <strong>补助 ¥{{ subsidyFor(group, index)?.total }}</strong>
+            <span
+              v-for="(value, field) in group.preview.fields"
+              :key="field"
+              :class="`subsidy-preview__${field}`"
+            >{{ value }}</span>
+            <strong>{{ group.preview.amount }}</strong>
           </div>
         </article>
 
@@ -703,16 +758,55 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
 </template>
 
 <style scoped>
+.reimbursement-card { transition: none; }
 .subsidy-card-header {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
 }
 
+.subsidy-card-header strong { display: block; line-height: 32px; }
+.subsidy-card-status {
+  margin: 0;
+  color: var(--expense-supporting-text-color);
+  font-size: var(--expense-font-size-supporting);
+  line-height: 1.5;
+}
+.subsidy-card--compact :deep(.el-card__header) { border-bottom: 0; }
+.subsidy-card--compact :deep(.el-card__body) { display: none; }
+
 .subsidy-card-header :deep(.el-switch) {
   flex-shrink: 0;
 }
+
+.subsidy-periods-intro {
+  display: grid;
+  gap: 6px;
+  color: var(--expense-supporting-text-color);
+  font-size: var(--expense-font-size-supporting);
+  line-height: 1.55;
+}
+.subsidy-periods-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.subsidy-periods-intro h3 {
+  margin: 0;
+  color: var(--el-text-color-primary);
+  font-size: var(--expense-font-size-body);
+}
+.subsidy-category { margin: 0; }
+.subsidy-help-toggle {
+  flex: none;
+  min-height: 32px;
+  color: var(--expense-info-text-color);
+  font-size: var(--expense-font-size-supporting);
+}
+.subsidy-help-toggle :deep(.el-icon) { margin-inline-start: 4px; }
+.subsidy-help-arrow--open { transform: rotate(180deg); }
+.subsidy-help { display: grid; gap: 6px; margin: 4px 0 0; }
+.subsidy-help > div { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 8px; }
+.subsidy-help dt { min-width: 4em; color: var(--el-text-color-regular); font-weight: 600; }
+.subsidy-help dd { margin: 0; overflow-wrap: anywhere; }
+.subsidy-help-toggle--mobile { min-height: 44px; }
 
 .subsidy-item {
   --expense-reference-color: var(--expense-reference-on-tint);
@@ -735,30 +829,23 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
   min-width: 0;
 }
 
+.subsidy-item__title { display: inline-flex; align-items: baseline; gap: 8px; white-space: nowrap; }
+.subsidy-item__status {
+  min-inline-size: 4em;
+  color: var(--expense-supporting-text-color);
+  font-size: var(--expense-font-size-meta);
+}
+
 .subsidy-item__heading.subsidy-item__heading--mobile {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 6px;
 }
 
-.subsidy-item__heading.subsidy-item__heading--mobile .subsidy-approval-title {
-  display: -webkit-box;
-  overflow: hidden;
-  line-height: 1.55;
-  overflow-wrap: break-word;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-}
-
 .subsidy-item__heading.subsidy-item__heading--mobile > span {
   margin-top: 0;
   text-align: left;
   white-space: normal;
-}
-
-.subsidy-item__heading p {
-  margin: 6px 0 0;
-  color: var(--el-text-color-secondary);
 }
 
 .subsidy-item__heading small {
@@ -822,15 +909,37 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
 .excluded-period-editor { margin-top: 12px; row-gap: 16px; }
 .excluded-period-editor :deep(.el-form-item) { margin-bottom: 0; }
 .excluded-periods--mobile .excluded-periods__heading { flex-wrap: wrap; }
+.subsidy-item--mobile :is(.excluded-period__title, .excluded-periods__add, .subsidy-item__heading > div) {
+  scroll-margin-block: 70px calc(var(--mobile-footer-height, 80px) + 8px);
+}
 
 .subsidy-preview {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: max-content max-content minmax(0, 1fr) max-content max-content;
+  grid-template-areas: 'days effective deduction rate amount';
+  align-items: baseline;
   gap: 10px 20px;
   margin-top: 14px;
   padding: 12px 14px;
   border-radius: 8px;
   background: var(--el-color-primary-light-9);
+}
+.subsidy-preview__days { grid-area: days; }
+.subsidy-preview__effective { grid-area: effective; }
+.subsidy-preview__deduction { grid-area: deduction; font-size: var(--expense-font-size-supporting); }
+.subsidy-preview__rate { grid-area: rate; }
+.subsidy-preview strong { grid-area: amount; margin: 0; text-align: right; overflow-wrap: anywhere; }
+
+@container (max-width: 650px) {
+  .subsidy-preview {
+    grid-template-columns: minmax(0, 1fr) max-content;
+    grid-template-areas: 'days rate' 'deduction deduction' 'effective amount';
+    grid-auto-rows: minmax(20px, auto);
+    gap: 4px 8px;
+  }
+  .subsidy-preview__rate { text-align: right; }
+  .subsidy-item--attendance .subsidy-preview { grid-template-areas: 'days rate' 'deduction amount'; }
+  .subsidy-item--attendance .subsidy-preview__effective { display: none; }
 }
 
 .field-error {
@@ -874,19 +983,13 @@ function subsidyFor(group: SubsidyTripGroup, index: number): SubsidyResult | nul
     text-align: left;
   }
 
-  .subsidy-preview strong {
-    width: 100%;
-    margin-left: 0;
-  }
 }
 
 </style>
 
 <style scoped>
-.subsidy-item--mobile .subsidy-preview { font-size: var(--expense-font-size-supporting); gap: 6px 10px; padding: 10px; }
-.subsidy-item--mobile .subsidy-preview span { white-space: nowrap; }
-.subsidy-item--mobile .subsidy-preview strong { width: auto; margin-left: auto; font-size: var(--expense-font-size-emphasis); }
-.subsidy-help { margin-bottom: 12px; color: var(--el-text-color-secondary); font-size: var(--expense-font-size-supporting); }
+.subsidy-item--mobile .subsidy-preview { font-size: var(--expense-font-size-supporting); padding: 10px; }
+.subsidy-item--mobile .subsidy-preview strong { font-size: var(--expense-font-size-emphasis); }
 .subsidy-approval-dates time { white-space: nowrap; }
 .subsidy-approval-dates { color: var(--el-text-color-secondary); font-size: var(--expense-font-size-supporting); line-height: 1.5; }
 </style>

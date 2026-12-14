@@ -2,6 +2,7 @@ import type { MaterialDetailKind, MaterialEdits } from '@/types/materialDetails'
 import type { ReimbursementAttachmentKind, ReimbursementDraftFile, ReimbursementDraftFileUpdate } from '@/types/reimbursements'
 import { receiptOcrResult } from '@/types/reimbursements'
 import { isItineraryOcrResult } from '@/types/receipts'
+import { parseCalendarDate } from '@/utils/calendarDate'
 
 export type MaterialPurpose = ReimbursementAttachmentKind | 'expense'
 
@@ -161,12 +162,8 @@ export function materialFieldError(field: MaterialField, value: string | undefin
         ? '' : '最多填写 100 个号码，每个号码不超过 64 个字符'
     case 'time':
       return /^(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/.test(normalized) ? '' : '请输入有效时间'
-    case 'date': {
-      const invalidDate = '请输入有效日期，格式为 YYYY-MM-DD'
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(normalized) || normalized.startsWith('0000-')) return invalidDate
-      const parsed = new Date(`${normalized}T00:00:00Z`)
-      return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === normalized ? '' : invalidDate
-    }
+    case 'date':
+      return !normalized.startsWith('0000-') && parseCalendarDate(normalized) ? '' : '请输入有效日期，格式为 YYYY-MM-DD'
     default: {
       const maximum = field.type === 'number' ? 64 : 200
       return Array.from(normalized).length <= maximum ? '' : `最多填写 ${maximum} 个字符`

@@ -122,6 +122,7 @@ describe.each([false, true])('approval query bounds, mobile=%s', (mobile) => {
     picker.vm.$emit('update:modelValue', ['2025-10-30', '2025-11-28'])
     await nextTick(); await wrapper.get('.travel-query-button').trigger('click')
     expect(wrapper.text()).toContain('默认最近 30 天，单次最多 30 天')
+    expect(wrapper.text()).toContain('可查近 365 天')
     expect(load).toHaveBeenCalledWith({ from: '2025-10-30', to: '2025-11-28' })
     wrapper.unmount()
   })

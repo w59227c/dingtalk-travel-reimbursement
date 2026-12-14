@@ -42,6 +42,60 @@ describe('TripSubsidyCard', () => {
     return mount(TripSubsidyCard as DefineComponent<typeof props>, { props, global: { plugins: [ElementPlus] } })
   }
 
+  it.each([false, true])('shows compact status text until subsidy is enabled, mobile=%s', async mobile => {
+    const expense = useExpenseStore()
+    const props = { mobile, readonly: false, approvals: [] as Readonly<typeof approvals>, approvalTripType: 'business' as TripType }
+    const wrapper = mount(TripSubsidyCard as DefineComponent<typeof props>, {
+      props,
+      global: { plugins: [ElementPlus] },
+    })
+    const status = () => wrapper.get('.subsidy-card-status')
+    const toggle = () => wrapper.get<HTMLInputElement>('[role="switch"]')
+
+    expect(status().text()).toBe('关联出差审批后可申请补助')
+    expect(wrapper.get('.subsidy-card-header').attributes('aria-describedby')).toBe(status().attributes('id'))
+    expect(toggle().element.disabled).toBe(true)
+    expect(wrapper.find('.el-form').exists()).toBe(false)
+    expect(wrapper.find('.subsidy-periods-intro').exists()).toBe(false)
+
+    expense.syncSubsidyApprovals(approvals)
+    await wrapper.setProps({ approvals })
+    expect(status().text()).toBe('本单不申请出差补助')
+    expect(toggle().element.disabled).toBe(false)
+    expect(wrapper.find('.el-form').exists()).toBe(false)
+
+    await toggle().trigger('click')
+    expect(wrapper.find('.subsidy-card-status').exists()).toBe(false)
+    const periods = wrapper.get('.subsidy-periods-intro')
+    expect(periods.get('h3').text()).toBe('补助时段')
+    expect(periods.get('.subsidy-category').text()).toBe('境内商务出差')
+    expect(periods.find('input').exists()).toBe(false)
+    const help = periods.get<HTMLElement>('.subsidy-help')
+    const helpToggle = periods.get('.subsidy-periods-heading button')
+    expect(helpToggle.text()).toBe('补助计算说明')
+    expect(helpToggle.attributes('aria-controls')).toBe(help.attributes('id'))
+    expect(help.element.style.display).toBe('none')
+    await helpToggle.trigger('click')
+    await vi.dynamicImportSettled()
+    expect(helpToggle.attributes('aria-expanded')).toBe('true')
+    expect(help.element.style.display).not.toBe('none')
+    expect(help.findAll('dt').map(label => label.text())).toEqual(['审批日期', '跨日出差', '同日往返', '时段调整'])
+    expect(help.get('dd').text()).toBe('按关联审批日期生成补助时段，日期不连续时分段计算，重叠日期只计一次。')
+    await helpToggle.trigger('click')
+    expect(helpToggle.attributes('aria-expanded')).toBe('false')
+    expect(help.element.style.display).toBe('none')
+    expect(wrapper.findAll('.subsidy-item')).toHaveLength(2)
+
+    await wrapper.setProps({ approvals: [] })
+    expect(status().text()).toBe('补助待关联审批，重新关联后请核对')
+    expect(toggle().attributes('aria-checked')).toBe('true')
+    expect(toggle().element.disabled).toBe(false)
+    expect(wrapper.find('.subsidy-periods-intro').exists()).toBe(false)
+    await toggle().trigger('click')
+    expect(status().text()).toBe('关联出差审批后可申请补助')
+    expect(toggle().element.disabled).toBe(true)
+  })
+
   it.each([false, true])('asks before rebuilding ambiguous legacy attendance, mobile=%s', async (mobile) => {
     const expense = useExpenseStore()
     expense.legacySubsidyReviewRequired = true
@@ -49,6 +103,7 @@ describe('TripSubsidyCard', () => {
       startDate: '2026-09-01', endDate: '2026-09-05', attendanceDates: ['2026-09-03'],
     })
     const wrapper = mountCard('same_city_project', approvals, false, mobile)
+    await vi.dynamicImportSettled()
     const confirm = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValueOnce('cancel').mockResolvedValueOnce('confirm' as never)
     try {
       expect(wrapper.text()).toContain('2026-09-03')
@@ -69,18 +124,17 @@ describe('TripSubsidyCard', () => {
     const wrapper = mountCard()
     expect(wrapper.findAll('.subsidy-item')).toHaveLength(2)
     expect(wrapper.text()).toContain('补助 1')
-    expect(wrapper.text()).toContain('合肥出差')
     expect(wrapper.text()).toContain('补助 2')
-    expect(wrapper.text()).toContain('南京出差')
     expect(wrapper.text()).toContain('审批日期：2026-09-01 至 2026-09-03')
+    expect(wrapper.text()).toContain('审批日期：2026-09-04 至 2026-09-05')
     expect(wrapper.findAllComponents({ name: 'ElDatePicker' })).toHaveLength(2)
-    expect(wrapper.findAll('details.subsidy-help')).toHaveLength(1)
-    expect(wrapper.find('.subsidy-help').attributes('open')).toBeUndefined()
+    expect(wrapper.get('.subsidy-help-toggle').attributes('aria-expanded')).toBe('false')
+    expect(wrapper.get('.subsidy-help').isVisible()).toBe(false)
     expect(wrapper.text()).not.toContain('中间完整日期不计补助')
     expect(wrapper.findAll('input[type="radio"]')).toHaveLength(8)
   })
 
-  it('uses a full-width approval heading in the explicit mobile presentation', () => {
+  it('identifies a subsidy by its approved dates without repeating the source title on mobile', () => {
     const expense = useExpenseStore()
     const selected = [{
       processInstanceId: 'approval-long',
@@ -97,7 +151,8 @@ describe('TripSubsidyCard', () => {
     })
 
     expect(wrapper.get('.subsidy-item__heading').classes()).toContain('subsidy-item__heading--mobile')
-    expect(wrapper.get('.subsidy-approval-title').text()).toBe('合成员工提交的境内出差申请')
+    expect(wrapper.get('.subsidy-approval-dates').text()).toBe('审批日期：2026-09-01 至 2026-09-03')
+    expect(wrapper.text()).not.toContain(selected[0]!.title)
   })
 
   it('merges overlapping approvals into one subsidy editor and keeps gaps separate', () => {
@@ -113,9 +168,6 @@ describe('TripSubsidyCard', () => {
     expect(items).toHaveLength(2)
     expect(items[0]?.text()).toContain('2026-09-01 至 2026-09-07')
     expect(items[0]?.text()).toContain('由 3 张审批合并')
-    expect(items[0]?.text()).toContain('合肥一期')
-    expect(items[0]?.text()).toContain('合肥延期')
-    expect(items[0]?.text()).toContain('合肥二期')
     expect(items[1]?.text()).toContain('2026-09-09 至 2026-09-10')
     expect(items[1]?.text()).not.toContain('合并')
   })
@@ -153,6 +205,7 @@ describe('TripSubsidyCard', () => {
     await wrapper.get('[aria-label="补助 1 返回时段"] input[value="morning"]').setValue()
     expense.syncSubsidyApprovals(approvals)
     await wrapper.setProps({ approvals })
+    await vi.dynamicImportSettled()
     expect(expense.tripPayloads()).toEqual([])
     expect(wrapper.text()).toContain('2026-09-01 下午')
     expect(wrapper.text()).toContain('2026-09-05 上午')
@@ -189,6 +242,7 @@ describe('TripSubsidyCard', () => {
     await nextTick()
     expense.syncSubsidyApprovals(approvals)
     await wrapper.setProps({ approvals })
+    await vi.dynamicImportSettled()
     expect(expense.tripPayloads()).toEqual([])
     expect(wrapper.text()).toContain('2026-09-02')
     const confirm = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValueOnce('cancel').mockResolvedValueOnce('confirm' as never)
@@ -240,6 +294,109 @@ describe('TripSubsidyCard', () => {
     expect(previews[1]?.text()).toContain('补助 ¥200.00')
   })
 
+  it.each([false, true])('matches a merged result by any of its approvals, mobile=%s', async (mobile) => {
+    const expense = useExpenseStore()
+    const earlier = { ...approvals[0]!, processInstanceId: 'a' }
+    const selected = [earlier, { ...earlier, processInstanceId: 'Z' }, approvals[1]!]
+    const wrapper = mountCard('business', selected, false, mobile)
+    vi.mocked(calculateTotals).mockResolvedValueOnce({
+      expenseTotal: '0.00', subsidyTotal: '500.00', totalAmount: '500.00', receiptCount: 0,
+      uppercaseAmount: '伍佰元整', subsidy: null, subsidies: [
+        { relatedApprovalId: 'Z', tripType: 'business', calendarDays: 3,
+          effectiveDays: '3.0', dailyRate: '100.00', total: '300.00' },
+        { relatedApprovalId: 'approval-2', tripType: 'business', calendarDays: 2,
+          effectiveDays: '2.0', dailyRate: '100.00', total: '200.00' },
+      ],
+    })
+    await expense.refreshCalculations()
+    await nextTick()
+    expect(wrapper.findAll('.subsidy-preview strong').map(value => value.text()))
+      .toEqual(['补助 ¥300.00', '补助 ¥200.00'])
+  })
+
+  it.each([false, true])('calculates valid groups without completing the draft when another is incomplete, mobile=%s', async (mobile) => {
+    const expense = useExpenseStore()
+    const wrapper = mountCard('business', approvals, false, mobile)
+    expense.subsidyTrips[1]!.excludedPeriods = [{ startDate: '' }]
+    const calculate = (effectiveDays: string, amount: string) => vi.mocked(calculateTotals).mockResolvedValueOnce({
+      expenseTotal: '0.00', subsidyTotal: amount, totalAmount: amount, receiptCount: 0,
+      uppercaseAmount: '', subsidy: null, subsidies: [{ relatedApprovalId: 'approval-1', tripType: 'business',
+        calendarDays: 3, effectiveDays, dailyRate: '100.00', total: amount }],
+    })
+    const amounts = () => wrapper.findAll('.subsidy-preview strong').map(value => value.text())
+    calculate('3.0', '300.00')
+    await expense.refreshCalculations()
+    await nextTick()
+    expect(amounts()).toEqual(['补助 ¥300.00', '待核对'])
+    expect(calculateTotals).toHaveBeenLastCalledWith([expect.objectContaining({ relatedApprovalId: 'approval-1' })], [])
+
+    await wrapper.get('[aria-label="补助 1 出发时段"] input[value="afternoon"]').setValue()
+    vi.mocked(calculateTotals).mockRejectedValueOnce(new Error('计算请求失败'))
+    await expense.refreshCalculations()
+    await nextTick()
+    expect(amounts()).toEqual(['补助 ¥300.00', '待核对'])
+    expect(wrapper.findAll('.subsidy-item__status').map(status => status.text())).toEqual(['未更新', ''])
+
+    calculate('2.5', '250.00')
+    await expense.refreshCalculations()
+    await nextTick()
+    expect(amounts()).toEqual(['补助 ¥250.00', '待核对'])
+    expect(expense.subsidyPreviewFailures.size).toBe(0)
+    expect(expense.tripPayloads()).toEqual([])
+    expect(expense.calculationsCurrent).toBe(false)
+    expect(expense.totals).toBeNull()
+  })
+
+  it.each([false, true])('keeps one subsidy settled while editing another, mobile=%s', async (mobile) => {
+    const expense = useExpenseStore()
+    const wrapper = mountCard('business', approvals, false, mobile)
+    const totals: ExpenseTotals = {
+      expenseTotal: '0.00', subsidyTotal: '500.00', totalAmount: '500.00', receiptCount: 0,
+      uppercaseAmount: '伍佰元整', subsidy: null, subsidies: [
+        { relatedApprovalId: 'approval-1', tripType: 'business', calendarDays: 3,
+          effectiveDays: '3.0', dailyRate: '100.00', total: '300.00' },
+        { relatedApprovalId: 'approval-2', tripType: 'business', calendarDays: 2,
+          effectiveDays: '2.0', dailyRate: '100.00', total: '200.00' },
+      ],
+    }
+    const preview = (index: number) => wrapper.findAll('.subsidy-preview')[index]!
+    const status = (index: number) => wrapper.findAll('.subsidy-item__heading')[index]!.get('.subsidy-item__status').text()
+    vi.mocked(calculateTotals).mockResolvedValueOnce(totals)
+    await expense.refreshCalculations()
+    await nextTick()
+    const initial = preview(0).text()
+    expect(initial).toContain('补助 ¥300.00')
+
+    await wrapper.get('[aria-label="补助 2 出发时段"] input[value="afternoon"]').setValue()
+    expect(expense.calculationsCurrent).toBe(false)
+    expect(preview(0).text()).toBe(initial)
+    expect(status(0)).toBe('')
+    expect(status(1)).toBe('计算中…')
+    expect(preview(1).text()).toContain('补助 ¥200.00')
+    expect(preview(1).text()).not.toContain('计算中')
+    vi.mocked(calculateTotals).mockRejectedValueOnce(new Error('合成计算请求失败'))
+    await expense.refreshCalculations()
+    await nextTick()
+    expect(status(0)).toBe('')
+    expect(status(1)).toBe('未更新')
+    expect(preview(1).text()).toContain('补助 ¥200.00')
+    await wrapper.get('[aria-label="补助 2 添加非补助时段"]').trigger('click')
+    await expense.refreshCalculations()
+    await nextTick()
+    expect(preview(0).text()).toBe(initial)
+    expect(preview(1).text()).toContain('待核对')
+    expect(status(1)).toBe('')
+
+    await wrapper.get('[aria-label="补助 2 删除非补助时段 1"]').trigger('click')
+    vi.mocked(calculateTotals).mockResolvedValueOnce({ ...totals, subsidyTotal: '450.00', totalAmount: '450.00',
+      subsidies: [totals.subsidies![0]!, { ...totals.subsidies![1]!, effectiveDays: '1.5', total: '150.00' }] })
+    await expense.refreshCalculations()
+    await nextTick()
+    expect(preview(0).text()).toBe(initial)
+    expect(preview(1).text()).toContain('补助 ¥150.00')
+    expect(status(1)).toBe('')
+  })
+
   it.each([false, true])('allows an exclusion across merged approval boundaries, mobile=%s', async (mobile) => {
     const selected = [approvals[0]!, { ...approvals[1]!, startDate: '2026-09-03' }]
     const expense = useExpenseStore()
@@ -266,16 +423,20 @@ describe('TripSubsidyCard', () => {
   it.each([
     { presentation: 'desktop', mobile: false },
     { presentation: 'mobile', mobile: true },
-  ])('keeps the previous subsidy preview mounted while a changed period is recalculated on $presentation', async ({ mobile }) => {
+  ])('keeps the subsidy preview through deletion, recalculation and approval sync on $presentation', async ({ mobile }) => {
     const selected = [approvals[0]!]
     const expense = useExpenseStore()
     const wrapper = mountCard('business', selected, false, mobile)
+    const preview = wrapper.get('.subsidy-preview').element
+    expense.subsidyTrips[0]!.excludedPeriods = [{
+      startDate: selected[0]!.startDate, startTime: '09:00', endDate: selected[0]!.endDate, endTime: '18:00',
+    }]
     expense.totals = {
-      expenseTotal: '0.00', subsidyTotal: '300.00', totalAmount: '300.00',
-      receiptCount: 0, uppercaseAmount: '叁佰元整', subsidy: null,
+      expenseTotal: '0.00', subsidyTotal: '100.00', totalAmount: '100.00',
+      receiptCount: 0, uppercaseAmount: '壹佰元整', subsidy: null,
       subsidies: [{
         relatedApprovalId: 'approval-1', tripType: 'business', calendarDays: 3,
-        effectiveDays: '3.0', dailyRate: '100.00', total: '300.00',
+        effectiveDays: '1.0', excludedDays: '2.0', dailyRate: '100.00', total: '100.00',
       }],
     }
     await nextTick()
@@ -284,29 +445,32 @@ describe('TripSubsidyCard', () => {
     vi.mocked(calculateTotals).mockImplementationOnce(() => new Promise((resolve) => {
       finishCalculation = resolve
     }))
-    await wrapper
-      .get('[aria-label="补助 1 出发时段"] input[value="afternoon"]')
-      .setValue()
+    await wrapper.get('[aria-label="补助 1 删除非补助时段 1"]').trigger('click')
+    expect(expense.subsidyTrips[0]!.excludedPeriods).toBeUndefined()
     const refresh = expense.refreshCalculations()
     await nextTick()
 
     expect(expense.calculating).toBe(true)
-    expect(wrapper.get('.subsidy-preview').text()).toContain('有效 3.0 天')
-    expect(wrapper.get('.subsidy-preview').text()).toContain('补助 ¥300.00')
+    expect(wrapper.get('.subsidy-preview').element).toBe(preview)
+    expect(wrapper.get('.subsidy-preview').text()).toContain('有效 1.0 天')
+    expect(wrapper.get('.subsidy-preview').text()).toContain('补助 ¥100.00')
+    expect(wrapper.get('.subsidy-item__status').text()).toBe('计算中…')
 
     finishCalculation({
-      expenseTotal: '0.00', subsidyTotal: '250.00', totalAmount: '250.00',
-      receiptCount: 0, uppercaseAmount: '贰佰伍拾元整', subsidy: null,
+      expenseTotal: '0.00', subsidyTotal: '300.00', totalAmount: '300.00',
+      receiptCount: 0, uppercaseAmount: '叁佰元整', subsidy: null,
       subsidies: [{
         relatedApprovalId: 'approval-1', tripType: 'business', calendarDays: 3,
-        effectiveDays: '2.5', dailyRate: '100.00', total: '250.00',
+        effectiveDays: '3.0', dailyRate: '100.00', total: '300.00',
       }],
     })
     await refresh
+    expense.syncSubsidyApprovals(selected)
     await nextTick()
 
-    expect(wrapper.get('.subsidy-preview').text()).toContain('有效 2.5 天')
-    expect(wrapper.get('.subsidy-preview').text()).toContain('补助 ¥250.00')
+    expect(wrapper.get('.subsidy-preview').text()).toContain('有效 3.0 天')
+    expect(wrapper.get('.subsidy-preview').text()).toContain('补助 ¥300.00')
+    expect(wrapper.get('.subsidy-item__status').text()).toBe('')
   })
 
   it.each([false, true])('shows a retryable calculation failure inside the subsidy card, mobile=%s', async (mobile) => {
@@ -422,7 +586,7 @@ describe('TripSubsidyCard', () => {
   it.each([false, true])('uses the approved internal category at any duration, mobile=%s', (mobile) => {
     const selected = [{ processInstanceId: 'long', title: '内部出差', startDate: '2026-09-01', endDate: '2026-10-01' }]
     const wrapper = mountCard('short_term_internal', selected, false, mobile)
-    expect(wrapper.findComponent({ name: 'ElInput' }).props('modelValue')).toBe('公司内部出差（短期）')
+    expect(wrapper.get('.subsidy-category').text()).toBe('公司内部出差（短期）')
     expect(wrapper.text()).not.toContain('超过 30 天')
     expect(wrapper.findAll('.subsidy-item')).toHaveLength(1)
   })
@@ -430,7 +594,7 @@ describe('TripSubsidyCard', () => {
   it.each([false, true])('offers subsidies for configurable overseas categories, mobile=%s', (mobile) => {
     const expense = useExpenseStore()
     const wrapper = mountCard('long_term_overseas', approvals, false, mobile)
-    expect(wrapper.findComponent({ name: 'ElInput' }).props('modelValue')).toBe('境外商务出差（长期）')
+    expect(wrapper.get('.subsidy-category').text()).toBe('境外商务出差（长期）')
     expect(wrapper.findAll('.subsidy-item')).toHaveLength(2)
     expect(expense.tripPayloads()[0]?.tripType).toBe('long_term_overseas')
   })
@@ -544,9 +708,11 @@ describe('TripSubsidyCard', () => {
     const add = wrapper.get<HTMLButtonElement>('[aria-label="补助 1 添加非补助时段"]')
     await add.trigger('click')
     await add.trigger('click')
+    const survivingRow = wrapper.findAll('.excluded-period')[1]!.element
     const removeFirst = () => wrapper.get<HTMLButtonElement>('[aria-label="补助 1 删除非补助时段 1"]')
     removeFirst().element.focus()
     await removeFirst().trigger('click')
+    expect(wrapper.get('.excluded-period').element).toBe(survivingRow)
     expect(document.activeElement).toBe(wrapper.get('.excluded-period__title').element)
     removeFirst().element.focus()
     await removeFirst().trigger('click')
@@ -829,7 +995,7 @@ describe('TripSubsidyCard', () => {
     expect(expense.tripPayloads()).toEqual([])
     await expense.refreshCalculations()
     expect(calculateTotals).not.toHaveBeenCalled()
-    expect(wrapper.find('.subsidy-preview').exists()).toBe(false)
+    expect(wrapper.get('.subsidy-preview').text()).toContain('待核对')
     const second = expense.subsidyTrips[1]!.excludedPeriods![0]!
     second.startDate = '2026-09-03'
     second.endDate = '2026-09-05'
@@ -900,6 +1066,8 @@ describe('TripSubsidyCard', () => {
 
     await toggle.trigger('click')
     expect(expense.includeSubsidy).toBe(false)
+    expect(header.get('.subsidy-card-status').text()).toBe('本单不申请出差补助')
+    expect(wrapper.find('.subsidy-help').exists()).toBe(false)
     expect(wrapper.find('.subsidy-item').exists()).toBe(false)
     expect(expense.subsidyTrips).toEqual(saved)
     expect(expense.tripPayloads()).toEqual([])

@@ -1,4 +1,5 @@
 import type { ExcludedPeriodInput, TripInput } from '@/types/expenses'
+import { adjustmentPayload } from '@/utils/subsidyAdjustments'
 import { tripPeriodFromTime } from '@/utils/tripPeriod'
 
 export interface SubsidyTripGroup {
@@ -8,8 +9,16 @@ export interface SubsidyTripGroup {
   endDate: string
   startTime: string
   endTime: string
-  primaryRelatedApprovalId?: string
   excludedPeriods: ExcludedPeriodInput[]
+}
+
+export function subsidyGroupSignature(group: SubsidyTripGroup): string {
+  return JSON.stringify(group.trips.map(trip => [
+    trip.relatedApprovalId, trip.tripType, trip.startDate, trip.endDate,
+    tripPeriodFromTime(trip.startTime), tripPeriodFromTime(trip.endTime),
+    trip.attendanceDates?.slice().sort(), trip.pendingAttendanceDates?.slice().sort(),
+    trip.excludedPeriods?.map(adjustmentPayload) ?? [],
+  ]))
 }
 
 /** When a single-day approval is one edge of a longer trip, the other
@@ -108,7 +117,6 @@ export function groupOverlappingSubsidyTrips(
       endDate,
       startTime,
       endTime,
-      primaryRelatedApprovalId: approvalIds[0],
       excludedPeriods: items.flatMap((item) => item.excludedPeriods ?? []),
     }
   })

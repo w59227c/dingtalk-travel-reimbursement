@@ -24,6 +24,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
 import { deferred } from '@/tests/deferred'
 import {
+  emptyTravelInputFixture,
   noSubsidyReceiptInputFixture as canonicalNoSubsidyInput,
   reimbursementDraftFixture as makeDraft,
   reimbursementFileFixture,
@@ -58,6 +59,7 @@ import { useAuthStore } from '@/stores/auth'
 import { useReimbursementDraftStore } from '@/stores/reimbursementDraft'
 import { useReimbursementSubmissionStore } from '@/stores/reimbursementSubmission'
 import type { ReimbursementDraft, ReimbursementSubmission } from '@/types/reimbursements'
+import { shortNotice } from '@/utils/shortNotice'
 
 describe('ReimburseView single-form OA flow', () => {
   setupReimburseViewTest()
@@ -1536,26 +1538,43 @@ describe('ReimburseView single-form OA flow', () => {
     },
   )
 
-  it.each([false, true])('rejects an empty zero-subsidy submission, mobile=%s', async (mobile) => {
-    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue(undefined as never)
-    server.draft = makeDraft({
-      input: { ...structuredClone(baseInput), items: [] },
-      relatedApprovalCount: 1, relatedApprovals: [linkedApproval],
-      totals: { ...makeDraft().totals, expenseTotal: '0.00', totalAmount: '0.00', receiptCount: 0 },
-    })
-    server.files = []
-    const { wrapper } = await mountView(undefined, false, mobile)
-    await openReviewStep(wrapper, mobile)
-    const attachments = wrapper.get('[data-testid="submission-attachments"]')
-    expect(attachments.findAll('li')).toHaveLength(0)
-    expect(attachments.text()).toContain('填写费用明细或核对出差补助')
-    await visibleButton(wrapper, '提交 OA').trigger('click')
-    await flushPromises()
-    expect(confirm).not.toHaveBeenCalled()
-    expect(markReimbursementDraftReviewReady).not.toHaveBeenCalled()
-    expect(submitOaReimbursement).not.toHaveBeenCalled()
-    wrapper.unmount()
-  })
+  it.each([false, true].flatMap(mobile => [false, true].map(general => ({ mobile, general }))))(
+    'hides preview for a blank claim and guides submission to expenses, mobile=$mobile general=$general',
+    async ({ mobile, general }) => {
+      const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue(undefined as never)
+      const warn = vi.spyOn(shortNotice, 'warning').mockImplementation(() => undefined)
+      const scroll = observeScrollIntoView()
+      const kind = general ? 'general' : 'travel'
+      const input = emptyTravelInputFixture()
+      if (general) delete input.editingState
+      server.draft = makeDraft({
+        kind,
+        input,
+        totals: { ...makeDraft().totals, expenseTotal: '0.00', totalAmount: '0.00', receiptCount: 0 },
+      })
+      server.files = []
+      const { wrapper } = await mountView(() => { useReimbursementDraftStore().reimbursementKind = kind }, false, mobile, true)
+      try {
+        await openReviewStep(wrapper, mobile)
+        const review = wrapper.get('[data-testid="mobile-review-step"]')
+        const materialPanel = wrapper.get('[data-testid="mobile-material-step"]')
+        const message = general ? '请添加费用明细' : '请添加费用明细或申请有效的出差补助'
+        expect(review.find('[data-testid="submission-attachments"]').exists()).toBe(false)
+        expect(review.find('[data-testid="excel-preview-button"], [data-testid="mobile-excel-preview-button"]').exists()).toBe(false)
+        expect(review.find('.excel-download-action .field-error').exists()).toBe(false)
+        expect(warn).not.toHaveBeenCalled()
+        await visibleButton(wrapper, '提交 OA').trigger('click')
+        await flushPromises()
+        expect(warn).toHaveBeenCalledExactlyOnceWith(message)
+        expect(getReimbursementAttachmentPreview).not.toHaveBeenCalled()
+        expect(materialPanel.element.contains(scroll.mock.contexts.at(-1) as Node)).toBe(true)
+        expect(materialPanel.isVisible()).toBe(true)
+        expect(confirm).not.toHaveBeenCalled()
+        expect(markReimbursementDraftReviewReady).not.toHaveBeenCalled()
+        expect(submitOaReimbursement).not.toHaveBeenCalled()
+      } finally { wrapper.unmount() }
+    },
+  )
 
   it('saves input and travel selections before review and submits only once on double click', async () => {
     const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue(undefined as never)
@@ -2423,7 +2442,7 @@ describe('ReimburseView single-form OA flow', () => {
   })
 
   it.each([false, true])('lists OA attachments inside the totals card, mobile=%s', async (mobile) => {
-    const { wrapper, drafts } = await mountView(undefined, false, mobile, true)
+    const { wrapper, drafts, expense } = await mountView(undefined, false, mobile, true)
     await openReviewStep(wrapper, mobile)
     const review = wrapper.get('[data-testid="mobile-review-step"]')
     const summary = review.get('.summary-card')
@@ -2437,6 +2456,13 @@ describe('ReimburseView single-form OA flow', () => {
     await nextTick()
     expect(attachments.findAll('li')).toHaveLength(0)
     expect(attachments.text()).toContain('请先上传报销材料')
+    const items = [...expense.items]
+    expense.items = []
+    await nextTick()
+    expect(summary.find('[data-testid="submission-attachments"]').exists()).toBe(false)
+    expense.items = items
+    await nextTick()
+    expect(summary.get('[data-testid="submission-attachments"]').text()).toContain('预览报销单')
     wrapper.unmount()
   })
 

@@ -21,7 +21,7 @@ function state(): ReimbursementOperationState {
 function output(overrides: Partial<ReimbursementOutputInput> = {}): ReimbursementOutputInput {
   return { mobile: false, failedUploadReason: '', companyError: '', budgetError: '', accountingChanged: false,
     approvalReconfirmationRequired: false, approvalVerificationPending: false, companySelected: true,
-    budgetSelected: true, expenseCount: 1, itemReadinessError: '', subsidyInputError: '', subsidyCalculationReason: '',
+    budgetSelected: true, expenseCount: 1, hasValidSubsidy: false, itemReadinessError: '', subsidyInputError: '', subsidyCalculationReason: '',
     serviceReason: '', hasActiveMaterials: true, pendingUploadCount: 0, materialIssueCount: 0,
     missingMaterialExpenseCount: 0, saveError: '', formDirty: false, ...overrides }
 }
@@ -40,7 +40,7 @@ describe('reimbursement operation policy', () => {
     expect(reimbursementEditingAvailability(observation)).toEqual({ allowed: true, reason: '' })
     expect(availability(observation)).toEqual({ previewReason: '', submitReason: '' })
     expect(reimbursementWorkspaceAvailability(observation, reimbursementEditingAvailability(observation), workspace()))
-      .toEqual({ operationReason: '', switchBlockReason: '', switchRecheckReason: '' })
+      .toEqual({ operationReason: '', switchBlockReason: '', switchRecheckReason: '', waitingForOperation: false })
   })
 
   it.each(['locked', 'expired', 'retired', 'recovery', 'unavailable', 'tracked'] as const)(
@@ -123,7 +123,9 @@ describe('reimbursement operation policy', () => {
     expect(editing.allowed).toBe(!general)
     expect(editing.reason).toBe('')
     expect(availability(observation, output({ approvalVerificationPending: true })).submitReason).toBe('正在核验关联审批，请稍候')
-    expect(reimbursementWorkspaceAvailability(observation, editing, workspace()).operationReason).toBe('请等待当前操作完成')
+    expect(reimbursementWorkspaceAvailability(observation, editing, workspace())).toMatchObject({
+      operationReason: '请等待当前操作完成', waitingForOperation: true,
+    })
   })
 
   it.each(['switchingEmployee', 'bindingDepartment', 'submitting', 'recovering'] as const)(
@@ -247,12 +249,14 @@ describe('reimbursement operation policy', () => {
     expect(result.submitReason).toBe('已新开另一笔报销，请重新进入当前报销')
   })
 
-  it('keeps an ordinary reimbursement expense/material requirement separate from travel subsidy-only output', () => {
+  it('leaves blank drafts to click-time validation and preserves other preview restrictions', () => {
     const observation = state()
-    const noExpenses = output({ expenseCount: 0, hasActiveMaterials: false })
+    const noExpenses = output({ expenseCount: 0, hasActiveMaterials: false, companySelected: false, budgetSelected: false })
     expect(availability(observation, noExpenses).previewReason).toBe('')
+    expect(availability(observation, { ...noExpenses, hasValidSubsidy: true }).previewReason).toBe('请先选择预算代码')
+    expect(availability(observation, { ...noExpenses, subsidyInputError: '补助时段不完整' }).previewReason).toBe('补助时段不完整')
     observation.mode.general = true
-    expect(availability(observation, noExpenses).previewReason).toBe('请先添加费用明细')
+    expect(availability(observation, noExpenses).previewReason).toBe('')
     expect(availability(observation, output({ hasActiveMaterials: false })).previewReason).toBe('请先上传报销材料')
   })
 

@@ -52,7 +52,7 @@ describe.each([false, true])('ApprovalDiagnosticsCard, mobile=%s', (mobile) => {
     expect(picker.props('disabledDate')(new Date(2026, 9, 30))).toBe(true)
     picker.vm.$emit('update:modelValue', ['2025-01-01', '2025-05-31'])
     await flushPromises(); await wrapper.get('form').trigger('submit')
-    expect(wrapper.text()).toContain('最近 365 个自然日')
+    expect(wrapper.text()).toContain('可查近 365 天')
     expect(diagnoseTravelApproval).not.toHaveBeenCalled()
     wrapper.unmount()
   })

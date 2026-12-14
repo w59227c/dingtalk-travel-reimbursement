@@ -27,6 +27,15 @@ test('preview failures report only HTTP status and a recognized error code', asy
   await assertPdfPreview(response, 'preview')
 })
 
+for (const [status, code] of [[504, 'WORKBOOK_PREVIEW_TIMEOUT'], [413, 'REIMBURSEMENT_BUNDLE_TOO_LARGE']]) {
+  test(`preview diagnostics include ${code} without response details`, async () => {
+    await assert.rejects(assertPdfPreview({
+      status: () => status,
+      json: async () => ({ error: { code, message: 'private', requestId: 'private-request' } }),
+    }, 'preview'), { message: `preview: HTTP ${status} (${code})` })
+  })
+}
+
 test('page routes cannot fetch or mock a matching path at another origin', async () => {
   const origin = 'http://127.0.0.1:43210'
   for (const destination of [

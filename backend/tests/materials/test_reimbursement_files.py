@@ -685,6 +685,48 @@ def test_upload_during_directory_cleanup_can_retry_without_a_new_revision(client
     assert upload_file(client, csrf, draft_id, revision=1).status_code == 201
 
 
+@pytest.mark.parametrize("phase", ["reserve_draft_file", "finalize_draft_file"])
+def test_upload_waiting_for_sqlite_write_does_not_block_health(client_factory, monkeypatch, phase):
+    client = client_factory(auth_mock_enabled=True)
+    csrf = str(mock_login(client)["csrfToken"])
+    draft_id = insert_draft(client)
+    quota = client.app.state.reimbursement_quota
+    original = getattr(quota, phase)
+    phase_started, continue_upload, write_requested = Event(), Event(), Event()
+
+    def synchronize_write(*args, **kwargs):
+        phase_started.set()
+        assert continue_upload.wait(10)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(quota, phase, synchronize_write)
+    engine = client.app.state.database_engine
+    with ThreadPoolExecutor(max_workers=2) as executor, engine.connect() as lock:
+        def observe_begin(connection, _cursor, statement, *_):
+            if (
+                connection is not lock
+                and statement == "BEGIN IMMEDIATE"
+                and continue_upload.is_set()
+            ):
+                write_requested.set()
+
+        event.listen(engine, "before_cursor_execute", observe_begin)
+        try:
+            posting = executor.submit(upload_file, client, csrf, draft_id, revision=1)
+            assert phase_started.wait(10)
+            lock.exec_driver_sql("BEGIN IMMEDIATE")
+            continue_upload.set()
+            assert write_requested.wait(2)
+            health = executor.submit(client.get, "/api/health")
+            assert health.result(timeout=2).status_code == 200
+            assert not posting.done()
+        finally:
+            lock.rollback()
+            continue_upload.set()
+            event.remove(engine, "before_cursor_execute", observe_begin)
+        assert posting.result(timeout=10).status_code == 201
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancellation", ["repeated", "shutdown"])
 async def test_cancel_keeps_draft_reservation_until_disk_writer_finishes(
@@ -2023,8 +2065,28 @@ def test_legacy_subsidy_needs_approval_before_excel_preview_and_recalculates_aft
         json={**revision, "selections": [_selection()]},
     )
     assert linked.status_code == 200, linked.text
+    linked_data = linked.json()["data"]
+    assert linked_data["input"]["editingState"]["legacySubsidyReviewRequired"] is True
+    assert linked_data["totals"]["subsidyTotal"] == "0.00"
+    blocked = client.post(
+        f"{base}/excel-preview",
+        headers=headers,
+        json={"expectedRevision": linked_data["revision"]},
+    )
+    assert blocked.status_code == 409
+    assert "核对旧稿补助" in blocked.json()["error"]["message"]
+    checked = linked_data["input"]
+    checked["trips"] = [dict(checked["trip"], relatedApprovalId="travel-1")]
+    checked["trip"] = None
+    checked.pop("editingState")
+    saved = client.put(base, headers=headers, json={
+        "expectedRevision": linked_data["revision"], "input": checked,
+    })
+    assert saved.status_code == 200, saved.text
     response = client.post(
-        f"{base}/excel-preview", headers=headers, json={"expectedRevision": 2},
+        f"{base}/excel-preview",
+        headers=headers,
+        json={"expectedRevision": saved.json()["data"]["revision"]},
     )
 
     assert response.status_code == 200, response.text

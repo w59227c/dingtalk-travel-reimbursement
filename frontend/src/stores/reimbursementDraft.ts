@@ -1259,17 +1259,17 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
 
   async function saveRelatedApprovals(
     selections: ReimbursementRelatedApprovalSelection[],
-    confirmedRevision?: number,
+    retryRevision?: number,
   ): Promise<ReimbursementDraft> {
     const confirmed = requireCurrentDraft()
     return mutateCurrent(
       async (draftId, revision, signal) => {
-        if (confirmedRevision !== undefined) {
+        if (retryRevision !== undefined) {
           const latest = await getReimbursementDraft(draftId, { signal })
           if (draftId !== confirmed.id || latest.id !== draftId
-            || revision !== confirmedRevision || latest.revision !== confirmedRevision
+            || revision !== retryRevision || latest.revision !== retryRevision
             || JSON.stringify(latest.relatedApprovals) !== JSON.stringify(confirmed.relatedApprovals)) {
-            throw new UnconfirmedSaveConflict('审批已变化，请重新确认清空范围')
+            throw new UnconfirmedSaveConflict('审批已变化，请核对后重新取消关联')
           }
         }
         return replaceReimbursementRelatedApprovals(draftId, revision, selections, { signal })

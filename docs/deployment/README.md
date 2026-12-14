@@ -18,9 +18,9 @@
 
 **源码 Compose 与正式发布镜像的默认项目名相同。** 本地开发的独立项目名来自开发样例的 `COMPOSE_PROJECT_NAME`。同机测试必须另用项目名、两份独立数据卷和空闲端口。已有测试主机升级时如需复用旧测试卷，固定传入 `-p 原项目名` 或设置原 `COMPOSE_PROJECT_NAME`，先确认它不属于正式项目。
 
-测试服务器仍以生产模式启动。`compose.dev.yaml` 固定读取同目录的 `.env`。复制最小生产样例为 `.env` 并填写测试专用的应用和管理员等必填配置。此组合默认限制后端 3 GiB、128 个进程，Web 128 MiB、64 个进程。复用 16C 样例会覆盖这些限制。
+测试服务器仍以生产模式启动。`compose.dev.yaml` 固定读取同目录的 `.env`。复制最小生产样例为 `.env`，填写测试专用的应用和管理员等必填配置，并将目标发布清单的 `image_tag` 写入 `IMAGE_TAG`。此组合默认限制后端 3 GiB、128 个进程，Web 128 MiB、64 个进程。复用 16C 样例会覆盖这些限制。
 
-同机测试时在测试目录的 `.env` 里设置 `APP_BIND_ADDRESS=127.0.0.1` 和空闲端口，例如 `APP_PORT=18080`。测试前设置 `DINGTALK_OA_WORKER_ENABLED=false` 和 `ATTENDANCE_CALENDAR_SYNC_ENABLED=false`，再运行 `docker compose -f compose.dev.yaml config --quiet`。后续操作沿用同一文件和项目名。整库恢复另按[整库恢复的开放条件](../OPERATIONS.md#整库恢复的开放条件)执行。
+同机测试时在测试目录的 `.env` 里设置 `APP_BIND_ADDRESS=127.0.0.1` 和空闲端口，例如 `APP_PORT=18080`。测试前设置 `DINGTALK_OA_WORKER_ENABLED=false` 和 `ATTENDANCE_CALENDAR_SYNC_ENABLED=false`，再运行 `env -u IMAGE_TAG docker compose -f compose.dev.yaml config --images` 核对两份镜像。后续拉取和启动沿用同一文件、项目名和 `env -u IMAGE_TAG` 前缀。整库恢复另见[整库恢复的开放条件](../OPERATIONS.md#整库恢复的开放条件)。
 
 ### 配置并启动正式镜像
 
@@ -36,23 +36,27 @@
 
 启动前，在私密 `.env` 中填写同一个钉钉企业内部应用的 `DINGTALK_CLIENT_ID`、`DINGTALK_CLIENT_SECRET`、`DINGTALK_CORP_ID` 和 `DINGTALK_AGENT_ID`，配置至少一个初始管理员 `ADMIN_USER_IDS`，并用 `openssl rand -hex 32` 生成 `SESSION_SECRET`。首次部署保持 `DINGTALK_OA_WORKER_ENABLED=false`。[权限和应用配置](../TECHNICAL_REFERENCE.md#权限和应用配置)
 
-从[目标发布清单](../CI_AND_RELEASE.md#发布标签和清单)取得 `image_tag`。先确认清单中的两个镜像仓库与 Compose 的 `image` 一致，尤其是从其他仓库发布时。拉取和启动使用同一个标签，确保前后端来自同一次发布。
+从目标发布清单取得 `image_tag`，写入 `.env` 的 `IMAGE_TAG`。通过 `env -u IMAGE_TAG` 运行 Compose，使它读取部署目录的标签，避免终端已导出的旧值覆盖 `.env`。缺少标签时 Compose 会停止。将旧配置中的 `IMAGE_TAG=main` 换成发布标签。拉取前检查 `config --images` 输出的两个仓库和标签是否与清单一致。[发布标签和清单](../CI_AND_RELEASE.md#发布标签和清单)
 
 ```bash
-release_tag='<release.json 中的 image_tag>'
 cd /opt/dingtalk-travel-reimbursement &&
   chmod 600 .env &&
-  IMAGE_TAG="$release_tag" docker compose config --quiet &&
-  IMAGE_TAG="$release_tag" docker compose pull &&
-  IMAGE_TAG="$release_tag" docker compose up -d --pull never --wait --wait-timeout 300 &&
-  docker compose ps
+  env -u IMAGE_TAG docker compose config --images
+```
+
+核对两份镜像后，在同一目录执行。
+
+```bash
+env -u IMAGE_TAG docker compose pull &&
+  env -u IMAGE_TAG docker compose up -d --pull never --wait --wait-timeout 300 &&
+  env -u IMAGE_TAG docker compose ps
 ```
 
 访问地址由 `.env` 中的 `APP_BIND_ADDRESS` 和 `APP_PORT` 决定。16C/32 GiB 示例默认监听 `127.0.0.1:8080`，供本机 HTTPS 反向代理访问，并启用 `SESSION_COOKIE_SECURE=true`。采用直接 HTTP 入口时，按实际网络配置绑定地址和端口，并将 `SESSION_COOKIE_SECURE` 设为 `false`。以下检查使用默认端口，修改后需同步替换：
 
 ```bash
 curl -fsS http://127.0.0.1:8080/api/ready
-docker compose logs --tail=100 backend web
+env -u IMAGE_TAG docker compose logs --tail=100 backend web
 ```
 
 ### 启用 OA 提交
@@ -60,8 +64,7 @@ docker compose logs --tail=100 backend web
 完成迁移、模板映射与权限预检，并核对待处理任务后，在后端实际读取的环境文件中设置 `DINGTALK_OA_WORKER_ENABLED=true`。正式 `compose.yaml` 默认使用 `.env`。若指定 `APP_ENV_FILE`，在指定文件中修改 worker 设置，端口和容器资源仍由 Compose 读取的变量决定。沿用当前部署的标签重建容器。[上线前检查](#上线前检查)
 
 ```bash
-release_tag='<当前部署的 image_tag>'
-IMAGE_TAG="$release_tag" docker compose up -d --force-recreate --pull never --no-build --wait --wait-timeout 300
+env -u IMAGE_TAG docker compose up -d --force-recreate --pull never --no-build --wait --wait-timeout 300
 ```
 
 在实际入口读取 `/api/config/public`，确认 `data.oaSubmissionEnabled` 为 `true`，再进行正式 OA 联调或接单。
@@ -72,16 +75,14 @@ IMAGE_TAG="$release_tag" docker compose up -d --force-recreate --pull never --no
 
 每个企业使用独立的数据库和暂存卷。恢复时核对企业配置与备份来源，切勿只更改企业凭据继续使用另一企业的卷。
 
-从目标成功发布的 `release.json` 取得 `image_tag`。先停止接单与后台处理（停止 `web`、`backend`），备份同一时点的 `sqlite_data` 和 `reimbursement_staging`。在现有备份记录里保存当前部署的 `image_tag`、两份镜像 digest 和私密配置，或随备份保留当前部署的发布清单。备份完成后执行以下命令。容器启动会自动迁移数据库。
+从目标成功发布的 `release.json` 取得 `image_tag`。先停止接单与后台处理（停止 `web`、`backend`），备份同一时点的 `sqlite_data` 和 `reimbursement_staging`。在现有备份记录里保存当前部署的 `image_tag`、两份镜像 digest 和私密配置，或随备份保留当前部署的发布清单。备份完成后，将目标标签写入 `.env` 的 `IMAGE_TAG`，按首次部署中的命令核对 `config --images` 输出。确认两份镜像都属于目标发布后，在部署目录执行以下命令。容器启动会自动迁移数据库。
 
 ```bash
-release_tag='<release.json 中的 image_tag>'
-cd /opt/dingtalk-travel-reimbursement &&
-  IMAGE_TAG="$release_tag" docker compose pull &&
-  IMAGE_TAG="$release_tag" docker compose up -d --pull never --wait --wait-timeout 300
+env -u IMAGE_TAG docker compose pull &&
+  env -u IMAGE_TAG docker compose up -d --pull never --wait --wait-timeout 300
 ```
 
-日常升级无需编辑 `.env`。本次标签通过命令传入，拉取失败会停止命令。用 `docker compose images` 查看运行中的镜像；需要核对时，以发布清单中的两份 digest 为准。日后执行可能重建容器的命令时，沿用当前部署的标签。
+拉取失败会停止命令。若放弃升级，将 `.env` 的标签恢复为备份记录中的原值。用 `env -u IMAGE_TAG docker compose images` 查看运行中的镜像，需要核对时以发布清单中的两份 digest 为准。
 
 启用连续附件预览的版本需同步更新后端 Compose 配置，保留只读根文件系统及新版 `compose.yaml` 中专用于 LibreOffice 套接字的 `/var/tmp` 临时挂载。
 
@@ -102,9 +103,8 @@ OCR 镜像内置经过校验的 PP-OCRv6 small ONNX 模型，默认使用 ONNX R
 必须先确认目标镜像已支持 `OCR_MEMORY_PROFILE`，再按上方更新流程备份并启用覆盖。将低内存覆盖文件放到服务器 `compose.yaml` 同目录并命名为 `compose.override.yaml`，Docker Compose 会自动合并。若已有同名文件，先保留并合并原配置。
 
 ```bash
-release_tag='<当前部署的 image_tag>'
-IMAGE_TAG="$release_tag" docker compose config --quiet &&
-  IMAGE_TAG="$release_tag" docker compose up -d --pull never --wait --wait-timeout 300
+env -u IMAGE_TAG docker compose config --quiet &&
+  env -u IMAGE_TAG docker compose up -d --pull never --wait --wait-timeout 300
 ```
 
 移除低内存覆盖配置并重建容器即可恢复基础配置。宿主仍须为操作系统、Web、文件校验进程和页缓存保留内存。以批量业务样本实测宿主 MemAvailable、PSI 和 cgroup OOM 计数。正式服务器继续使用标准模式，低内存配置仅供测试机按需启用。
@@ -117,7 +117,7 @@ IMAGE_TAG="$release_tag" docker compose config --quiet &&
 
 数据库 revision 相同时仍需核对快照、模板映射、普通费用科目、材料和跨部门工作区的兼容性。[当前 revision、降级限制和快照格式](../TECHNICAL_REFERENCE.md#数据库版本与历史兼容)
 
-确认兼容后，从目标发布的 `release.json` 或部署备份取得 `image_tag`，代入上方更新命令。长期回滚使用部署备份里的标签和 digest。[发布标签和清单](../CI_AND_RELEASE.md#发布标签和清单)
+确认兼容后，从目标发布的 `release.json` 或部署备份取得 `image_tag`，写入部署目录 `.env` 的 `IMAGE_TAG`。按更新步骤核对两份镜像，再拉取及启动。长期回滚使用部署备份里的标签和 digest。[发布标签和清单](../CI_AND_RELEASE.md#发布标签和清单)
 
 历史发布可能只有版本标签或 `sha-<完整 commit>`。如果拉取的 digest 与备份或发布清单不符，可把已记录的两个完整 `仓库@sha256:…` 引用填入下面的变量并执行。两次拉取与打标都成功后，将 `.env` 的 `IMAGE_TAG` 设为 `local-rollback`，通过现有 Compose 启动本机刚拉取的镜像。
 
@@ -130,7 +130,7 @@ docker pull "$backend_release" && docker pull "$web_release" &&
 ```
 
 ```bash
-docker compose up -d --pull never --no-build --wait --wait-timeout 300
+env -u IMAGE_TAG docker compose up -d --pull never --no-build --wait --wait-timeout 300
 ```
 
 恢复跟随主线时，按日常更新步骤使用最新一次成功发布的标签拉取和启动。

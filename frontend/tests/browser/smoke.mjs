@@ -5261,6 +5261,140 @@ async function associatePendingWaybill(page, context, mobile, draft, csrfToken) 
   console.log(`PASS ${currentCase}`)
 }
 
+async function legacySubsidyDetailsRecovery(page, path, csrfToken) {
+  currentCase = `legacy-subsidy-details-recovery-${page.viewportSize().width}`
+  const original = await data(await page.request.get(path))
+  const approval = original.relatedApprovals[0]
+  const trip = {
+    tripType: approval.subsidyTripType ?? 'short_term_project',
+    startDate: approval.startDate, endDate: approval.endDate, startTime: '18:00', endTime: '09:00',
+  }
+  const save = (revision, input) => page.request.put(path, {
+    headers: { 'X-CSRF-Token': csrfToken }, data: { expectedRevision: revision, input },
+  }).then(data)
+  await save(original.revision, { ...original.input, trip: null, trips: [],
+    editingState: { includeSubsidy: true, legacySubsidyReviewRequired: true, trip, trips: [] } })
+  const chunk = '**/assets/SubsidyRecoveryDetails-*.js'
+  const reject = localRoute(new URL(page.url()).origin, route => route.abort())
+  const card = page.getByTestId('mobile-subsidy-step')
+  const reset = card.getByTestId('restart-legacy-subsidy')
+  const showSubsidy = async () => {
+    await openKind(page, 'travel', false)
+    if (mobile) await page.locator('.mobile-step-nav').getByRole('button', { name: /范围补助/ }).click()
+  }
+  try {
+    await page.route(chunk, reject)
+    await page.goto(mobile ? '/m' : '/')
+    await showSubsidy()
+    await card.getByText('原补助记录加载失败。请等报销保存后刷新页面。', { exact: true }).waitFor()
+    assert.equal(await reset.count(), 0)
+    const retained = await data(await page.request.get(path))
+    assert.equal(retained.input.editingState.legacySubsidyReviewRequired, true)
+    assert.equal(retained.input.editingState.trip.startTime, trip.startTime)
+
+    await page.unroute(chunk, reject)
+    await page.reload()
+    await showSubsidy()
+    await card.getByText(`原行程为 ${approval.startDate} 下午 至 ${approval.endDate} 上午`, { exact: true }).waitFor()
+    await reset.waitFor()
+    assert(await reset.isEnabled())
+  } finally {
+    await page.unroute(chunk, reject)
+    const latest = await data(await page.request.get(path))
+    await save(latest.revision, original.input)
+    await page.reload()
+  }
+  console.log(`PASS ${currentCase}`)
+}
+
+async function recoverLegacyTripAndUnlinkApprovals(context, originalPath, csrfToken) {
+  currentCase = `recover-legacy-trip-and-unlink-approvals-${initialViewport.width}`
+  const headers = { 'X-CSRF-Token': csrfToken }
+  const original = await data(await context.request.get(originalPath))
+  const query = await data(await context.request.get('/api/oa/travel-approvals', {
+    headers: { 'X-Request-ID': 'synthetic-travel-recovery' },
+  }))
+  const first = query.items.find(item => item.processInstanceId === 'travel-instance-1')
+  const second = query.items.find(item => item.processInstanceId === 'travel-instance-2')
+  assert(first && second)
+  assert.deepEqual([second.startDate, second.endDate], [first.startDate, first.endDate])
+  const trip = {
+    tripType: first.subsidyTripType ?? 'short_term_project',
+    startDate: first.startDate, endDate: first.endDate, startTime: '18:00', endTime: '09:00',
+  }
+  // The remaining browser cases have already finished with the original draft.
+  const legacy = await data(await context.request.post('/api/reimbursements/drafts', {
+    headers, data: { kind: 'travel', expectedRevision: 0, replacesDraftId: original.id,
+      replacesDraftRevision: original.revision, input: { trip, items: [] } },
+  }))
+  const path = `/api/reimbursements/drafts/${legacy.id}`
+  const selectionUrl = `${path}/related-approvals`
+  const page = await context.newPage()
+  const section = page.getByTestId('travel-approval-section')
+  const count = section.locator('.travel-approval-count')
+  const approvals = async () => {
+    await openKind(page, 'travel', false)
+    if (mobile) await page.locator('.mobile-step-nav').getByRole('button', { name: /关联审批/ }).click()
+  }
+  const select = async (title, checked) => {
+    const row = section.locator('.travel-approval-row').filter({
+      has: page.getByText(title, { exact: true }),
+    })
+    await row.locator('input:not(:disabled)').waitFor({ state: 'attached' })
+    const checkbox = row.getByRole('checkbox')
+    assert.notEqual(await checkbox.isChecked(), checked)
+    const [response] = await Promise.all([
+      page.waitForResponse(result =>
+        result.url().endsWith(selectionUrl) && result.request().method() === 'PUT'),
+      row.locator('label').click(),
+    ])
+    if (checked) await checkbox.and(row.locator('input:checked')).waitFor()
+    return data(response)
+  }
+  try {
+    await page.setViewportSize(initialViewport)
+    await page.goto(mobile ? '/m' : '/')
+    await approvals()
+    const linked = await select(first.title, true)
+    assert.equal(linked.input.editingState.legacySubsidyReviewRequired, true)
+    assert.equal(linked.totals.subsidyTotal, '0.00')
+    if (mobile) await page.locator('.mobile-step-nav').getByRole('button', { name: /范围补助/ }).click()
+    const card = page.getByTestId('mobile-subsidy-step')
+    await card.getByText(`原行程为 ${trip.startDate} 下午 至 ${trip.endDate} 上午`, { exact: true }).waitFor()
+    await card.getByTestId('restart-legacy-subsidy').waitFor()
+    await page.getByTestId('autosave-status').getByText('已保存', { exact: true }).waitFor()
+
+    const current = await data(await context.request.get(path))
+    await data(await context.request.put(selectionUrl, {
+      headers: { ...headers, 'X-Request-ID': 'synthetic-travel-recovery' },
+      data: { expectedRevision: current.revision, selections: [first, second].map(item => ({
+        processInstanceId: item.processInstanceId, profileKey: item.profileKey,
+        queryWindow: { from: query.queryWindow.from, to: query.queryWindow.to },
+      })) },
+    }))
+    await page.reload()
+    await approvals()
+    await count.getByText('已选 2 张', { exact: true }).waitFor()
+    await page.route(`**${selectionUrl}`, localRoute(new URL(page.url()).origin, route => route.continue({
+      headers: { ...route.request().headers(), 'X-Request-ID': 'synthetic-travel-recovery-unmapped' },
+    })))
+    const partiallyRemoved = await select(first.title, false)
+    assert.deepEqual(partiallyRemoved.relatedApprovals.map(row => row.processInstanceId), [second.processInstanceId])
+    assert.equal(partiallyRemoved.input.accountingSourceVerified, false)
+    await count.getByText('已选 1 张', { exact: true }).waitFor()
+    await page.getByText('重新确认出差审批', { exact: true }).first().waitFor()
+    const cleared = await select(second.title, false)
+    assert.equal(cleared.input.editingState.includeSubsidy, false)
+    assert.equal(cleared.totals.subsidyTotal, '0.00')
+    await count.getByText('已选 0 张', { exact: true }).waitFor()
+    if (mobile) await page.locator('.mobile-step-nav').getByRole('button', { name: /范围补助/ }).click()
+    assert.equal(await card.getByRole('switch', { name: '申请出差补助' }).getAttribute('aria-checked'), 'false')
+  } finally {
+    await page.close()
+  }
+  console.log(`PASS ${currentCase}`)
+}
+
 async function restoredSubsidyFieldErrors(page, path, csrfToken) {
   currentCase = 'restored-subsidy-field-errors-320'
   const original = await data(await page.request.get(path))
@@ -5317,7 +5451,24 @@ async function restoredSubsidyFieldErrors(page, path, csrfToken) {
     await cell.click()
     await rows.nth(2).getByText('超出补助时段，请修改', { exact: true }).waitFor()
     assert.deepEqual(await completed.evaluateAll(describedBy), ['超出补助时段，请修改', '超出补助时段，请修改'])
+
+    const removeAction = { name: /删除非补助时段/ }
+    await rows.first().getByRole('button', removeAction).click()
+    await rows.first().getByRole('button', removeAction).click()
+    await rows.last().getByRole('button', removeAction).click()
+    await rows.first().getByText('超出补助时段，请修改', { exact: true }).waitFor()
     await page.getByTestId('autosave-status').getByText('已保存', { exact: true }).waitFor()
+
+    const remove = rows.first().getByRole('button', removeAction)
+    const preview = page.locator('.subsidy-preview').first()
+    await remove.evaluate(button => button.scrollIntoView({ block: 'center', behavior: 'instant' }))
+    const before = await page.evaluate(() => scrollY)
+    const height = (await preview.boundingBox()).height
+    await remove.click()
+    await rows.first().waitFor({ state: 'hidden' })
+    await page.getByTestId('autosave-status').getByText('已保存', { exact: true }).waitFor()
+    assertStablePosition(await page.evaluate(() => scrollY), before, 'Reading position after removing the last absence row')
+    assertStablePosition((await preview.boundingBox()).height, height, 'Subsidy preview height after removal')
   } finally {
     const latest = await data(await page.request.get(path))
     await save(latest.revision, original.input)
@@ -5342,6 +5493,7 @@ async function runStandardCases(page, context, fixture, session) {
   await unknownRoute(page, mobile)
   await settingsEntryRecovery(page, mobile)
   await stableReimbursementHeader(page, mobile, fixture.drafts.travel.path)
+  await legacySubsidyDetailsRecovery(page, fixture.drafts.travel.path, session.csrfToken)
   await stableDelegationOnReload(page)
   if (!mobile) await concurrentWorkspaceNotices(page, fixture.drafts.travel.path)
   await stableReturnToPersonal(page, mobile)
@@ -5373,6 +5525,7 @@ async function runNarrowCases(page, context, fixture, session) {
   await groupedMaterialActionsRemainVisible(page, fixture.drafts.travel)
   await restoredSubsidyFieldErrors(page, fixture.drafts.travel.path, session.csrfToken)
   await stableReimbursementHeader(page, true, fixture.drafts.travel.path)
+  await legacySubsidyDetailsRecovery(page, fixture.drafts.travel.path, session.csrfToken)
   await inlineReimbursementFeedback(page, true, fixture.png)
   await railwayPaymentProof(page, true)
   await delegationSearchAndSwitchFailure(page, true)
@@ -5441,6 +5594,7 @@ async function run(signal) {
   try {
     const session = await data(await attachmentContext.request.post('/api/auth/mock'))
     await previewGeneratedAttachments(attachmentContext, fixture, session.csrfToken)
+    await recoverLegacyTripAndUnlinkApprovals(attachmentContext, fixture.drafts.travel.path, session.csrfToken)
   } finally { await attachmentContext.close() }
   assert.deepEqual(unexpectedNetwork, [])
 }

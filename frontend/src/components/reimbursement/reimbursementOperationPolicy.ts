@@ -100,12 +100,18 @@ export function reimbursementWorkspaceAvailability(
 ) {
   const { activity, verification } = state
   let operationReason = ''
+  let waitingForOperation = false
   if (input.departmentUnconfirmed) operationReason = '请先确认办理部门'
   else if (reimbursementWorkspaceGuards(state).navigationBlocked || activity.submissionRequest
-    || activity.confirmingReload) operationReason = '请等待当前操作完成'
-  else if (activity.processingFiles) operationReason = '请等待本批文件上传和识别完成'
+    || activity.confirmingReload) {
+    operationReason = '请等待当前操作完成'
+    waitingForOperation = true
+  } else if (activity.processingFiles) operationReason = '请等待本批文件上传和识别完成'
   else if (activity.materialEditor) operationReason = '请先完成材料编辑'
-  else if (activity.busy || activity.saving || activity.refreshingMaterials) operationReason = '请等待当前报销操作完成'
+  else if (activity.busy || activity.saving || activity.refreshingMaterials) {
+    operationReason = '请等待当前报销操作完成'
+    waitingForOperation = true
+  }
 
   let switchRecheckReason = ''
   if (verification.workspaceUncertain) switchRecheckReason = '请先核对当前报销，确认新开结果后再切换'
@@ -116,7 +122,7 @@ export function reimbursementWorkspaceAvailability(
   // A revoked delegate cannot retry or remove local failures. Only returning
   // to self is available, with discard consent after active work finishes.
   const switchBlockReason = operationReason || (verification.delegationRevoked ? '' : input.failedUploadReason)
-  return { operationReason, switchBlockReason, switchRecheckReason }
+  return { operationReason, switchBlockReason, switchRecheckReason, waitingForOperation }
 }
 
 export interface ReimbursementOutputInput {
@@ -130,6 +136,7 @@ export interface ReimbursementOutputInput {
   companySelected: boolean
   budgetSelected: boolean
   expenseCount: number
+  hasValidSubsidy: boolean
   itemReadinessError: string
   subsidyInputError: string
   subsidyCalculationReason: string
@@ -155,9 +162,10 @@ export function reimbursementOutputAvailability(
   if (activity.initializing) {
     return { previewReason: '请等待当前操作完成', previewPending: true, submitReason: '请等待当前操作完成' }
   }
+  const reconfirmation = input.approvalReconfirmationRequired ? '请先重新确认出差审批' : ''
   const submitReason = editing.reason || input.failedUploadReason || input.companyError || input.budgetError
     || (input.accountingChanged ? '请重新关联出差审批' : '')
-    || (input.approvalReconfirmationRequired ? '请先重新确认出差审批' : '')
+    || reconfirmation
     || input.subsidyInputError || input.subsidyCalculationReason || input.serviceReason
     || (input.approvalVerificationPending ? '正在核验关联审批，请稍候' : '')
     || (activity.busy ? '请等待材料处理完成' : '')
@@ -183,10 +191,10 @@ export function reimbursementOutputAvailability(
     || (draft?.retired && draft.status !== 'LOCKED' ? '请先打开当前报销' : '')
     || (state.mode.general && state.options.changed && draft?.status !== 'LOCKED' ? 'OA 表单已更新，请按新表单重新填写' : '')
     || input.companyError || input.budgetError || input.itemReadinessError
-    || (state.mode.general && editing.allowed
-      ? (!input.expenseCount ? '请先添加费用明细' : !input.hasActiveMaterials ? '请先上传报销材料' : '') : '')
+    || (state.mode.general && editing.allowed && input.expenseCount && !input.hasActiveMaterials ? '请先上传报销材料' : '')
     || (verification.reloadRequired ? '请先核对最新报销内容' : '')
     || (input.accountingChanged ? '请重新关联出差审批' : '')
+    || reconfirmation
     || input.subsidyInputError || (editing.allowed ? input.subsidyCalculationReason : '')
   if (higherPriorityReason) return { previewReason: higherPriorityReason, submitReason }
   if (editing.allowed && input.pendingUploadCount) {
@@ -196,7 +204,8 @@ export function reimbursementOutputAvailability(
     return { previewReason: '请先处理全部待确认或未完成的材料（含待关联材料），再预览报销单', submitReason, materialPreviewNotice: 'material-issue' }
   }
 
-  const missingSelectionReason = (state.mode.general && !input.companySelected ? '请先选择报销主体' : '')
+  const emptyDraft = editing.allowed && !input.expenseCount && !input.hasValidSubsidy
+  const missingSelectionReason = emptyDraft ? '' : (state.mode.general && !input.companySelected ? '请先选择报销主体' : '')
     || (!input.budgetSelected ? '请先选择预算代码' : '')
   if (missingSelectionReason) return { previewReason: missingSelectionReason, submitReason }
   if (input.approvalVerificationPending) {

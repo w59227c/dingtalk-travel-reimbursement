@@ -57,7 +57,6 @@ export function useReimbursementAccounting(
     const approval = approvalForDisplay(selection)
     return approval ? [{
       processInstanceId: approval.processInstanceId,
-      title: approval.title,
       startDate: approval.startDate,
       endDate: approval.endDate,
     }] : []

@@ -94,7 +94,25 @@ export function useReimbursementFormInput(session: ReimbursementSession) {
   const hasUnsavedUserChanges = computed(() => relatedDirty.value || unverifiedSave.value === 'edit'
     || (inputDirty.value && inputSignature(currentFormInput.value) !== editableInputBaseline.value))
 
-  function acceptDerivedAccounting(): void {
+  function withoutActiveSubsidy(
+    saved: ReimbursementDraftInput, acknowledged: ReimbursementDraftInput['editingState'],
+  ): ReimbursementDraftInput {
+    const trip = saved.trip ?? saved.trips?.[0]
+    const state: ReimbursementDraftInput['editingState'] = saved.editingState
+      ?? (trip && { trip, trips: saved.trips ?? [], includeSubsidy: false })
+    const originalId = state?.trip.relatedApprovalId ?? saved.trip?.relatedApprovalId
+      ?? (acknowledged?.legacySubsidyReviewRequired ? acknowledged.trip.relatedApprovalId : undefined)
+    const reviewRequired = !state?.trips?.length && (originalId || acknowledged?.legacySubsidyReviewRequired)
+    return { ...saved, trip: null, trips: [],
+      editingState: state ? {
+        ...state, includeSubsidy: false,
+        ...(reviewRequired ? {
+          legacySubsidyReviewRequired: true, trip: { ...state.trip, relatedApprovalId: originalId },
+        } : {}),
+      } : undefined }
+  }
+
+  function acceptDerivedAccounting(subsidyCleared = false, firstApprovalLinked = false): void {
     if (isGeneral.value) return
     const input = drafts.currentDraft?.input
     if (!input) return
@@ -105,23 +123,38 @@ export function useReimbursementFormInput(session: ReimbursementSession) {
       const saved = JSON.parse(savedInputSignature.value) as ReimbursementDraftInput
       // Changing approvals can persist the pending legacy review in the same
       // transaction. Only allow that marker and the original, unmodified trip.
-      if (expense.legacySubsidyReviewRequired && input.editingState?.legacySubsidyReviewRequired) {
+      const linkingSingleTrip = firstApprovalLinked && (saved.trip || saved.editingState)
+        && !saved.trips?.length && !saved.editingState?.trips?.length
+      if ((expense.legacySubsidyReviewRequired || linkingSingleTrip)
+        && input.editingState?.legacySubsidyReviewRequired) {
         if (!saved.editingState && saved.trip) saved.editingState = { includeSubsidy: true, trip: saved.trip }
         if (saved.editingState) saved.editingState.legacySubsidyReviewRequired = true
       }
-      savedInputSignature.value = inputSignature({ ...saved, companyValue: input.companyValue, budgetCodeValue: input.budgetCodeValue })
+      const updated = subsidyCleared ? withoutActiveSubsidy(saved, input.editingState) : saved
+      savedInputSignature.value = inputSignature({ ...updated, companyValue: input.companyValue, budgetCodeValue: input.budgetCodeValue })
     }
     if (editableInputBaseline.value) {
       const baseline = JSON.parse(editableInputBaseline.value) as ReimbursementDraftInput
-      editableInputBaseline.value = inputSignature({ ...baseline, companyValue: input.companyValue, budgetCodeValue: input.budgetCodeValue })
+      const updated = subsidyCleared ? withoutActiveSubsidy(baseline, input.editingState) : baseline
+      editableInputBaseline.value = inputSignature({ ...updated, companyValue: input.companyValue, budgetCodeValue: input.budgetCodeValue })
     }
   }
 
   function acceptAuthoritativeRelatedApprovals(): void {
     const authoritativeSelections = drafts.currentDraft?.relatedApprovals.map(approvalSelection) ?? []
+    const subsidyCleared = Boolean(drafts.currentDraft && savedRelatedSignature.value
+      && !authoritativeSelections.length && savedRelatedSignature.value !== relatedSignature([]))
+    const firstApprovalLinked = authoritativeSelections.length > 0 && savedRelatedSignature.value === relatedSignature([])
+    if (subsidyCleared && expense.includeSubsidy) expense.setSubsidyIncluded(false)
     selectedRelatedApprovals.value = authoritativeSelections
     savedRelatedSignature.value = relatedSignature(authoritativeSelections)
-    acceptDerivedAccounting()
+    acceptDerivedAccounting(subsidyCleared, firstApprovalLinked)
+    const input = drafts.currentDraft?.input
+    if ((subsidyCleared || firstApprovalLinked) && input?.editingState?.legacySubsidyReviewRequired && matchesSavedInput(input)) {
+      expense.legacySubsidyReviewRequired = true
+      expense.trip.relatedApprovalId = input.editingState.trip.relatedApprovalId ?? undefined
+      expense.subsidyTrips = []
+    }
   }
 
   function hasSavedInput(): boolean { return Boolean(savedInputSignature.value) }

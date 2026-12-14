@@ -430,6 +430,7 @@ function retryItemRecognition(id: string, event: MouseEvent): void {
   background-color: var(--el-fill-color-blank);
 }
 .expense-table th { font-weight: 600; color: var(--el-text-color-secondary); }
+.expense-table td { padding-block: 6px; }
 .expense-table .expense-amount-cell { text-align: right; }
 .expense-actions-cell { position: sticky; right: 0; }
 .expense-table-row > td { transition: background-color .25s; }

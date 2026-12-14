@@ -72,9 +72,7 @@ function updateWindow(group: SubsidyTripGroup, fields: Partial<ReturnType<typeof
   }
   for (const day of [next.startDate, next.endDate]) {
     if (!day) continue
-    const parsed = new Date(`${day}T00:00:00Z`)
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || !Number.isFinite(parsed.getTime())
-      || parsed.toISOString().slice(0, 10) !== day) return '请填写有效的补助日期'
+    if (subsidyHalfDayIndex(day, '09:00') === null) return '请填写有效的补助日期'
     if (day < group.startDate || day > group.endDate) return '补助日期必须在审批日期范围内'
   }
   if (next.startDate && next.endDate && (next.startDate > next.endDate

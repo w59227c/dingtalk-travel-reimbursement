@@ -87,7 +87,7 @@
 
 ### 组合浏览器回归
 
-首次运行先用 `make browser-smoke-install` 安装 Chromium。报销单打印预览需要可从 `PATH` 执行的 `soffice` 和中文字体。生产镜像内置 LibreOffice Calc 与 Noto CJK。之后在仓库根目录运行：
+首次运行先用 `make browser-smoke-install` 安装 Chromium。报销单打印预览需要可从 `PATH` 执行的 `soffice`，以及 LibreOffice 能读取的 Noto Sans CJK SC 字体。生产镜像已内置两者。之后在仓库根目录运行：
 
 ```bash
 make browser-smoke

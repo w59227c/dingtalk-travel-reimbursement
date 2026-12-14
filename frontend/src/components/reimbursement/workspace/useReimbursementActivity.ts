@@ -36,7 +36,7 @@ export function useReimbursementActivity(session: ReimbursementSession) {
   const saveError = ref('')
   const relatedApprovalRetry = ref<{
     selections: ReimbursementRelatedApprovalSelection[]
-    clearScope?: string
+    lastRemovalScope?: string
     queued?: boolean
     retryDepartment?: () => Promise<void>
     message: string
