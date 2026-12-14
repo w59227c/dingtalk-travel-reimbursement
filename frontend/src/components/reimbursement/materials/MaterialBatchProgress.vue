@@ -314,8 +314,7 @@ const batchStages = computed(() => {
 .batch-progress-name { overflow-wrap: anywhere; }
 .batch-progress-status {
   display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
+  flex-direction: row-reverse;
   align-items: center;
   gap: 4px 8px;
 }

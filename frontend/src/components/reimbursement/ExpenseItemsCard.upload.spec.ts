@@ -939,16 +939,26 @@ describe('ExpenseItemsCard durable files', () => {
     const drafts = useReimbursementDraftStore()
     drafts.currentDraft = draft()
     const upload = vi.spyOn(drafts, 'uploadFile')
-      .mockRejectedValueOnce(new ReportedApiError('INVALID_IMAGE', '图片解码失败', 'synthetic-rejected-first'))
-      .mockRejectedValueOnce(new Error('合成网络超时'))
+      .mockRejectedValueOnce(new ReportedApiError('UNSUPPORTED_FILE', '文件格式不支持', 'synthetic-unsupported-format'))
+      .mockRejectedValueOnce(new ReportedApiError('FILE_UPLOAD_TIMEOUT', '合成网络超时', 'synthetic-upload-timeout'))
       .mockRejectedValueOnce(new ReportedApiError('INVALID_IMAGE', '图片解码失败', 'synthetic-rejected-last'))
     vi.spyOn(drafts, 'finishFilePipeline').mockResolvedValue(true)
     const wrapper = mount(ExpenseItemsCard, { props: { mobile }, attachTo: document.body, global: { plugins: [pinia, ElementPlus] } })
     try {
-      await selectFiles(wrapper, 'durable-expense-input', ['首张损坏.png', '超时.png', '末张损坏.png']
-        .map(name => new File(['fixture'], name, { type: 'image/png' })))
+      await selectFiles(wrapper, 'durable-expense-input', [
+        new File(['fixture'], '合成材料.zip', { type: 'application/zip' }),
+        ...['超时.png', '末张损坏.png'].map(name => new File(['fixture'], name, { type: 'image/png' })),
+      ])
       await flushPromises()
       const rows = () => wrapper.findAll('[data-testid="batch-file"]')
+      const [unsupported, timedOut, invalid] = rows()
+      expect(unsupported!.get('.el-tag').text()).toBe('未上传')
+      expect(unsupported!.text()).toContain('格式不支持，请选择 JPG、PNG 或 PDF 文件')
+      expect(unsupported!.find('.request-reference').exists()).toBe(false)
+      expect(unsupported!.find('[data-batch-retry]').exists()).toBe(false)
+      expect(timedOut!.get('.request-reference').text()).toContain('synthetic-upload-timeout')
+      expect(timedOut!.find('[aria-label="复制请求编号"]').exists()).toBe(true)
+      expect(invalid!.get('.request-reference').text()).toContain('synthetic-rejected-last')
       for (const index of [0, 1, 0]) {
         const remove = rows()[index]!.get<HTMLButtonElement>('.batch-progress-actions .el-button--danger')
         remove.element.focus()
