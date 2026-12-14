@@ -5681,12 +5681,16 @@ async function restoredSubsidyFieldErrors(page, path, csrfToken) {
 
     const remove = rows.first().getByRole('button', removeAction)
     const preview = page.locator('.subsidy-preview').first()
+    const footer = page.locator('.mobile-step-footer-dock')
     await remove.evaluate(button => button.scrollIntoView({ block: 'center', behavior: 'instant' }))
     const before = await page.evaluate(() => scrollY)
+    const footerHeight = (await footer.boundingBox()).height
     await checkSubsidyCalculationMask(page, preview, async () => {
       await remove.click()
       await rows.first().waitFor({ state: 'hidden' })
     }, '补助 ¥100.00')
+    assertStablePosition((await footer.boundingBox()).height, footerHeight, 'Mobile footer height after recalculation')
+    assertStablePosition(await page.evaluate(() => scrollY), before, 'Reading position after subsidy recalculation')
     await page.getByTestId('autosave-status').getByText('已保存', { exact: true }).waitFor()
     assertStablePosition(await page.evaluate(() => scrollY), before, 'Reading position after removing the last absence row')
   } finally {

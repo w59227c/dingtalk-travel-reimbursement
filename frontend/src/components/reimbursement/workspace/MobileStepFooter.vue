@@ -62,7 +62,7 @@ const primaryDisabled = computed(() => reviewing.value && (props.canReplace
 }
 .mobile-footer-total { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
 .mobile-footer-total span { color: var(--el-text-color-secondary); font-size: var(--expense-font-size-meta); }
-.mobile-footer-total strong { font-size: 18px; }
+.mobile-footer-total strong { font-size: 18px; line-height: 1.5; }
 .mobile-footer-actions { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 10px; }
 .mobile-footer-actions .el-button { width: 100%; min-height: 46px; margin: 0; }
 .mobile-footer-actions .el-button:only-child { grid-column: 1 / -1; }
