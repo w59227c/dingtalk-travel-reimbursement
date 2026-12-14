@@ -1409,21 +1409,8 @@ async function previewGeneratedAttachments(context, fixture, csrfToken) {
       }
       // A totals recalculation must not intercept the click. Check delivery before rendering.
       const path = fixture.drafts[previewKind].path + '/attachment-preview/' + (workbook ? 'excel' : 'bundle')
-      let firstResponse = true
       const [preview] = await Promise.all([
-        page.waitForResponse(async response => {
-          if (!response.url().endsWith(path) || response.request().method() !== 'POST') return false
-          if (!firstResponse) return true
-          firstResponse = false
-          if (!workbook && response.status() === 503) {
-            const body = await response.json().catch(() => null)
-            if (body?.error?.code === 'DOCUMENT_PREVIEW_UNAVAILABLE') {
-              console.log(`Bundle preview at ${width}px received DOCUMENT_PREVIEW_UNAVAILABLE, waiting for one retry`)
-              return false
-            }
-          }
-          return true
-        }),
+        page.waitForResponse(response => response.url().endsWith(path) && response.request().method() === 'POST'),
         checkDingTalk ? trigger.press('Enter') : trigger.click(),
       ])
       await assertPdfPreview(preview, `Generate ${name} preview at ${width}px`)

@@ -7,6 +7,7 @@ import os
 import sys
 import time
 from datetime import UTC, datetime, timedelta
+from multiprocessing.connection import Connection
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -97,6 +98,21 @@ def isolated_sleep(seconds: float) -> None:
     time.sleep(seconds)
 
 
+def isolated_split_result(delay: float, header_written: Path | None = None) -> bytes:
+    send = Connection._send
+
+    def send_with_gap(connection: Connection, data: bytes) -> None:
+        send(connection, data)
+        if len(data) == 4:
+            if header_written is not None:
+                header_written.touch()
+            time.sleep(delay)
+
+    # multiprocessing writes the length and body separately for results over 16 KiB.
+    Connection._send = send_with_gap
+    return b"x" * (32 * 1024)
+
+
 def open_file_descriptor_count() -> int | None:
     for directory in (Path("/proc/self/fd"), Path("/dev/fd")):
         if directory.is_dir():
@@ -114,6 +130,55 @@ async def assert_no_spawn_resource_growth(
     current_fds = open_file_descriptor_count()
     if baseline_fds is not None and current_fds is not None:
         assert current_fds <= baseline_fds + 2
+
+
+@pytest.mark.parametrize("reuse_process", [False, True])
+def test_uvloop_worker_reads_split_results(reuse_process: bool) -> None:
+    from app.services.materials.warm_ocr_process import WarmOcrProcess
+
+    uvloop = pytest.importorskip("uvloop")
+
+    async def run() -> None:
+        warm = WarmOcrProcess(allowed=(isolated_split_result,))
+        runner = KillableProcessRunner(warm if reuse_process else None)
+        try:
+            result = await runner.run(isolated_split_result, 0.15, timeout_seconds=5)
+            assert result == b"x" * (32 * 1024)
+        finally:
+            await runner.close()
+            await warm.close()
+
+    uvloop.run(run())
+
+
+@pytest.mark.parametrize("reuse_process", [False, True])
+def test_uvloop_cancellation_during_a_split_result_reaps_worker(
+    tmp_path: Path, reuse_process: bool,
+) -> None:
+    from app.services.materials.warm_ocr_process import WarmOcrProcess
+
+    uvloop = pytest.importorskip("uvloop")
+    header_written = tmp_path / "header-written"
+
+    async def run() -> None:
+        warm = WarmOcrProcess(allowed=(isolated_split_result, isolated_echo))
+        runner = KillableProcessRunner(warm if reuse_process else None)
+        task = asyncio.create_task(
+            runner.run(isolated_split_result, 10, header_written, timeout_seconds=15),
+        )
+        try:
+            with anyio.fail_after(5):
+                while not header_written.exists():
+                    await asyncio.sleep(0.01)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=3)
+            assert await runner.run(isolated_echo, "next", timeout_seconds=5) == "next"
+        finally:
+            await runner.close()
+            await warm.close()
+
+    uvloop.run(run())
 
 
 @pytest.mark.asyncio

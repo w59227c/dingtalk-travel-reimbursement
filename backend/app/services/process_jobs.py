@@ -89,8 +89,9 @@ async def _wait_for_descriptor(descriptor: int) -> None:
 async def receive_process_result(connection: Connection) -> tuple[str, Any]:
     stages = current_ocr_stages.get()
     while True:
-        await _wait_for_descriptor(connection.fileno())
-        kind, result = connection.recv()
+        # Read the entire frame off the event loop. A readable pipe may have
+        # only the length header, and uvloop's add_reader makes it nonblocking.
+        kind, result = await asyncio.to_thread(connection.recv)
         if kind != "ocr_stage":
             return kind, result
         if stages is not None:
@@ -134,13 +135,20 @@ async def _terminate_process(process: multiprocessing.Process) -> None:
         process.join()
 
 
-async def _shield_process_cleanup(process: multiprocessing.Process) -> None:
+async def _shield_process_cleanup(
+    process: multiprocessing.Process,
+    result_task: asyncio.Task[tuple[str, Any]] | None = None,
+) -> None:
     """Reap and close despite repeated caller cancellation, then re-raise it."""
 
     async def finalize() -> None:
         if process.exitcode is None:
             await _terminate_process(process)
         process.join()
+        if result_task is not None:
+            # Worker exit closes its writer and releases any blocked receive.
+            # Drain the reader before its owner closes or reuses the descriptor.
+            await asyncio.gather(result_task, return_exceptions=True)
         process.close()
 
     cleanup = asyncio.create_task(finalize())
@@ -183,6 +191,7 @@ async def run_in_fresh_process(
     )
     started = False
     result: Any = None
+    result_task: asyncio.Task[tuple[str, Any]] | None = None
     primary_error: BaseException | None = None
     try:
         try:
@@ -194,8 +203,9 @@ async def run_in_fresh_process(
             finally:
                 sending.close()
 
+            result_task = asyncio.create_task(receive_process_result(receiving))
             try:
-                kind, payload = await receive_process_result(receiving)
+                kind, payload = await asyncio.shield(result_task)
             except (EOFError, OSError, TypeError, ValueError) as exc:
                 raise _FreshProcessFailure("isolated process returned no result") from exc
             await _wait_for_process_exit(process)
@@ -205,14 +215,15 @@ async def run_in_fresh_process(
         except BaseException as exc:
             primary_error = exc
     finally:
-        receiving.close()
         sending.close()
         cleanup_error: BaseException | None = None
-        if started:
-            try:
-                await _shield_process_cleanup(process)
-            except BaseException as exc:
-                cleanup_error = exc
+        try:
+            if started:
+                await _shield_process_cleanup(process, result_task)
+        except BaseException as exc:
+            cleanup_error = exc
+        finally:
+            receiving.close()
         if primary_error is not None:
             raise primary_error.with_traceback(primary_error.__traceback__)
         if cleanup_error is not None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import gc
 import logging
 import multiprocessing
@@ -76,15 +77,17 @@ class WarmOcrProcess:
         self._jobs = 0
         self._last_used = 0.0
 
-    async def close(self) -> None:
+    async def close(self, *, result_task: asyncio.Task[tuple[str, Any]] | None = None) -> None:
         process, connection = self._process, self._connection
         self._process = self._connection = None
         self._profile = None
         self._jobs = 0
-        if connection is not None:
-            connection.close()
-        if process is not None:
-            await _shield_process_cleanup(process)
+        try:
+            if process is not None:
+                await _shield_process_cleanup(process, result_task)
+        finally:
+            if connection is not None:
+                connection.close()
 
     async def __call__(self, function: Callable[..., Any], *args: object, **kwargs: Any) -> Any:
         if function not in self.allowed:
@@ -115,12 +118,14 @@ class WarmOcrProcess:
             child.close()
             self._process, self._connection = process, parent
             self._profile = profile
+        result_task: asyncio.Task[tuple[str, Any]] | None = None
         try:
             assert self._connection is not None
             self._connection.send((
                 function, args, current_request_id(), current_ocr_stages.get() is not None,
             ))
-            kind, result = await receive_process_result(self._connection)
+            result_task = asyncio.create_task(receive_process_result(self._connection))
+            kind, result = await asyncio.shield(result_task)
             self._jobs += 1
             self._last_used = time.monotonic()
             if kind != "ok":
@@ -136,7 +141,7 @@ class WarmOcrProcess:
             return result
         except BaseException as exc:
             # In particular, cancellation/timeout must reap before admission is released.
-            await self.close()
+            await self.close(result_task=result_task)
             if isinstance(exc, (EOFError, OSError)):
                 raise _FreshProcessFailure("OCR worker exited") from exc
             raise
