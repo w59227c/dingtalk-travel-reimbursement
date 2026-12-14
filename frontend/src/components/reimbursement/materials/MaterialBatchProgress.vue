@@ -318,6 +318,10 @@ const batchStages = computed(() => {
   align-items: center;
   gap: 4px 8px;
 }
+.batch-progress-status :deep(.el-tag__content) {
+  min-inline-size: 4em;
+  text-align: center;
+}
 .batch-progress-status :deep(.el-button) { margin: 0; }
 .batch-progress--mobile .batch-progress-status :deep(.el-button) { min-height: 36px; }
 @container expense-card (width < 330px) {
