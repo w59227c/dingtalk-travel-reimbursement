@@ -413,7 +413,7 @@ async function removeItem(id: string): Promise<void> {
     </ActionableAlert>
     <el-alert
       v-if="!props.submitted"
-      description="每份材料单独成文件，可一次选择多份。住宿需附明细。除火车票外，单张票据超过 500 元需附付款凭证。"
+      description="每份材料一个文件，可批量上传。住宿需附明细。除火车票外，单张票据超过 500 元需附付款凭证。"
       :type="fileDragActive ? 'primary' : 'info'"
       :closable="false"
       show-icon
@@ -422,7 +422,7 @@ async function removeItem(id: string): Promise<void> {
     >
       <template #title>
         <span class="upload-guidance-heading">
-          <span>批量上传，自动识别材料</span>
+          <span>上传后自动识别</span>
           <span
             v-if="previewActionReason"
             :id="previewActionReason.id"

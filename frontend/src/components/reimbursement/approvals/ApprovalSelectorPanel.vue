@@ -2,7 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import ApprovalQueryRangePicker from '@/components/ApprovalQueryRangePicker.vue'
 import {
-  APPROVAL_QUERY_HINT, GENERAL_APPROVAL_QUERY_HINT, TRAVEL_APPROVAL_PREVIOUS_QUERY_HINT,
+  APPROVAL_QUERY_HINT, TRAVEL_APPROVAL_PREVIOUS_QUERY_HINT,
   type ApprovalQueryRange,
 } from '@/utils/approvalQueryDates'
 
@@ -31,10 +31,8 @@ const emit = defineEmits<{ search: []; toggle: [row: Row, checked: boolean]; day
 const pageSize = 10
 const page = ref(1)
 const general = computed(() => props.kind === 'general')
-const queryHint = computed(() => {
-  if (general.value) return GENERAL_APPROVAL_QUERY_HINT
-  return props.previousResults && !props.mobile ? TRAVEL_APPROVAL_PREVIOUS_QUERY_HINT : APPROVAL_QUERY_HINT
-})
+const queryHint = computed(() => props.previousResults && !props.mobile
+  ? TRAVEL_APPROVAL_PREVIOUS_QUERY_HINT : APPROVAL_QUERY_HINT)
 const orderedRows = computed<Row[]>((previous) => {
   if (!general.value || page.value === 1 || !previous) return props.rows
   // Keep pages stable while browsing; append discoveries and refresh existing rows.

@@ -231,7 +231,6 @@ onBeforeUnmount(() => submission.abort())
       :mobile="props.mobile"
       :general="isGeneral"
       :view="historyOrigin ? 'history' : hasReimbursementLogin ? 'current' : 'guest'"
-      :submitted="Boolean(submittedResult)"
       :initializing="initializingWorkspace"
       :history-disabled="historyDisabled || historyModuleState === 'failed'"
       :history-loading="historyModuleState === 'loading'"
@@ -464,7 +463,6 @@ onBeforeUnmount(() => submission.abort())
               :index="0"
               :current="mobileStep"
               :heading="isGeneral ? '基本信息' : '关联出差审批'"
-              :description="isGeneral ? '' : '先选择本次报销对应的审批，报销范围和补助将自动生成。'"
               data-testid="mobile-approval-step"
             >
               <ReimbursementBasicsCard
@@ -529,7 +527,6 @@ onBeforeUnmount(() => submission.abort())
                 :index="1"
                 :current="mobileStep"
                 heading="范围与补助"
-                description="所属公司、预算、类别和日期来自已关联审批，只需核对补助。"
                 data-testid="mobile-subsidy-step"
               >
                 <TripSubsidyCard
@@ -544,7 +541,7 @@ onBeforeUnmount(() => submission.abort())
                 :index="materialStep"
                 :current="mobileStep"
                 heading="费用与材料"
-                :description="isGeneral ? '' : '仅申请出差补助时无需添加费用或上传材料。'"
+                :description="isGeneral ? undefined : '仅报补助，无需填写费用或上传材料。'"
                 data-testid="mobile-material-step"
               >
                 <ExpenseItemsCard
@@ -569,7 +566,6 @@ onBeforeUnmount(() => submission.abort())
               :index="reviewStep"
               :current="mobileStep"
               heading="核对并提交"
-              description="确认金额、票据张数、材料完整性和即将生成的 OA 附件。"
               data-testid="mobile-review-step"
               tabindex="-1"
             >

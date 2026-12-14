@@ -10,7 +10,6 @@ const props = defineProps<{
   mobile: boolean
   general: boolean
   view: 'current' | 'history' | 'guest'
-  submitted: boolean
   initializing: boolean
   historyDisabled: boolean
   historyLoading: boolean
@@ -28,6 +27,10 @@ const emit = defineEmits<{
 const auth = useAuthStore()
 const kindSelector = ref<HTMLElement>()
 let restoreKindFocus = false
+const pageTitle = computed(() => {
+  if (props.view === 'history') return props.general ? '普通费用报销详情' : '差旅报销详情'
+  return props.general ? '普通费用报销申请' : auth.appTitle
+})
 const kindOptions = computed(() => [
   { label: '差旅报销', value: 'travel' },
   { label: '普通费用报销', value: 'general', disabled: Boolean(auth.session?.operator) },
@@ -67,10 +70,16 @@ watch(() => props.switchDisabled, async (disabled) => {
   >
     <div>
       <div class="hero-meta">
-        <p class="eyebrow">
-          钉钉工作台应用
-        </p>
-        <div class="hero-links">
+        <div class="hero-title">
+          <h1 id="page-title">
+            {{ pageTitle }}
+          </h1>
+          <slot name="status" />
+        </div>
+        <div
+          v-if="auth.isAdmin || view !== 'guest'"
+          class="hero-links"
+        >
           <RouterLink
             v-if="auth.isAdmin"
             :to="mobile ? '/m/settings' : '/admin/settings'"
@@ -116,38 +125,25 @@ watch(() => props.switchDisabled, async (disabled) => {
       </div>
       <div
         v-if="view === 'current'"
-        ref="kindSelector"
-        class="reimbursement-kind-selector"
+        class="hero-controls"
       >
-        <el-segmented
-          class="reimbursement-kind-buttons"
-          aria-label="报销类型"
-          :block="props.mobile"
-          :model-value="general ? 'general' : 'travel'"
-          :options="kindOptions"
-          :disabled="switchDisabled"
-          @change="selectKind"
-        >
-          <template #default="{ item }">
-            <span :data-testid="`switch-${item.value}`">{{ item.label }}</span>
-          </template>
-        </el-segmented>
+        <div ref="kindSelector">
+          <el-segmented
+            class="reimbursement-kind-buttons"
+            aria-label="报销类型"
+            :block="props.mobile"
+            :model-value="general ? 'general' : 'travel'"
+            :options="kindOptions"
+            :disabled="switchDisabled"
+            @change="selectKind"
+          >
+            <template #default="{ item }">
+              <span :data-testid="`switch-${item.value}`">{{ item.label }}</span>
+            </template>
+          </el-segmented>
+        </div>
+        <slot />
       </div>
-      <div class="hero-title">
-        <h1 id="page-title">
-          {{ general ? '普通费用报销申请' : auth.appTitle }}
-        </h1>
-        <slot name="status" />
-      </div>
-      <p
-        v-if="!submitted"
-        class="summary"
-      >
-        {{ general ? '选择报销主体与预算代码，整理费用和材料，再提交 OA。' : mobile
-          ? '关联审批、核对补助、整理材料，最后统一提交 OA。'
-          : '关联审批、核对补助和费用，自动生成报销单并提交 OA。' }}
-      </p>
-      <slot />
       <p
         v-if="auth.reimbursementContextNotice"
         class="reimbursement-switch-note"
@@ -163,7 +159,7 @@ watch(() => props.switchDisabled, async (disabled) => {
 </template>
 
 <style scoped>
-.reimbursement-kind-selector { margin: 10px 0 12px; }
+.hero-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 16px 20px; }
 .reimbursement-kind-buttons {
   --el-segmented-padding: 3px;
   --el-segmented-bg-color: var(--el-fill-color);
@@ -181,9 +177,21 @@ watch(() => props.switchDisabled, async (disabled) => {
 .reimbursement-kind-buttons :deep(.el-segmented__item-selected.is-focus-visible::before) {
   outline-color: var(--expense-action-color);
 }
-.hero-meta { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.hero-links { display: flex; justify-content: flex-end; align-items: center; flex-wrap: wrap; gap: 4px 12px; }
+.hero-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; margin-bottom: 12px; }
+.hero-links {
+  --hero-action-gap: 12px;
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px var(--hero-action-gap);
+  margin-inline-start: auto;
+}
 .hero-links .el-button { margin: 0; }
+.hero-links .pending-action-button.is-link { padding-inline: 0; }
+.hero-links .pending-action-button.is-link[aria-busy='true']::after {
+  inset-inline-start: calc(-4px - var(--hero-action-gap) / 2);
+}
 .reimbursement-switch-note { color: var(--el-text-color-secondary); margin: 0; }
 p.reimbursement-switch-note {
   --expense-reference-color: var(--expense-reference-on-tint);
@@ -206,15 +214,12 @@ p.reimbursement-switch-note {
 }
 .hero-link:is(:disabled, .is-disabled):not(.is-loading) { color: var(--el-disabled-text-color); cursor: not-allowed; text-decoration: none; }
 .hero-link:hover:not(:disabled, .is-disabled, .is-loading) { color: var(--expense-action-hover-color); text-decoration: underline; text-underline-offset: 3px; }
-.hero-title { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; margin: 4px 0 12px; }
-.hero-title h1 { margin: 0; font-size: clamp(26px, 4vw, 36px); }
-.hero--mobile .hero-meta { gap: 8px; }
-.hero--mobile .hero-links { flex: none; flex-wrap: nowrap; gap: 10px; }
+.hero-title { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; min-width: 0; }
+.hero-title h1 { margin: 0; font-size: clamp(26px, 4vw, 36px); overflow-wrap: anywhere; }
+.hero--mobile .hero-meta { row-gap: 4px; margin-bottom: 8px; }
+.hero--mobile .hero-controls { flex-direction: column; align-items: stretch; }
+.hero--mobile .hero-links { --hero-action-gap: 10px; }
 .hero--mobile .hero-link { min-height: 40px; padding-block: 8px; }
-.hero--mobile .hero-title { margin: 2px 0 6px; }
-.hero--mobile .reimbursement-kind-selector { margin: 6px 0 12px; }
 .hero--mobile .reimbursement-kind-buttons :deep(.el-segmented__item) { min-width: 0; min-height: 44px; }
 .hero--mobile h1 { font-size: 22px; }
-.hero--mobile .eyebrow { font-size: var(--expense-font-size-meta); letter-spacing: .04em; }
-.hero--mobile .summary { font-size: var(--expense-font-size-supporting); line-height: 1.5; }
 </style>

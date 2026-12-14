@@ -1993,7 +1993,7 @@ async function approvalSelection(page, mobile) {
     }
     const beforeKeyword = reads.length
     if (mobile) await section.getByRole('button', { name: '筛选审批', exact: true }).click()
-    await section.getByText(/默认最近 30 天，单次最多 30 天/).waitFor()
+    await section.getByText(/单次最多 30 天，可查近 365 天/).waitFor()
     const keyword = section.getByLabel('搜索本人审批', { exact: true })
     await keyword.fill('synthetic-search-042')
     await keyword.press('Enter')
@@ -2196,7 +2196,7 @@ async function travelApprovalFiltering(page, mobile) {
   if (mobile) await page.locator('.mobile-step-nav').getByRole('button', { name: /关联审批/ }).click()
   const section = page.getByTestId('travel-approval-section')
   if (mobile) await section.getByRole('button', { name: '筛选审批', exact: true }).click()
-  await section.getByText(/默认最近 30 天，单次最多 30 天/).waitFor()
+  await section.getByText(/单次最多 30 天，可查近 365 天/).waitFor()
   const query = section.getByRole('button', { name: '查询审批', exact: true })
   await query.waitFor()
   const feedback = section.locator('.approval-query-feedback')
@@ -2397,6 +2397,16 @@ async function stableReimbursementHeader(page, mobile, draftPath) {
     await page.goto(mobile ? '/m' : '/')
     const actions = page.locator('.hero-links').filter({ hasText: '系统设置' })
     await actions.getByRole('button', { name: '报销记录', exact: true }).waitFor()
+    const labelGaps = await actions.evaluate(nav => {
+      const labels = Array.from(nav.querySelectorAll(':scope > .hero-link'), action => {
+        const range = document.createRange()
+        range.selectNodeContents(action)
+        return range.getBoundingClientRect()
+      })
+      return labels.slice(1).map((label, index) => label.left - labels[index].right)
+    })
+    assert.equal(labelGaps.length, 2)
+    assertStablePosition(labelGaps[0], labelGaps[1], 'Spacing between header action labels')
     const loading = await actions.boundingBox()
     assert(loading)
     const assertStable = async state => {
@@ -2543,8 +2553,17 @@ async function historyFirstLoad(context, origin, draftPath) {
     await editor.waitFor({ state: 'hidden' })
     await Promise.all([page.waitForEvent('load'), reload.click()])
     await openKind(page, 'travel', mobile)
+    const historyLabel = history.getByText('报销记录', { exact: true })
+    const idlePosition = await historyLabel.boundingBox()
+    assert(idlePosition)
     await Promise.all([page.waitForRequest(historyAsset), history.click()])
     assert.equal(await history.getAttribute('aria-busy'), 'true')
+    assertStablePosition((await historyLabel.boundingBox()).x, idlePosition.x, 'History label while loading')
+    const spinnerBeforeLabel = await history.evaluate(button => {
+      const spinner = getComputedStyle(button, '::after')
+      return parseFloat(spinner.insetInlineStart) + parseFloat(spinner.width) <= 0
+    })
+    assert(spinnerBeforeLabel, 'History spinner fits before the label')
     await page.route(draftPath, localRoute(origin, async route => {
       if (route.request().method() !== 'PUT') return route.fallback()
       await save.promise
@@ -2665,7 +2684,8 @@ async function concurrentWorkspaceNotices(page, draftPath, mobile = false) {
 }
 
 async function stableDelegationOnReload(page) {
-  currentCase = `delegation-on-reload-${page.viewportSize().width}`
+  const viewport = page.viewportSize()
+  currentCase = `delegation-on-reload-${viewport.width}`
   const origin = new URL(page.url()).origin
   const session = '**/api/me'
   const workspace = '**/api/reimbursements/workspace'
@@ -2698,12 +2718,49 @@ async function stableDelegationOnReload(page) {
     await status.getByText('已保存', { exact: true }).waitFor()
     await page.getByTestId('reimbursement-basics-card').waitFor()
     await page.locator('[data-testid="select-reimbursement-employee"]:enabled').waitFor()
+    await page.mouse.move(0, 0)
+    await assertColor(selector)
+    await assertColor(selector, 'background-color', 'rgba(0, 0, 0, 0)')
+    await assertColor(selector, 'border-top-color', 'rgba(0, 0, 0, 0)')
+    assert((await selector.boundingBox()).height >= 32, 'The delegation text button retains its click target')
     const ready = await headerPosition()
     assert(Object.keys(loading).every(key => Math.abs(loading[key] - ready[key]) <= 1),
       `Delegation layout shifted on reload: ${JSON.stringify({ loading, ready })}`)
-    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
+    const header = page.getByTestId('reimbursement-workspace-start')
+    const assertLayout = async (sameTitleRow, sameControlRow) => {
+      const [title, actions, kinds, identity] = await Promise.all([
+        header.getByRole('heading', { level: 1 }).boundingBox(),
+        header.locator('.hero-links').boundingBox(),
+        header.getByRole('radiogroup', { name: '报销类型' }).boundingBox(),
+        header.locator('.reimbursement-subject__panel').boundingBox(),
+      ])
+      assert(title && actions && kinds && identity)
+      if (sameTitleRow) {
+        assertStablePosition(title.y + title.height / 2, actions.y + actions.height / 2, 'Title and actions center on a wide header')
+      } else {
+        assert(title.y + title.height <= actions.y, 'Header actions move below the title when space is limited')
+      }
+      assert(actions.y + actions.height <= Math.min(kinds.y, identity.y), 'Workspace controls sit below the header actions')
+      if (sameControlRow) {
+        assertStablePosition(identity.x - kinds.x - kinds.width, 20, 'Gap between the kind switch and identity card')
+        assertStablePosition(kinds.y + kinds.height / 2, identity.y + identity.height / 2, 'Kind switch and identity card center')
+      } else {
+        assert(kinds.y + kinds.height <= identity.y, 'The identity card sits below the kind switch')
+        assertStablePosition(identity.x, kinds.x, 'Kind switch and identity card left edge')
+      }
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
+    }
+    await assertLayout(!mobile, !mobile)
+    if (mobile) {
+      await page.setViewportSize({ ...viewport, width: 552 })
+      await assertLayout(true, false)
+    } else {
+      await page.setViewportSize({ ...viewport, width: 390 })
+      await assertLayout(false, false)
+    }
   } finally {
     releaseWorkspace()
+    await page.setViewportSize(viewport)
     await page.unroute(workspace, holdWorkspace)
     await page.unroute(session, enableDelegation)
   }
@@ -4208,12 +4265,12 @@ async function submissionNotices(page, mobile, draft) {
     if (!mobile) await page.setViewportSize({ ...viewport, width: 320 })
     await page.goto(mobile ? '/m' : '/')
     await page.getByTestId('autosave-status').getByText('加载中', { exact: true }).waitFor()
-    const summary = page.getByTestId('reimbursement-workspace-start').locator('.summary')
-    const summaryTop = await elementTop(summary)
+    const kinds = page.getByRole('radiogroup', { name: '报销类型' })
+    const kindsTop = await elementTop(kinds)
     lockedRead.resolve()
     await notice.getByText('读取提交记录超时', { exact: true }).waitFor()
     await page.getByTestId('workspace-status').getByText('已锁定', { exact: true }).waitFor()
-    assertStablePosition(await elementTop(summary), summaryTop, 'Workspace header after restoring a locked draft')
+    assertStablePosition(await elementTop(kinds), kindsTop, 'Workspace header after restoring a locked draft')
     await page.setViewportSize(viewport)
     await assertColor(notice.locator('.request-reference'), 'color', 'rgb(139, 140, 147)')
     await checkAction('重新查找提交记录', 'error')

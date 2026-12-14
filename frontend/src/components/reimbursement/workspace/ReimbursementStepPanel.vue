@@ -4,7 +4,7 @@ defineProps<{
   index: number
   current: number
   heading: string
-  description: string
+  description?: string
 }>()
 </script>
 

@@ -67,13 +67,6 @@ select {
   letter-spacing: 0.08em;
 }
 
-.summary {
-  max-width: 620px;
-  margin: 0;
-  color: var(--expense-supporting-text-color);
-  line-height: 1.7;
-}
-
 a {
   color: var(--expense-action-color);
   text-decoration: none;

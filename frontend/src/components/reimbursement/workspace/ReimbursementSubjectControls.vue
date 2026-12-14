@@ -54,7 +54,7 @@ const waiting = computed(() => showReason.value && props.availability.waitingFor
         <el-button
           v-if="auth.session?.canDelegateReimbursements"
           type="primary"
-          plain
+          link
           :disabled="Boolean(switchReason) || revoked"
           :aria-busy="delegationMaterialStatus === '材料处理中'"
           :title="failedUploadReason || undefined"
@@ -90,7 +90,7 @@ const waiting = computed(() => showReason.value && props.availability.waitingFor
 </template>
 
 <style scoped>
-.reimbursement-subject { position: relative; display: grid; justify-items: start; gap: 6px; margin-top: 16px; }
+.reimbursement-subject { position: relative; display: grid; flex: 1 1 auto; min-width: 0; justify-items: start; gap: 6px; }
 .reimbursement-subject__panel {
   display: flex;
   flex-wrap: wrap;
@@ -114,6 +114,7 @@ const waiting = computed(() => showReason.value && props.availability.waitingFor
 }
 .reimbursement-subject__actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
 .reimbursement-subject__actions > .el-button { margin: 0; }
+.reimbursement-subject__actions > .el-button--primary.is-link { min-height: 32px; padding-inline: 15px; }
 .reimbursement-subject[data-waiting] .reimbursement-subject__actions > .el-button:first-child { position: relative; }
 .reimbursement-subject[data-waiting] .reimbursement-subject__actions > .el-button:first-child :deep(span) { opacity: 0; }
 .reimbursement-subject[data-waiting] .reimbursement-subject__actions > .el-button:first-child::after {

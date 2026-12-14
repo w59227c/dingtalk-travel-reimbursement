@@ -992,15 +992,18 @@ describe('ReimburseView single-form OA flow', () => {
       expect(drafts.files.map(file => file.id)).toEqual(['travel-file'])
       expect(reimbursementKindInput(wrapper, 'travel').element.checked).toBe(true)
       expect(reimbursementKindInput(wrapper, 'general').element.checked).toBe(false)
+      const header = wrapper.get('[data-testid="reimbursement-workspace-start"]')
+      expect(header.text()).not.toContain('核对补助')
       const switcher = wrapper.get('[role="radiogroup"][aria-label="报销类型"]').element
       const title = wrapper.get('#page-title').element
-      expect(switcher.compareDocumentPosition(title) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+      expect(title.compareDocumentPosition(switcher) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
       const scroll = observeScrollIntoView()
       await reimbursementKindInput(wrapper, 'general').setValue()
       await flushPromises()
       expect(drafts.currentDraft?.id).toBe(general.id)
       expect(wrapper.get('[role="radiogroup"][aria-label="报销类型"]').element).toBe(switcher)
       expect(title.textContent).toContain('普通费用报销申请')
+      expect(header.text()).not.toContain('选择报销主体与预算代码')
       expect(scroll).not.toHaveBeenCalled()
       if (mobile) expect(wrapper.findAll('.mobile-step-nav button')).toHaveLength(3)
       expect(drafts.currentDraft?.input.items[0]?.description).toBe('合成办公采购')
@@ -1485,11 +1488,11 @@ describe('ReimburseView single-form OA flow', () => {
     } finally { wrapper.unmount() }
   })
 
-  it.each([false, true])('keeps the internal userId out of the page header, mobile=%s', async mobile => {
+  it.each([false, true])('keeps the workbench label and internal userId out of the page header, mobile=%s', async mobile => {
     const { wrapper } = await mountView(undefined, false, mobile)
 
     const header = wrapper.get('[data-testid="reimbursement-workspace-start"]')
-    expect(header.text()).toContain('钉钉工作台应用')
+    expect(header.text()).not.toContain('钉钉工作台应用')
     expect(header.text()).not.toContain('synthetic-user')
     wrapper.unmount()
   })
@@ -1507,6 +1510,7 @@ describe('ReimburseView single-form OA flow', () => {
     expect(wrapper.get('[data-testid="expense-items"]').attributes('data-mobile')).toBe('true')
     expect(wrapper.findComponent(TravelApprovalSelectorStub).props('mobile')).toBe(true)
     expect(wrapper.findComponent(TripSubsidyCardStub).props('mobile')).toBe(true)
+    expect(wrapper.findAll('.mobile-step-heading p').map(hint => hint.text())).toEqual(['仅报补助，无需填写费用或上传材料。'])
 
     await wrapper.findAll('.mobile-step-nav button')[2]!.trigger('click')
 
@@ -2155,8 +2159,10 @@ describe('ReimburseView single-form OA flow', () => {
       selector.vm.$emit('update:modelValue', [selection])
       await flushPromises()
       expect(replaceReimbursementRelatedApprovals).toHaveBeenCalledOnce()
-      expect(wrapper.get('[data-testid="derived-accounting-summary"]').text()).toContain('北京分公司')
-      expect(wrapper.get('[data-testid="derived-accounting-summary"]').text()).toContain('DEMO-001 · 示例项目')
+      const accounting = wrapper.get('[data-testid="derived-accounting-summary"]')
+      expect(accounting.text()).toContain('北京分公司')
+      expect(accounting.text()).toContain('DEMO-001 · 示例项目')
+      expect(accounting.find('header p').exists()).toBe(false)
       const items = JSON.parse(JSON.stringify(expense.items))
       expense.setSubsidyIncluded(true)
       const group = groupOverlappingSubsidyTrips(expense.subsidyTrips)[0]!
@@ -2175,9 +2181,8 @@ describe('ReimburseView single-form OA flow', () => {
       selector.vm.$emit('update:modelValue', [])
       await flushPromises()
       expect(replaceReimbursementRelatedApprovals).toHaveBeenCalledTimes(2)
-      const accounting = wrapper.get('[data-testid="derived-accounting-summary"]')
       expect(accounting.get('h2').text()).toBe('审批信息')
-      expect(accounting.get('header p').text()).toBe('关联出差审批后自动带入以下信息。')
+      expect(accounting.get('header p').text()).toBe('关联审批后自动带入。')
       expect(accounting.findAll('dd').map(value => value.text())).toEqual(['—', '—', '—', '—'])
       expect(expense.items).toEqual(items)
       expect(expense.includeSubsidy).toBe(false)

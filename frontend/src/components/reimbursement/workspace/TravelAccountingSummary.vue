@@ -19,7 +19,9 @@ defineProps<{
       <h2 id="derived-accounting-heading">
         审批信息
       </h2>
-      <p>{{ hasApproval ? '以所选出差审批为准，无需重复填写。' : '关联出差审批后自动带入以下信息。' }}</p>
+      <p v-if="!hasApproval">
+        关联审批后自动带入。
+      </p>
     </header>
     <dl
       :class="{ 'derived-accounting-list--desktop': !mobile }"

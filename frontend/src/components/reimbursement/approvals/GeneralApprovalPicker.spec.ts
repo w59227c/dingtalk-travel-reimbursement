@@ -211,13 +211,13 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     expect(wrapper.emitted('update:modelValue')?.at(-1)).toEqual([[]])
   })
 
-  it('explains the 30-day default and queries an earlier range of at most 30 days', async () => {
+  it('shows query limits and queries an earlier range of at most 30 days', async () => {
     const wrapper = mountPicker(mobile)
     await openPicker(wrapper)
     await flushPromises()
     if (mobile) await wrapper.get('button[aria-label="筛选审批"]').trigger('click')
-    expect(wrapper.get('.travel-query-help').text()).toContain('默认最近 30 天，单次最多 30 天')
-    expect(wrapper.get('.travel-query-help').text()).toContain('可查近 365 天')
+    expect(wrapper.get('.travel-query-help').text()).toContain('单次最多 30 天，可查近 365 天')
+    expect(wrapper.text().match(/本人发起/g)).toHaveLength(1)
     expect(listGeneralApprovals).toHaveBeenCalledTimes(1)
     const picker = wrapper.getComponent({ name: 'ElDatePicker' })
     expect(picker.props('modelValue')).toEqual(['2026-10-27', '2026-11-25'])
