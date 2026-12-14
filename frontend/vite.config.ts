@@ -16,11 +16,13 @@ export default defineConfig({
     rolldownOptions: {
       output: {
         codeSplitting: {
-          // Keep stable framework assets cacheable across form edits. Admin-only
-          // controls must stay with their lazy route, outside the expense page.
+          // Keep initial controls together for compression. Admin and other
+          // on-demand controls still stay with their respective lazy views.
           groups: [
-            { name: 'framework', test: /node_modules\/(?:@vue|vue|vue-router|axios|pinia)\//, priority: 1 },
+            { name: 'framework', test: /node_modules\/(?:@vue|vue|vue-router|axios|pinia)\//, priority: 3 },
+            { name: 'ui-initial', test: /node_modules\/element-plus\//, tags: ['$initial'], priority: 2 },
             { name: 'ui', test: /node_modules\/element-plus\//, entriesAware: true, priority: 1 },
+            { name: 'stores-initial', test: /\/src\/stores\//, tags: ['$initial'], priority: 1 },
             { name: 'stores', test: /\/src\/stores\//, entriesAware: true },
           ],
         },

@@ -43,10 +43,10 @@ onMounted(() => { void load() })
 async function load(preserveOnError = false): Promise<void> {
   if (busy.value) return
   loading.value = true
-  loadError.value = ''
   actionError.value = ''
   try {
     confirmed.value = await getGeneralOaTemplate()
+    loadError.value = ''
     processCode.value = confirmed.value?.processCode ?? ''
     inspected.value = null
     needsReload.value = false
@@ -85,10 +85,10 @@ async function inspect(): Promise<void> {
   processCodeError.value = ''
   inspecting.value = true
   actionError.value = ''
-  inspected.value = null
   try {
     inspected.value = await inspectGeneralOaTemplate(code)
   } catch (error) {
+    inspected.value = null
     if (apiErrorCode(error) === 'OA_TEMPLATE_PROCESS_CODE_INVALID') {
       processCodeError.value = templateNotFound
     } else {
@@ -133,7 +133,6 @@ async function save(): Promise<void> {
 <template>
   <el-card
     id="general-oa-template"
-    v-loading="loading || inspecting || saving"
     shadow="never"
     class="oa-template-card"
   >
@@ -144,8 +143,8 @@ async function save(): Promise<void> {
           <p>预算选项在报销时自动同步。读取模板后，系统按正式字段自动核对。</p>
         </div>
         <div class="oa-template-status">
-          <el-tag :type="statusView.type === 'error' ? 'danger' : statusView.type">
-            {{ statusView.label }}
+          <el-tag :type="loading ? 'info' : statusView.type === 'error' ? 'danger' : statusView.type">
+            {{ loading ? '读取中' : statusView.label }}
           </el-tag>
           <span v-if="confirmed">配置版本 {{ confirmed.configVersion }}</span>
         </div>
@@ -162,6 +161,7 @@ async function save(): Promise<void> {
         <el-button
           link
           type="primary"
+          :loading="loading"
           @click="load()"
         >
           重新加载
@@ -169,13 +169,27 @@ async function save(): Promise<void> {
       </template>
     </ActionableAlert>
     <template v-else>
-      <el-alert
-        :title="statusView.detail"
-        :type="statusView.type"
-        show-icon
-        :closable="false"
-        class="oa-template-alert"
-      />
+      <div
+        v-loading="loading || inspecting"
+        class="oa-template-read-result"
+        role="group"
+        aria-label="模板读取结果"
+        :aria-busy="loading || inspecting"
+      >
+        <el-alert
+          :title="statusView.detail"
+          :type="statusView.type"
+          show-icon
+          :closable="false"
+        />
+        <div
+          v-if="inspected || confirmed"
+          class="oa-template-schema-summary"
+        >
+          <strong>{{ inspected?.templateName ?? confirmed?.templateName }}</strong>
+          <span v-if="inspected">已核对字段：{{ inspected.fields.map(field => field.label).join('、') }}</span>
+        </div>
+      </div>
       <ActionableAlert
         v-if="actionError"
         :message="actionError"
@@ -229,19 +243,6 @@ async function save(): Promise<void> {
               <span>{{ processCodeError }}</span>
             </div>
           </el-form-item>
-          <div
-            v-if="inspected"
-            class="oa-template-schema-summary"
-          >
-            <strong>{{ inspected.templateName }}</strong>
-            <span>已核对字段：{{ inspected.fields.map(field => field.label).join('、') }}</span>
-          </div>
-          <div
-            v-else-if="confirmed"
-            class="oa-template-schema-summary"
-          >
-            <strong>{{ confirmed.templateName }}</strong>
-          </div>
         </section>
         <div class="settings-card-actions">
           <div class="settings-card-buttons">

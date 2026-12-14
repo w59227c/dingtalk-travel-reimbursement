@@ -16,6 +16,7 @@ import type {
   OaTemplateCatalog,
   OaTemplateCatalogInspection,
 } from '@/types/oa'
+import { deferred } from '@/tests/deferred'
 import OaTemplateSettingsCard from './OaTemplateSettingsCard.vue'
 import SettingsAdminView from '@/views/SettingsAdminView.vue'
 import { useAuthStore } from '@/stores/auth'
@@ -333,6 +334,10 @@ describe('OaTemplateSettingsCard', () => {
 
   it('inspects all template headers and saves one version-checked catalog', async () => {
     const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue({} as never)
+    const pendingInspection = deferred<OaTemplateCatalogInspection>()
+    const pendingSave = deferred<OaTemplateCatalog>()
+    vi.mocked(inspectOaTemplateCatalog).mockReturnValueOnce(pendingInspection.promise)
+    vi.mocked(confirmOaTemplateCatalog).mockReturnValueOnce(pendingSave.promise)
     const wrapper = mount(OaTemplateSettingsCard, {
       global: { plugins: [ElementPlus] },
     })
@@ -344,6 +349,17 @@ describe('OaTemplateSettingsCard', () => {
     await findButton(wrapper, '读取并检查模板')!.trigger('click')
     await flushPromises()
 
+    const result = wrapper.get('[aria-label="模板读取结果"]')
+    expect(result.attributes('aria-busy')).toBe('true')
+    expect(result.find('.el-loading-mask').exists()).toBe(true)
+    const summaries = wrapper.findAll('.oa-template-schema-summary')
+    expect(summaries).toHaveLength(2)
+    for (const summary of summaries) {
+      expect(summary.attributes('aria-busy')).toBe('true')
+      expect(summary.find('.el-loading-mask').exists()).toBe(true)
+    }
+    expect(wrapper.find(':scope > .el-loading-mask').exists()).toBe(false)
+
     expect(inspectOaTemplateCatalog).toHaveBeenCalledWith({
       reimbursementProcessCode: 'PROC-REIMBURSEMENT',
       travelProfiles: [{
@@ -352,8 +368,16 @@ describe('OaTemplateSettingsCard', () => {
         processCode: 'PROC-TRAVEL',
       }],
     })
-    await findButton(wrapper, '保存差旅模板目录')!.trigger('click')
+    pendingInspection.resolve(inspection())
     await flushPromises()
+    const save = findButton(wrapper, '保存差旅模板目录')!
+    await save.trigger('click')
+    await flushPromises()
+
+    expect(save.classes()).toContain('is-loading')
+    expect(result.attributes('aria-busy')).toBe('false')
+    for (const summary of summaries) expect(summary.attributes('aria-busy')).toBe('false')
+    expect(wrapper.find(':scope > .el-loading-mask').exists()).toBe(false)
 
     expect(confirm).toHaveBeenCalledOnce()
     expect(confirmOaTemplateCatalog).toHaveBeenCalledOnce()
@@ -373,6 +397,8 @@ describe('OaTemplateSettingsCard', () => {
         travelTypeOption: businessOption,
       }],
     })
+    pendingSave.resolve(catalog(4))
+    await flushPromises()
     expect(wrapper.text()).toContain('目录版本 4')
     confirm.mockRestore()
     wrapper.unmount()

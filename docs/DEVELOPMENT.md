@@ -99,6 +99,8 @@ make browser-smoke
 
 同时运行常规验证与浏览器回归时，使用 `make verify browser-smoke` 共用一次前端构建。浏览器输出的 `Startup assets` 记录主入口、首屏脚本总量及样式大小，计量范围和上限见[前端与双端回归](CI_AND_RELEASE.md#前端与双端回归)。
 
+构建时分别聚合首屏用到的 Element Plus 控件和状态仓库，设置专用控件随设置页加载，报销记录在首次打开时加载。
+
 `make browser-smoke` 面向 macOS 和 Linux。先构建当前前端，执行公开资源、请求守卫和进程清理检查，再用锁定的 Playwright 和 Chromium 并行运行桌面（1440 px）、手机（390 px）和窄屏手机（320 px）三组。三组共用同一份构建产物，全部通过才算成功。浏览器安装独立于 `npm ci`。Playwright 版本变化后按[浏览器安装说明](https://playwright.dev/docs/browsers)重新安装，也可用 `BROWSER_SMOKE_EXECUTABLE_PATH` 指定已安装的 Chrome 或 Chromium。
 
 每组使用独立的操作系统临时目录、随机本地端口、SQLite 和 staging，执行当前 Alembic

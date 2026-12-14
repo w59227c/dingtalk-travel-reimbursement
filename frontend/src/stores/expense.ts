@@ -224,14 +224,15 @@ export const useExpenseStore = defineStore('expense', () => {
     return totals.value?.subsidyTotal ?? '0.00'
   })
   const displayReceiptCount = computed(() => calculationsCurrent.value ? totals.value!.receiptCount : localReceiptCount.value)
-  const expenseLimitError = computed(() => {
+  const calculationLimitError = computed(() => {
     if (snapshotLocked.value) return ''
-    if (localExpenseCents.value === null) return TOTAL_LIMIT_ERROR
     const exceeded = exceededTotal.value
     if (!exceeded) return ''
     const payload = subsidyTrips.value.length ? tripPayloads() : tripPayload()
     return exceeded.signature === calculationSignature(payload) ? exceeded.message : ''
   })
+  const expenseLimitError = computed(() => snapshotLocked.value ? ''
+    : localExpenseCents.value === null ? TOTAL_LIMIT_ERROR : calculationLimitError.value)
   const displayTotal = computed(() => {
     if (calculationsCurrent.value) return totals.value!.totalAmount
     if (localExpenseCents.value === null || expenseLimitError.value) return null
@@ -862,7 +863,7 @@ export const useExpenseStore = defineStore('expense', () => {
     calculatedSignature.value = ''
     subsidyPreviewFailures.value = new Set()
     exceededTotal.value = null
-    calculationError.value = includeSubsidy.value ? policyInputError.value : ''
+    calculationError.value = ''
     if (includeSubsidy.value && (policyInputError.value || !payload || (Array.isArray(payload)
       && payload.length !== subsidyTrips.value.length))) {
       totals.value = null
@@ -874,7 +875,6 @@ export const useExpenseStore = defineStore('expense', () => {
     if (itemReadinessError.value) {
       totals.value = null
       calculating.value = false
-      calculationError.value = itemReadinessError.value
       return
     }
     calculating.value = true
@@ -948,7 +948,7 @@ export const useExpenseStore = defineStore('expense', () => {
     return pendingTotalLabel.value || (displayTotal.value === null ? '超出上限' : `¥${displayTotal.value}`)
   })
   const subsidyCalculationReason = computed(() => !includeSubsidy.value || calculationsCurrent.value ? ''
-    : policyInputError.value || (calculating.value ? '正在计算补助和合计，请稍候'
+    : policyInputError.value || itemReadinessError.value || (calculating.value ? '正在计算补助和合计，请稍候'
       : calculationError.value || '请先计算最新补助和合计'))
 
   function buildDraftExpenseItems(): ReimbursementDraftExpenseItemInput[] {
@@ -1077,6 +1077,7 @@ export const useExpenseStore = defineStore('expense', () => {
     subsidyGroupInputError,
     calculating,
     calculationError,
+    calculationLimitError,
     projectCalendarDays,
     projectPolicyType,
     maxExpenseItems,

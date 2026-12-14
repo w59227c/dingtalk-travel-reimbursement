@@ -1,16 +1,19 @@
 <script setup lang="ts">
 import { ArrowLeft } from '@element-plus/icons-vue'
+import { computed, nextTick, ref, watch } from 'vue'
+import PendingActionButton from '@/components/PendingActionButton.vue'
 import RequestErrorMessage from '@/components/RequestErrorMessage.vue'
 import { useAuthStore } from '@/stores/auth'
 import type { ReimbursementKind } from '@/types/reimbursements'
 
-defineProps<{
+const props = defineProps<{
   mobile: boolean
   general: boolean
   view: 'current' | 'history' | 'guest'
   submitted: boolean
   initializing: boolean
   historyDisabled: boolean
+  historyLoading: boolean
   returnDisabled: boolean
   newDisabled: boolean
   blank: boolean
@@ -23,6 +26,36 @@ const emit = defineEmits<{
   switchKind: [kind: ReimbursementKind]
 }>()
 const auth = useAuthStore()
+const kindSelector = ref<HTMLElement>()
+let restoreKindFocus = false
+const kindOptions = computed(() => [
+  { label: '差旅报销', value: 'travel' },
+  { label: '普通费用报销', value: 'general', disabled: Boolean(auth.session?.operator) },
+])
+
+function selectKind(kind: string | number | boolean): void {
+  if (kind !== 'travel' && kind !== 'general') return
+  restoreKindFocus = Boolean(kindSelector.value?.contains(document.activeElement))
+  // A native radio unchecks its peer before the workspace has finished saving.
+  const active = kindSelector.value?.querySelector<HTMLInputElement>('label.is-selected input[type="radio"]')
+  if (active) active.checked = true
+  emit('switchKind', kind)
+}
+
+watch(() => props.switchDisabled, async (disabled) => {
+  if (disabled) {
+    restoreKindFocus ||= Boolean(kindSelector.value?.contains(document.activeElement))
+    return
+  }
+  if (!restoreKindFocus) return
+  await nextTick()
+  if (props.switchDisabled) return
+  restoreKindFocus = false
+  const focused = document.activeElement
+  if (focused !== document.body && !kindSelector.value?.contains(focused)) return
+  kindSelector.value?.querySelector<HTMLInputElement>('label.is-selected input:not(:disabled)')
+    ?.focus({ preventScroll: true })
+})
 </script>
 
 <template>
@@ -57,16 +90,18 @@ const auth = useAuthStore()
           >
             返回当前报销
           </el-button>
-          <button
+          <PendingActionButton
             v-else-if="view === 'current'"
-            type="button"
+            link
+            type="primary"
             class="hero-link"
             aria-haspopup="dialog"
+            :busy="historyLoading"
             :disabled="historyDisabled"
             @click="emit('history')"
           >
             报销记录
-          </button>
+          </PendingActionButton>
           <button
             v-if="view === 'current'"
             type="button"
@@ -79,30 +114,25 @@ const auth = useAuthStore()
           </button>
         </div>
       </div>
-      <nav
+      <div
         v-if="view === 'current'"
+        ref="kindSelector"
         class="reimbursement-kind-selector"
-        aria-label="报销类型"
       >
-        <div class="reimbursement-kind-buttons">
-          <el-button
-            :aria-pressed="!general"
-            :disabled="switchDisabled"
-            data-testid="switch-travel"
-            @click="emit('switchKind', 'travel')"
-          >
-            差旅报销
-          </el-button>
-          <el-button
-            :aria-pressed="general"
-            :disabled="switchDisabled || Boolean(auth.session?.operator)"
-            data-testid="switch-general"
-            @click="emit('switchKind', 'general')"
-          >
-            普通费用报销
-          </el-button>
-        </div>
-      </nav>
+        <el-segmented
+          class="reimbursement-kind-buttons"
+          aria-label="报销类型"
+          :block="props.mobile"
+          :model-value="general ? 'general' : 'travel'"
+          :options="kindOptions"
+          :disabled="switchDisabled"
+          @change="selectKind"
+        >
+          <template #default="{ item }">
+            <span :data-testid="`switch-${item.value}`">{{ item.label }}</span>
+          </template>
+        </el-segmented>
+      </div>
       <div class="hero-title">
         <h1 id="page-title">
           {{ general ? '普通费用报销申请' : auth.appTitle }}
@@ -135,25 +165,22 @@ const auth = useAuthStore()
 <style scoped>
 .reimbursement-kind-selector { margin: 10px 0 12px; }
 .reimbursement-kind-buttons {
-  display: inline-flex;
-  gap: 3px;
-  padding: 3px;
+  --el-segmented-padding: 3px;
+  --el-segmented-bg-color: var(--el-fill-color);
+  --el-segmented-item-selected-bg-color: var(--el-color-primary-light-9);
+  --el-segmented-item-selected-disabled-bg-color: var(--el-color-primary-light-9);
+  --el-segmented-item-selected-color: var(--expense-info-text-color);
+  --el-segmented-item-hover-color: var(--expense-action-hover-color);
+  --el-segmented-item-disabled-color: var(--el-disabled-text-color);
   border-radius: 8px;
-  background: var(--el-fill-color);
+  font-weight: 600;
 }
-.reimbursement-kind-buttons .el-button {
-  margin: 0;
-  border: 0;
-  background: transparent;
-  color: var(--el-text-color-regular);
-}
-.reimbursement-kind-buttons .el-button[aria-pressed="true"] {
-  background: var(--el-color-primary-light-9);
-  color: var(--expense-info-text-color);
+.reimbursement-kind-buttons :deep(.el-segmented__item-selected) {
   box-shadow: inset 0 0 0 1px var(--el-color-primary-light-5), 0 1px 3px rgba(var(--expense-ink-rgb), 0.125);
 }
-.reimbursement-kind-buttons .el-button:enabled:hover:not([aria-pressed="true"]) { color: var(--expense-action-hover-color); }
-.reimbursement-kind-buttons .el-button:disabled:not([aria-pressed="true"]) { color: var(--el-disabled-text-color); }
+.reimbursement-kind-buttons :deep(.el-segmented__item-selected.is-focus-visible::before) {
+  outline-color: var(--expense-action-color);
+}
 .hero-meta { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .hero-links { display: flex; justify-content: flex-end; align-items: center; flex-wrap: wrap; gap: 4px 12px; }
 .hero-links .el-button { margin: 0; }
@@ -186,8 +213,7 @@ p.reimbursement-switch-note {
 .hero--mobile .hero-link { min-height: 40px; padding-block: 8px; }
 .hero--mobile .hero-title { margin: 2px 0 6px; }
 .hero--mobile .reimbursement-kind-selector { margin: 6px 0 12px; }
-.hero--mobile .reimbursement-kind-buttons { display: flex; }
-.hero--mobile .reimbursement-kind-buttons .el-button { flex: 1; min-width: 0; min-height: 44px; }
+.hero--mobile .reimbursement-kind-buttons :deep(.el-segmented__item) { min-width: 0; min-height: 44px; }
 .hero--mobile h1 { font-size: 22px; }
 .hero--mobile .eyebrow { font-size: var(--expense-font-size-meta); letter-spacing: .04em; }
 .hero--mobile .summary { font-size: var(--expense-font-size-supporting); line-height: 1.5; }

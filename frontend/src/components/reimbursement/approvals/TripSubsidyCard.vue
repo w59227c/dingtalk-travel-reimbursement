@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { ArrowDown } from '@element-plus/icons-vue'
 import RequestErrorMessage from '@/components/RequestErrorMessage.vue'
-import { ElMessageBox } from 'element-plus'
-import { computed, defineAsyncComponent, h, nextTick, ref, shallowRef, useId, watch } from 'vue'
+import { ElMessageBox, type ButtonInstance } from 'element-plus'
+import { computed, defineAsyncComponent, h, nextTick, ref, useId, watch } from 'vue'
 import { vDescribeFieldInputs } from '@/components/describeFieldInputs'
 
 import ActionableAlert from '@/components/ActionableAlert.vue'
@@ -16,9 +16,9 @@ import { resetSubsidyWindow, subsidyAbsenceIssue, subsidyWindow, updateSubsidyWi
 import { groupOverlappingSubsidyTrips, subsidyGroupSignature, type SubsidyTripGroup } from '@/utils/subsidyTripGroups'
 import { TRIP_PERIOD_TIME, tripPeriodFromTime as period, type TripDayPeriod } from '@/utils/tripPeriod'
 import { attendanceDate, groupAttendanceDates, pendingWorkdays, setGroupAttendanceDates } from '@/utils/attendanceDates'
-import { shortNotice } from '@/utils/shortNotice'
 import { restoreFocusAfterRowRemoval } from '@/utils/visibleAction'
 import AttendanceDatesPicker from './AttendanceDatesPicker.vue'
+import SubsidyHelpRules from './SubsidyHelpRules.vue'
 
 const SubsidyRecoveryDetails = defineAsyncComponent({
   loader: () => import('./SubsidyRecoveryDetails.vue'),
@@ -62,7 +62,8 @@ const subsidyTitleId = useId()
 const subsidyStatusId = useId()
 const calculationHelpId = useId()
 const calculationHelpOpen = ref(false)
-const calculationHelp = shallowRef<typeof import('./subsidyHelp')['subsidyHelp']>()
+const calculationHelpTrigger = ref<ButtonInstance>()
+const calculationHelpPanel = ref<HTMLElement>()
 const removalClearance = ref(0)
 
 function remainingScroll(): number {
@@ -86,15 +87,11 @@ watch(() => expense.includeSubsidy, (included) => {
   }
 })
 
-async function toggleCalculationHelp(): Promise<void> {
-  calculationHelpOpen.value = !calculationHelpOpen.value
-  if (!calculationHelpOpen.value || calculationHelp.value) return
-  try {
-    calculationHelp.value = (await import('./subsidyHelp')).subsidyHelp
-  } catch {
-    calculationHelpOpen.value = false
-    shortNotice.error('计算说明加载失败，请重试')
-  }
+function closeCalculationHelp(event: KeyboardEvent): void {
+  if (!calculationHelpOpen.value || event.defaultPrevented) return
+  event.stopPropagation()
+  calculationHelpOpen.value = false
+  calculationHelpTrigger.value?.ref?.focus({ preventScroll: true })
 }
 const subsidyStatus = computed(() => {
   if (!props.approvals.length) return expense.includeSubsidy
@@ -207,8 +204,7 @@ function updateAttendance(group: SubsidyTripGroup, dates: string[]): void {
 }
 const subsidyCalculationError = computed(() => {
   if (expense.subsidyPreviewFailures.size) return '部分补助金额计算失败，请重试'
-  if (!expense.includeSubsidy || !expense.calculationError || expense.itemReadinessError) return ''
-  if (expense.calculationError === expense.policyInputError) return ''
+  if (!expense.includeSubsidy || expense.policyInputError || expense.itemReadinessError) return ''
   return expense.calculationError
 })
 
@@ -356,9 +352,10 @@ function subsidyPreview(group: SubsidyTripGroup, index: number) {
   if (props.readonly && !result) return null
   const attendance = attendanceMode(group)
   const needsReview = !props.readonly && expense.subsidyGroupInputError(group)
-  const pending = result && !props.readonly && !needsReview && changed
-  const failed = expense.subsidyPreviewFailures.has(group.key)
-    || (pending && !expense.policyInputError && (expense.calculationError || expense.expenseLimitError))
+  const pending = !props.readonly && !needsReview && changed
+  const failed = pending && (expense.subsidyPreviewFailures.has(group.key)
+    || expense.calculationLimitError
+    || (!expense.policyInputError && !expense.itemReadinessError && expense.calculationError))
   return {
     fields: {
       days: attendance ? `出勤 ${result ? Number(result.effectiveDays) : '—'} 天` : `审批自然日 ${result?.calendarDays ?? '—'} 天`,
@@ -368,7 +365,8 @@ function subsidyPreview(group: SubsidyTripGroup, index: number) {
       rate: result ? `¥${result.dailyRate} / 天` : '—',
     },
     amount: needsReview ? '待核对' : result ? `补助 ¥${result.total}` : '待计算',
-    status: failed ? '未更新' : pending ? '计算中…' : '',
+    loading: pending && expense.calculating && !failed,
+    status: failed ? '未更新' : '',
   }
 }
 </script>
@@ -379,6 +377,7 @@ function subsidyPreview(group: SubsidyTripGroup, index: number) {
     class="content-card reimbursement-card"
     :class="{ 'subsidy-card--compact': !showSubsidyBody }"
     :style="{ marginBlockEnd: removalClearance ? `${removalClearance}px` : '' }"
+    @keydown.esc="props.mobile && closeCalculationHelp($event)"
   >
     <template #header>
       <div
@@ -446,15 +445,56 @@ function subsidyPreview(group: SubsidyTripGroup, index: number) {
         <div class="subsidy-periods-intro">
           <div class="subsidy-periods-heading">
             <h3>补助时段</h3>
+            <el-popover
+              v-if="subsidyGroups.length && !props.mobile"
+              v-model:visible="calculationHelpOpen"
+              trigger="click"
+              role="dialog"
+              title="补助计算说明"
+              placement="bottom-end"
+              width="min(440px, calc(100vw - 24px))"
+              :persistent="false"
+              :hide-after="0"
+              @after-enter="calculationHelpPanel?.focus({ preventScroll: true })"
+            >
+              <template #reference>
+                <el-button
+                  ref="calculationHelpTrigger"
+                  link
+                  type="primary"
+                  class="subsidy-help-toggle"
+                  @keydown.esc="closeCalculationHelp"
+                >
+                  补助计算说明
+                  <el-icon
+                    aria-hidden="true"
+                    :class="{ 'subsidy-help-arrow--open': calculationHelpOpen }"
+                  >
+                    <ArrowDown />
+                  </el-icon>
+                </el-button>
+              </template>
+              <div
+                ref="calculationHelpPanel"
+                class="subsidy-help-panel"
+                tabindex="-1"
+                @keydown.esc="closeCalculationHelp"
+              >
+                <SubsidyHelpRules
+                  v-if="calculationHelpOpen"
+                  :attendance="subsidyGroups.some(attendanceMode)"
+                />
+              </div>
+            </el-popover>
             <el-button
-              v-if="subsidyGroups.length"
+              v-else-if="subsidyGroups.length"
+              ref="calculationHelpTrigger"
               link
               type="primary"
-              class="subsidy-help-toggle"
-              :class="{ 'subsidy-help-toggle--mobile': props.mobile }"
-              :aria-controls="calculationHelpId"
+              class="subsidy-help-toggle subsidy-help-toggle--mobile"
+              :aria-controls="calculationHelpOpen ? calculationHelpId : undefined"
               :aria-expanded="calculationHelpOpen"
-              @click="toggleCalculationHelp"
+              @click="calculationHelpOpen = !calculationHelpOpen"
             >
               {{ calculationHelpOpen ? '收起计算说明' : '补助计算说明' }}
               <el-icon
@@ -468,19 +508,11 @@ function subsidyPreview(group: SubsidyTripGroup, index: number) {
           <p class="subsidy-category">
             {{ tripTypeName(props.approvalTripType) }}
           </p>
-          <dl
-            v-show="subsidyGroups.length && calculationHelpOpen && calculationHelp"
+          <SubsidyHelpRules
+            v-if="props.mobile && subsidyGroups.length && calculationHelpOpen"
             :id="calculationHelpId"
-            class="subsidy-help"
-          >
-            <div
-              v-for="[label, explanation] in calculationHelp?.[subsidyGroups.some(attendanceMode) ? 'attendance' : 'halfDays']"
-              :key="label"
-            >
-              <dt>{{ label }}</dt>
-              <dd>{{ explanation }}</dd>
-            </div>
-          </dl>
+            :attendance="subsidyGroups.some(attendanceMode)"
+          />
         </div>
 
         <article
@@ -716,8 +748,11 @@ function subsidyPreview(group: SubsidyTripGroup, index: number) {
 
           <div
             v-if="group.preview"
+            v-loading="group.preview.loading"
             class="subsidy-preview"
             role="status"
+            :aria-busy="group.preview.loading"
+            element-loading-background="var(--el-color-primary-light-9)"
           >
             <span
               v-for="(value, field) in group.preview.fields"
@@ -797,15 +832,11 @@ function subsidyPreview(group: SubsidyTripGroup, index: number) {
 .subsidy-help-toggle {
   flex: none;
   min-height: 32px;
-  color: var(--expense-info-text-color);
   font-size: var(--expense-font-size-supporting);
 }
 .subsidy-help-toggle :deep(.el-icon) { margin-inline-start: 4px; }
 .subsidy-help-arrow--open { transform: rotate(180deg); }
-.subsidy-help { display: grid; gap: 6px; margin: 4px 0 0; }
-.subsidy-help > div { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 8px; }
-.subsidy-help dt { min-width: 4em; color: var(--el-text-color-regular); font-weight: 600; }
-.subsidy-help dd { margin: 0; overflow-wrap: anywhere; }
+.subsidy-help-panel { max-block-size: min(55dvh, 320px); overflow-y: auto; outline: none; }
 .subsidy-help-toggle--mobile { min-height: 44px; }
 
 .subsidy-item {
@@ -914,6 +945,8 @@ function subsidyPreview(group: SubsidyTripGroup, index: number) {
 }
 
 .subsidy-preview {
+  position: relative;
+  isolation: isolate;
   display: grid;
   grid-template-columns: max-content max-content minmax(0, 1fr) max-content max-content;
   grid-template-areas: 'days effective deduction rate amount';
@@ -924,6 +957,7 @@ function subsidyPreview(group: SubsidyTripGroup, index: number) {
   border-radius: 8px;
   background: var(--el-color-primary-light-9);
 }
+.subsidy-preview :deep(.el-loading-mask) { border-radius: inherit; }
 .subsidy-preview__days { grid-area: days; }
 .subsidy-preview__effective { grid-area: effective; }
 .subsidy-preview__deduction { grid-area: deduction; font-size: var(--expense-font-size-supporting); }
@@ -940,6 +974,16 @@ function subsidyPreview(group: SubsidyTripGroup, index: number) {
   .subsidy-preview__rate { text-align: right; }
   .subsidy-item--attendance .subsidy-preview { grid-template-areas: 'days rate' 'deduction amount'; }
   .subsidy-item--attendance .subsidy-preview__effective { display: none; }
+}
+
+@container (max-width: 280px) {
+  .subsidy-preview {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-auto-rows: minmax(36px, auto);
+    align-items: center;
+    line-height: 18px;
+    overflow-wrap: anywhere;
+  }
 }
 
 .field-error {

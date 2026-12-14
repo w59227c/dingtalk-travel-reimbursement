@@ -37,6 +37,14 @@
   margin-bottom: 16px;
 }
 
+.oa-template-read-result {
+  position: relative;
+  isolation: isolate;
+  margin-bottom: 16px;
+}
+
+.oa-template-read-result > .oa-template-schema-summary { margin: 8px 0 0; }
+
 .oa-template-section + .oa-template-section {
   margin-top: 24px;
   padding-top: 24px;
@@ -56,6 +64,8 @@
 }
 
 .oa-template-schema-summary {
+  position: relative;
+  isolation: isolate;
   display: grid;
   gap: 5px;
   margin: 0 0 16px;

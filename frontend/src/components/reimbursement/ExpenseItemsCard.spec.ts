@@ -1259,6 +1259,7 @@ describe('ExpenseItemsCard durable files', () => {
       if (mobile) {
         await file.get('button[aria-haspopup="dialog"]').trigger('click')
         const dialog = wrapper.findAllComponents({ name: 'ElDialog' }).find(entry => entry.props('title') === '关联费用')!
+        expect(wrapper.vm.hasOpenMaterialEditor).toBe(true)
         await dialog.get('input[aria-label="搜索费用"]').setValue('不存在')
         expect(dialog.text()).toContain('未找到匹配的费用')
         await dialog.get('input[aria-label="搜索费用"]').setValue('验收 32')
@@ -1267,6 +1268,7 @@ describe('ExpenseItemsCard durable files', () => {
       } else {
         await file.getComponent({ name: 'ElDropdown' }).vm.$emit('command', first)
       }
+      expect(wrapper.vm.hasOpenMaterialEditor).toBe(false)
       expect(expense.items.find(item => item.id === first)?.paymentProofFileIds).toEqual([proof.id])
       expect(expense.items.find(item => item.id === second)?.paymentProofFileIds ?? []).toEqual([])
       expect(wrapper.find('[data-material-file-id="loose-proof"]').exists()).toBe(false)

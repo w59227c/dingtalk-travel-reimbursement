@@ -147,7 +147,7 @@ const unlinkedMaterialRecovery = computed(() => materialRecoveryFileId.value ? {
 } : undefined)
 
 const hasOpenMaterialEditor = computed(() => Boolean(expenseEditor.value?.expenseVisible
-  || expenseEditor.value?.associationVisible || materialEditorVisible.value))
+  || expenseEditor.value?.associationVisible || expenseAssociationVisible.value || materialEditorVisible.value))
 const hasUnpersistedFailedUploads = computed(() => batchFiles.value.some(needsLocalUploadAction))
 defineExpose({ focusMaterial, hasOpenMaterialEditor, hasUnpersistedFailedUploads })
 

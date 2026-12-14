@@ -385,6 +385,11 @@ export async function selectPaymentProofs(wrapper: VueWrapper, ids: string[]): P
   await flushPromises()
 }
 
+export async function openHistoryDialog(wrapper: VueWrapper): Promise<void> {
+  await visibleButton(wrapper, '报销记录').trigger('click')
+  await vi.dynamicImportSettled()
+}
+
 export async function openReviewStep(wrapper: VueWrapper, mobile: boolean): Promise<void> {
   if (mobile) await wrapper.findAll('.mobile-step-nav button').at(-1)!.trigger('click')
 }

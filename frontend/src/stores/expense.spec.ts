@@ -384,7 +384,8 @@ describe('expense store', () => {
     expect(store.tripPayload()?.excludedPeriods?.[0]?.startDate).toBe('2026-07-01')
     store.trip.excludedPeriods[0]!.endDate = ''
     await store.refreshCalculations()
-    expect(store.calculationError).toContain('请补齐每个非补助时段')
+    expect(store.calculationError).toBe('')
+    expect(store.subsidyCalculationReason).toContain('请补齐每个非补助时段')
     expect(calculateTotals).not.toHaveBeenCalled()
     store.reset()
     expect(store.trip.excludedPeriods).toEqual([])

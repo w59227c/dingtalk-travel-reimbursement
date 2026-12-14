@@ -8,6 +8,7 @@ import {
   linkedApproval,
   mountView,
   observeScrollIntoView,
+  openHistoryDialog,
   openReviewStep,
   options,
   saveCurrent,
@@ -2330,7 +2331,7 @@ describe('ReimburseView single-form OA flow', () => {
     await nextTick()
     if (mobile) await wrapper.findAll('.mobile-step-nav button')[2]!.trigger('click')
     expect(listReimbursementSubmissionHistory).not.toHaveBeenCalled()
-    await visibleButton(wrapper, '报销记录').trigger('click')
+    await openHistoryDialog(wrapper)
     await flushPromises()
     expect(wrapper.text()).toContain('本人最近 10 笔成功提交的报销')
     const list = wrapper.get('[data-testid="reimbursement-history"]')
@@ -2361,7 +2362,7 @@ describe('ReimburseView single-form OA flow', () => {
     const retry = deferred<Awaited<ReturnType<typeof listReimbursementSubmissionHistory>>>()
     vi.mocked(listReimbursementSubmissionHistory).mockRejectedValueOnce(new Error('记录读取失败')).mockReturnValueOnce(retry.promise)
     const { wrapper } = await mountView(undefined, false, mobile)
-    await visibleButton(wrapper, '报销记录').trigger('click')
+    await openHistoryDialog(wrapper)
     await flushPromises()
     await visibleButton(wrapper, '重新加载记录').trigger('click')
     expect(wrapper.text()).toContain('记录读取失败')
@@ -2374,6 +2375,30 @@ describe('ReimburseView single-form OA flow', () => {
     wrapper.unmount()
   })
 
+  it.each([false, true])('keeps open editor inputs ahead of history, mobile=%s', async (mobile) => {
+    server.draft.input = canonicalNoSubsidyInput()
+    const { wrapper } = await mountView(undefined, true, mobile)
+    try {
+      if (mobile) await wrapper.findAll('.mobile-step-nav button')[2]!.trigger('click')
+      await openHistoryDialog(wrapper)
+      await flushPromises()
+      const history = wrapper.findAllComponents({ name: mobile ? 'ElDrawer' : 'ElDialog' })
+        .find(overlay => overlay.props('title') === '报销记录')!
+      expect(history.props('modelValue')).toBe(true)
+      const row = wrapper.get(mobile ? '.expense-mobile-card' : '.expense-table-row')
+      await row.get('[data-testid="edit-expense-item"]').trigger('click')
+      const description = wrapper.get<HTMLTextAreaElement>('.expense-item-editor textarea')
+      await description.setValue('合成未保存的说明')
+      expect(history.props('modelValue')).toBe(false)
+      expect(visibleButton(wrapper, '报销记录').element.disabled).toBe(true)
+      expect(description.element.value).toBe('合成未保存的说明')
+      await visibleButton(wrapper, '取消').trigger('click')
+      await flushPromises()
+      expect(history.props('modelValue')).toBe(false)
+      expect(visibleButton(wrapper, '报销记录').element.disabled).toBe(false)
+    } finally { wrapper.unmount() }
+  })
+
   it.each([false, true])('ignores a closed history request after reopening the list, mobile=%s', async mobile => {
     const stale = deferred<Awaited<ReturnType<typeof listReimbursementSubmissionHistory>>>()
     const current = { id: 'newer-submission', budgetLabel: '合成新记录', lockedAt: '2026-09-04T00:03:00Z', relatedApprovalCount: 1 }
@@ -2381,14 +2406,14 @@ describe('ReimburseView single-form OA flow', () => {
     list.mockReturnValueOnce(stale.promise).mockResolvedValueOnce([current])
     const { wrapper } = await mountView(undefined, false, mobile)
     try {
-      await visibleButton(wrapper, '报销记录').trigger('click')
+      await openHistoryDialog(wrapper)
       const firstSignal = list.mock.calls[0]?.[0]?.signal
       const history = wrapper.findAllComponents({ name: mobile ? 'ElDrawer' : 'ElDialog' })
         .find(overlay => overlay.props('title') === '报销记录')!
       history.vm.$emit('update:modelValue', false)
       await flushPromises()
       expect(firstSignal?.aborted).toBe(true)
-      await visibleButton(wrapper, '报销记录').trigger('click')
+      await openHistoryDialog(wrapper)
       await flushPromises()
       const records = wrapper.get('[data-testid="reimbursement-history"]')
       expect(records.text()).toContain(current.budgetLabel)
@@ -2419,7 +2444,7 @@ describe('ReimburseView single-form OA flow', () => {
       expect(start.attributes('disabled')).toBeUndefined()
       await start.trigger('click')
       expect(wrapper.get('[data-testid="reimbursement-department-gate"]').element).toBe(document.activeElement)
-      await visibleButton(wrapper, '报销记录').trigger('click')
+      await openHistoryDialog(wrapper)
       await flushPromises()
       expect(wrapper.get('[data-testid="reimbursement-history"]').findAll('li')).toHaveLength(10)
       expect(wrapper.find('[aria-label="报销记录分页"]').exists()).toBe(false)
@@ -2942,7 +2967,7 @@ describe('ReimburseView single-form OA flow', () => {
       await router.push(mobile ? '/m/settings' : '/admin/settings')
       expect(router.currentRoute.value.path).toBe(mobile ? '/m/settings' : '/admin/settings')
     } else {
-      await visibleButton(wrapper, '报销记录').trigger('click')
+      await openHistoryDialog(wrapper)
       await flushPromises()
       await visibleButton(wrapper, '查看明细').trigger('click')
       await flushPromises()

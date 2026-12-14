@@ -20,7 +20,7 @@ export function useReimbursementRecords(
     session, activity, form, savingFlow, viewport,
     hydrate, showWorkspaceReimbursement, deferredMaterialRevision, hydratedLockedDraftId,
   } = editor
-  const { historyVisible } = editor.attention
+  const { historyVisible, attachmentPreviewVisible } = editor.attention
   const auth = useAuthStore()
   const expense = useExpenseStore()
   const drafts = useReimbursementDraftStore()
@@ -57,8 +57,10 @@ export function useReimbursementRecords(
     : trackedSubmission.value && submission.succeeded ? submission.submission : null)
   const submittedReimbursement = computed(() => drafts.currentDraft?.status === 'LOCKED'
     && hydratedLockedDraftId.value === drafts.currentDraft.id ? submittedResult.value : null)
-  const canOpenHistory = computed(() => Boolean(hasReimbursementLogin.value && !historyOrigin.value
-    && !changingDepartment.value && !workspaceGuards.value.recordChangeBlocked && !localUploadFailureReason.value))
+  const historyObstructed = computed(() => attachmentPreviewVisible.value || expenseItemsCard.value?.hasOpenMaterialEditor)
+  const canOpenHistory = computed(() => hasReimbursementLogin.value && !historyOrigin.value
+    && !changingDepartment.value && !historyObstructed.value
+    && !workspaceGuards.value.recordChangeBlocked && !localUploadFailureReason.value)
   // A transient read or save disables the button without closing an open dialog.
   const historyDisabled = computed(() => !canOpenHistory.value || workspaceGuards.value.recordReadBlocked)
 
@@ -89,7 +91,8 @@ export function useReimbursementRecords(
   ): Promise<void> {
     const scope = history ? historyScope() : sessionScope()
     let context = workspaceReader.capture()
-    const acceptsRead = () => workspaceReader.accepts(context) && !history?.aborted && scope === (history ? historyScope() : sessionScope())
+    const acceptsRead = () => workspaceReader.accepts(context) && !(history && (history.aborted || historyObstructed.value))
+      && scope === (history ? historyScope() : sessionScope())
     const previousId = drafts.currentDraft?.id
     if (!scope || workspaceGuards.value.recordReadBlocked || (history && !canOpenHistory.value)) return
     if (!history && draftId !== previousId) return
@@ -246,9 +249,11 @@ export function useReimbursementRecords(
     })
   }
 
-  function openHistory(): void {
+  function openHistory(): boolean {
+    if (!canOpenHistory.value) return false
     historyDetailError.value = ''
     historyVisible.value = true
+    return true
   }
 
   async function chooseHistoryRecord(draftId: string): Promise<void> {

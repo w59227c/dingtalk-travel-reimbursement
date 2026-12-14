@@ -10,6 +10,7 @@ import {
   linkedApproval,
   mountView,
   observeScrollIntoView,
+  openHistoryDialog,
   openReviewStep,
   options,
   saveCurrent,
@@ -22,7 +23,7 @@ import {
 } from './ReimburseView.test-support'
 import { shortNotice } from '@/utils/shortNotice'
 import { ElMessageBox } from 'element-plus'
-import { flushPromises } from '@vue/test-utils'
+import { flushPromises, type VueWrapper } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
 import { deferred } from '@/tests/deferred'
@@ -74,9 +75,14 @@ import type {
   ReimbursementDraft,
   ReimbursementDraftFile,
   ReimbursementDraftInput,
+  ReimbursementKind,
   ReimbursementRelatedApproval,
   ReimbursementSubmission,
 } from '@/types/reimbursements'
+
+function reimbursementKindInput(wrapper: VueWrapper, kind: ReimbursementKind) {
+  return wrapper.get<HTMLInputElement>(`label:has([data-testid="switch-${kind}"]) input`)
+}
 
 describe('ReimburseView single-form OA flow', () => {
   setupReimburseViewTest()
@@ -476,7 +482,7 @@ describe('ReimburseView single-form OA flow', () => {
       auth.session!.selectedDepartment = travel
     }, false, mobile)
     try {
-      await wrapper.get('[data-testid="switch-general"]').trigger('click')
+      await reimbursementKindInput(wrapper, 'general').setValue()
       await flushPromises()
       const gate = wrapper.get('[data-testid="reimbursement-department-gate"]')
       expect(gate.text()).toContain('选择本次报销部门')
@@ -549,16 +555,39 @@ describe('ReimburseView single-form OA flow', () => {
     const { wrapper, drafts } = await mountView(auth => { auth.session!.departments = [original, second] }, false, mobile)
     try {
       expect(drafts.currentDraft?.id).toBe(records.travel.id)
-      await wrapper.get('[data-testid="switch-general"]').trigger('click'); await flushPromises()
+      await reimbursementKindInput(wrapper, 'general').setValue(); await flushPromises()
       expect(drafts.currentDraft?.id).toBe(records.general.id)
       expect(drafts.files[0]?.id).toBe(records.general.id + '-file')
       expect(useAuthStore().session?.selectedDepartment).toEqual(second)
-      await wrapper.get('[data-testid="switch-travel"]').trigger('click'); await flushPromises()
+      await reimbursementKindInput(wrapper, 'travel').setValue(); await flushPromises()
       expect(drafts.currentDraft?.id).toBe(records.travel.id)
       expect(drafts.files[0]?.id).toBe(records.travel.id + '-file')
       expect(useAuthStore().session?.selectedDepartment).toEqual(original)
       expect(createReimbursementDraft).not.toHaveBeenCalled()
     } finally { wrapper.unmount() }
+  })
+
+  it.each([false, true])('keeps the current kind selected if saving before a switch fails, mobile=%s', async mobile => {
+    const { wrapper, expense } = await mountView(undefined, false, mobile)
+    const pending = deferred<ReimbursementDraft>()
+    vi.mocked(updateReimbursementDraft).mockReturnValueOnce(pending.promise)
+    try {
+      expense.items[0]!.description = '合成待保存内容'
+      await nextTick()
+      const general = reimbursementKindInput(wrapper, 'general')
+      expect(general.element.disabled).toBe(false)
+      general.element.click()
+      await flushPromises()
+      expect(updateReimbursementDraft).toHaveBeenCalledOnce()
+      expect(reimbursementKindInput(wrapper, 'travel').element.checked).toBe(true)
+      pending.reject(new Error('合成保存错误'))
+      await flushPromises()
+      expect(reimbursementKindInput(wrapper, 'travel').element.checked).toBe(true)
+      expect(general.element.checked).toBe(false)
+    } finally {
+      pending.resolve(server.draft)
+      wrapper.unmount()
+    }
   })
 
   it.each([false, true])('preserves the form when a lost department response reveals a real concurrent difference, mobile=%s', async mobile => {
@@ -801,7 +830,7 @@ describe('ReimburseView single-form OA flow', () => {
     }, false, mobile)
     try {
       await visibleButton(wrapper, '新开一笔').trigger('click')
-      await visibleButton(wrapper, '普通费用报销').trigger('click')
+      await reimbursementKindInput(wrapper, 'general').setValue()
       await flushPromises()
       const gate = wrapper.get('[data-testid="reimbursement-department-gate"]')
       gate.findComponent({ name: 'ElSelect' }).vm.$emit('update:modelValue', department.id)
@@ -960,17 +989,16 @@ describe('ReimburseView single-form OA flow', () => {
     try {
       expect(drafts.currentDraft?.id).toBe(travel.id)
       expect(drafts.files.map(file => file.id)).toEqual(['travel-file'])
-      const kindButtons = wrapper.get('.reimbursement-kind-buttons')
-      expect(kindButtons.get('[data-testid="switch-travel"]').attributes('aria-pressed')).toBe('true')
-      expect(kindButtons.get('[data-testid="switch-general"]').attributes('aria-pressed')).toBe('false')
-      const switcher = wrapper.get('nav[aria-label="报销类型"]').element
+      expect(reimbursementKindInput(wrapper, 'travel').element.checked).toBe(true)
+      expect(reimbursementKindInput(wrapper, 'general').element.checked).toBe(false)
+      const switcher = wrapper.get('[role="radiogroup"][aria-label="报销类型"]').element
       const title = wrapper.get('#page-title').element
       expect(switcher.compareDocumentPosition(title) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
       const scroll = observeScrollIntoView()
-      await wrapper.get('[data-testid="switch-general"]').trigger('click')
+      await reimbursementKindInput(wrapper, 'general').setValue()
       await flushPromises()
       expect(drafts.currentDraft?.id).toBe(general.id)
-      expect(wrapper.get('nav[aria-label="报销类型"]').element).toBe(switcher)
+      expect(wrapper.get('[role="radiogroup"][aria-label="报销类型"]').element).toBe(switcher)
       expect(title.textContent).toContain('普通费用报销申请')
       expect(scroll).not.toHaveBeenCalled()
       if (mobile) expect(wrapper.findAll('.mobile-step-nav button')).toHaveLength(3)
@@ -989,8 +1017,8 @@ describe('ReimburseView single-form OA flow', () => {
       expect(wrapper.get('[data-testid="general-approval-section"]').isVisible()).toBe(true)
       expect(wrapper.get('#general-approval-content').isVisible()).toBe(true)
       expect(drafts.files.map(file => file.id)).toEqual(['general-file'])
-      expect(wrapper.get('[data-testid="switch-general"]').attributes('aria-pressed')).toBe('true')
-      await wrapper.get('[data-testid="switch-travel"]').trigger('click')
+      expect(reimbursementKindInput(wrapper, 'general').element.checked).toBe(true)
+      await reimbursementKindInput(wrapper, 'travel').setValue()
       await flushPromises()
       expect(drafts.currentDraft?.id).toBe(travel.id)
       expect(drafts.files.map(file => file.id)).toEqual(['travel-file'])
@@ -1612,7 +1640,7 @@ describe('ReimburseView single-form OA flow', () => {
       'draft-created', expect.any(Number), undefined, selection,
     )
     expect(confirm).toHaveBeenCalledTimes(2)
-    await visibleButton(wrapper, '报销记录').trigger('click')
+    await openHistoryDialog(wrapper)
     await flushPromises()
     expect(listReimbursementSubmissionHistory).toHaveBeenCalledWith({
       signal: expect.any(AbortSignal),
@@ -3886,7 +3914,7 @@ describe('ReimburseView single-form OA flow', () => {
     try {
       expense.items[0]!.description = '关闭历史后仍要留在本页的输入'
       await nextTick()
-      await visibleButton(wrapper, '报销记录').trigger('click')
+      await openHistoryDialog(wrapper)
       await flushPromises()
       await visibleButton(wrapper, '查看明细').trigger('click')
       await flushPromises()
@@ -3902,7 +3930,7 @@ describe('ReimburseView single-form OA flow', () => {
       expect(drafts.currentDraft?.id).toBe(server.draft.id)
       expect(expense.items[0]?.description).toBe('关闭历史后仍要留在本页的输入')
       expect(visibleButton(wrapper, '报销记录').attributes('disabled')).toBeUndefined()
-      await visibleButton(wrapper, '报销记录').trigger('click')
+      await openHistoryDialog(wrapper)
       await flushPromises()
       await visibleButton(wrapper, '查看明细').trigger('click')
       await flushPromises()
@@ -4516,7 +4544,7 @@ describe('ReimburseView single-form OA flow', () => {
         const originalFiles = drafts.files.map(file => file.id)
         expect(createReimbursementDraft).toHaveBeenCalledTimes(newCurrent ? 1 : 0)
         if (mobile) await wrapper.findAll('.mobile-step-nav button')[2]!.trigger('click')
-        await visibleButton(wrapper, '报销记录').trigger('click'); await flushPromises()
+        await openHistoryDialog(wrapper); await flushPromises()
         await visibleButton(wrapper, '查看明细').trigger('click'); await flushPromises()
         expect(drafts.currentDraft?.id).toBe(historical.id)
         const reads = vi.mocked(listWorkspaceReimbursements).mock.calls.length
@@ -4525,7 +4553,7 @@ describe('ReimburseView single-form OA flow', () => {
         expect(vi.mocked(listWorkspaceReimbursements).mock.calls.length).toBeGreaterThan(reads)
         expect(drafts.currentDraft?.input.items).toEqual(originalItems)
         expect(drafts.files.map(file => file.id)).toEqual(originalFiles)
-        expect(wrapper.get('[data-testid="switch-travel"]').attributes('aria-pressed')).toBe('true')
+        expect(reimbursementKindInput(wrapper, 'travel').element.checked).toBe(true)
         if (mobile) expect(wrapper.findAll('.mobile-step-nav button')[2]!.attributes('aria-current')).toBe('step')
         expect(createReimbursementDraft).toHaveBeenCalledTimes(newCurrent ? 1 : 0)
       } finally { wrapper.unmount() }
@@ -4567,7 +4595,7 @@ describe('ReimburseView single-form OA flow', () => {
       try {
         expect(drafts.currentDraft).toBeNull()
         expect(wrapper.find('[data-testid="reimbursement-department-gate"]').exists()).toBe(true)
-        await visibleButton(wrapper, '报销记录').trigger('click'); await flushPromises()
+        await openHistoryDialog(wrapper); await flushPromises()
         await visibleButton(wrapper, '查看明细').trigger('click'); await flushPromises()
         expect(drafts.currentDraft?.id).toBe(historical.id)
         if (concurrentCurrent) current = makeDraft({ id: 'synthetic-concurrent-general', kind: 'general',
@@ -4578,7 +4606,7 @@ describe('ReimburseView single-form OA flow', () => {
         expect(vi.mocked(listWorkspaceReimbursements).mock.calls.length).toBeGreaterThan(reads)
         expect(drafts.currentDraft?.id).toBe(current?.id)
         expect(wrapper.find('[data-testid="reimbursement-department-gate"]').exists()).toBe(!concurrentCurrent)
-        expect(wrapper.get('[data-testid="switch-general"]').attributes('aria-pressed')).toBe('true')
+        expect(reimbursementKindInput(wrapper, 'general').element.checked).toBe(true)
         if (concurrentCurrent) {
           expect(useAuthStore().session?.selectedDepartment?.id).toBe(unselected ? undefined : '100')
           await visibleButton(wrapper, '更换部门').trigger('click'); await flushPromises()
@@ -4911,7 +4939,7 @@ describe('ReimburseView single-form OA flow', () => {
         draftId: historical.id, status: 'SUBMITTED', statusVersion: 8, pollAfterMs: 0,
       }))
       const { wrapper, drafts } = await mountView(undefined, false, mobile)
-      await visibleButton(wrapper, '报销记录').trigger('click')
+      await openHistoryDialog(wrapper)
       await flushPromises()
       await visibleButton(wrapper, '查看明细').trigger('click')
       await flushPromises()

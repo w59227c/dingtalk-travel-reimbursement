@@ -188,7 +188,10 @@ async function seed(context, date) {
 }
 
 async function openKind(page, kind, mobile) {
-  await page.getByRole('button', { name: kind === 'general' ? '普通费用报销' : '差旅报销', exact: true }).click()
+  await page.locator(`label:has([data-testid="switch-${kind}"]) input:not(:disabled)`).waitFor({ state: 'attached' })
+  await page.getByTestId(`switch-${kind}`).click()
+  await page.getByRole('radio', { name: kind === 'general' ? '普通费用报销' : '差旅报销', exact: true, checked: true })
+    .waitFor({ state: 'attached' })
   await page.getByTestId('autosave-status').getByText('已保存', { exact: true }).waitFor()
   if (mobile) await page.locator('.mobile-step-nav').getByRole('button', { name: /费用材料/ }).click()
 }
@@ -1516,7 +1519,7 @@ async function groupedMaterialActionsRemainVisible(page, draft) {
   await page.route(filesUrl, addPendingProofs)
   try {
     await page.goto('/m')
-    await page.getByTestId('switch-travel').and(page.locator('[aria-pressed="true"]')).waitFor()
+    await page.getByRole('radio', { name: '差旅报销', exact: true, checked: true }).waitFor({ state: 'attached' })
     await page.locator('.mobile-step-nav').getByRole('button', { name: /核对提交/ }).click()
     const checklist = page.getByTestId('material-checklist')
     const materialAction = index => checklist.getByRole('button', { name: `去处理 ${names[index]}`, exact: true })
@@ -2475,6 +2478,113 @@ async function stableReimbursementHeader(page, mobile, draftPath) {
   console.log(`PASS ${currentCase}`)
 }
 
+async function keyboardReimbursementKinds(page) {
+  currentCase = `keyboard-reimbursement-kinds-${page.viewportSize().width}`
+  const segment = page.getByRole('radiogroup', { name: '报销类型', exact: true })
+  await segment.getByRole('radio', { name: '差旅报销', exact: true }).focus()
+  for (const [key, label] of [['ArrowRight', '普通费用报销'], ['ArrowLeft', '差旅报销']]) {
+    await page.keyboard.press(key)
+    await segment.getByRole('radio', { name: label, exact: true, checked: true }).waitFor({ state: 'attached' })
+    await page.waitForFunction(label => {
+      const focused = document.activeElement
+      return focused?.matches('.reimbursement-kind-buttons input:checked:not(:disabled)')
+        && focused.closest('label')?.textContent.trim() === label
+    }, label)
+  }
+  console.log(`PASS ${currentCase}`)
+}
+
+async function historyFirstLoad(context, origin, draftPath) {
+  currentCase = `history-first-load-${initialViewport.width}`
+  const page = await context.newPage()
+  page.setDefaultTimeout(15_000)
+  const historyAsset = '**/assets/ReimbursementHistoryDialog-*.js'
+  const asset = Promise.withResolvers()
+  const save = Promise.withResolvers()
+  let requests = 0
+  await page.route(historyAsset, localRoute(origin, async route => {
+    if (++requests === 1) return route.abort('failed')
+    await asset.promise
+    await route.continue().catch(() => {})
+  }))
+  const history = page.getByRole('button', { name: '报销记录', exact: true })
+  const editor = page.getByRole('dialog', { name: '编辑费用明细', exact: true })
+  const edit = page.getByTestId('edit-expense-item').filter({ visible: true }).first()
+  try {
+    await page.goto(mobile ? '/m' : '/')
+    await openKind(page, 'travel', mobile)
+    await history.click()
+    const notice = page.getByTestId('history-load-error')
+    const reload = notice.getByRole('button', { name: '刷新页面', exact: true })
+    await reload.waitFor()
+    await edit.click()
+    await editor.waitFor()
+    assert.equal(await reload.isDisabled(), true)
+    await editor.getByRole('button', { name: '取消', exact: true }).click()
+    await editor.waitFor({ state: 'hidden' })
+    await Promise.all([page.waitForEvent('load'), reload.click()])
+    await openKind(page, 'travel', mobile)
+    await Promise.all([page.waitForRequest(historyAsset), history.click()])
+    assert.equal(await history.getAttribute('aria-busy'), 'true')
+    await page.route(draftPath, localRoute(origin, async route => {
+      if (route.request().method() !== 'PUT') return route.fallback()
+      await save.promise
+      await route.fulfill(failure(503, 'SYNTHETIC_TIMEOUT', '合成测试未更新草稿')).catch(() => {})
+    }))
+    await edit.click()
+    await editor.getByRole('textbox', { name: '说明', exact: true }).fill('合成慢加载验证')
+    await Promise.all([
+      page.waitForRequest(request => request.url() === origin + draftPath && request.method() === 'PUT'),
+      editor.getByRole('button', { name: '保存', exact: true }).click(),
+    ])
+    asset.resolve()
+    await page.getByRole('dialog', { name: '报销记录', exact: true }).waitFor()
+    assert.equal(requests, 2)
+  } finally {
+    asset.resolve()
+    save.resolve()
+    await page.close()
+  }
+  console.log(`PASS ${currentCase}`)
+}
+
+async function historyPreservesOpenEditor(context, origin) {
+  currentCase = `history-preserves-open-editor-${initialViewport.width}`
+  const page = await context.newPage()
+  page.setDefaultTimeout(15_000)
+  const historyAsset = '**/assets/ReimbursementHistoryDialog-*.js'
+  const asset = Promise.withResolvers()
+  await page.route(historyAsset, localRoute(origin, async route => {
+    await asset.promise
+    await route.continue().catch(() => {})
+  }))
+  const history = page.getByRole('button', { name: '报销记录', exact: true })
+  const dialog = page.getByRole('dialog', { name: '报销记录', exact: true })
+  const editor = page.getByRole('dialog', { name: '编辑费用明细', exact: true })
+  const description = editor.getByRole('textbox', { name: '说明', exact: true })
+  try {
+    await page.goto(mobile ? '/m' : '/')
+    await openKind(page, 'travel', mobile)
+    await Promise.all([page.waitForRequest(historyAsset), history.click()])
+    await page.getByTestId('edit-expense-item').filter({ visible: true }).first().click()
+    await description.fill('合成未保存的费用说明')
+    asset.resolve()
+    await page.getByText('请完成当前操作后重新打开报销记录', { exact: true }).waitFor()
+    assert.equal(await dialog.isVisible(), false)
+    assert.equal(await description.inputValue(), '合成未保存的费用说明')
+    assert(await description.evaluate(input => input === document.activeElement))
+    await editor.getByRole('button', { name: '取消', exact: true }).click()
+    await editor.waitFor({ state: 'hidden' })
+    assert.equal(await dialog.isVisible(), false)
+    await history.click()
+    await dialog.waitFor()
+  } finally {
+    asset.resolve()
+    await page.close()
+  }
+  console.log(`PASS ${currentCase}`)
+}
+
 async function concurrentWorkspaceNotices(page, draftPath, mobile = false) {
   currentCase = `concurrent-service-and-save-notices-${page.viewportSize().width}`
   const pathname = mobile ? '/m' : '/'
@@ -2848,8 +2958,28 @@ async function settingsNavigation(page, mobile) {
   await templateError.getByRole('button', { name: '复制请求编号' }).waitFor()
   await templateError.getByRole('button', { name: '复制请求编号' }).click()
   assert.equal(await page.evaluate(() => navigator.clipboard.readText()), 'browser-template-timeout')
-  await inspect.click()
-  await generalTemplate.getByText(/已核对字段/).waitFor()
+  const inspection = Promise.withResolvers()
+  const inspectPath = '**/api/admin/oa/templates/general/inspect'
+  const holdInspection = localRoute(origin, async route => {
+    await inspection.promise
+    await route.continue().catch(() => {})
+  })
+  await page.route(inspectPath, holdInspection)
+  try {
+    await inspect.click()
+    const result = generalTemplate.getByRole('group', { name: '模板读取结果', exact: true })
+    const mask = result.locator('.el-loading-mask:not(.el-loading-fade-leave-active)')
+    await mask.waitFor()
+    assert.equal(await result.getAttribute('aria-busy'), 'true')
+    assert.equal(await generalTemplate.locator(':scope > .el-loading-mask').count(), 0)
+    assert.equal(await inspect.isDisabled(), true)
+    inspection.resolve()
+    await result.getByText(/已核对字段/).waitFor()
+    await mask.waitFor({ state: 'hidden' })
+  } finally {
+    inspection.resolve()
+    await page.unroute(inspectPath, holdInspection)
+  }
   await back.click()
   await page.waitForURL(origin + reimbursement)
 
@@ -5395,6 +5525,95 @@ async function recoverLegacyTripAndUnlinkApprovals(context, originalPath, csrfTo
   console.log(`PASS ${currentCase}`)
 }
 
+async function checkSubsidyCalculationMask(page, preview, change, amount) {
+  const totals = '**/api/calculate/totals'
+  const result = Promise.withResolvers()
+  const pause = localRoute(new URL(page.url()).origin, async route => {
+    await result.promise
+    await route.fallback()
+  })
+  const mask = preview.locator('.el-loading-mask')
+  const height = (await preview.boundingBox()).height
+  await page.route(totals, pause)
+  try {
+    await change()
+    await mask.waitFor()
+    await mask.locator('svg.circular').waitFor()
+    assert.equal(await preview.getAttribute('aria-busy'), 'true')
+    assert.equal(await mask.locator('.el-loading-text').count(), 0)
+    assertStablePosition((await preview.boundingBox()).height, height, 'Subsidy preview height during calculation')
+    result.resolve()
+    await preview.getByText(amount, { exact: true }).waitFor()
+    await mask.waitFor({ state: 'hidden' })
+    assert.equal(await preview.getAttribute('aria-busy'), 'false')
+    assertStablePosition((await preview.boundingBox()).height, height, 'Subsidy preview height after calculation')
+  } finally {
+    result.resolve()
+    await page.unroute(totals, pause)
+  }
+}
+
+async function checkSubsidyCalculationHelp(page, card) {
+  const button = card.getByRole('button', { name: '补助计算说明', exact: true })
+  await page.mouse.move(0, 0)
+  await assertColor(button)
+  await assertColor(button.locator('svg'))
+  const firstPeriod = card.locator('.subsidy-item').first()
+  const documentTop = () => firstPeriod.evaluate(el => el.getBoundingClientRect().top + window.scrollY)
+  const before = await documentTop()
+  await button.press('Enter')
+  const panel = mobile ? card.locator('.subsidy-help') : page.getByRole('dialog', { name: '补助计算说明', exact: true })
+  await panel.getByText('跨日出差', { exact: true }).waitFor()
+  if (mobile) {
+    await card.getByRole('radiogroup', { name: '补助 1 出发时段', exact: true })
+      .getByRole('radio', { name: '上午', exact: true }).focus()
+  } else {
+    assertStablePosition(await documentTop(), before, 'First subsidy when opening the calculation popover')
+    await page.waitForFunction(() => document.activeElement?.classList.contains('subsidy-help-panel'))
+  }
+  await page.keyboard.press('Escape')
+  await panel.waitFor({ state: 'hidden' })
+  assert(await button.evaluate(el => el === document.activeElement))
+  assertStablePosition(await documentTop(), before, 'First subsidy after closing the calculation help')
+}
+
+async function subsidyRecalculationMask(page, path, csrfToken) {
+  currentCase = `subsidy-recalculation-mask-${page.viewportSize().width}`
+  const original = await data(await page.request.get(path))
+  const approval = original.relatedApprovals[0]
+  const day = new Date(Date.parse(approval.startDate) + 86_400_000).toISOString().slice(0, 10)
+  const trip = {
+    relatedApprovalId: approval.processInstanceId, tripType: 'short_term_project',
+    startDate: approval.startDate, endDate: approval.endDate, startTime: '09:00', endTime: '18:00',
+    excludedPeriods: [{ startDate: day, endDate: approval.endDate, startTime: '09:00', endTime: '09:00' }],
+  }
+  const save = (revision, input) => page.request.put(path, {
+    headers: { 'X-CSRF-Token': csrfToken }, data: { expectedRevision: revision, input },
+  }).then(data)
+  await save(original.revision, { ...original.input, trip: null, trips: [trip],
+    editingState: { includeSubsidy: true, trip, trips: [trip] } })
+  try {
+    await page.goto(mobile ? '/m' : '/')
+    await openKind(page, 'travel', false)
+    if (mobile) await page.locator('.mobile-step-nav').getByRole('button', { name: /范围补助/ }).click()
+    const card = page.getByTestId('mobile-subsidy-step')
+    const preview = card.locator('.subsidy-preview')
+    await preview.getByText('补助 ¥250.00', { exact: true }).waitFor()
+    await checkSubsidyCalculationHelp(page, card)
+    await checkSubsidyCalculationMask(page, preview, () => card
+      .getByRole('radiogroup', { name: '补助 1 出发时段', exact: true })
+      .locator('input[value="afternoon"]').press('Space'), '补助 ¥200.00')
+    await checkSubsidyCalculationMask(page, preview, () => card
+      .getByRole('button', { name: '补助 1 删除非补助时段 1', exact: true }).click(), '补助 ¥250.00')
+    await page.getByTestId('autosave-status').getByText('已保存', { exact: true }).waitFor()
+  } finally {
+    const latest = await data(await page.request.get(path))
+    await save(latest.revision, original.input)
+    await page.reload()
+  }
+  console.log(`PASS ${currentCase}`)
+}
+
 async function restoredSubsidyFieldErrors(page, path, csrfToken) {
   currentCase = 'restored-subsidy-field-errors-320'
   const original = await data(await page.request.get(path))
@@ -5418,6 +5637,7 @@ async function restoredSubsidyFieldErrors(page, path, csrfToken) {
     await page.goto('/m')
     await openKind(page, 'travel', false)
     await page.locator('.mobile-step-nav').getByRole('button', { name: /范围补助/ }).click()
+    await checkSubsidyCalculationHelp(page, page.getByTestId('mobile-subsidy-step'))
     const rows = page.locator('.excluded-period')
     const describedBy = inputs => inputs.map(input =>
       document.getElementById(input.getAttribute('aria-describedby'))?.textContent.trim())
@@ -5463,12 +5683,12 @@ async function restoredSubsidyFieldErrors(page, path, csrfToken) {
     const preview = page.locator('.subsidy-preview').first()
     await remove.evaluate(button => button.scrollIntoView({ block: 'center', behavior: 'instant' }))
     const before = await page.evaluate(() => scrollY)
-    const height = (await preview.boundingBox()).height
-    await remove.click()
-    await rows.first().waitFor({ state: 'hidden' })
+    await checkSubsidyCalculationMask(page, preview, async () => {
+      await remove.click()
+      await rows.first().waitFor({ state: 'hidden' })
+    }, '补助 ¥100.00')
     await page.getByTestId('autosave-status').getByText('已保存', { exact: true }).waitFor()
     assertStablePosition(await page.evaluate(() => scrollY), before, 'Reading position after removing the last absence row')
-    assertStablePosition((await preview.boundingBox()).height, height, 'Subsidy preview height after removal')
   } finally {
     const latest = await data(await page.request.get(path))
     await save(latest.revision, original.input)
@@ -5493,6 +5713,10 @@ async function runStandardCases(page, context, fixture, session) {
   await unknownRoute(page, mobile)
   await settingsEntryRecovery(page, mobile)
   await stableReimbursementHeader(page, mobile, fixture.drafts.travel.path)
+  await keyboardReimbursementKinds(page)
+  await historyFirstLoad(context, new URL(page.url()).origin, fixture.drafts.travel.path)
+  await historyPreservesOpenEditor(context, new URL(page.url()).origin)
+  await subsidyRecalculationMask(page, fixture.drafts.travel.path, session.csrfToken)
   await legacySubsidyDetailsRecovery(page, fixture.drafts.travel.path, session.csrfToken)
   await stableDelegationOnReload(page)
   if (!mobile) await concurrentWorkspaceNotices(page, fixture.drafts.travel.path)
@@ -5525,6 +5749,8 @@ async function runNarrowCases(page, context, fixture, session) {
   await groupedMaterialActionsRemainVisible(page, fixture.drafts.travel)
   await restoredSubsidyFieldErrors(page, fixture.drafts.travel.path, session.csrfToken)
   await stableReimbursementHeader(page, true, fixture.drafts.travel.path)
+  await keyboardReimbursementKinds(page)
+  await historyPreservesOpenEditor(context, new URL(page.url()).origin)
   await legacySubsidyDetailsRecovery(page, fixture.drafts.travel.path, session.csrfToken)
   await inlineReimbursementFeedback(page, true, fixture.png)
   await railwayPaymentProof(page, true)

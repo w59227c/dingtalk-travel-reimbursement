@@ -245,7 +245,6 @@ async function load(preserveOnError = false): Promise<void> {
   inspectionRequestId += 1
   inspecting.value = false
   loading.value = true
-  loadError.value = ''
   inspectError.value = ''
   saveError.value = ''
   catalogWarning.value = ''
@@ -253,6 +252,7 @@ async function load(preserveOnError = false): Promise<void> {
   try {
     const state = await getOaTemplateCatalog()
     if (requestId !== loadRequestId) return
+    loadError.value = ''
     if (inputSignature() !== previousInput) {
       catalogConflict.value = true
       inspectError.value = '本页内容已变化，未替换当前输入，请重新加载后核对。'
@@ -766,7 +766,6 @@ function inspectionFromCatalog(catalog: OaTemplateCatalog): OaTemplateCatalogIns
 <template>
   <el-card
     id="travel-oa-template"
-    v-loading="loading || inspecting || saving"
     shadow="never"
     class="oa-template-card"
   >
@@ -777,8 +776,8 @@ function inspectionFromCatalog(catalog: OaTemplateCatalog): OaTemplateCatalogIns
           <p>预算选项在报销时自动同步，无需重新保存目录。修改模板或字段映射时，先读取检查，再保存差旅模板目录。</p>
         </div>
         <div class="oa-template-status">
-          <el-tag :type="statusView.tagType">
-            {{ statusView.label }}
+          <el-tag :type="loading ? 'info' : statusView.tagType">
+            {{ loading ? '读取中' : statusView.label }}
           </el-tag>
           <span v-if="currentCatalogVersion !== null">目录版本 {{ currentCatalogVersion }}</span>
         </div>
@@ -795,6 +794,7 @@ function inspectionFromCatalog(catalog: OaTemplateCatalog): OaTemplateCatalogIns
         <el-button
           link
           type="primary"
+          :loading="loading"
           @click="load()"
         >
           重新加载
@@ -803,13 +803,20 @@ function inspectionFromCatalog(catalog: OaTemplateCatalog): OaTemplateCatalogIns
     </ActionableAlert>
 
     <template v-else>
-      <el-alert
-        :title="statusView.detail"
-        :type="statusView.alertType"
-        show-icon
-        :closable="false"
-        class="oa-template-alert"
-      />
+      <div
+        v-loading="loading || inspecting"
+        class="oa-template-read-result"
+        role="group"
+        aria-label="模板读取结果"
+        :aria-busy="loading || inspecting"
+      >
+        <el-alert
+          :title="statusView.detail"
+          :type="statusView.alertType"
+          show-icon
+          :closable="false"
+        />
+      </div>
       <el-alert
         v-if="catalogWarning"
         :title="catalogWarning"
@@ -901,7 +908,11 @@ function inspectionFromCatalog(catalog: OaTemplateCatalog): OaTemplateCatalogIns
 
             <div
               v-if="reimbursement.schema"
+              v-loading="loading || inspecting"
               class="oa-template-schema-summary"
+              role="group"
+              aria-label="报销审批模板指纹"
+              :aria-busy="loading || inspecting"
             >
               <span>当前指纹：<code>{{ displayFingerprint(reimbursement.schema.schemaFingerprint) }}</code></span>
               <span>已确认指纹：<code>{{ displayFingerprint(reimbursement.confirmedSchemaFingerprint) }}</code></span>
@@ -1073,7 +1084,11 @@ function inspectionFromCatalog(catalog: OaTemplateCatalog): OaTemplateCatalogIns
 
             <div
               v-if="profile.schema"
+              v-loading="loading || inspecting"
               class="oa-template-schema-summary"
+              role="group"
+              :aria-label="`出差模板 ${index + 1} 读取结果`"
+              :aria-busy="loading || inspecting"
             >
               <strong>{{ profile.schema.templateName || profile.schema.title }}</strong>
               <span>当前指纹：<code>{{ displayFingerprint(profile.schema.schemaFingerprint) }}</code></span>

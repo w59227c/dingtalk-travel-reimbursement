@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import { useHealthStore } from '@/stores/health'
@@ -27,7 +27,6 @@ import TravelAccountingSummary from '@/components/reimbursement/workspace/Travel
 import WorkspaceLoadNotices from '@/components/reimbursement/workspace/WorkspaceLoadNotices.vue'
 import PendingActionButton from '@/components/PendingActionButton.vue'
 import ExpenseItemsCard from '@/components/reimbursement/ExpenseItemsCard.vue'
-import ReimbursementHistoryDialog from '@/components/reimbursement/ReimbursementHistoryDialog.vue'
 import ReimbursementEmployeePicker from '@/components/reimbursement/ReimbursementEmployeePicker.vue'
 import ReviewAttachmentPreview from '@/components/reimbursement/preview/ReviewAttachmentPreview.vue'
 import SubmissionServiceNotice from '@/components/reimbursement/submission/SubmissionServiceNotice.vue'
@@ -70,7 +69,7 @@ const switching = useReimbursementSwitch(editor, workspace, materials.awaitingMa
 const department = useReimbursementDepartment(editor, workspace, switching)
 const accounting = useReimbursementAccounting(session, activity, form)
 const output = useReimbursementOutput(editor, accounting, materials)
-const { recoverSettingsEntry, settingsReloadBlock } = useReimbursementNavigation(editor)
+const { recoverSettingsEntry, pageReloadBlock, reloadPage } = useReimbursementNavigation(editor)
 
 const {
   sessionScope, historyScope, isGeneral, reimbursementSubject, hasReimbursementLogin,
@@ -130,6 +129,8 @@ const {
   reconcileMaterialRevision, openHistory, chooseHistoryRecord, returnFromHistory,
 } = records
 const { historyVisible, attachmentPreviewVisible, attentionSuspended, pageAttention, revealAttention } = attention
+const historyDialog = shallowRef<typeof import('@/components/reimbursement/ReimbursementHistoryDialog.vue')['default']>()
+const historyModuleState = ref<'idle' | 'loading' | 'failed'>('idle')
 const {
   generalApprovalOpen, refreshingServiceStatus, serviceRefreshError,
   showSubmissionServiceInWorkspace, displayedSubmissionServiceMessage, attachmentPreview,
@@ -148,6 +149,27 @@ function openTemplateSettings(): void {
   if (!auth.isAdmin) return
   void router.push({ path: props.mobile ? '/m/settings' : '/admin/settings',
     hash: isGeneral.value ? '#general-oa-template' : '#oa-template-catalog' })
+}
+
+async function showHistoryDialog(): Promise<void> {
+  if (historyDisabled.value || historyModuleState.value !== 'idle') return
+  const scope = historyScope()
+  const draftId = drafts.currentDraft?.id
+  if (!historyDialog.value) {
+    historyModuleState.value = 'loading'
+    try {
+      historyDialog.value = (await import('@/components/reimbursement/ReimbursementHistoryDialog.vue')).default
+    } catch {
+      historyModuleState.value = 'failed'
+      return
+    }
+    historyModuleState.value = 'idle'
+  }
+  if (session.isDisposed() || scope !== historyScope() || draftId !== drafts.currentDraft?.id) return
+  // Saving only blocks choosing a record. It does not cancel an accepted open.
+  if (employeePickerOpen.value || activity.confirmingDraftReload.value || !openHistory()) {
+    shortNotice.warning('请完成当前操作后重新打开报销记录')
+  }
 }
 
 async function advanceMobileStep(): Promise<void> {
@@ -211,12 +233,13 @@ onBeforeUnmount(() => submission.abort())
       :view="historyOrigin ? 'history' : hasReimbursementLogin ? 'current' : 'guest'"
       :submitted="Boolean(submittedResult)"
       :initializing="initializingWorkspace"
-      :history-disabled="historyDisabled"
+      :history-disabled="historyDisabled || historyModuleState === 'failed'"
+      :history-loading="historyModuleState === 'loading'"
       :return-disabled="submission.submitting || refreshingServiceStatus || switchingReimbursement"
       :new-disabled="newReimbursementDisabled"
       :blank="!needsReimbursementDepartment && !hasRestartableReimbursement"
       :switch-disabled="switchingKind || Boolean(reimbursementSwitchBlock || reimbursementSwitchRecheck)"
-      @history="openHistory"
+      @history="showHistoryDialog"
       @return="returnFromHistory"
       @start="newReimbursement"
       @switch-kind="switchKind"
@@ -249,15 +272,32 @@ onBeforeUnmount(() => submission.abort())
       data-testid="settings-entry-error"
       :message="auth.settingsEntryError.message"
     >
-      <span v-if="!auth.settingsEntryError.retryTarget && settingsReloadBlock">{{ settingsReloadBlock }}。</span>
+      <span v-if="!auth.settingsEntryError.retryTarget && pageReloadBlock">{{ pageReloadBlock }}。</span>
       <template #actions>
         <el-button
           type="primary"
           link
-          :disabled="!auth.settingsEntryError.retryTarget && Boolean(settingsReloadBlock)"
+          :disabled="!auth.settingsEntryError.retryTarget && Boolean(pageReloadBlock)"
           @click="recoverSettingsEntry"
         >
           {{ auth.settingsEntryError.retryTarget ? '重试进入设置' : '刷新页面' }}
+        </el-button>
+      </template>
+    </ActionableAlert>
+    <ActionableAlert
+      v-if="historyModuleState === 'failed' && hasReimbursementLogin && !historyOrigin"
+      data-testid="history-load-error"
+      message="报销记录界面加载失败，请刷新页面后重新打开。"
+    >
+      <span v-if="pageReloadBlock">{{ pageReloadBlock }}。</span>
+      <template #actions>
+        <el-button
+          type="primary"
+          link
+          :disabled="Boolean(pageReloadBlock)"
+          @click="reloadPage"
+        >
+          刷新页面
         </el-button>
       </template>
     </ActionableAlert>
@@ -637,7 +677,9 @@ onBeforeUnmount(() => submission.abort())
         </ActionableAlert>
       </template>
     </ReimbursementAttentionNotice>
-    <ReimbursementHistoryDialog
+    <component
+      :is="historyDialog"
+      v-if="historyDialog"
       v-model="historyVisible"
       :mobile="props.mobile"
       :scope="historyScope"

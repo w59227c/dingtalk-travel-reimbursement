@@ -118,15 +118,19 @@ export function useReimbursementNavigation(editor: ReimbursementEditor) {
       event.returnValue = ''
     }
   }
-  const settingsReloadBlock = computed(() => navigationWorkBlock(false)
+  const pageReloadBlock = computed(() => navigationWorkBlock(false)
     || (drafts.busy || saving.value || saveCoordinator.pending.value || submission.submitting ? '请等待当前操作完成' : '')
     || (drafts.currentDraft && hasUnsavedUserChanges.value ? '本页还有未保存的修改' : ''))
+
+  function reloadPage(): void {
+    if (!pageReloadBlock.value) window.location.reload()
+  }
 
   function recoverSettingsEntry(): void {
     const error = auth.settingsEntryError
     if (!error) return
     if (error.retryTarget) void router.push(error.retryTarget)
-    else if (!settingsReloadBlock.value) window.location.reload()
+    else reloadPage()
   }
 
   let lastBackgroundOptionsRefreshAt = 0
@@ -159,5 +163,5 @@ export function useReimbursementNavigation(editor: ReimbursementEditor) {
     window.removeEventListener('focus', refreshOnForeground)
     document.removeEventListener('visibilitychange', refreshOnForeground)
   })
-  return { recoverSettingsEntry, settingsReloadBlock }
+  return { recoverSettingsEntry, pageReloadBlock, reloadPage }
 }
