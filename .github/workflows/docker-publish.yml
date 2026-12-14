@@ -88,17 +88,9 @@ jobs:
         run: make compose-config-release
 
   browser:
-    name: Browser tests and production build (${{ matrix.viewports }})
+    name: Browser tests and production build
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - viewports: '1440 + 320 px'
-            modes: desktop narrow
-          - viewports: '390 px'
-            modes: mobile
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -111,9 +103,7 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version-file: backend/.python-version
-      - name: Build and test selected viewports against disposable local services
-        env:
-          BROWSER_SMOKE_MODES: ${{ matrix.modes }}
+      - name: Build and test all viewports against disposable local services
         run: make -f .github/browser-smoke.mk -j3 browser-smoke
 
   pull-request-images:

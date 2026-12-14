@@ -3,6 +3,7 @@ import { createWriteStream } from 'node:fs'
 import { chmod, mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import { performance } from 'node:perf_hooks'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { gunzipSync } from 'node:zlib'
@@ -5734,7 +5735,7 @@ async function runSettingsCases(page, context, csrfToken) {
   await stableTemplatePicker(page, mobile)
 }
 
-async function runStandardCases(page, context, fixture, session) {
+async function runStandardCases(page, context, fixture, session, reportDesktopStage) {
   await unknownRoute(page, mobile)
   await settingsEntryRecovery(page, mobile)
   await stableReimbursementHeader(page, mobile, fixture.drafts.travel.path)
@@ -5747,19 +5748,25 @@ async function runStandardCases(page, context, fixture, session) {
   if (!mobile) await concurrentWorkspaceNotices(page, fixture.drafts.travel.path)
   await stableReturnToPersonal(page, mobile)
   await inlineReimbursementFeedback(page, mobile, fixture.png)
+  reportDesktopStage('workspace-and-subsidy')
   for (const kind of ['travel', 'general']) await previewMaterials(page, mobile, kind, fixture.png)
   await reviewSourceReceipt(page, mobile)
   await railwayPaymentProof(page, mobile)
   await resizeItineraryEditor(page, context, mobile, fixture.drafts.travel, session.csrfToken, fixture.png)
+  reportDesktopStage('materials-preview')
   await approvalSelection(page, mobile)
   if (!mobile) await travelApprovalClickKeepsScroll(page)
   await travelApprovalFiltering(page, mobile)
+  reportDesktopStage('approval-selection')
   await settingsNavigation(page, mobile)
   await runSettingsCases(page, context, session.csrfToken)
   await templateExclusions(page, context, mobile, fixture, session.csrfToken)
+  reportDesktopStage('settings')
   for (const kind of ['travel', 'general']) {
     await associatePaymentProof(page, context, mobile, kind, fixture.drafts[kind], session.csrfToken)
+    reportDesktopStage(`payment-proof-${kind}`)
     await saveBeforeLeaving(page, context, mobile, kind, fixture.drafts[kind])
+    reportDesktopStage(`save-and-navigation-${kind}`)
   }
   await retiredBudgetRecovery(page, context, mobile, fixture.drafts.general, session.csrfToken)
   await focusUploadIssue(page, mobile, fixture.png)
@@ -5767,6 +5774,7 @@ async function runStandardCases(page, context, fixture, session) {
   await paymentProofCap(page, context, mobile, fixture.drafts.travel)
   await associatePendingWaybill(page, context, mobile, fixture.drafts.travel, session.csrfToken)
   await submissionNotices(page, mobile, fixture.drafts.travel)
+  reportDesktopStage('recovery-and-review')
 }
 
 async function runNarrowCases(page, context, fixture, session) {
@@ -5803,6 +5811,13 @@ async function runNarrowCases(page, context, fixture, session) {
 }
 
 async function run(signal) {
+  let stageStartedAt = performance.now()
+  const reportDesktopStage = (stage) => {
+    if (mode !== 'desktop') return
+    const now = performance.now()
+    console.log(`TIMING 1440px ${stage} ${Math.round(now - stageStartedAt)}ms`)
+    stageStartedAt = now
+  }
   const { origin, date } = await originWhenReady(signal)
   signal.throwIfAborted()
   const executablePath = process.env.BROWSER_SMOKE_EXECUTABLE_PATH
@@ -5827,8 +5842,9 @@ async function run(signal) {
   page.on('pageerror', error => errors.push(error.message))
   try {
     const session = await data(await context.request.post('/api/auth/mock'))
+    reportDesktopStage('startup')
     if (mode === 'narrow') await runNarrowCases(page, context, fixture, session)
-    else await runStandardCases(page, context, fixture, session)
+    else await runStandardCases(page, context, fixture, session, reportDesktopStage)
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
     assert.deepEqual(errors, [])
   } catch (error) {
@@ -5845,7 +5861,9 @@ async function run(signal) {
   try {
     const session = await data(await attachmentContext.request.post('/api/auth/mock'))
     await previewGeneratedAttachments(attachmentContext, fixture, session.csrfToken)
+    reportDesktopStage('generated-attachments')
     await recoverLegacyTripAndUnlinkApprovals(attachmentContext, fixture.drafts.travel.path, session.csrfToken)
+    reportDesktopStage('legacy-trip-recovery')
   } finally { await attachmentContext.close() }
   assert.deepEqual(unexpectedNetwork, [])
 }
