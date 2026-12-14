@@ -26,7 +26,7 @@ const approvalTitle = computed(() => {
   <el-dialog
     :model-value="Boolean(approval)"
     title="确认本次报销部门"
-    :width="props.mobile ? 'calc(100% - 24px)' : '480px'"
+    :width="props.mobile ? 'calc(100% - 24px)' : 'min(480px, calc(100% - 24px))'"
     :close-on-click-modal="false"
     :close-on-press-escape="false"
     :show-close="false"
@@ -49,20 +49,22 @@ const approvalTitle = computed(() => {
       />
     </el-select>
     <template #footer>
-      <el-button
-        :disabled="busy"
-        @click="emit('cancel')"
-      >
-        返回重新选择
-      </el-button>
-      <el-button
-        type="primary"
-        :loading="busy"
-        :disabled="!selected"
-        @click="emit('confirm')"
-      >
-        确认部门
-      </el-button>
+      <div class="department-choice-actions">
+        <el-button
+          :disabled="busy"
+          @click="emit('cancel')"
+        >
+          返回重新选择
+        </el-button>
+        <el-button
+          type="primary"
+          :loading="busy"
+          :disabled="!selected"
+          @click="emit('confirm')"
+        >
+          确认部门
+        </el-button>
+      </div>
     </template>
   </el-dialog>
 </template>
@@ -70,4 +72,6 @@ const approvalTitle = computed(() => {
 <style scoped>
 .department-choice-copy { margin: 0 0 16px; color: var(--el-text-color-regular); line-height: 1.7; }
 .department-choice-select { width: 100%; }
+.department-choice-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.department-choice-actions :deep(.el-button) { margin: 0; }
 </style>

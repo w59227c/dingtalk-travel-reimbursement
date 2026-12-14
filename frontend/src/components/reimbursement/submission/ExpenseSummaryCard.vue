@@ -218,13 +218,33 @@ async function openPreview(event: MouseEvent, kind: 'excel' | 'bundle' = 'excel'
 
 <style scoped>
 .summary-calculation-error { margin-top: 16px; border-radius: 10px; }
-.totals-grid.totals-grid--general { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.totals-grid--general.totals-grid--mobile { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.totals-grid--general.totals-grid--mobile .grand-total { grid-column: 1 / -1; }
+.totals-grid {
+  --totals-columns: 4;
+  --totals-gap: 12px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--totals-gap);
+}
+.totals-grid > div {
+  flex: 1 0 calc((100% - (var(--totals-columns) - 1) * var(--totals-gap)) / var(--totals-columns));
+  min-inline-size: min-content;
+  display: grid;
+  gap: 8px;
+  padding: 14px;
+  border-radius: 10px;
+  background: var(--expense-panel-background);
+}
+.totals-grid span { color: var(--expense-supporting-text-color); font-size: var(--expense-font-size-supporting); }
+.totals-grid strong { font-size: 18px; white-space: nowrap; }
+.totals-grid .grand-total { background: var(--el-color-primary-light-9); color: var(--expense-amount-color); }
+.totals-grid--general { --totals-columns: 3; }
+.totals-grid--mobile { --totals-columns: 2; }
+.totals-grid--general.totals-grid--mobile .grand-total { flex-basis: 100%; }
 
 @media (max-width: 600px) {
-  .totals-grid.totals-grid--general { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .totals-grid--general .grand-total { grid-column: 1 / -1; }
+  .totals-grid:not(.totals-grid--general, .totals-grid--mobile) { --totals-columns: 1; }
+  .totals-grid--general { --totals-columns: 2; }
+  .totals-grid--general .grand-total { flex-basis: 100%; }
 }
 .summary-card--preview-only { margin: 0; border: 0; border-radius: 0; background: transparent; overflow: visible; }
 .summary-card.summary-card--preview-only :deep(.el-card__body) { padding: 0; }

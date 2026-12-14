@@ -748,7 +748,6 @@ onBeforeUnmount(() => submission.abort())
 .page-shell--mobile :deep(.content-card) { border-radius: 16px; }
 .page-shell--mobile :deep(.content-card > .el-card__header),
 .page-shell--mobile :deep(.content-card:not(.summary-card--preview-only) > .el-card__body) { padding: var(--workspace-card-padding); }
-.page-shell--mobile :deep(.totals-grid) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .mobile-step-footer-dock {
   position: fixed;
   left: 50%;

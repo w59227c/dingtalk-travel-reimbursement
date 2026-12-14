@@ -382,21 +382,6 @@ html .el-button.is-loading.is-disabled:is(.is-plain, .is-dashed) {
   margin: 0;
 }
 .summary-card { margin-top: 18px; }
-.totals-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 12px;
-}
-.totals-grid > div {
-  display: grid;
-  gap: 8px;
-  padding: 14px;
-  border-radius: 10px;
-  background: var(--expense-panel-background);
-}
-.totals-grid span { color: var(--expense-supporting-text-color); font-size: var(--expense-font-size-supporting); }
-.totals-grid strong { font-size: 18px; }
-.totals-grid .grand-total { background: var(--el-color-primary-light-9); color: var(--expense-amount-color); }
 .excel-download-action {
   display: grid;
   justify-items: end;
@@ -442,8 +427,7 @@ html .el-button.is-loading.is-disabled:is(.is-plain, .is-dashed) {
     flex-direction: column;
   }
 
-  .trip-grid,
-  .totals-grid { grid-template-columns: 1fr; }
+  .trip-grid { grid-template-columns: 1fr; }
   .category-load-error { align-items: stretch; flex-direction: column; }
   .receipt-row { align-items: stretch; flex-direction: column; }
   .receipt-actions { justify-content: flex-start; }
