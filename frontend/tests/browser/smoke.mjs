@@ -4679,15 +4679,7 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
     await dialog.waitFor()
     return dialog
   }
-  const proofRowIn = dialog =>
-    dialog.getByTestId('proof-material-list').locator('label').filter({ hasText: '合成付款凭证.png' })
-  const selectProof = async row => {
-    const checkbox = row.getByRole('checkbox')
-    assert.equal(await checkbox.isChecked(), false)
-    await row.click()
-    assert(await checkbox.isChecked())
-  }
-  const checkPickerAndChoose = async dialog => {
+  const choose = async dialog => {
     const search = dialog.getByRole('textbox', { name: '搜索付款凭证' })
     const upload = dialog.getByRole('button', { name: '上传付款凭证', exact: true })
     const confirm = dialog.getByRole('button', { name: '确认关联', exact: true })
@@ -4712,7 +4704,7 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
     await assertColor(dialog.getByText('未找到匹配的付款凭证', { exact: true }), 'color', supportingTextColor)
     assertStablePosition(await elementTop(search), searchTop, 'Material search with one available file')
     await search.fill('合成付款')
-    const proofRow = proofRowIn(dialog)
+    const proofRow = dialog.getByTestId('proof-material-list').locator('label').filter({ hasText: '合成付款凭证.png' })
     const checkbox = proofRow.getByRole('checkbox')
     assert.equal(await checkbox.isChecked(), false)
     assert.equal(await proofRow.locator('.proof-list-meta').count(), 0)
@@ -4724,7 +4716,9 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
     await page.keyboard.press('Escape')
     await preview.waitFor({ state: 'hidden' })
     await opener.and(dialog.locator(':focus')).waitFor()
-    await selectProof(proofRow)
+    assert.equal(await checkbox.isChecked(), false)
+    await proofRow.click()
+    assert(await checkbox.isChecked())
     await assertColor(upload)
     await assertColor(confirm, 'background-color')
   }
@@ -4745,16 +4739,14 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
   }
 
   let dialog = await open()
-  await checkPickerAndChoose(dialog)
+  await choose(dialog)
   await cancel(dialog)
   const canceled = await data(await context.request.get(draft.path))
   assert.deepEqual(canceled.input, before.input)
   assert.equal(canceled.revision, before.revision)
 
   dialog = await open()
-  assert(await dialog.getByRole('button', { name: '确认关联', exact: true }).isDisabled())
-  await dialog.getByRole('textbox', { name: '搜索付款凭证' }).fill('合成付款')
-  await selectProof(proofRowIn(dialog))
+  await choose(dialog)
   await confirm(dialog)
   const linked = await data(await context.request.get(draft.path))
   assert.deepEqual(linked.input.items[0].paymentProofFileIds, [draft.proofId])
@@ -4763,7 +4755,7 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
   await page.reload()
   await openKind(page, kind, mobile)
   dialog = await open()
-  const proofRow = proofRowIn(dialog)
+  const proofRow = dialog.getByTestId('proof-material-list').locator('label').filter({ hasText: '合成付款凭证.png' })
   assert(await proofRow.getByRole('checkbox').isChecked())
   await proofRow.click()
   await cancel(dialog)
