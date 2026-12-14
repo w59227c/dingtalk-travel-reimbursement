@@ -224,7 +224,9 @@ def create_smoke_app(root: Path, dist: Path):
         return await call_next(request)
 
     today = datetime.now(UTC).date().isoformat()
-    (root / "synthetic.pdf").write_bytes(pdf_bytes(*(f"Synthetic page {n}" for n in range(1, 19))))
+    (root / "synthetic.pdf").write_bytes(pdf_bytes(
+        *(f"Synthetic page {n}" for n in range(1, 19)), unembedded_invoice_font=True,
+    ))
     (root / "synthetic.png").write_bytes(image_bytes(size=(360, 480)))
     (root / "synthetic-proof.png").write_bytes(image_bytes(size=(361, 480)))
     (root / "synthetic-source.png").write_bytes(image_bytes(size=(362, 480)))

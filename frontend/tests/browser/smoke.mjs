@@ -1011,7 +1011,17 @@ async function previewMaterials(page, mobile, kind, png) {
     const first = client.locator('[data-preview-page="1"]')
     const target = client.locator('[data-preview-page="12"]')
     const status = dialog.getByTestId('pdf-preview-page-status')
-    await first.locator('canvas').waitFor()
+    const firstCanvas = first.locator('canvas')
+    await firstCanvas.waitFor()
+    // The synthetic amount uses UniGB-UCS2-H and occupies its own band above the page label.
+    assert(await firstCanvas.evaluate(canvas => {
+      const left = Math.floor(canvas.width * 0.035)
+      const top = Math.floor(canvas.height * 0.17)
+      const width = Math.ceil(canvas.width * 0.18)
+      const height = Math.ceil(canvas.height * 0.14)
+      const pixels = canvas.getContext('2d').getImageData(left, top, width, height).data
+      return pixels.some((channel, index) => index % 4 === 0 && channel < 128 && pixels[index + 3] > 128)
+    }), 'Synthetic invoice amount is missing from the rendered PDF')
     assert.equal(await target.locator('canvas').count(), 0)
     assert.equal(await client.locator('[data-preview-page]').count(), 18)
     assert.equal(await dialog.getByRole('button', { name: '下一页', exact: true }).count(), 0)

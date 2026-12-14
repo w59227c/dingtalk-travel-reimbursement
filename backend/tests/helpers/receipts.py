@@ -6,12 +6,19 @@ import io
 
 from PIL import Image
 from pypdf import PdfWriter
-from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+from pypdf.generic import (
+    ArrayObject,
+    DecodedStreamObject,
+    DictionaryObject,
+    NameObject,
+    NumberObject,
+    TextStringObject,
+)
 
 
-def pdf_bytes(*labels: str) -> bytes:
+def pdf_bytes(*labels: str, unembedded_invoice_font: bool = False) -> bytes:
     writer = PdfWriter()
-    for label in labels:
+    for index, label in enumerate(labels):
         page = writer.add_blank_page(width=500, height=300)
         page[NameObject("/Resources")] = DictionaryObject(
             {
@@ -29,7 +36,35 @@ def pdf_bytes(*labels: str) -> bytes:
             }
         )
         stream = DecodedStreamObject()
-        stream.set_data(f"BT /F1 18 Tf 20 150 Td ({label}) Tj ET".encode())
+        content = f"BT /F1 18 Tf 20 150 Td ({label}) Tj ET"
+        if unembedded_invoice_font and index == 0:
+            font_name = NameObject("/STSong-Light")
+            descriptor = DictionaryObject({
+                NameObject("/Type"): NameObject("/FontDescriptor"),
+                NameObject("/FontName"): font_name,
+            })
+            cid_font = DictionaryObject({
+                NameObject("/Type"): NameObject("/Font"),
+                NameObject("/Subtype"): NameObject("/CIDFontType0"),
+                NameObject("/BaseFont"): font_name,
+                NameObject("/CIDSystemInfo"): DictionaryObject({
+                    NameObject("/Registry"): TextStringObject("Adobe"),
+                    NameObject("/Ordering"): TextStringObject("GB1"),
+                    NameObject("/Supplement"): NumberObject(4),
+                }),
+                NameObject("/FontDescriptor"): writer._add_object(descriptor),
+            })
+            invoice_font = DictionaryObject({
+                NameObject("/Type"): NameObject("/Font"),
+                NameObject("/Subtype"): NameObject("/Type0"),
+                NameObject("/BaseFont"): NameObject("/STSong-Light-UniGB-UCS2-H"),
+                NameObject("/Encoding"): NameObject("/UniGB-UCS2-H"),
+                NameObject("/DescendantFonts"): ArrayObject([writer._add_object(cid_font)]),
+            })
+            page["/Resources"]["/Font"][NameObject("/F2")] = writer._add_object(invoice_font)
+            amount = "合成金额 123.45 元".encode("utf-16-be").hex()
+            content += f"\nBT /F2 24 Tf 20 220 Td <{amount}> Tj ET"
+        stream.set_data(content.encode())
         page[NameObject("/Contents")] = writer._add_object(stream)
     output = io.BytesIO()
     writer.write(output)

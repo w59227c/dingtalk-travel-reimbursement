@@ -19,6 +19,10 @@ vi.mock('pdfjs-dist/legacy/build/pdf.worker.min.mjs?url', () => ({
   default: '/assets/pdf.worker.mjs',
 }))
 
+vi.mock('pdfjs-dist/cmaps/UniGB-UCS2-H.bcmap?url', () => ({
+  default: '/assets/UniGB-UCS2-H.bcmap',
+}))
+
 describe('ClientPdfPreview', () => {
   const render = vi.fn()
   const getPage = vi.fn()
@@ -111,6 +115,40 @@ describe('ClientPdfPreview', () => {
     expect(canvas.width).toBe(954)
     expect(canvas.height).toBe(1351)
     expect(wrapper.get('[data-preview-page="1"]').attributes('style')).toContain('width: 318px')
+    wrapper.unmount()
+  })
+
+  it('falls back when PDF.js skips an unreadable character map and opens a fresh reader on return', async () => {
+    const fetchMap = vi.fn()
+      .mockResolvedValueOnce({ ok: false })
+      .mockResolvedValue({ ok: true, arrayBuffer: async () => new ArrayBuffer(1) })
+    vi.stubGlobal('fetch', fetchMap)
+    render.mockImplementation(() => {
+      const { CMapReaderFactory } = pdfMocks.getDocument.mock.lastCall![0]
+      const reader = new CMapReaderFactory()
+      return {
+        // PDF.js can replace an unreadable font while still reporting a rendered page.
+        promise: reader.fetch({ name: 'UniGB-UCS2-H' }).catch(() => undefined),
+        cancel: vi.fn(),
+      }
+    })
+    const bitmap = ref(false)
+    const wrapper = mount({
+      setup: () => () => h(ClientPdfPreview, { source, bitmap: bitmap.value, readPageImage: async () => bitmapImage }),
+    }, { global: { plugins: [ElementPlus] } })
+    const reader = wrapper.getComponent(ClientPdfPreview)
+    await vi.waitFor(() => expect(wrapper.findAll('[data-preview-page]')).toHaveLength(2))
+    showPages([1])
+    await vi.waitFor(() => expect(reader.emitted('pageFailed')).toHaveLength(1))
+    expect(wrapper.find('canvas').exists()).toBe(false)
+    expect(fetchMap).toHaveBeenCalledExactlyOnceWith('/assets/UniGB-UCS2-H.bcmap')
+
+    bitmap.value = true
+    await vi.waitFor(() => expect(wrapper.find('img').exists()).toBe(true))
+    bitmap.value = false
+    await vi.waitFor(() => expect(wrapper.find('canvas').exists()).toBe(true))
+    expect(pdfMocks.getDocument).toHaveBeenCalledTimes(2)
+    expect(fetchMap).toHaveBeenCalledTimes(2)
     wrapper.unmount()
   })
 

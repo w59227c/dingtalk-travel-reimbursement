@@ -1,11 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 
-import gbkEncodingUrl from 'pdfjs-dist/cmaps/GBK-EUC-H.bcmap?url'
-import gbkUnicodeUrl from 'pdfjs-dist/cmaps/Adobe-GB1-UCS2.bcmap?url'
-import pdfWorkerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url'
-import { ensurePromiseWithResolvers } from '@/utils/pdfRuntime'
 import { apiErrorMessage } from '@/api/errors'
+import type { CharacterMapStatus, LoadingTask, PdfDocument, PdfPage } from './clientPdfReader'
 import ContinuousPreviewPage from './ContinuousPreviewPage.vue'
 import { checkPreviewCancelled, PreviewPageReadError, type PreviewPageSize, type PreviewPageRenderer } from './continuousPreview'
 
@@ -29,40 +26,9 @@ const displayBitmap = ref(false)
 const toolbarBusy = computed(() => viewWidth.value <= 24 || loading.value || pages.value.length === 0)
 const pageWidth = computed(() => Math.max(1, viewWidth.value - 24) * zoom.value / 100)
 
-// Railway invoices can reference these character maps without embedding them.
-const railwayCharacterMaps = new Map([
-  ['GBK-EUC-H', gbkEncodingUrl], ['Adobe-GB1-UCS2', gbkUnicodeUrl],
-])
+type LoadedPdf = { document: PdfDocument; source: Blob; characterMaps: CharacterMapStatus }
 
-class PreviewCMapReaderFactory {
-  async fetch({ name }: { name: string }) {
-    const url = railwayCharacterMaps.get(name)
-    if (!url) throw new Error('Unsupported PDF character map')
-    const response = await fetch(url)
-    if (!response.ok) throw new Error('PDF character map unavailable')
-    return { cMapData: new Uint8Array(await response.arrayBuffer()), isCompressed: true }
-  }
-}
-
-type RenderTask = { promise: Promise<void>; cancel: () => void }
-type PdfViewport = { width: number; height: number }
-type PdfPage = {
-  getViewport: (input: { scale: number }) => PdfViewport
-  render: (input: {
-    canvas: HTMLCanvasElement
-    canvasContext: CanvasRenderingContext2D
-    viewport: PdfViewport
-  }) => RenderTask
-}
-type PdfDocument = {
-  numPages: number
-  getPage: (number: number) => Promise<PdfPage>
-  destroy: () => Promise<void>
-}
-type LoadingTask = { promise: Promise<PdfDocument>; destroy: () => Promise<void> }
-
-let pdf: PdfDocument | undefined
-let pdfSource: Blob | undefined
+let pdf: LoadedPdf | undefined
 let pdfLoading: LoadingTask | undefined
 let bitmapLayoutKnown = false
 const recoveredPages = new Set<number>()
@@ -74,26 +40,17 @@ let onResize: (() => void) | undefined
 let imageQueue: Promise<unknown> = Promise.resolve()
 let disposed = false
 
-async function openPdf(source: Blob, signal: AbortSignal): Promise<LoadingTask> {
-  ensurePromiseWithResolvers()
-  const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs')
+async function openPdf(source: Blob, signal: AbortSignal, characterMaps: CharacterMapStatus): Promise<LoadingTask> {
+  const { openClientPdf } = await import('./clientPdfReader')
   checkPreviewCancelled(signal)
-  pdfjs.GlobalWorkerOptions.workerSrc = pdfWorkerUrl
-  const data = new Uint8Array(await source.arrayBuffer())
-  checkPreviewCancelled(signal)
-  return pdfjs.getDocument({
-    data,
-    isEvalSupported: false,
-    useWorkerFetch: false,
-    CMapReaderFactory: PreviewCMapReaderFactory,
-  }) as unknown as LoadingTask
+  return openClientPdf(source, signal, characterMaps)
 }
 
 async function loadGeometry(): Promise<boolean> {
   geometryRequest?.abort()
   const request = new AbortController()
   geometryRequest = request
-  loading.value = props.bitmap ? !bitmapLayoutKnown : pdfSource !== props.source || !pdf
+  loading.value = props.bitmap ? !bitmapLayoutKnown : !pdf || pdf.source !== props.source || pdf.characterMaps.failed
   try {
     if (props.bitmap) {
       if (!bitmapLayoutKnown && props.readPageSizes) {
@@ -108,20 +65,20 @@ async function loadGeometry(): Promise<boolean> {
     }
     const source = props.source
     if (!source) return false
-    if (pdf && source === pdfSource) {
+    if (pdf && source === pdf.source && !pdf.characterMaps.failed) {
       displayBitmap.value = false
       return true
     }
     const pending = pdfLoading
-    const previous = pdf
+    const previous = pdf?.document
     pdfLoading = undefined
     pdf = undefined
-    pdfSource = undefined
     pdfReady.value = false
     if (pending) await pending.destroy().catch(() => undefined)
     if (previous) await previous.destroy().catch(() => undefined)
     if (request.signal.aborted) return false
-    const task = await openPdf(source, request.signal)
+    const characterMaps = { failed: false }
+    const task = await openPdf(source, request.signal, characterMaps)
     if (request.signal.aborted) {
       await task.destroy().catch(() => undefined)
       return false
@@ -138,8 +95,7 @@ async function loadGeometry(): Promise<boolean> {
       await updateGeometry(Array.from({ length: document.numPages }, () => estimate))
     }
     checkPreviewCancelled(request.signal)
-    pdf = document
-    pdfSource = source
+    pdf = { document, source, characterMaps }
     pdfLoading = undefined
     recoveredPages.clear()
     pdfReady.value = true
@@ -177,14 +133,14 @@ const renderPage: PreviewPageRenderer = async (number, cssWidth, signal, retry) 
     return request
   }
 
-  if (!pdf || !pdfSource) throw new Error('PDF document unavailable')
+  if (!pdf) throw new Error('PDF document unavailable')
   const original = pdf
-  const source = pdfSource
+  const { document, source, characterMaps } = original
   // PDF.js caches rejected getPage promises. Retry this page in a fresh local reader.
   if (recoveredPages.has(number)) return renderPageAgain(source, number, cssWidth, signal)
   let page: PdfPage
   try {
-    page = await original.getPage(number)
+    page = await document.getPage(number)
   } catch {
     checkPreviewCancelled(signal)
     if (retry) {
@@ -194,11 +150,12 @@ const renderPage: PreviewPageRenderer = async (number, cssWidth, signal, retry) 
     }
     throw new PreviewPageReadError('PDF page metadata unavailable')
   }
-  return drawPage(page, number, cssWidth, signal)
+  return drawPage(page, number, cssWidth, signal, characterMaps)
 }
 
 async function renderPageAgain(source: Blob, number: number, cssWidth: number, signal: AbortSignal) {
-  const task = await openPdf(source, signal)
+  const characterMaps = { failed: false }
+  const task = await openPdf(source, signal, characterMaps)
   const destroy = () => task.destroy().catch(() => undefined)
   let cancelled: Promise<void> | undefined
   const cancel = () => { cancelled ??= destroy() }
@@ -209,14 +166,16 @@ async function renderPageAgain(source: Blob, number: number, cssWidth: number, s
     const page = await document.getPage(number).catch(() => {
       throw new PreviewPageReadError('PDF page metadata unavailable')
     })
-    return await drawPage(page, number, cssWidth, signal)
+    return await drawPage(page, number, cssWidth, signal, characterMaps)
   } finally {
     signal.removeEventListener('abort', cancel)
     await (cancelled ?? destroy())
   }
 }
 
-async function drawPage(page: PdfPage, number: number, cssWidth: number, signal: AbortSignal) {
+async function drawPage(
+  page: PdfPage, number: number, cssWidth: number, signal: AbortSignal, characterMaps: CharacterMapStatus,
+) {
   checkPreviewCancelled(signal)
   const base = page.getViewport({ scale: 1 })
   const layout = pages.value[number - 1]
@@ -246,6 +205,8 @@ async function drawPage(page: PdfPage, number: number, cssWidth: number, signal:
   try {
     await task.promise
     checkPreviewCancelled(signal)
+    // PDF.js can resolve rendering after substituting an unreadable font.
+    if (characterMaps.failed) throw new Error('PDF character map unavailable')
     return canvas
   } finally {
     signal.removeEventListener('abort', cancel)
@@ -344,7 +305,7 @@ onBeforeUnmount(() => {
   resizeObserver?.disconnect()
   if (onResize) window.removeEventListener('resize', onResize)
   void pdfLoading?.destroy().catch(() => undefined)
-  void pdf?.destroy().catch(() => undefined)
+  void pdf?.document.destroy().catch(() => undefined)
 })
 
 defineExpose({ pageNumber, pageCount: computed(() => pages.value.length), zoom, toolbarBusy, loading, changeZoom, focusPreview, retry: loadGeometry })
