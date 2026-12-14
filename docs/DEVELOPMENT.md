@@ -104,6 +104,8 @@ make browser-smoke
 
 `make browser-smoke` 面向 macOS 和 Linux。先构建当前前端，执行公开资源、请求守卫和进程清理检查，再用锁定的 Playwright 和 Chromium 并行运行桌面（1440 px）、手机（390 px）和窄屏手机（320 px）三组。三组共用同一份构建产物，全部通过才算成功。浏览器安装独立于 `npm ci`。Playwright 版本变化后按[浏览器安装说明](https://playwright.dev/docs/browsers)重新安装，也可用 `BROWSER_SMOKE_EXECUTABLE_PATH` 指定已安装的 Chrome 或 Chromium。
 
+本地可用 `make browser-smoke BROWSER_SMOKE_MODES="desktop narrow"` 和 `make browser-smoke BROWSER_SMOKE_MODES=mobile` 分别复跑 CI 的两个浏览器任务。
+
 涉及行高、滚动位置等像素级问题时，优先用 CI 的 Ubuntu、Chromium 和字体验证。构建完成后，在 `frontend/` 运行 `node tests/browser/smoke.mjs narrow` 可单独复跑窄屏组。
 
 每组使用独立的操作系统临时目录、随机本地端口、SQLite 和 staging，执行当前 Alembic

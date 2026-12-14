@@ -2,7 +2,14 @@ import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
 const script = fileURLToPath(new URL('./smoke.mjs', import.meta.url))
-const workers = ['desktop', 'mobile', 'narrow'].map(mode => {
+const allModes = ['desktop', 'mobile', 'narrow']
+const requestedModes = process.argv.slice(2)
+if (requestedModes.some(mode => !allModes.includes(mode))
+    || new Set(requestedModes).size !== requestedModes.length) {
+  throw new Error('Select distinct browser smoke modes: desktop, mobile, narrow')
+}
+const modes = requestedModes.length ? requestedModes : allModes
+const workers = modes.map(mode => {
   // Forward terminal signals once so each worker can close its own server and browser.
   const child = spawn(process.execPath, [script, mode], {
     detached: true,
@@ -28,6 +35,6 @@ process.on('SIGINT', interrupt)
 process.on('SIGTERM', interrupt)
 const results = await Promise.all(workers.map(worker => worker.finished))
 if (!process.exitCode) {
-  if (results.every(Boolean)) console.log('PASS desktop/mobile browser smoke suite')
+  if (results.every(Boolean)) console.log(`PASS browser smoke suite (${modes.join(', ')})`)
   else process.exitCode = 1
 }

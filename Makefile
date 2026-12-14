@@ -26,8 +26,10 @@ backend-format:
 frontend-install:
 	cd frontend && npm ci --ignore-scripts --no-audit --no-fund
 
+FRONTEND_TEST_SHARD ?=
+
 frontend-test:
-	cd frontend && npm run test
+	cd frontend && npm run test $(if $(FRONTEND_TEST_SHARD),-- --shard=$(FRONTEND_TEST_SHARD))
 
 frontend-typecheck:
 	cd frontend && npm run typecheck
@@ -41,9 +43,11 @@ frontend-build:
 browser-smoke-install:
 	cd frontend && npm run test:browser:install
 
+BROWSER_SMOKE_MODES ?=
+
 browser-smoke: frontend-build
 	cd frontend && npm run test:browser:runner
-	cd frontend && npm run test:browser
+	cd frontend && npm run test:browser -- $(BROWSER_SMOKE_MODES)
 
 compose-config:
 	docker compose config --quiet

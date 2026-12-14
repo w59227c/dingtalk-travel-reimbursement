@@ -20,15 +20,15 @@ PR 使用 `pull_request` 事件，不使用 `pull_request_target`；第三方 Ac
 
 ## 前端与双端回归
 
-前端检查在两台 Ubuntu runner 上并行执行。前端任务运行完整的 Vitest、ESLint、Nginx 策略和 Compose 配置检查。浏览器任务用 [CI 专用 Makefile](../.github/browser-smoke.mk) 并行安装锁定的前后端依赖。前端依赖就绪后，生产构建与 Chromium Headless Shell、LibreOffice Calc 和中文字体的安装可同时进行。所有准备步骤成功后才运行 `browser-smoke` 的测试。Web 镜像构建排除 `frontend/tests` 下的浏览器脚本和手动测试页，单独修改这些文件可复用构建缓存。
+Vitest 在两台 Ubuntu runner 上并行执行。每组对完整发现结果应用同一份[用例文件耗时基线](../frontend/vitest-ci-durations.json)，从耗时最长的文件起，逐个分到当前累计耗时较低的一组。基线中的值是成功 CI 的文件耗时，单位为毫秒，新文件按 1000 ms 参与分组。两组合计执行全部用例，每个文件只分到一组。ESLint、Nginx 策略和 Compose 配置检查在第一组执行。两组实际耗时长期偏离时，用近期成功运行的同一文件耗时中位数更新基线。本地 `make frontend-test` 执行全部用例，可传 `FRONTEND_TEST_SHARD=1/2` 或 `2/2` 单独复跑。
 
-浏览器任务共用一次类型检查和生产构建。运行脚本自测后，1440 px 桌面、390 px 手机和 320 px 窄屏手机三组同时启动。每组使用独立的临时数据库和合成服务。任一组失败都会阻止后续镜像任务。[本地复现步骤](DEVELOPMENT.md#组合浏览器回归)
+两台浏览器 runner 各自用 [CI 专用 Makefile](../.github/browser-smoke.mk) 并行安装锁定的前后端依赖。前端依赖就绪后，类型检查、生产构建可与 Chromium Headless Shell、LibreOffice Calc 和中文字体的安装并行。准备完成并通过脚本自测后，一台并行运行 1440 px 桌面和 320 px 窄屏手机，另一台独立运行 390 px 手机。各视口使用独立的临时数据库和合成服务。三种视口全部通过才允许构建及发布镜像。Web 镜像构建排除 `frontend/tests` 下的浏览器脚本和手动测试页，单独修改这些文件可复用构建缓存。[本地复现步骤](DEVELOPMENT.md#组合浏览器回归)
 
 浏览器回归从已登录差旅工作区的资源记录中去重统计脚本和样式，包括预加载依赖。Vite 在构建时为至少 1 KiB 的 JS、MJS 和 CSS 生成 9 级 gzip 副本。测试读取实际副本，逐字节校验解压内容再统计压缩大小，小文件按原始大小计。主入口脚本上限为 250,000 字节，含入口的全部首屏脚本上限为 375,000 字节，样式上限为 55,000 字节。超限时检查新依赖和按需加载范围。钉钉容器环境、管理员设置和打开 PDF 后的额外下载不在这个场景内。
 
 ## 后端测试分片
 
-CI 的后端测试在两台 Ubuntu runner 上并行执行，每台使用四个 pytest worker。两个分片按 pytest 用例 ID 分工，每个用例执行一次，参数化用例各有独立 ID。后端 Lint 在第一组执行。PR 镜像验证与正式镜像发布都要求后端两个分片、前端任务和浏览器任务全部成功。
+CI 的后端测试在两台 Ubuntu runner 上并行执行，每台使用四个 pytest worker。两个分片按 pytest 用例 ID 分工，每个用例执行一次，参数化用例各有独立 ID。后端 Lint 在第一组执行。PR 镜像验证与正式镜像发布都要求后端两个分片、前端两个分片和两台浏览器任务全部成功。
 
 本地 `make backend-test` 执行完整后端测试集。
 
