@@ -11,6 +11,8 @@ from collections.abc import Callable
 from multiprocessing.connection import Connection
 from typing import Any
 
+import anyio
+
 from app.core.logging import configure_logging
 from app.core.ocr_stages import bind_ocr_progress, current_ocr_stages
 from app.core.request_id import bind_request_id, current_request_id, reset_request_id
@@ -89,9 +91,17 @@ class WarmOcrProcess:
             if connection is not None:
                 connection.close()
 
-    async def __call__(self, function: Callable[..., Any], *args: object, **kwargs: Any) -> Any:
+    async def __call__(
+        self,
+        function: Callable[..., Any],
+        *args: object,
+        cancellable: bool,
+        limiter: anyio.CapacityLimiter,
+    ) -> Any:
         if function not in self.allowed:
-            return await run_in_fresh_process(function, *args, **kwargs)
+            return await run_in_fresh_process(
+                function, *args, cancellable=cancellable, limiter=limiter,
+            )
         # Production OCR entry points share settings/PDF/OS limit argument positions.
         # Rebuild on any profile change; never retain several model configurations.
         profile = repr(args[2:5])
@@ -124,7 +134,7 @@ class WarmOcrProcess:
             self._connection.send((
                 function, args, current_request_id(), current_ocr_stages.get() is not None,
             ))
-            result_task = asyncio.create_task(receive_process_result(self._connection))
+            result_task = asyncio.create_task(receive_process_result(self._connection, limiter))
             kind, result = await asyncio.shield(result_task)
             self._jobs += 1
             self._last_used = time.monotonic()

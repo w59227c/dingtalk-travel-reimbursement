@@ -6,9 +6,12 @@ import multiprocessing
 import os
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from multiprocessing.connection import Connection
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 import anyio
@@ -105,7 +108,7 @@ def isolated_split_result(delay: float, header_written: Path | None = None) -> b
         send(connection, data)
         if len(data) == 4:
             if header_written is not None:
-                header_written.touch()
+                header_written.write_text(str(os.getpid()))
             time.sleep(delay)
 
     # multiprocessing writes the length and body separately for results over 16 KiB.
@@ -146,6 +149,94 @@ def test_uvloop_worker_reads_split_results(reuse_process: bool) -> None:
             assert result == b"x" * (32 * 1024)
         finally:
             await runner.close()
+            await warm.close()
+
+    uvloop.run(run())
+
+
+@asynccontextmanager
+async def occupy_business_thread_capacity():
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+    release = Event()
+    default_limiter = anyio.to_thread.current_default_thread_limiter()
+    original_tokens = default_limiter.total_tokens
+    default_limiter.total_tokens = 1
+    asyncio_job = loop.run_in_executor(None, release.wait)
+    anyio_job = asyncio.create_task(anyio.to_thread.run_sync(release.wait))
+    try:
+        with anyio.fail_after(5):
+            while default_limiter.borrowed_tokens != 1:
+                await asyncio.sleep(0.01)
+        yield
+    finally:
+        release.set()
+        await asyncio.gather(asyncio_job, anyio_job)
+        default_limiter.total_tokens = original_tokens
+
+
+@pytest.mark.parametrize("reuse_process", [False, True])
+def test_uvloop_returns_worker_result_when_business_threads_are_full(reuse_process: bool) -> None:
+    from app.services.materials.warm_ocr_process import WarmOcrProcess
+
+    uvloop = pytest.importorskip("uvloop")
+
+    async def run() -> None:
+        warm = WarmOcrProcess(allowed=(isolated_split_result,))
+        runner = KillableProcessRunner(warm if reuse_process else None)
+        job = None
+        try:
+            async with occupy_business_thread_capacity():
+                job = asyncio.create_task(
+                    runner.run(isolated_split_result, 0.15, timeout_seconds=3),
+                )
+                assert await asyncio.wait_for(asyncio.shield(job), timeout=5) == b"x" * (32 * 1024)
+        finally:
+            await runner.close()
+            if job is not None:
+                await asyncio.gather(job, return_exceptions=True)
+            await warm.close()
+
+    uvloop.run(run())
+
+
+@pytest.mark.parametrize("reuse_process", [False, True])
+@pytest.mark.parametrize("cancel", [False, True])
+def test_uvloop_releases_worker_slot_when_business_threads_are_full(
+    tmp_path: Path, reuse_process: bool, cancel: bool,
+) -> None:
+    from app.services.materials.warm_ocr_process import WarmOcrProcess
+
+    uvloop = pytest.importorskip("uvloop")
+    header_written = tmp_path / "header-written"
+
+    async def run() -> None:
+        warm = WarmOcrProcess(allowed=(isolated_split_result, os.getpid))
+        runner = KillableProcessRunner(warm if reuse_process else None, max_waiters=0)
+        job = None
+        next_job = None
+        try:
+            async with occupy_business_thread_capacity():
+                job = asyncio.create_task(runner.run(
+                    isolated_split_result, 10, header_written, timeout_seconds=8 if cancel else 3,
+                ))
+                with anyio.fail_after(5):
+                    while not header_written.exists() or not header_written.read_text():
+                        await asyncio.sleep(0.01)
+                pid = int(header_written.read_text())
+                if cancel:
+                    job.cancel()
+                expected = asyncio.CancelledError if cancel else ProcessJobTimeout
+                with pytest.raises(expected):
+                    await asyncio.wait_for(asyncio.shield(job), timeout=5)
+                assert pid not in {child.pid for child in multiprocessing.active_children()}
+                next_job = asyncio.create_task(runner.run(os.getpid, timeout_seconds=3))
+                assert await asyncio.wait_for(asyncio.shield(next_job), timeout=5) != pid
+        finally:
+            await runner.close()
+            await asyncio.gather(
+                *(task for task in (job, next_job) if task is not None), return_exceptions=True,
+            )
             await warm.close()
 
     uvloop.run(run())

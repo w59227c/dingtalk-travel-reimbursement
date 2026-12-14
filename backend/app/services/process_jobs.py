@@ -86,12 +86,14 @@ async def _wait_for_descriptor(descriptor: int) -> None:
         loop.remove_reader(descriptor)
 
 
-async def receive_process_result(connection: Connection) -> tuple[str, Any]:
+async def receive_process_result(
+    connection: Connection, limiter: anyio.CapacityLimiter,
+) -> tuple[str, Any]:
     stages = current_ocr_stages.get()
     while True:
         # Read the entire frame off the event loop. A readable pipe may have
         # only the length header, and uvloop's add_reader makes it nonblocking.
-        kind, result = await asyncio.to_thread(connection.recv)
+        kind, result = await anyio.to_thread.run_sync(connection.recv, limiter=limiter)
         if kind != "ocr_stage":
             return kind, result
         if stages is not None:
@@ -177,12 +179,11 @@ async def run_in_fresh_process(
 ) -> Any:
     """Run one job in a fresh stdlib spawn process and always reap it.
 
-    The keyword arguments retain the former injected runner seam. Admission is
-    owned by ``KillableProcessRunner``; a new OS process provides profile
-    isolation so an OCR worker can never be reused for file validation.
+    Admission is owned by ``KillableProcessRunner``, which also reserves thread
+    capacity for result reads. A fresh child isolates the worker resource profile.
     """
 
-    del cancellable, limiter
+    del cancellable
     context = multiprocessing.get_context("spawn")
     receiving, sending = context.Pipe(duplex=False)
     process = context.Process(
@@ -203,7 +204,7 @@ async def run_in_fresh_process(
             finally:
                 sending.close()
 
-            result_task = asyncio.create_task(receive_process_result(receiving))
+            result_task = asyncio.create_task(receive_process_result(receiving, limiter))
             try:
                 kind, payload = await asyncio.shield(result_task)
             except (EOFError, OSError, TypeError, ValueError) as exc:
@@ -257,6 +258,7 @@ class KillableProcessRunner:
             raise ValueError("max_waiters must be a non-negative integer or None")
         self._run_sync = run_sync or run_in_fresh_process
         self._admission = anyio.CapacityLimiter(1)
+        # One result reader per admitted job, independent of both default thread pools.
         self._process_capacity = anyio.CapacityLimiter(1)
         self._active_task: asyncio.Task[Any] | None = None
         self._run_tasks: set[asyncio.Task[Any]] = set()
