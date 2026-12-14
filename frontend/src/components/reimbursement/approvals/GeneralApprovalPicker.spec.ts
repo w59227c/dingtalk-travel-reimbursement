@@ -89,7 +89,6 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     await retry().trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('synthetic-first-failure')
-    expect(wrapper.find('[data-testid="general-approval-reused"]').exists()).toBe(true)
     expect(wrapper.text()).toContain(first.title)
     expect(retry().element).toBe(original)
     pending.resolve(partial('synthetic-second-failure'))
@@ -99,8 +98,7 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     await retry().trigger('click')
     await flushPromises()
     expect(wrapper.text()).not.toContain('synthetic-second-failure')
-    expect(wrapper.find('[data-testid="general-approval-reused"]').exists()).toBe(false)
-    expect(wrapper.text()).toContain('当前范围已查完')
+    expect(wrapper.find('[data-testid="general-approval-query-count"]').exists()).toBe(false)
   })
 
   it('keeps a known category usable when a later directory page times out', async () => {
@@ -128,11 +126,10 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     expect(wrapper.text()).toContain(first.title)
     expect(wrapper.text()).toContain('请求编号 synthetic-category-timeout')
     expect(wrapper.text()).not.toContain('synthetic-directory-timeout')
-    expect(wrapper.text()).not.toContain('当前范围已查完')
 
     await wrapper.get('.travel-query-button').trigger('click')
     await flushPromises()
-    expect(wrapper.text()).toContain('当前范围已查完')
+    expect(wrapper.find('[data-testid="general-approval-query-count"]').exists()).toBe(false)
     expect(wrapper.text()).toContain(first.title)
     expect(wrapper.text()).not.toContain('synthetic-category-timeout')
     expect(wrapper.findAllComponents({ name: 'ElOption' })).toHaveLength(2)
@@ -177,7 +174,6 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     expect(wrapper.text()).toContain(message)
     expect(wrapper.text()).toContain('请求编号 synthetic-approval-support')
     expect(wrapper.text()).toContain(first.title)
-    expect(wrapper.text()).not.toContain('当前范围已查完')
     expect(listGeneralApprovals).toHaveBeenCalledOnce()
     if (reason === 'date') {
       expect(wrapper.text()).not.toContain('重新加载')
@@ -201,7 +197,7 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
 
   it('keeps and allows removing a saved association outside the configured candidate range', async () => {
     vi.mocked(listGeneralApprovals).mockResolvedValue({
-      items: [last], complete: true,
+      items: [], complete: true,
       queryPolicy: { revision: 'a'.repeat(64), restricted: true, excludedTemplateCount: 1 },
     })
     const wrapper = mountPicker(mobile)
@@ -210,6 +206,7 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     const row = wrapper.findAll('.travel-approval-row').find(row => row.text().includes(first.title))!
     expect(row.text()).toContain('已关联')
     expect(row.text()).toContain('不在当前查询结果')
+    expect(wrapper.get('[aria-live="polite"] .field-help').text()).toBe('管理员设置的查询范围内暂无符合条件的审批')
     await row.get('input[type="checkbox"]').setValue(false)
     expect(wrapper.emitted('update:modelValue')?.at(-1)).toEqual([[]])
   })
@@ -243,23 +240,25 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     expect(listGeneralApprovals).toHaveBeenLastCalledWith({ processCode: types[0]!.processCode,
       from: '2025-11-26', to: '2025-12-25',
     }, expect.any(AbortSignal))
-    expect(wrapper.find('[data-testid="general-approval-query-complete"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="general-approval-query-count"]').exists()).toBe(false)
   })
 
-  it('clears reuse guidance on draft changes and hides refresh guidance in readonly mode', async () => {
+  it('shows recent results without a notice and clears them on draft change', async () => {
     vi.mocked(listGeneralApprovals).mockResolvedValue({ items: [first], complete: true, reused: true })
     const wrapper = mountPicker(mobile)
     await openPicker(wrapper)
     await flushPromises()
-    expect(wrapper.find('[data-testid="general-approval-reused"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain(first.title)
+    expect(wrapper.text()).not.toContain('已复用近')
+    expect(wrapper.text()).not.toContain('当前范围已查完')
     await wrapper.setProps({ readonly: true })
-    expect(wrapper.find('[data-testid="general-approval-reused"]').exists()).toBe(false)
+    expect(wrapper.get('.travel-query-button').attributes('disabled')).toBeDefined()
     await wrapper.setProps({ draftId: 'another-synthetic-draft', busy: true, readonly: false })
-    expect(wrapper.find('[data-testid="general-approval-reused"]').exists()).toBe(false)
+    expect(wrapper.findAll('.travel-approval-row')).toHaveLength(0)
     expect(listGeneralApprovals).toHaveBeenCalledTimes(1)
   })
 
-  it('shows reused results honestly and explicitly refreshes without replaying refresh on continuation', async () => {
+  it('explicitly refreshes cached results without replaying refresh on continuation', async () => {
     vi.mocked(listGeneralApprovals)
       .mockResolvedValueOnce({ items: [first], complete: true, reused: true })
       .mockResolvedValueOnce({ items: [first], complete: false, nextCursor: 'fresh-next' })
@@ -268,12 +267,11 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     await openPicker(wrapper)
     await flushPromises()
     expect(listGeneralApprovals).toHaveBeenNthCalledWith(1, { processCode: types[0]!.processCode }, expect.any(AbortSignal))
-    expect(wrapper.get('[data-testid="general-approval-reused"]').text()).toContain('近 5 分钟')
+    expect(wrapper.text()).toContain(first.title)
     await wrapper.findAll('button').find(button => button.text() === '查询审批')!.trigger('click')
     await flushPromises()
     expect(listGeneralApprovals).toHaveBeenNthCalledWith(2, { processCode: types[0]!.processCode, refresh: true }, expect.any(AbortSignal))
     expect(listGeneralApprovals).toHaveBeenNthCalledWith(3, { processCode: types[0]!.processCode, cursor: 'fresh-next' }, expect.any(AbortSignal))
-    expect(wrapper.find('[data-testid="general-approval-reused"]').exists()).toBe(false)
     expect(wrapper.text()).toContain(first.title)
     expect(wrapper.text()).toContain(last.title)
   })
@@ -294,12 +292,11 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     await flushPromises()
     const range = { from: '2026-11-01', to: '2026-11-25' }
     expect(listGeneralApprovals).toHaveBeenNthCalledWith(2, { ...range, processCode: types[0]!.processCode }, expect.any(AbortSignal))
-    expect(wrapper.get('[data-testid="general-approval-reused"]').text()).toContain('近 5 分钟')
+    expect(wrapper.text()).toContain(first.title)
     expect(wrapper.emitted('update:modelValue')).toBeUndefined()
     await wrapper.findAll('button').find(button => button.text() === '查询审批')!.trigger('click')
     await flushPromises()
     expect(listGeneralApprovals).toHaveBeenNthCalledWith(3, { processCode: types[0]!.processCode, ...range, refresh: true }, expect.any(AbortSignal))
-    expect(wrapper.find('[data-testid="general-approval-reused"]').exists()).toBe(false)
     expect(wrapper.get('.travel-approval-row').text()).toContain('审批中')
     expect(wrapper.emitted('update:modelValue')).toBeUndefined()
   })
@@ -322,7 +319,6 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     expect(wrapper.text()).toContain('调用额度已达上限')
     expect(wrapper.text()).toContain('管理员')
     expect(wrapper.text()).toContain(first.title)
-    expect(wrapper.text()).not.toContain('当前范围已查完')
     expect(wrapper.text()).not.toContain('当前查询范围内没有符合条件的审批')
     await wrapper.setProps({ expanded: false })
     await openPicker(wrapper)
@@ -333,16 +329,14 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     await flushPromises()
     expect(wrapper.text()).toContain(first.title)
     expect(wrapper.text()).toContain(last.title)
-    expect(wrapper.text()).not.toContain('当前范围已查完')
     if (mode === 'partial') {
       await retry()
       await flushPromises()
       expect(wrapper.text()).toContain(first.title)
-      expect(wrapper.text()).not.toContain('当前范围已查完')
     }
     await retry()
     await flushPromises()
-    expect(wrapper.text()).toContain('当前范围已查完')
+    expect(wrapper.find('[data-testid="general-approval-query-count"]').exists()).toBe(false)
     expect(wrapper.text().includes(first.title)).toBe(mode === 'error')
     expect(wrapper.text()).toContain(last.title)
     expect(wrapper.text()).not.toContain('调用额度已达上限')
@@ -384,7 +378,7 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
 
     await retry()
     await flushPromises()
-    expect(wrapper.get('[data-testid="general-approval-query-complete"]').text()).toContain('共查到 0 张审批')
+    expect(wrapper.find('[data-testid="general-approval-query-count"]').exists()).toBe(false)
     expect(wrapper.text()).toContain(saved.title)
     expect(wrapper.emitted('update:modelValue')).toBeUndefined()
   })
@@ -436,7 +430,7 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     expect(list.mock.calls.map(([query]) => query.cursor)).toEqual(
       cursorSent ? [undefined, 'yesterday-page', undefined] : [undefined, undefined],
     )
-    expect(wrapper.text()).toContain('当前范围已查完')
+    expect(wrapper.find('[data-testid="general-approval-query-count"]').exists()).toBe(false)
     expect(wrapper.text()).toContain(last.title)
     expect(wrapper.text()).not.toContain(first.title)
     expect(wrapper.text()).not.toContain('旧日期游标无效')
@@ -517,7 +511,7 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     await flushPromises()
     expect(wrapper.text()).toContain(first.title)
     expect(wrapper.text()).toContain(last.title)
-    expect(wrapper.get('[data-testid="general-approval-query-complete"]').text()).toContain('共查到 2 张审批')
+    expect(wrapper.findAll('.travel-approval-row')).toHaveLength(2)
   })
 
   it('retains known candidates when a fresh search changes unrelated exclusions and fails partially', async () => {
@@ -559,14 +553,12 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     for (const query of ['采购', 'synthetic-first', '  synthetic-42  ', '预算项目']) {
       await input.setValue(query)
       expect(wrapper.findAll('.travel-approval-row').map(row => row.get('strong').text())).toEqual([first.title])
-      expect(wrapper.get('[data-testid="general-approval-query-complete"]').text())
-        .toContain('共查到 2 张审批，当前筛选 1 张')
       await input.trigger('keyup', { key: 'Enter' })
       expect(listGeneralApprovals).toHaveBeenCalledOnce()
     }
     await input.setValue('没有匹配的合成条件')
     expect(wrapper.findAll('.travel-approval-row')).toHaveLength(0)
-    expect(wrapper.get('[data-testid="general-approval-query-complete"]').text()).toContain('当前筛选 0 张')
+    expect(wrapper.get('[aria-live="polite"] .approval-query-empty').text()).toContain('当前已加载的审批中没有匹配结果')
     expect(wrapper.findAllComponents({ name: 'ElOption' }).map(option => option.props('label')))
       .toEqual(['采购申请', '境内出差申请'])
     await input.setValue('')
@@ -590,7 +582,7 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     pending.resolve({ items: [last], complete: true })
     await flushPromises()
     expect(wrapper.findAll('.travel-approval-row').map(row => row.get('strong').text())).toEqual([last.title])
-    expect(wrapper.get('[data-testid="general-approval-query-complete"]').text()).toContain('当前筛选 1 张')
+    expect(wrapper.find('[data-testid="general-approval-query-count"]').exists()).toBe(false)
     expect(listGeneralApprovals).toHaveBeenLastCalledWith({ processCode: types[0]!.processCode, cursor: 'keyword-page' }, expect.any(AbortSignal))
     expect(listGeneralApprovals).toHaveBeenCalledTimes(2)
   })
@@ -625,7 +617,7 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     expect(listGeneralApprovals).toHaveBeenCalledTimes(2)
   })
 
-  it('labels selected approvals outside the filter without adding them to the match count', async () => {
+  it('keeps selected approvals visible and removable when they do not match the filter', async () => {
     vi.mocked(listGeneralApprovals).mockResolvedValue({ items: [first, last], complete: true,
       templates: [{ processCode: first.processCode!, name: '采购申请' },
         { processCode: types[1]!.processCode, name: '境内出差申请' }] })
@@ -634,11 +626,12 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     await wrapper.get('input[aria-label="搜索本人审批"]').setValue('后续')
     expect(wrapper.findAll('.travel-approval-row')).toHaveLength(2)
     expect(wrapper.text()).toContain('已关联 · 不符合当前筛选')
-    expect(wrapper.get('[data-testid="general-approval-query-complete"]').text()).toContain('当前筛选 1 张')
+    expect(wrapper.text()).not.toContain('当前已加载的审批中没有匹配结果')
     await wrapper.get('input[aria-label="搜索本人审批"]').setValue('没有匹配')
     const row = wrapper.get('.travel-approval-row')
     expect(row.get('strong').text()).toBe(first.title)
-    expect(wrapper.get('[data-testid="general-approval-query-complete"]').text()).toContain('当前筛选 0 张')
+    expect(wrapper.findAll('.travel-approval-row')).toHaveLength(1)
+    expect(wrapper.get('[aria-live="polite"] .field-help').text()).toBe('当前已加载的审批中没有匹配结果')
     await row.get('input[type="checkbox"]').setValue(false)
     expect(wrapper.emitted('update:modelValue')?.at(-1)).toEqual([[]])
     expect(listGeneralApprovals).toHaveBeenCalledOnce()
@@ -730,7 +723,6 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     expect(wrapper.text()).toContain(last.title)
     expect(wrapper.text()).toContain('已达到本轮审批查询上限。请缩小日期范围后再查询。')
     expect(wrapper.text()).toContain('请求编号 synthetic-limit-reference')
-    expect(wrapper.text()).not.toContain('当前范围已查完')
     expect(wrapper.text()).not.toContain('重试查询')
     const picker = wrapper.getComponent({ name: 'ElDatePicker' })
     picker.vm.$emit('update:modelValue', ['2026-11-01', '2026-11-15'])
@@ -740,7 +732,7 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     expect(list).toHaveBeenLastCalledWith({
       processCode: types[0]!.processCode, from: '2026-11-01', to: '2026-11-15',
     }, expect.any(AbortSignal))
-    expect(wrapper.text()).toContain('当前范围已查完')
+    expect(wrapper.find('[data-testid="general-approval-query-count"]').exists()).toBe(false)
     expect(wrapper.text()).toContain(first.title)
     expect(wrapper.text()).not.toContain('synthetic-limit-reference')
   })
@@ -826,11 +818,17 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     expect(query.text()).toBe('查询审批')
     await query.trigger('click')
     await flushPromises()
-    expect(query.text()).toBe('刷新类别')
+    expect(query.text()).toBe('查询审批')
     expect(wrapper.getComponent({ name: 'ElSelect' }).props('modelValue')).toBe('')
     expect(wrapper.findAllComponents({ name: 'ElOption' })).toHaveLength(1)
+    expect(getGeneralApprovalTemplates).toHaveBeenLastCalledWith(expect.any(AbortSignal), true)
     expect(wrapper.text()).toContain('已选 1 张')
     expect(wrapper.text()).toContain(first.title)
+    expect(listGeneralApprovals).toHaveBeenCalledTimes(2)
+    await query.trigger('click')
+    await flushPromises()
+    expect(getGeneralApprovalTemplates).toHaveBeenCalledTimes(3)
+    expect(getGeneralApprovalTemplates).toHaveBeenLastCalledWith(expect.any(AbortSignal), true)
     expect(listGeneralApprovals).toHaveBeenCalledTimes(2)
   })
 
@@ -892,12 +890,11 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     try {
       await openPicker(wrapper)
       await flushPromises()
-      expect(wrapper.text()).toContain('当前范围已查完')
+      expect(wrapper.find('[data-testid="general-approval-query-count"]').exists()).toBe(false)
       vi.setSystemTime(new Date('2026-11-26T16:00:00Z'))
       document.dispatchEvent(new Event('visibilitychange'))
       await flushPromises()
       expect(wrapper.text()).not.toContain('默认日期范围已更新')
-      expect(wrapper.text()).not.toContain('当前范围已查完')
       expect(wrapper.text()).toContain('上次查询找到 1 张审批')
       expect(wrapper.text()).toContain(first.title)
       expect(wrapper.get('.travel-query-button').text()).toBe('查询审批')
@@ -915,7 +912,7 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     expect(listGeneralApprovals).toHaveBeenCalledTimes(2)
     expect(listGeneralApprovals).toHaveBeenLastCalledWith({ processCode: types[0]!.processCode, cursor: 'synthetic-page-2' }, expect.any(AbortSignal))
     expect(wrapper.text()).toContain(last.title)
-    expect(wrapper.text()).toContain('当前范围已查完')
+    expect(wrapper.find('[data-testid="general-approval-query-count"]').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('继续查找')
   })
 
@@ -928,13 +925,12 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     await flushPromises()
     expect(listGeneralApprovals).toHaveBeenCalledTimes(2)
     expect(wrapper.text()).toContain('正在查询')
-    expect(wrapper.text()).not.toContain('当前范围已查完')
     expect(wrapper.text()).toContain('已选 1 张')
     pending.resolve({ items: [last, first], complete: true })
     await flushPromises()
     expect(wrapper.findAll('.travel-approval-row')).toHaveLength(2)
     expect(wrapper.text()).toContain('已选 1 张')
-    expect(wrapper.text()).toContain('当前范围已查完')
+    expect(wrapper.find('[data-testid="general-approval-query-count"]').exists()).toBe(false)
   })
 
   it('keeps successful results on failure and retries from the failed cursor', async () => {
@@ -946,14 +942,13 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     await flushPromises()
     expect(wrapper.text()).toContain('合成查询连接中断')
     expect(wrapper.text()).toContain(first.title)
-    expect(wrapper.text()).not.toContain('当前范围已查完')
     await wrapper.findAll('button').find(button => button.text() === '重试查询')!.trigger('click')
     await flushPromises()
     expect(listGeneralApprovals).toHaveBeenCalledTimes(3)
     expect(listGeneralApprovals).toHaveBeenLastCalledWith({ processCode: types[0]!.processCode, cursor: 'synthetic-page-2' }, expect.any(AbortSignal))
     expect(wrapper.text()).toContain(first.title)
     expect(wrapper.text()).toContain(last.title)
-    expect(wrapper.text()).toContain('当前范围已查完')
+    expect(wrapper.find('[data-testid="general-approval-query-count"]').exists()).toBe(false)
   })
 
   it('shows an actionable directory permission error and recovers after permission is restored', async () => {
@@ -967,7 +962,6 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     await wrapper.setProps({ expanded: true })
     await flushPromises()
     expect(wrapper.text()).toContain(message)
-    expect(wrapper.text()).not.toContain('当前范围已查完')
     expect(wrapper.text()).not.toContain('当前查询范围内没有符合条件的审批')
     await wrapper.get('input[aria-label="搜索本人审批"]').setValue('采购')
     expect(getGeneralApprovalTemplates).toHaveBeenCalledOnce()
@@ -1042,7 +1036,6 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     await flushPromises()
     expect(listGeneralApprovals).toHaveBeenCalledTimes(2)
     expect(wrapper.text()).toContain('查询进度异常')
-    expect(wrapper.text()).not.toContain('当前范围已查完')
   })
 
   it('paginates the completed combined results without further API requests', async () => {
@@ -1055,7 +1048,6 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     await openPicker(wrapper, { modelValue: [approvals[0]!.processInstanceId], savedApprovals: [approvals[0]!] })
     await flushPromises()
     expect(listGeneralApprovals).toHaveBeenCalledTimes(3)
-    expect(wrapper.text()).toContain('共查到 25 张审批，当前筛选 25 张')
     expect(wrapper.findAll('.travel-approval-row')).toHaveLength(10)
     await wrapper.get('.el-pagination .btn-next').trigger('click')
     expect(wrapper.findAll('.travel-approval-row')).toHaveLength(10)
@@ -1082,7 +1074,6 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     expect(wrapper.text()).toContain('部分审批详情未能读取')
     expect(wrapper.text()).toContain(first.title)
     expect(wrapper.text()).toContain(last.title)
-    expect(wrapper.text()).not.toContain('当前范围已查完')
   })
 
   it('keeps each failed batch reason with its request number during refresh', async () => {
@@ -1265,7 +1256,7 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     expect(wrapper.get('.travel-approval-row').text()).toContain(selected.title)
     expect(wrapper.get('.travel-approval-row').text()).toContain('已关联')
     expect(wrapper.text()).toContain('单次查询最多 30 天')
-    expect(wrapper.find('[data-testid="general-approval-query-complete"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="general-approval-query-count"]').exists()).toBe(false)
     picker.vm.$emit('update:modelValue', ['2026-11-01', '2026-11-10'])
     await wrapper.findAll('button').find(button => button.text() === '查询审批')!.trigger('click')
     await flushPromises()

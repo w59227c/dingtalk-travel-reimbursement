@@ -376,7 +376,8 @@ describe('ReimburseView single-form OA flow', () => {
         businessId: 'SYNTHETIC-LATER', status: 'COMPLETED', result: 'agree', createdAt: '2026-11-10T02:00:00Z' }], complete: true })
       await flushPromises()
       expect(section.text()).toContain('合成后续命中')
-      expect(section.text()).toContain('当前范围已查完')
+      expect(section.attributes('aria-busy')).toBe('false')
+      expect(section.find('[data-testid="general-approval-query-progress"]').exists()).toBe(false)
     } finally { wrapper.unmount() }
   })
 

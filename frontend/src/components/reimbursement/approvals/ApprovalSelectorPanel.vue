@@ -21,8 +21,8 @@ const props = defineProps<{
   maxSelections?: number
   unavailableReason?: (row: Row) => string
   selectionHelp?: string
-  searchLabel?: string
   previousResults?: boolean
+  linkedOnlyEmptyDescription?: string
 }>()
 const dateRange = defineModel<ApprovalQueryRange>('dateRange', { required: true })
 const keyword = defineModel<string>('keyword', { required: true })
@@ -164,7 +164,7 @@ watch(pageCount, (count) => { page.value = Math.min(page.value, count) })
             :disabled="readonly"
             @click="emit('search')"
           >
-            {{ searchLabel || '查询审批' }}
+            查询审批
           </el-button>
         </div>
         <p class="travel-query-help">
@@ -182,17 +182,25 @@ watch(pageCount, (count) => { page.value = Math.min(page.value, count) })
         animated
         class="travel-result-loading"
       />
-      <el-empty
-        v-else-if="rows.length === 0"
-        class="approval-query-empty"
-        :description="emptyDescription"
-        :image-size="48"
-        :tabindex="general ? -1 : undefined"
-      >
-        <slot name="empty-actions" />
-      </el-empty>
+      <div :aria-live="general ? 'polite' : undefined">
+        <el-empty
+          v-if="!loading && rows.length === 0"
+          class="approval-query-empty"
+          :description="emptyDescription"
+          :image-size="48"
+          :tabindex="general ? -1 : undefined"
+        >
+          <slot name="empty-actions" />
+        </el-empty>
+        <p
+          v-else-if="linkedOnlyEmptyDescription"
+          class="field-help"
+        >
+          {{ linkedOnlyEmptyDescription }}
+        </p>
+      </div>
       <div
-        v-else
+        v-if="rows.length > 0"
         class="travel-approval-list"
         :tabindex="general ? -1 : undefined"
         :aria-label="general ? '可关联的本人审批' : '可关联的出差审批'"

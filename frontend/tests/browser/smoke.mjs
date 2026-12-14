@@ -1950,11 +1950,15 @@ async function approvalSelection(page, mobile) {
       }
       await section.locator('.approval-category-filter input:not(:disabled)').waitFor()
     }
+    const waitForResults = async () => {
+      await section.and(page.locator('[aria-busy="false"]')).waitFor()
+      assert.equal(await section.locator('.travel-query-alert').count(), 0)
+    }
     const choose = async name => {
       await section.locator('.approval-category-filter .el-select:visible').click()
       assert.equal(await page.getByRole('option', { name: '全部审批单', exact: true }).count(), 0)
       await page.getByRole('option', { name, exact: true }).click()
-      await section.getByTestId('general-approval-query-complete').waitFor()
+      await waitForResults()
     }
     const save = async row => {
       const response = page.waitForResponse(r => r.request().method() === 'PUT' && r.url().includes('/general-approvals'))
@@ -1967,6 +1971,8 @@ async function approvalSelection(page, mobile) {
     assert.equal(reads[0].code, null)
     assert.deepEqual((await reads[0].data).items, [])
     await choose('合成采购申请')
+    assert.equal(await section.getByTestId('general-approval-query-count').count(), 0)
+    assert.equal(await section.getByText(/已复用近/).count(), 0)
     const purchaseReads = reads.slice(1)
     assert(purchaseReads.length >= 2, 'The browser must follow the signed continuation automatically')
     assert.equal(new Set(purchaseReads.map(read => read.code)).size, 1)
@@ -2021,7 +2027,7 @@ async function approvalSelection(page, mobile) {
       await retry.and(section.locator('[aria-busy="true"]')).waitFor()
       assert(await retry.evaluate(button => button === document.activeElement))
       assert(await section.getByText(/请求编号 synthetic-refresh-timeout/).isVisible())
-      assert(await section.getByTestId('general-approval-reused').isVisible())
+      assert(await firstRow.isVisible())
       assertStablePosition(await elementTop(retry), retryTop, 'Partial approval retry during loading')
       assertStablePosition(await elementTop(firstRow), firstRowTop, 'First approval during a partial retry')
     } finally { retryPending.resolve() }
@@ -2032,7 +2038,7 @@ async function approvalSelection(page, mobile) {
     })
     const recoveryRowTop = await elementTop(firstRow)
     await page.keyboard.press('Enter')
-    await section.getByTestId('general-approval-query-complete').waitFor()
+    await waitForResults()
     await page.waitForFunction(() => Boolean(document.activeElement?.closest('[data-testid="general-approval-section"]')))
     if (mobile) {
       assertStablePosition(await elementTop(firstRow), recoveryRowTop, 'Approval reading position on recovery')
@@ -2060,9 +2066,11 @@ async function approvalSelection(page, mobile) {
     const afterDetailFailure = await approvalReads()
     assert.equal(afterDetailFailure.lists - beforeDetailFailure.lists, 7)
     assert.equal(afterDetailFailure.details - beforeDetailFailure.details, 122)
+    const beforeDetailRetry = reads.length
     await section.getByRole('button', { name: '重试查询', exact: true }).click()
-    await section.getByTestId('general-approval-query-complete').waitFor()
-    await section.getByTestId('general-approval-reused').waitFor()
+    await waitForResults()
+    const detailRetryResults = await Promise.all(reads.slice(beforeDetailRetry).map(read => read.data))
+    assert(detailRetryResults.some(result => result.reused))
     const afterDetailRetry = await approvalReads()
     assert.equal(afterDetailRetry.lists, afterDetailFailure.lists)
     // Retry the failed detail and recheck the foreign instance, which cannot be cached.
@@ -2086,7 +2094,7 @@ async function approvalSelection(page, mobile) {
     const beforeExpiry = reads.length
     expireNextContinuation = true
     await section.getByRole('button', { name: '查询审批', exact: true }).click()
-    await section.getByTestId('general-approval-query-complete').waitFor()
+    await waitForResults()
     const expiryReads = reads.slice(beforeExpiry)
     assert.equal(expiryReads[0].refresh, 'true')
     assert.equal(expiryReads[1].status, 422)
@@ -2134,7 +2142,7 @@ async function approvalSelection(page, mobile) {
       const response = page.waitForResponse(result => isApprovalQuery(result.request()))
       await section.getByRole('button', { name: '查询审批', exact: true }).click()
       assert((await response).ok())
-      await section.getByTestId('general-approval-query-complete').waitFor()
+      await waitForResults()
       assert.equal(dateQueries[0].searchParams.get('from'), from)
       assert.equal(dateQueries[0].searchParams.get('to'), to)
       assert(await restored.getByRole('checkbox').isChecked())
@@ -4769,6 +4777,7 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
   const originalViewport = page.viewportSize()
   if (mobile) await page.setViewportSize({ width: 320, height: originalViewport.height })
   dialog = await open()
+  await waitForDialogAnimation(dialog)
   const list = dialog.getByTestId('proof-material-list')
   assert.equal(await list.getByRole('checkbox').count(), 25)
   assert(await list.evaluate(el => el.scrollHeight > el.clientHeight && el.scrollWidth <= el.clientWidth + 1))

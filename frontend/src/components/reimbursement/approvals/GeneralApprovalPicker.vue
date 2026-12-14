@@ -49,10 +49,10 @@ const loading = ref(false)
 const loadingTemplates = ref(false)
 const templatesLoaded = ref(false)
 const complete = ref(false)
-const reusedResults = ref(false)
 const queryPolicy = ref<GeneralApprovalSearchResult['queryPolicy']>()
 const error = ref('')
-const queryComplete = computed(() => complete.value && !loading.value && !rangeChanged.value && !error.value)
+const showQueryStatus = computed(() => loading.value
+  || Boolean(activeRange.value && (rangeChanged.value || !complete.value || error.value)))
 const errorCode = ref('')
 const templateInvalid = computed(() => [
   'GENERAL_APPROVAL_TEMPLATE_UNAVAILABLE', 'GENERAL_APPROVAL_TEMPLATE_EXCLUDED',
@@ -97,7 +97,6 @@ const queryFeedback = computed(() => {
     type: dateError.value || error.value ? 'error' as const : 'warning' as const,
     details: dateError.value ? [] : failedBatchDescriptions.value,
     partial: !dateError.value && (incomplete.value || failedBatchDescriptions.value.length > 0),
-    reused: reusedResults.value,
     retry: !props.readonly && !queryNeedsAdjustment.value && !directoryLimitOnly.value,
     retryLabel: quotaExceeded.value ? '额度恢复后重试' : rateLimited.value ? '稍后重试'
       : processCode.value && !templateInvalid.value ? '重试查询' : '重新加载',
@@ -137,6 +136,13 @@ watch(() => displayedQueryFeedback.value?.retry, async (retry) => {
 const nextCursor = ref('')
 const items = ref<GeneralApproval[]>([])
 const queryItemIds = new Set<string>()
+const filteredItems = computed(() => items.value.filter(entry => (
+  !normalizedKeyword.value || [entry.title, entry.businessId,
+  ...(entry.summaryFields?.slice(0, 3).map(field => `${field.label} ${field.value}`) ?? []),
+].join(' ').toLowerCase().includes(normalizedKeyword.value)
+)))
+const noKeywordMatches = computed(() => Boolean(normalizedKeyword.value && items.value.length)
+  && filteredItems.value.length === 0)
 const emptyDescription = computed(() => {
   if (props.readonly) return '未关联审批'
   if (rangeChanged.value) {
@@ -157,6 +163,7 @@ const emptyDescription = computed(() => {
   if (incompleteReasons.value.includes('limit')) return '请缩小日期范围后再查询'
   if (directoryLimitOnly.value) return '当前类别暂无匹配审批，模板目录未读完'
   if (incomplete.value) return '审批查询未完成，请重新加载'
+  if (noKeywordMatches.value) return '当前已加载的审批中没有匹配结果'
   if (queryPolicy.value?.restricted) return '管理员设置的查询范围内暂无符合条件的审批'
   return '当前查询范围内没有符合条件的审批'
 })
@@ -181,11 +188,6 @@ function approvalRow(processInstanceId: string, entry: GeneralApproval | undefin
         ? '已关联 · 不符合当前筛选' : '已关联 · 不在当前查询结果中',
   }
 }
-const filteredItems = computed(() => items.value.filter(entry => (
-  !normalizedKeyword.value || [entry.title, entry.businessId,
-  ...(entry.summaryFields?.slice(0, 3).map(field => `${field.label} ${field.value}`) ?? []),
-].join(' ').toLowerCase().includes(normalizedKeyword.value)
-)))
 const rows = computed(() => [
   ...filteredItems.value.map(entry => approvalRow(entry.processInstanceId, entry, false)),
   ...props.modelValue.filter(id => !filteredItems.value.some(entry => entry.processInstanceId === id))
@@ -214,7 +216,6 @@ function resetResults(keepError = false): void {
   activeRange.value = null
   nextCursor.value = ''
   complete.value = false
-  reusedResults.value = false
   if (!keepError) {
     error.value = ''
     errorCode.value = ''
@@ -316,7 +317,6 @@ async function search(cursor?: string, refresh = false, recoverExpiredCursor = t
     queryItemIds.clear()
     incompleteReasons.value = []
     failedBatches.value = []
-    reusedResults.value = false
   }
   const range = activeRange.value
   if (!range) return
@@ -349,7 +349,6 @@ async function search(cursor?: string, refresh = false, recoverExpiredCursor = t
       if (!acceptsResponse()) return
       error.value = ''
       errorCode.value = ''
-      reusedResults.value ||= Boolean(response.reused)
       if (response.queryPolicy) queryPolicy.value = response.queryPolicy
       if (response.templates) templates.value = response.templates
       const byId = new Map(items.value.map(entry => [entry.processInstanceId, entry]))
@@ -486,10 +485,10 @@ onBeforeUnmount(() => { cancelSearch(); cancelTemplateLoad() })
     :loading="loading || loadingTemplates"
     :query-needs-adjustment="queryNeedsAdjustment"
     :empty-description="emptyDescription"
+    :linked-only-empty-description="complete && !showQueryStatus && !readonly && !filteredItems.length ? emptyDescription : undefined"
     :rows="rows"
     :selected-ids="selectedIds"
     :result-scope="resultScope"
-    :search-label="processCode ? '查询审批' : '刷新类别'"
     :max-selections="limit"
     selection-help="可关联本人发起的各状态审批，选中或取消后自动保存。"
     @day-change="queryDay = $event"
@@ -528,25 +527,18 @@ onBeforeUnmount(() => { cancelSearch(); cancelTemplateLoad() })
         按管理员设置的模板范围查询，部分审批类型已排除；已有审批关联保留。
       </p>
       <p
-        v-if="(previousQueryFeedback?.reused ?? reusedResults) && !rangeChanged && !readonly"
-        class="field-help"
-        data-testid="general-approval-reused"
-      >
-        已复用近 5 分钟内的审批目录或结果，点击「查询审批」可获取最新信息。
-      </p>
-      <p
-        v-if="loading || activeRange"
+        v-if="showQueryStatus"
         ref="queryStatus"
         class="field-help"
         role="status"
         tabindex="-1"
-        :data-testid="loading ? 'general-approval-query-progress' : queryComplete ? 'general-approval-query-complete' : 'general-approval-query-count'"
+        :data-testid="loading ? 'general-approval-query-progress' : 'general-approval-query-count'"
       >
         <template v-if="loading && !previousQueryFeedback">
           正在查询审批，已找到 {{ items.length }} 张，当前筛选 {{ filteredItems.length }} 张；结果仍在补充。
         </template>
         <template v-else>
-          {{ rangeChanged ? '上次查询找到' : queryComplete ? '当前范围已查完，共查到' : '已查到' }} {{ items.length }} 张审批，当前筛选 {{ filteredItems.length }} 张。
+          {{ rangeChanged ? '上次查询找到' : '已查到' }} {{ items.length }} 张审批，当前筛选 {{ filteredItems.length }} 张。
         </template>
       </p>
       <ActionableAlert
