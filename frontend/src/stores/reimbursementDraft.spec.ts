@@ -1741,6 +1741,35 @@ describe('persistent reimbursement draft store', () => {
     expect(store.downloadingPreview).toBe(false)
   })
 
+  it.each(['recover', 'fail-again', 'cancel', 'excel', 'invalid-source'] as const)(
+    'handles an unavailable bundle preview with a bounded retry (%s)', async scenario => {
+      const store = useReimbursementDraftStore()
+      store.currentDraft = draft('draft-1', 4)
+      const controller = new AbortController()
+      const kind = scenario === 'excel' ? 'excel' : 'bundle'
+      const code = scenario === 'invalid-source' ? 'REIMBURSEMENT_BUNDLE_SOURCE_INVALID' : 'DOCUMENT_PREVIEW_UNAVAILABLE'
+      const error = new ReportedApiError(code, '暂时无法预览', 'synthetic-preview-unavailable')
+      const preview = vi.mocked(getReimbursementAttachmentPreview).mockReset().mockImplementationOnce(async () => {
+        if (scenario === 'cancel') controller.abort()
+        throw error
+      })
+      const pdf = new Blob(['%PDF-1.7'], { type: 'application/pdf' })
+      if (scenario === 'recover') preview.mockResolvedValueOnce(pdf)
+      if (scenario === 'fail-again') preview.mockRejectedValueOnce(error)
+
+      const result = store.readAttachmentPreview(kind, controller.signal)
+      if (scenario === 'recover') await expect(result).resolves.toBe(pdf)
+      else if (scenario === 'cancel') await expect(result).rejects.toMatchObject({ name: 'AbortError' })
+      else await expect(result).rejects.toBe(error)
+
+      const retried = scenario === 'recover' || scenario === 'fail-again'
+      expect(preview).toHaveBeenCalledTimes(retried ? 2 : 1)
+      if (retried) expect(preview.mock.calls[1]).toEqual(preview.mock.calls[0])
+      expect(preview.mock.calls[0]?.slice(0, 3)).toEqual(['draft-1', 4, kind])
+      expect(store.downloadingPreview).toBe(false)
+    },
+  )
+
   it.each(['attachment', 'native'])('handles cancellation triggered by adopting a newer revision during %s preview', async mode => {
     const store = useReimbursementDraftStore()
     store.currentDraft = draft()

@@ -1613,7 +1613,15 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
 
   function readAttachmentPreview(kind: 'excel' | 'bundle', signal: AbortSignal): Promise<Blob | undefined> {
     return runSavedPreview(
-      (draftId, revision, active) => getReimbursementAttachmentPreview(draftId, revision, kind, active),
+      async (draftId, revision, active) => {
+        try {
+          return await getReimbursementAttachmentPreview(draftId, revision, kind, active)
+        } catch (error) {
+          if (kind !== 'bundle' || apiErrorCode(error) !== 'DOCUMENT_PREVIEW_UNAVAILABLE') throw error
+          if (active.aborted) throw new DOMException('已取消附件预览', 'AbortError')
+          return getReimbursementAttachmentPreview(draftId, revision, kind, active)
+        }
+      },
       { signal },
     )
   }

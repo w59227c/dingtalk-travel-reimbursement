@@ -1409,8 +1409,21 @@ async function previewGeneratedAttachments(context, fixture, csrfToken) {
       }
       // A totals recalculation must not intercept the click. Check delivery before rendering.
       const path = fixture.drafts[previewKind].path + '/attachment-preview/' + (workbook ? 'excel' : 'bundle')
+      let firstResponse = true
       const [preview] = await Promise.all([
-        page.waitForResponse(response => response.url().endsWith(path) && response.request().method() === 'POST'),
+        page.waitForResponse(async response => {
+          if (!response.url().endsWith(path) || response.request().method() !== 'POST') return false
+          if (!firstResponse) return true
+          firstResponse = false
+          if (!workbook && response.status() === 503) {
+            const body = await response.json().catch(() => null)
+            if (body?.error?.code === 'DOCUMENT_PREVIEW_UNAVAILABLE') {
+              console.log(`Bundle preview at ${width}px received DOCUMENT_PREVIEW_UNAVAILABLE, waiting for one retry`)
+              return false
+            }
+          }
+          return true
+        }),
         checkDingTalk ? trigger.press('Enter') : trigger.click(),
       ])
       await assertPdfPreview(preview, `Generate ${name} preview at ${width}px`)
@@ -4711,11 +4724,10 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
     await opener.focus()
     await opener.press('Enter')
     const preview = page.getByRole('dialog', { name: /票据预览.*合成付款凭证/ })
-    await preview.waitFor()
+    await preview.getByTestId('receipt-preview-page').waitFor()
     await page.keyboard.press('Escape')
     await preview.waitFor({ state: 'hidden' })
-    await page.waitForFunction(label => document.activeElement?.getAttribute('aria-label') === label,
-      '预览 合成付款凭证.png')
+    await opener.and(dialog.locator(':focus')).waitFor()
     assert.equal(await checkbox.isChecked(), false)
     await proofRow.click()
     assert(await checkbox.isChecked())
@@ -4789,10 +4801,13 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
   await dialog.getByText('未找到匹配的付款凭证', { exact: true }).waitFor()
   assert((await list.boundingBox()).height < manyResults.height / 2)
   assertStablePosition(await elementTop(search), searchTop, 'Material search with no results')
+  const unfilteredProof = list.getByRole('checkbox', { name: '合成付款凭证.png', exact: true })
   await search.fill('')
+  await unfilteredProof.waitFor({ state: 'attached' })
   assertStablePosition(await elementTop(search), searchTop, 'Material search after clearing the filter')
   await search.fill('127.50')
-  await page.waitForFunction(() => document.querySelectorAll('[data-testid="proof-material-list"] input[type=checkbox]').length === 24)
+  await unfilteredProof.waitFor({ state: 'detached' })
+  assert.equal(await list.getByRole('checkbox').count(), 24)
   await list.locator('label').last().click()
   const initialUrl = page.url()
   await search.press('Enter')
@@ -4904,8 +4919,8 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
   void unlinkSave.catch(() => {})
   await materialEditor.getByRole('button', { name: '解除本笔关联', exact: true }).click()
   assert((await unlinkSave).ok())
-  await page.waitForFunction(() => document.activeElement?.matches('.expense-item-card__description')
-    && document.activeElement.textContent.includes('合成打印耗材'))
+  await materialEditor.waitFor({ state: 'hidden' })
+  await page.locator('.expense-item-card__description:focus').filter({ hasText: /^合成打印耗材$/u }).waitFor()
   const unlinked = await data(await context.request.get(draft.path))
   assert.deepEqual(unlinked.input.items[0].paymentProofFileIds ?? [], [])
   assert.deepEqual(unlinked.input.items[1].paymentProofFileIds, [draft.proofId])
