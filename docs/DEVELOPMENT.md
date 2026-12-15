@@ -36,9 +36,9 @@
 
 ## 本地文件与清理
 
-本机 `.env`、SQLite 数据、上传材料、OCR 模型和依赖目录均已忽略。`make clean` 清理 Python
-缓存、`frontend/dist` 及仓库根目录的 `node_modules`。业务数据、模型、`backend/.venv` 和
-`frontend/node_modules` 留在原路径。
+在仓库根目录运行 `make clean`，清理 pytest、Ruff 和 Python 字节码缓存，以及 `frontend/dist` 和根目录的 `node_modules`。
+本机 `.env`、SQLite 数据、上传材料、OCR 模型、`backend/.venv` 和 `frontend/node_modules` 均已被 Git 忽略，清理时会保留。
+
 临时导出的企业模板或诊断数据必须使用 `*.private.json` 或 `production-oa-*.json` 文件名，
 这两类文件会在全仓库范围内被 Git 忽略，并从前后端 Docker 构建上下文排除。私密文件请放在源码和静态资源目录之外。Vite 开发服务额外拒绝这两种命名，构建不整目录复制 `public/`，只保留 `/project-icon.png`。新增静态资源优先从源码显式导入。
 

@@ -3,7 +3,7 @@ import { materialUploadNeedsOcr, needsLocalUploadAction, type BatchFile, type Du
 import { apiErrorCode, apiErrorMessage, withRequestId, splitRequestError } from '@/api/errors'
 import { useExpenseStore } from '@/stores/expense'
 import { useReimbursementDraftStore } from '@/stores/reimbursementDraft'
-import type { ReimbursementAttachmentKind, ReimbursementDraftFile, ReimbursementDraftFileRole } from '@/types/reimbursements'
+import type { ReimbursementAttachmentKind, ReimbursementDraftFile } from '@/types/reimbursements'
 import { attachmentKindLabels, formatFileSize } from '@/utils/receiptFiles'
 import {
   captureVerticalScroll,
@@ -183,20 +183,18 @@ export function useMaterialUploads(
 
   async function onDurableSelection(
     event: Event,
-    role: ReimbursementDraftFileRole,
-    attachmentKind: ReimbursementAttachmentKind = 'other',
-    autoClassify = false,
+    attachmentKind: ReimbursementAttachmentKind,
+    autoClassify: boolean,
     options: DurableSelectionOptions = {},
   ): Promise<void> {
     const input = event.target as HTMLInputElement
     const files = [...(input.files ?? [])]
     input.value = ''
-    await processDurableFiles(files, role, attachmentKind, autoClassify, options)
+    await processDurableFiles(files, attachmentKind, autoClassify, options)
   }
 
   async function processDurableFiles(
     files: File[],
-    role: ReimbursementDraftFileRole,
     attachmentKind: ReimbursementAttachmentKind,
     autoClassify: boolean,
     options: DurableSelectionOptions = {},
@@ -236,6 +234,7 @@ export function useMaterialUploads(
     if (options.itineraryEditorRevision !== undefined) {
       itineraryBatchEditorRevision.value = files.length > 1 ? options.itineraryEditorRevision : null
     }
+    const role = 'ATTACHMENT_ONLY'
     const batchNeedsOcr = materialUploadNeedsOcr({ role, attachmentKind, autoClassify })
     const unresolvedUploads = batchFiles.value.filter(needsLocalUploadAction)
     const selectedEntries: BatchFile[] = files.map((file, index) => ({

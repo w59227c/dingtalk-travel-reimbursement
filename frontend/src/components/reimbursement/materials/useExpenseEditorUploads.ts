@@ -80,7 +80,7 @@ export function useExpenseEditorUploads(form: ExpenseItemForm, uploads: EditorUp
     const selected = [...(input.files ?? [])]
     input.value = ''
     if (!target || (target.revision !== null && itineraryAssociationSlots(target.revision) === undefined)) return
-    await processDurableFiles(selected, 'ATTACHMENT_ONLY', 'itinerary', false, {
+    await processDurableFiles(selected, 'itinerary', false, {
       manualItineraryAssociation: target.revision !== null,
       itineraryEditorRevision: target.revision ?? undefined,
     })
@@ -108,7 +108,7 @@ export function useExpenseEditorUploads(form: ExpenseItemForm, uploads: EditorUp
       return
     }
     try {
-      await onDurableSelection(event, 'ATTACHMENT_ONLY', 'other', false, { manualReceiptTarget: target })
+      await onDurableSelection(event, 'other', false, { manualReceiptTarget: target })
     } catch (error) {
       shortNotice.error(readableOperationError(error, '文件上传失败，请重试'))
     }
@@ -134,7 +134,7 @@ export function useExpenseEditorUploads(form: ExpenseItemForm, uploads: EditorUp
       (event.target as HTMLInputElement).value = ''
       return
     }
-    await onDurableSelection(event, 'ATTACHMENT_ONLY', kind, false, { target })
+    await onDurableSelection(event, kind, false, { target })
   }
 
   function isCurrentEditorUpload({ manualReceiptTarget, itineraryEditorRevision, target }: DurableSelectionOptions): boolean {

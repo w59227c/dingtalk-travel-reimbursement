@@ -1914,10 +1914,10 @@ describe('ExpenseItemsCard durable files', () => {
     wrapper.unmount()
   })
 
-  it('pipelines automatic classification while explicit other attachments upload without OCR', async () => {
+  it('pipelines automatic classification while explicit payment proofs upload without OCR', async () => {
     const expense = useExpenseStore()
     expense.categories = [
-      { id: 'rail_fare', name: '火车票', order: 1, manualSelectable: true },
+      { id: 'local_transport', name: '市内交通', order: 1, manualSelectable: true },
     ]
     const drafts = useReimbursementDraftStore()
     drafts.currentDraft = draft()
@@ -1929,17 +1929,16 @@ describe('ExpenseItemsCard durable files', () => {
           `file-${revision}`,
           file.name,
           options?.role ?? 'EXPENSE_SOURCE',
+          { attachmentKind: options?.attachmentKind ?? 'other' },
         ),
       }),
     )
     vi.mocked(recognizeReimbursementDraftFile).mockImplementation(
       async (_draftId, fileId, input) => {
         const uploaded = drafts.files.find((file) => file.id === fileId)!
-        return {
-          draftId: 'draft-1',
-          revision: input.expectedRevision,
-          file: recognizedFile(fileId, uploaded.name),
-        }
+        const file = recognizedFile(fileId, uploaded.name, '600.00')
+        Object.assign(file.ocrResult, { categoryId: 'local_transport', categoryName: '市内交通', type: 'ride_hailing' })
+        return { draftId: 'draft-1', revision: input.expectedRevision, file }
       },
     )
     const wrapper = mount(ExpenseItemsCard, {
@@ -1951,8 +1950,10 @@ describe('ExpenseItemsCard durable files', () => {
       new File(['b'], '发票二.jpg', { type: 'image/jpeg' }),
     ])
     await flushPromises()
-    await selectFiles(wrapper, 'durable-attachment-input', [
-      new File(['c'], '行程单.pdf', { type: 'application/pdf' }),
+    await openProofPicker(wrapper)
+    await wrapper.get('[data-testid="proof-picker-upload"]').trigger('click')
+    await selectFiles(wrapper, 'durable-payment-proof-input', [
+      new File(['c'], '付款凭证.pdf', { type: 'application/pdf' }),
     ])
     await flushPromises()
 
@@ -1961,7 +1962,7 @@ describe('ExpenseItemsCard durable files', () => {
     ])).toEqual([
       [1, '发票一.pdf', 'ATTACHMENT_ONLY'],
       [2, '发票二.jpg', 'ATTACHMENT_ONLY'],
-      [3, '行程单.pdf', 'ATTACHMENT_ONLY'],
+      [3, '付款凭证.pdf', 'ATTACHMENT_ONLY'],
     ])
     expect(vi.mocked(recognizeReimbursementDraftFile).mock.calls.map((call) => [
       call[1], call[2].expectedRevision,
@@ -1971,8 +1972,8 @@ describe('ExpenseItemsCard durable files', () => {
     ])
     expect(expense.items.map((item) => item.id)).toEqual(['ocr-file-1', 'ocr-file-2'])
     expect(drafts.currentDraft?.revision).toBe(4)
-    expect(wrapper.text()).toContain('行程单.pdf')
-    expect(wrapper.text()).toContain('其他材料')
+    expect(wrapper.text()).toContain('付款凭证.pdf')
+    expect(drafts.files.find(file => file.id === 'file-3')?.attachmentKind).toBe('payment_proof')
     expect(wrapper.text()).toContain('发票一.pdf 的行程')
     expect(wrapper.find('[aria-label="预览票据 发票一.pdf"]').exists()).toBe(true)
     expect(wrapper.findAll('.receipt-row').some((row) => row.text().includes('发票一.pdf'))).toBe(false)
@@ -2907,16 +2908,21 @@ describe('ExpenseItemsCard durable files', () => {
     )
 
     drafts.currentDraft!.status = 'REVIEW_READY'
-    await selectFiles(wrapper, 'durable-attachment-input', [
-      new File(['a'], '行程单.pdf', { type: 'application/pdf' }),
+    vi.mocked(recognizeReimbursementDraftFile).mockResolvedValueOnce({
+      draftId: 'draft-1', revision: 10,
+      file: serverFile('file-2', '补充材料.pdf', 'ATTACHMENT_ONLY', { ocrStatus: 'COMPLETE' }),
+    })
+    await selectFiles(wrapper, 'durable-expense-input', [
+      new File(['a'], '补充材料.pdf', { type: 'application/pdf' }),
     ])
     await flushPromises()
     expect(uploadReimbursementDraftFile).toHaveBeenCalledWith(
       'draft-1',
       9,
-      expect.objectContaining({ name: '行程单.pdf' }),
-      expect.objectContaining({ role: 'ATTACHMENT_ONLY' }),
+      expect.objectContaining({ name: '补充材料.pdf' }),
+      expect.objectContaining({ role: 'ATTACHMENT_ONLY', autoClassify: true }),
     )
+    expect(wrapper.text()).toContain('其他材料')
 
     drafts.currentDraft!.status = 'REVIEW_READY'
     const sourceRow = wrapper.findAll('.expense-table-row').find((row) =>
@@ -2967,7 +2973,7 @@ describe('ExpenseItemsCard durable files', () => {
         expect(button.attributes('title')).toBe(reason)
       }
       expect(wrapper.get('[data-testid="durable-expense-input"]').attributes('disabled')).toBeDefined()
-      expect(wrapper.get('[data-testid="durable-attachment-input"]').attributes('disabled')).toBeDefined()
+      for (const input of wrapper.findAll('input[type="file"]')) expect(input.attributes('disabled')).toBeDefined()
 
       await flushPromises()
       const sourceRow = wrapper.findAll('.expense-table-row').find((row) =>
@@ -3036,8 +3042,7 @@ describe('ExpenseItemsCard durable files', () => {
     }
     expect(wrapper.get('[data-testid="durable-expense-input"]').attributes())
       .toHaveProperty('disabled')
-    expect(wrapper.get('[data-testid="durable-attachment-input"]').attributes())
-      .toHaveProperty('disabled')
+    for (const input of wrapper.findAll('input[type="file"]')) expect(input.attributes('disabled')).toBeDefined()
 
     await selectFiles(wrapper, 'durable-expense-input', [
       new File(['a'], '禁止上传.pdf', { type: 'application/pdf' }),

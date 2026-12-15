@@ -25,6 +25,7 @@
 | 要查什么 | 文档 |
 | --- | --- |
 | 本地开发、钉钉联调和浏览器回归 | [开发说明](DEVELOPMENT.md) · [组合浏览器回归](DEVELOPMENT.md#组合浏览器回归) |
+| 清理本地缓存和构建产物 | [清理范围与保留文件](DEVELOPMENT.md#本地文件与清理) |
 | 报销流程、工作区一致性与实现约束 | [报销与钉钉 OA 技术参考](TECHNICAL_REFERENCE.md) |
 | 提交回查、文件清理和历史兼容 | [状态机与恢复](TECHNICAL_REFERENCE.md#状态机重试和崩溃恢复) · [文件生命周期](TECHNICAL_REFERENCE.md#文件保留和清理规则) · [数据库版本](TECHNICAL_REFERENCE.md#数据库版本与历史兼容) |
 | 本系统接口、钉钉调用和计量 | [API 参考](API_REFERENCE.md) |

@@ -1161,6 +1161,13 @@ describe('ReimburseView single-form OA flow', () => {
       if (kind === 'payment_proof') {
         await wrapper.findAll('button').find((button) => button.text() === '关联付款凭证')!.trigger('click')
         await wrapper.get('[data-testid="proof-picker-upload"]').trigger('click')
+      } else {
+        vi.mocked(recognizeReimbursementDraftFile).mockImplementationOnce(async (draftId, id, request) => {
+          const file = server.files.find(entry => entry.id === id)!
+          file.ocrStatus = 'COMPLETE'
+          return { draftId, revision: request.expectedRevision, file }
+        })
+        await visibleButton(wrapper, '上传报销材料').trigger('click')
       }
       window.dispatchEvent(new Event('focus'))
       document.dispatchEvent(new Event('visibilitychange'))
@@ -1169,11 +1176,12 @@ describe('ReimburseView single-form OA flow', () => {
         await flushPromises()
       }
       const input = wrapper.get<HTMLInputElement>(kind === 'payment_proof'
-        ? '[data-testid="durable-payment-proof-input"]' : '[data-testid="durable-attachment-input"]')
+        ? '[data-testid="durable-payment-proof-input"]' : '[data-testid="durable-expense-input"]')
       Object.defineProperty(input.element, 'files', { configurable: true, value: [selectedFile] })
       await input.trigger('change')
       await flushPromises()
       expect(uploadReimbursementDraftFile).toHaveBeenCalledOnce()
+      expect(recognizeReimbursementDraftFile).toHaveBeenCalledTimes(kind === 'payment_proof' ? 0 : 1)
       expect(drafts.files.some((file) => file.name === selectedFile.name)).toBe(true)
       if (kind === 'payment_proof') {
         expect(expense.items[0]!.paymentProofFileIds ?? []).toEqual([])

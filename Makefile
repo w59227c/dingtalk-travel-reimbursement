@@ -91,12 +91,12 @@ verify: backend-test backend-lint frontend-test frontend-lint frontend-build com
 
 deploy-check: compose-config nginx-policy-check ocr-models-check
 
-# Remove only reproducible development artifacts. Runtime databases, uploaded
-# files, OCR models, virtual environments, and installed Node dependencies are
-# intentionally preserved.
+# Limit cache removal to source directories. Preserve runtime data, models,
+# backend/.venv and frontend/node_modules.
 clean:
-	rm -rf .ruff_cache backend/.pytest_cache backend/.ruff_cache frontend/dist node_modules
-	find backend/app backend/migrations backend/tests scripts -type d -name __pycache__ -prune -exec rm -rf {} +
+	rm -rf .pytest_cache .ruff_cache backend/.pytest_cache backend/.ruff_cache
+	rm -rf frontend/dist node_modules
+	find backend/app backend/migrations backend/scripts backend/tests scripts -type d -name __pycache__ -prune -exec rm -rf {} +
 
 dev:
 	$(MAKE) -j2 dev-backend dev-frontend

@@ -56,7 +56,6 @@ const emit = defineEmits<{ 'refresh-draft': [event: MouseEvent]; 'refresh-materi
 const expense = useExpenseStore()
 const drafts = useReimbursementDraftStore()
 const durableExpenseInput = ref<HTMLInputElement | null>(null)
-const durableAttachmentInput = ref<HTMLInputElement | null>(null)
 const materialEditorVisible = ref(false)
 const expenseItemsHeading = ref<HTMLElement | null>(null)
 
@@ -194,7 +193,7 @@ async function onReceiptDrop(event: DragEvent): Promise<void> {
   if (!isReceiptFileDrag(event) || !event.dataTransfer) return
   event.preventDefault()
   if (!showFileDrop.value) return
-  await processDurableFiles([...event.dataTransfer.files], 'ATTACHMENT_ONLY', 'other', true)
+  await processDurableFiles([...event.dataTransfer.files], 'other', true)
 }
 const newItemDisabledReason = computed(() => {
   if (durableMutationDisabledReason.value) return durableMutationDisabledReason.value
@@ -322,17 +321,7 @@ async function removeItem(id: string): Promise<void> {
           :accept="props.mobile ? undefined : '.jpg,.jpeg,.png,.pdf,image/jpeg,image/png,application/pdf'"
           multiple
           :disabled="Boolean(durableActionDisabledReason)"
-          @change="onDurableSelection($event, 'ATTACHMENT_ONLY', 'other', true)"
-        >
-        <input
-          ref="durableAttachmentInput"
-          data-testid="durable-attachment-input"
-          hidden
-          type="file"
-          :accept="props.mobile ? undefined : '.jpg,.jpeg,.png,.pdf,image/jpeg,image/png,application/pdf'"
-          multiple
-          :disabled="Boolean(durableActionDisabledReason)"
-          @change="onDurableSelection($event, 'ATTACHMENT_ONLY')"
+          @change="onDurableSelection($event, 'other', true)"
         >
         <p
           v-if="headerActionHelp && !props.submitted"
