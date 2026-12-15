@@ -3,7 +3,7 @@ import importlib.util
 import json
 from subprocess import CalledProcessError, CompletedProcess
 from threading import Barrier
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -189,7 +189,7 @@ def test_release_uses_current_attempt_and_verified_pair(publisher, tested, tmp_p
     }
     publish = Mock(return_value=refs)
     monkeypatch.setattr(publisher, "push_tested_images", publish)
-    publisher.main()
+    publisher.push_release()
     tag = f"sha-{'a' * 40}-1234-2"
     publish.assert_called_once_with(tested, REPOSITORIES, tag)
     assert json.loads((tmp_path / "release.json").read_text()) == {
@@ -199,3 +199,44 @@ def test_release_uses_current_attempt_and_verified_pair(publisher, tested, tmp_p
         "image_tag": tag,
         "model_manifest_sha256": hashlib.sha256(b"{}").hexdigest(),
     }
+
+
+@pytest.fixture
+def verified_release(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    refs = {
+        "backend_image": REPOSITORIES["backend"] + "@sha256:" + "a" * 64,
+        "web_image": REPOSITORIES["web"] + "@sha256:" + "b" * 64,
+    }
+    (tmp_path / "release.json").write_text(json.dumps(refs))
+    return refs
+
+
+@pytest.mark.parametrize("tag", ["main", "v1.2.3"])
+def test_promotes_verified_digests_and_checks_each_tag(
+    publisher, verified_release, monkeypatch, tag
+):
+    promote = Mock()
+    inspect = Mock(side_effect=[(ref.split("@")[1], "config") for ref in verified_release.values()])
+    monkeypatch.setattr(publisher, "run", promote)
+    monkeypatch.setattr(publisher, "inspect_image", inspect)
+
+    publisher.promote_release(tag)
+
+    create = ["docker", "buildx", "imagetools", "create", "--prefer-index=false", "--tag"]
+    assert promote.call_args_list == [
+        call([*create, f"{repo}:{tag}", verified_release[f"{service}_image"]], check=True)
+        for service, repo in REPOSITORIES.items()
+    ]
+    assert inspect.call_args_list == [
+        call(f"docker://{repo}:{tag}") for repo in REPOSITORIES.values()
+    ]
+
+
+def test_wrong_promoted_digest_stops_before_next_tag(publisher, verified_release, monkeypatch):
+    promote = Mock()
+    monkeypatch.setattr(publisher, "run", promote)
+    monkeypatch.setattr(publisher, "inspect_image", Mock(return_value=("wrong", "config")))
+    with pytest.raises(SystemExit, match="Promoted .*backend.* differs"):
+        publisher.promote_release("main")
+    promote.assert_called_once()

@@ -1,5 +1,6 @@
 """Publish the two verified OCI archives without recompressing their layers."""
 
+import argparse
 import hashlib
 import json
 import os
@@ -11,6 +12,7 @@ from subprocess import PIPE, check_output, run
 from time import sleep
 
 SERVICES = ("backend", "web")
+RELEASE = Path("release.json")
 
 
 def inspect_image(source: str) -> tuple[str, str]:
@@ -68,7 +70,7 @@ def push_tested_images(
         return dict(pool.map(upload, SERVICES))
 
 
-def main() -> None:
+def push_release() -> None:
     repository = os.environ["GITHUB_REPOSITORY"]
     revision = os.environ["GITHUB_SHA"]
     release_tag = f"sha-{revision}-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
@@ -83,8 +85,38 @@ def main() -> None:
         "image_tag": release_tag,
         **push_tested_images(tested, repositories, release_tag),
     }
-    Path("release.json").write_text(json.dumps(release, indent=2) + "\n", encoding="utf-8")
+    RELEASE.write_text(json.dumps(release, indent=2) + "\n", encoding="utf-8")
+
+
+def promote_release(tag: str) -> None:
+    release = json.loads(RELEASE.read_text(encoding="utf-8"))
+    for service in SERVICES:
+        # Promote only the exact digest verified in the push step, even on a rerun.
+        source = release[f"{service}_image"]
+        repository, expected_digest = source.rsplit("@", 1)
+        reference = f"{repository}:{tag}"
+        run(
+            [
+                "docker",
+                "buildx",
+                "imagetools",
+                "create",
+                "--prefer-index=false",
+                "--tag",
+                reference,
+                source,
+            ],
+            check=True,
+        )
+        digest, _ = inspect_image(f"docker://{reference}")
+        if digest != expected_digest:
+            raise SystemExit(f"Promoted {reference} differs from {source}")
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("phase", choices=("push", "promote"))
+    if parser.parse_args().phase == "push":
+        push_release()
+    else:
+        promote_release(os.environ["GITHUB_REF_NAME"])
