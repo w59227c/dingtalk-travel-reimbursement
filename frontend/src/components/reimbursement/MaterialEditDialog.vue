@@ -1,11 +1,11 @@
 <script setup lang="ts">
+import { attachmentKindLabels } from '@/utils/materialKinds'
 import { computed, nextTick, ref, watch } from 'vue'
 import ActionableAlert from '@/components/ActionableAlert.vue'
 import PendingActionButton from '@/components/PendingActionButton.vue'
 import type { MaterialEdits } from '@/types/materialDetails'
 import type { ReimbursementDraftFile } from '@/types/reimbursements'
 import { requiresSinglePageInvoice } from '@/utils/expenseProofs'
-import { attachmentKindLabels } from '@/utils/receiptFiles'
 import { materialFieldError, materialForm, materialFormEdits, materialForms, materialPurpose, type MaterialField, type MaterialForm, type MaterialPurpose } from '@/utils/materialDetails'
 import ExpenseReceiptReviewLayout from './ExpenseReceiptReviewLayout.vue'
 import MaterialMetadataFields from './MaterialMetadataFields.vue'

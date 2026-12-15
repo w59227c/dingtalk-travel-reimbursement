@@ -1,7 +1,19 @@
+import { attachmentKindLabels } from '@/utils/materialKinds'
 import type { ReceiptUploadLimits } from '@/types/auth'
 import { isItineraryOcrResult } from '@/types/receipts'
-import type { ReimbursementAttachmentKind, ReimbursementDraftFile } from '@/types/reimbursements'
+import type { ReimbursementDraftFile } from '@/types/reimbursements'
 import { effectiveMaterialDetails, itineraryDateText } from '@/utils/materialDetails'
+
+const receiptImageExtensions = ['.jpg', '.jpeg', '.png']
+const receiptExtensions = [...receiptImageExtensions, '.pdf']
+export const RECEIPT_EXTENSIONS = receiptExtensions.join(',')
+export const RECEIPT_ACCEPT = [RECEIPT_EXTENSIONS, 'image/jpeg', 'image/png', 'application/pdf'].join(',')
+
+export function receiptFileKind(name: string): 'image' | 'pdf' | undefined {
+  const extension = name.slice(name.lastIndexOf('.')).toLowerCase()
+  if (receiptImageExtensions.includes(extension)) return 'image'
+  if (extension === '.pdf') return 'pdf'
+}
 
 export interface MaterialRecognitionStatus {
   error: string
@@ -25,10 +37,6 @@ export function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`
   if (bytes < 1024 * 1024) return `${Number((bytes / 1024).toFixed(1))} KiB`
   return `${Number((bytes / (1024 * 1024)).toFixed(1))} MiB`
-}
-
-export const attachmentKindLabels: Record<ReimbursementAttachmentKind, string> = {
-  itinerary: '行程单', payment_proof: '付款凭证', hotel_bill: '住宿明细', waybill: '运单明细', other: '其他材料',
 }
 
 export function proofAmountText(amount: string | null | undefined): string {

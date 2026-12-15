@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { RECEIPT_EXTENSIONS, receiptFileKind } from '@/utils/receiptFiles'
+import { attachmentKindLabels } from '@/utils/materialKinds'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
 import CopyableReference from '@/components/CopyableReference.vue'
@@ -47,9 +49,9 @@ function diagnosticWarningMessage(code: string): string {
 }
 const materialNames: Record<string, string> = {
   expense: '费用票据',
-  itinerary: '行程单',
-  payment_proof: '付款凭证',
-  hotel_bill: '住宿明细',
+  itinerary: attachmentKindLabels.itinerary,
+  payment_proof: attachmentKindLabels.payment_proof,
+  hotel_bill: attachmentKindLabels.hotel_bill,
   unknown: '用途待确认',
 }
 
@@ -76,12 +78,13 @@ function choose(event: Event): void {
   const selected = (event.target as HTMLInputElement).files?.[0]
   clear()
   if (!selected) return
-  if (!/\.(jpe?g|png|pdf)$/i.test(selected.name)) {
+  const kind = receiptFileKind(selected.name)
+  if (!kind) {
     fileError.value = '请选择 JPG、PNG 或单页 PDF'
     return
   }
   file.value = selected
-  if (/\.(jpe?g|png)$/i.test(selected.name)) preview.value = URL.createObjectURL(selected)
+  if (kind === 'image') preview.value = URL.createObjectURL(selected)
 }
 watch([() => auth.session?.user.userId, () => auth.isAdmin], clear, { flush: 'sync' })
 onBeforeUnmount(clear)
@@ -142,7 +145,7 @@ async function run(): Promise<void> {
         <input
           ref="input"
           type="file"
-          accept=".jpg,.jpeg,.png,.pdf"
+          :accept="RECEIPT_EXTENSIONS"
           aria-label="诊断票据文件"
           hidden
           @change="choose"

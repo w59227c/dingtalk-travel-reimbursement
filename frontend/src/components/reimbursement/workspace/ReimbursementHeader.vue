@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { settingsPath } from '@/router/locations'
 import { ArrowLeft } from '@element-plus/icons-vue'
 import { computed, nextTick, ref, watch } from 'vue'
 import PendingActionButton from '@/components/PendingActionButton.vue'
@@ -82,7 +83,7 @@ watch(() => props.switchDisabled, async (disabled) => {
         >
           <RouterLink
             v-if="auth.isAdmin"
-            :to="mobile ? '/m/settings' : '/admin/settings'"
+            :to="settingsPath(mobile)"
             class="hero-link"
           >
             系统设置

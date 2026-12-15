@@ -1,3 +1,4 @@
+import { reimbursementPath, settingsPath, settingsSectionHash, templateTabFromHash } from './locations'
 import { createRouter, createWebHistory, START_LOCATION } from 'vue-router'
 
 import { pinia } from '@/pinia'
@@ -15,7 +16,7 @@ const router = createRouter({
     const readingAnchor = consumeSettingsReadingAnchor(to.hash)
     if (readingAnchor && from.name === to.name) return
     const saved = from === START_LOCATION ? savedSettingsScroll() : undefined
-    const hash = saved ? `#${saved.sectionId}` : to.hash === '#general-oa-template' ? '#oa-template-catalog' : to.hash
+    const hash = saved ? `#${saved.sectionId}` : settingsSectionHash(to.hash)
     if (!hash) return
     const directory = document.querySelector<HTMLElement>('.settings-section-nav')
     if (!directory || !Array.from(directory.querySelectorAll('a')).some(link => link.getAttribute('href') === hash)) return
@@ -28,28 +29,28 @@ const router = createRouter({
   },
   routes: [
     {
-      path: '/',
+      path: reimbursementPath(false),
       name: 'reimburse',
       component: ReimburseView,
     },
     {
-      path: '/m',
+      path: reimbursementPath(true),
       name: 'mobile-reimburse',
       component: ReimburseView,
       props: { mobile: true },
     },
     {
-      path: '/admin/settings',
+      path: settingsPath(false),
       name: 'admin-settings',
       component: loadSettingsView,
-      props: (route) => ({ initialTemplateTab: route.hash === '#general-oa-template' ? 'general' : 'travel' }),
+      props: (route) => ({ initialTemplateTab: templateTabFromHash(route.hash) }),
       meta: { requiresAdmin: true },
     },
     {
-      path: '/m/settings',
+      path: settingsPath(true),
       name: 'mobile-admin-settings',
       component: loadSettingsView,
-      props: (route) => ({ mobile: true, initialTemplateTab: route.hash === '#general-oa-template' ? 'general' : 'travel' }),
+      props: (route) => ({ mobile: true, initialTemplateTab: templateTabFromHash(route.hash) }),
       meta: { requiresAdmin: true },
     },
     {

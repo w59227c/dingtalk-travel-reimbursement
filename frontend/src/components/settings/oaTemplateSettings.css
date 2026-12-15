@@ -1,9 +1,3 @@
-.oa-template-card {
-  margin: 0;
-  border-radius: 8px;
-}
-
-.oa-template-heading,
 .oa-template-section-heading,
 .oa-travel-profile-heading {
   display: flex;
@@ -12,38 +6,19 @@
   gap: 16px;
 }
 
-.oa-template-heading h2,
 .oa-template-section h3 {
   margin: 0;
 }
 
-.oa-template-heading p,
 .oa-template-section-heading p {
   margin: 6px 0 0;
   color: var(--el-text-color-secondary);
   line-height: 1.6;
 }
 
-.oa-template-status {
-  display: flex;
-  flex: 0 0 auto;
-  align-items: center;
-  gap: 8px;
-  color: var(--el-text-color-secondary);
-  font-size: var(--expense-font-size-supporting);
-}
-
 .oa-template-alert {
   margin-bottom: 16px;
 }
-
-.oa-template-read-result {
-  position: relative;
-  isolation: isolate;
-  margin-bottom: 16px;
-}
-
-.oa-template-read-result > .oa-template-schema-summary { margin: 8px 0 0; }
 
 .oa-template-section + .oa-template-section {
   margin-top: 24px;
@@ -117,7 +92,6 @@
 }
 
 @media (max-width: 720px) {
-  .oa-template-heading,
   .oa-template-section-heading {
     flex-direction: column;
   }

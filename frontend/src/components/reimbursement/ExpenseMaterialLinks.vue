@@ -1,10 +1,11 @@
 <script setup lang="ts">
+import { type ProofKind } from '@/utils/materialKinds'
 import { computed } from 'vue'
 import ExpenseMaterialGroup from './ExpenseMaterialGroup.vue'
 import ExpenseMaterialFile from './ExpenseMaterialFile.vue'
 import type { ExpenseItem } from '@/types/expenses'
 import type { ReimbursementDraftFile } from '@/types/reimbursements'
-import { hasCourierInvoice, isCourierExpense, linkedExpenseProofs, missingExpenseMaterials } from '@/utils/expenseProofs'
+import { PAYMENT_PROOF_THRESHOLD_YUAN, hasCourierInvoice, isCourierExpense, linkedExpenseProofs, missingExpenseMaterials } from '@/utils/expenseProofs'
 import { effectiveMaterialDetails } from '@/utils/materialDetails'
 import { durableOcrSummary, proofAmountText, type MaterialRecognitionStatus, type MaterialRecovery } from '@/utils/receiptFiles'
 
@@ -27,7 +28,7 @@ const emit = defineEmits<{
   retry: [file: ReimbursementDraftFile, event: MouseEvent]
   reconcile: [event: MouseEvent]
   purpose: [file: ReimbursementDraftFile]
-  manage: [kind: 'payment_proof' | 'hotel_bill' | 'waybill']
+  manage: [kind: ProofKind]
   itinerary: []
 }>()
 const missing = computed(() => missingExpenseMaterials(props.item, props.files, { allowPurged: props.allowPurged }))
@@ -181,7 +182,7 @@ function hotelSummary(file: ReimbursementDraftFile): string {
         </el-button>
       </template>
       <p
-        v-if="missing.includes('住宿明细')"
+        v-if="missing.includes('hotel_bill')"
         class="material-needed"
         data-testid="hotel-bill-needed"
       >
@@ -225,7 +226,7 @@ function hotelSummary(file: ReimbursementDraftFile): string {
       </ExpenseMaterialFile>
     </ExpenseMaterialGroup>
     <ExpenseMaterialGroup
-      v-if="missing.includes('行程单') && !hasItinerarySuggestion"
+      v-if="missing.includes('itinerary') && !hasItinerarySuggestion"
       label="行程单"
     >
       <template
@@ -248,7 +249,7 @@ function hotelSummary(file: ReimbursementDraftFile): string {
       </p>
     </ExpenseMaterialGroup>
     <ExpenseMaterialGroup
-      v-if="missing.includes('付款凭证') || paymentFiles.length"
+      v-if="missing.includes('payment_proof') || paymentFiles.length"
       label="付款凭证"
       :count="paymentFiles.length || undefined"
       data-testid="payment-proof-group"
@@ -269,11 +270,11 @@ function hotelSummary(file: ReimbursementDraftFile): string {
         </el-button>
       </template>
       <p
-        v-if="missing.includes('付款凭证')"
+        v-if="missing.includes('payment_proof')"
         class="material-needed"
         data-testid="payment-proof-needed"
       >
-        待补付款凭证 · 本笔超过 500 元
+        待补付款凭证 · 本笔超过 {{ PAYMENT_PROOF_THRESHOLD_YUAN }} 元
       </p>
       <ExpenseMaterialFile
         v-for="file in paymentFiles"

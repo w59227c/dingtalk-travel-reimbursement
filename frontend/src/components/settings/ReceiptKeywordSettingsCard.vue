@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import SettingsLoadError from './SettingsLoadError.vue'
 import ActionableAlert from '@/components/ActionableAlert.vue'
 import { Close } from '@element-plus/icons-vue'
 import { ElMessageBox } from 'element-plus'
@@ -279,22 +280,11 @@ async function remove(mapping: ReceiptKeywordMapping): Promise<void> {
         市内交通费分为通用、网约车和出租车。最终选定的交通类型为网约车时，需关联行程单。
       </p>
     </div>
-    <ActionableAlert
+    <SettingsLoadError
       v-if="loadError"
       :message="loadError"
-      omit-retry-hint
-      class="admin-load-error"
-    >
-      <template #actions>
-        <el-button
-          link
-          type="primary"
-          @click="load"
-        >
-          重新加载
-        </el-button>
-      </template>
-    </ActionableAlert>
+      @retry="load"
+    />
     <div
       v-else
       class="settings-keyword-groups"

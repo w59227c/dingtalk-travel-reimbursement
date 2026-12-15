@@ -1,8 +1,8 @@
+import { expenseProofFields } from '@/utils/materialKinds'
 import { computed, type ComputedRef } from 'vue'
 import { useExpenseStore } from '@/stores/expense'
 import type { ExpenseItem } from '@/types/expenses'
 import type { ReimbursementDraftFile } from '@/types/reimbursements'
-import { expenseProofFields } from '@/utils/expenseProofs'
 import { suggestItineraries } from '@/utils/itineraryMatching'
 
 export type ExpenseMaterials = ReturnType<typeof useExpenseMaterials>

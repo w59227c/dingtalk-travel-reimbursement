@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { reimbursementPath, settingsHash, TEMPLATE_CATALOG_ID, type TemplateTab } from '@/router/locations'
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { shortNotice } from '@/utils/shortNotice'
 import { ElMessageBox } from 'element-plus'
@@ -22,7 +23,7 @@ const router = inject(routerKey, undefined)
 
 const props = withDefaults(defineProps<{
   mobile?: boolean
-  initialTemplateTab?: 'travel' | 'general'
+  initialTemplateTab?: TemplateTab
 }>(), {
   mobile: false,
   initialTemplateTab: 'travel',
@@ -89,7 +90,7 @@ const settingsSections = [
   { id: 'app-display', label: '应用显示' },
   { id: 'admin-permissions', label: '管理员权限' },
   { id: 'reimbursement-delegation', label: '代报权限' },
-  { id: 'oa-template-catalog', label: 'OA 模板目录' },
+  { id: TEMPLATE_CATALOG_ID, label: 'OA 模板目录' },
   { id: 'general-approval-query-policy', label: '普通费用审批范围' },
   { id: 'subsidy-rates', label: '补助标准' },
   { id: 'attendance-calendar', label: '节假日与调休' },
@@ -166,8 +167,7 @@ watch([settingsNavigation, settingsNavigationPanel, settingsContent], ([navigati
     if (!trackReadingPosition || settingsScrollTargets.has(content)) return
     rememberScroll()
     const route = router?.currentRoute.value
-    const hash = activeSection.value === 'oa-template-catalog' && templateTab.value === 'general'
-      ? '#general-oa-template' : `#${activeSection.value}`
+    const hash = settingsHash(activeSection.value, templateTab.value)
     if (!confirmingLeave && route?.meta.requiresAdmin && route.hash === window.location.hash && route.hash !== hash) {
       void router?.replace({ path: route.path, query: route.query, hash, state: { settingsReadingAnchor: hash } })
         .then(failure => { if (!failure) rememberScroll() })
@@ -233,7 +233,7 @@ watch(activeSection, async () => {
       class="settings-navigation-panel"
     >
       <RouterLink
-        :to="props.mobile ? '/m' : '/'"
+        :to="reimbursementPath(props.mobile)"
         class="settings-back-link"
       >
         <span aria-hidden="true">←</span>
@@ -270,13 +270,13 @@ watch(activeSection, async () => {
             :mobile="props.mobile"
           />
           <el-card
-            id="oa-template-catalog"
+            :id="TEMPLATE_CATALOG_ID"
             shadow="never"
             class="settings-config-card oa-template-catalog"
             role="region"
             aria-labelledby="oa-template-catalog-title"
             tabindex="-1"
-            @focus="activeSection = 'oa-template-catalog'"
+            @focus="activeSection = TEMPLATE_CATALOG_ID"
           >
             <template #header>
               <div class="settings-card-heading">

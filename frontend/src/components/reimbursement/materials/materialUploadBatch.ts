@@ -1,8 +1,8 @@
+import { attachmentKindLabels } from '@/utils/materialKinds'
 import type { ExpenseItem } from '@/types/expenses'
 import type { ReimbursementAttachmentKind, ReimbursementDraftFile, ReimbursementDraftFileRole } from '@/types/reimbursements'
 import type { ExpenseMaterialFocus } from '@/utils/expenseReview'
 import { MAX_EXPENSE_MATERIALS_PER_KIND, isUnresolvedExpenseSourceFile, needsMaterialConfirmation, requiresSinglePageInvoice } from '@/utils/expenseProofs'
-import { attachmentKindLabels } from '@/utils/receiptFiles'
 import type { ProofUploadTarget } from '../useExpenseMaterialPicker'
 
 export interface ManualReceiptTarget { draftId: string; editorRevision: number }

@@ -1,6 +1,6 @@
 <script setup lang="ts">
+import { type ProofKind } from '@/utils/materialKinds'
 import { computed } from 'vue'
-import { type ProofKind } from '../useExpenseMaterialPicker'
 import ExpenseItemActions from '../ExpenseItemActions.vue'
 import ExpenseItemCategory from '../ExpenseItemCategory.vue'
 import ExpenseItemMaterials from '../ExpenseItemMaterials.vue'

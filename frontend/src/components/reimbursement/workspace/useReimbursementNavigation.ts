@@ -1,3 +1,4 @@
+import { reimbursementPath, settingsPath } from '@/router/locations'
 import { ElMessageBox } from 'element-plus'
 import { computed, onBeforeUnmount, onMounted } from 'vue'
 import { onBeforeRouteLeave, useRouter, type RouteLocationNormalized } from 'vue-router'
@@ -36,7 +37,7 @@ export function useReimbursementNavigation(editor: ReimbursementEditor) {
   onBeforeRouteLeave(async (to) => {
     confirmedTemplateLeave = undefined
     const enteringTemplateSettings = auth.isAdmin && templateNeedsAdmin.value
-      && to.matched.at(-1)?.path === (props.mobile ? '/m/settings' : '/admin/settings')
+      && to.matched.at(-1)?.path === settingsPath(props.mobile)
     const hasFailedUploads = Boolean(localUploadFailureReason.value)
     const operationBlock = navigationWorkBlock(enteringTemplateSettings)
     if (operationBlock) {
@@ -101,7 +102,7 @@ export function useReimbursementNavigation(editor: ReimbursementEditor) {
   // Router permission checks and lazy page loading can yield after the leave guard.
   const stopCheckingNavigation = router.beforeResolve((to, from) => {
     const source = from.matched.at(-1)
-    if (source?.path !== (props.mobile ? '/m' : '/') || source === to.matched.at(-1)) return true
+    if (source?.path !== reimbursementPath(props.mobile) || source === to.matched.at(-1)) return true
     const allowDiscard = to === confirmedTemplateLeave && formReadOnly.value && templateNeedsAdmin.value
     const reason = navigationWorkBlock(allowDiscard)
       || (!allowDiscard && drafts.currentDraft && hasUnsavedUserChanges.value

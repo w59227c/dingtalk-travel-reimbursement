@@ -309,7 +309,7 @@ export function useReimbursementRecords(
           drafts.reset()
           expense.reset()
           pendingNewApproval.value = null
-          mobileStep.value = 0
+          mobileStep.value = 'basics'
           return
         }
         if (!await openEditableReimbursement(false, context) || !workspaceReader.accepts(context)) return
@@ -328,7 +328,7 @@ export function useReimbursementRecords(
       await showWorkspaceReimbursement(loaded.draft)
       if (!workspaceReader.accepts(context) || drafts.currentDraft?.id !== latest.id) return
       pendingNewApproval.value = latest.id === origin.draftId ? origin.pendingApproval : null
-      mobileStep.value = latest.id === origin.draftId ? origin.mobileStep : 0
+      mobileStep.value = latest.id === origin.draftId ? origin.mobileStep : 'basics'
       await nextTick()
       if (workspaceReader.accepts(context)) scrollToWorkspaceStart()
     } catch (error) {

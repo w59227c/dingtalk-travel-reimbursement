@@ -1,8 +1,9 @@
+import { expenseProofFields } from '@/utils/materialKinds'
 import { computed, ref, type Ref } from 'vue'
 import { useExpenseStore } from '@/stores/expense'
 import type { ExpenseItem } from '@/types/expenses'
 import type { ReimbursementDraftFile } from '@/types/reimbursements'
-import { MAX_EXPENSE_MATERIALS_PER_KIND, expenseProofFields, hasCourierInvoice, unlinkedProofLabel } from '@/utils/expenseProofs'
+import { MAX_EXPENSE_MATERIALS_PER_KIND, hasCourierInvoice, unlinkedProofLabel } from '@/utils/expenseProofs'
 import { firstVisibleWorkspaceAction, workspaceViewport } from '@/utils/visibleAction'
 
 /** Select an expense for an unlinked proof, from the desktop menu or mobile dialog. */

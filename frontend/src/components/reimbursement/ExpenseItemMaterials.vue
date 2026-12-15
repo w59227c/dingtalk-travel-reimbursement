@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { type ProofKind } from '@/utils/materialKinds'
 import { computed } from 'vue'
 import RequestErrorMessage from '@/components/RequestErrorMessage.vue'
 import type { ExpenseItem } from '@/types/expenses'
@@ -41,7 +42,7 @@ defineEmits<{
   retry: [file: ReimbursementDraftFile, event: MouseEvent]
   reconcile: [event: MouseEvent]
   purpose: [file: ReimbursementDraftFile]
-  manage: [kind: 'payment_proof' | 'hotel_bill' | 'waybill']
+  manage: [kind: ProofKind]
 }>()
 
 const itineraries = computed(() => props.files.filter(file => props.item.itineraryFileIds?.includes(file.id)))

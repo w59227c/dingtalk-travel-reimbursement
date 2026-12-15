@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import MaterialFileInput from './materials/MaterialFileInput.vue'
 import { Refresh } from '@element-plus/icons-vue'
 import { computed, nextTick, ref, useId, watch } from 'vue'
 import ActionableAlert from '@/components/ActionableAlert.vue'
@@ -14,7 +15,7 @@ import MaterialEditDialog from './MaterialEditDialog.vue'
 import { useExpenseStore } from '@/stores/expense'
 import { useReimbursementDraftStore } from '@/stores/reimbursementDraft'
 import type { ReimbursementDraftFile } from '@/types/reimbursements'
-import { isActiveProof } from '@/utils/expenseProofs'
+import { PAYMENT_PROOF_THRESHOLD_YUAN, isActiveProof } from '@/utils/expenseProofs'
 import { sameEditableDraft, useMaterialOperations } from './materials/useMaterialOperations'
 import { useMaterialRecognition } from './materials/useMaterialRecognition'
 import { useMaterialRemoval } from './materials/useMaterialRemoval'
@@ -55,7 +56,7 @@ const emit = defineEmits<{ 'refresh-draft': [event: MouseEvent]; 'refresh-materi
 
 const expense = useExpenseStore()
 const drafts = useReimbursementDraftStore()
-const durableExpenseInput = ref<HTMLInputElement | null>(null)
+const durableExpenseInput = ref<InstanceType<typeof MaterialFileInput>>()
 const materialEditorVisible = ref(false)
 const expenseItemsHeading = ref<HTMLElement | null>(null)
 
@@ -226,7 +227,7 @@ const uploadDescriptionId = computed(() => {
 
 function chooseReceiptFiles(): void {
   if (props.readonly) return
-  durableExpenseInput.value?.click()
+  durableExpenseInput.value?.open()
 }
 
 function openMaterialPreview(file: ReimbursementDraftFile) {
@@ -313,16 +314,13 @@ async function removeItem(id: string): Promise<void> {
             上传报销材料
           </el-button>
         </div>
-        <input
+        <MaterialFileInput
           ref="durableExpenseInput"
           data-testid="durable-expense-input"
-          hidden
-          type="file"
-          :accept="props.mobile ? undefined : '.jpg,.jpeg,.png,.pdf,image/jpeg,image/png,application/pdf'"
-          multiple
+          :mobile="props.mobile"
           :disabled="Boolean(durableActionDisabledReason)"
           @change="onDurableSelection($event, 'other', true)"
-        >
+        />
         <p
           v-if="headerActionHelp && !props.submitted"
           :id="headerActionHelpId"
@@ -402,7 +400,7 @@ async function removeItem(id: string): Promise<void> {
     </ActionableAlert>
     <el-alert
       v-if="!props.submitted"
-      description="每份材料一个文件，可批量上传。住宿需附明细。除火车票外，单张票据超过 500 元需附付款凭证。"
+      :description="`每份材料一个文件，可批量上传。住宿需附明细。除火车票外，单张票据超过 ${PAYMENT_PROOF_THRESHOLD_YUAN} 元需附付款凭证。`"
       :type="fileDragActive ? 'primary' : 'info'"
       :closable="false"
       show-icon

@@ -2,6 +2,8 @@ import { http } from './http'
 import type { ApiEnvelope } from '@/types/auth'
 import type { GeneralApprovalTemplate } from '@/types/reimbursements'
 
+const QUERY_POLICY_TIMEOUT_MS = 120_000
+
 export interface GeneralApprovalQueryPolicy {
   excludedTemplates: GeneralApprovalTemplate[]
   revision: string
@@ -22,7 +24,7 @@ export async function getGeneralApprovalQueryPolicy(signal?: AbortSignal): Promi
 
 export async function getGeneralApprovalQueryTemplates(signal?: AbortSignal, refresh = false): Promise<GeneralApprovalQueryDirectory> {
   const response = await http.post<ApiEnvelope<GeneralApprovalQueryDirectory>>('/admin/general-approval-query-templates', undefined, {
-    signal, timeout: 120_000, ...(refresh ? { params: { refresh: true } } : {}),
+    signal, timeout: QUERY_POLICY_TIMEOUT_MS, ...(refresh ? { params: { refresh: true } } : {}),
   })
   return response.data.data
 }
@@ -32,6 +34,6 @@ export async function updateGeneralApprovalQueryPolicy(
 ): Promise<GeneralApprovalQueryPolicy> {
   const response = await http.put<ApiEnvelope<GeneralApprovalQueryPolicy>>('/admin/general-approval-query-policy', {
     excludedProcessCodes, expectedRevision: revision,
-  }, { signal, timeout: 120_000 })
+  }, { signal, timeout: QUERY_POLICY_TIMEOUT_MS })
   return response.data.data
 }

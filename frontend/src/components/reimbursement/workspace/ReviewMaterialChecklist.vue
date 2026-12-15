@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { attachmentKindLabels } from '@/utils/materialKinds'
 import { computed, nextTick, watch } from 'vue'
 import ActionableAlert from '@/components/ActionableAlert.vue'
 import { useReimbursementDraftStore } from '@/stores/reimbursementDraft'
@@ -30,7 +31,7 @@ const materialChecklistGroups = computed(() => [
       key: item.id,
       label: item.description || '费用明细',
       amount: item.amount,
-      reason: `缺${missing.join('、')}`,
+      reason: `缺${missing.map(kind => attachmentKindLabels[kind]).join('、')}`,
       target: { itemId: item.id },
     })),
   },

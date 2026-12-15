@@ -83,15 +83,16 @@ describe('hotel stay details', () => {
   const bill = { id: 'hotel-1', status: 'ACTIVE', role: 'ATTACHMENT_ONLY', attachmentKind: 'hotel_bill' } as ReimbursementDraftFile
   const expense = (amount: string) => ({ category: 'lodging', amount, hotelBillFileIds: ['hotel-1'] }) as ExpenseItem
   it('requires details at any amount and independent payment proof above 500', () => {
-    expect(missingExpenseMaterials(expense('1.00'), [])).toEqual(['住宿明细'])
+    expect(missingExpenseMaterials(expense('1.00'), [])).toEqual(['hotel_bill'])
     expect(missingExpenseMaterials(expense('500.00'), [bill])).toEqual([])
-    expect(missingExpenseMaterials(expense('500.01'), [bill])).toEqual(['付款凭证'])
+    expect(missingExpenseMaterials(expense('500.01'), [])).toEqual(['payment_proof', 'hotel_bill'])
+    expect(missingExpenseMaterials(expense('500.01'), [bill])).toEqual(['payment_proof'])
   })
   it('rejects deleted, wrong-purpose and unconfirmed files', () => {
     for (const file of [
       { ...bill, status: 'PURGED' }, { ...bill, attachmentKind: 'payment_proof' },
       { ...bill, materialClassification: { status: 'needs_confirmation' } },
-    ]) expect(missingExpenseMaterials(expense('20.00'), [file as ReimbursementDraftFile])).toContain('住宿明细')
+    ]) expect(missingExpenseMaterials(expense('20.00'), [file as ReimbursementDraftFile])).toContain('hotel_bill')
   })
   it('allows manually confirmed details despite failed OCR', () => {
     const manual = { ...bill, ocrStatus: 'FAILED', materialClassification: { status: 'confirmed' } } as ReimbursementDraftFile

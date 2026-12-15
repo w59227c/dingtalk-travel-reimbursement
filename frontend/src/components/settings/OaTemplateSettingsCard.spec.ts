@@ -17,6 +17,8 @@ import type {
   OaTemplateCatalogInspection,
 } from '@/types/oa'
 import { deferred } from '@/tests/deferred'
+import { usableMappings } from './oaTemplateMappings'
+import { isValidProcessCode } from './oaTemplateSettings'
 import OaTemplateSettingsCard from './OaTemplateSettingsCard.vue'
 import SettingsAdminView from '@/views/SettingsAdminView.vue'
 import { useAuthStore } from '@/stores/auth'
@@ -236,6 +238,26 @@ async function changeSelect(
   select!.vm.$emit('change', value)
   await flushPromises()
 }
+
+describe('OA template configuration', () => {
+  it('accepts process codes up to 128 characters and rejects blanks and invalid characters', () => {
+    const code = 'Proc_1-'.padEnd(128, 'a')
+    expect(isValidProcessCode(code)).toBe(true)
+    for (const invalid of ['', 'PROC A', 'PROC/1', code + 'a']) expect(isValidProcessCode(invalid)).toBe(false)
+  })
+
+  it('preserves explicit optional omissions and avoids guessing company or budget from a single unrelated label', () => {
+    const schema = reimbursementSchema()
+    for (const component of schema.components) {
+      if (['company', 'budgetCode'].some(key => component.compatibleLogicalFields.includes(key))) {
+        component.label = '其他选项'
+      }
+    }
+    const fields = reimbursementFields.map(field => field.key === 'description' ? { ...field, required: false } : field)
+    const mappings = usableMappings(schema, fields, { description: '' }, { description: reimbursementMappings.description! })
+    expect(mappings).toMatchObject({ company: '', budgetCode: '', description: '', startDate: reimbursementMappings.startDate })
+  })
+})
 
 describe('OaTemplateSettingsCard', () => {
   afterEach(() => vi.restoreAllMocks())

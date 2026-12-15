@@ -1,3 +1,4 @@
+import { expenseProofFields } from '@/utils/materialKinds'
 import axios from 'axios'
 import { defineStore } from 'pinia'
 import { computed, reactive, ref, shallowRef } from 'vue'
@@ -21,7 +22,7 @@ import type {
   ReimbursementDraftFile,
 } from '@/types/reimbursements'
 import { receiptOcrResult } from '@/types/reimbursements'
-import { evidenceRailType, expenseProofFields, isCourierExpense, isRailExpense, linkedExpenseProofs } from '@/utils/expenseProofs'
+import { evidenceRailType, isCourierExpense, isRailExpense, linkedExpenseProofs } from '@/utils/expenseProofs'
 import { itineraryConfirmationWarnings, matchItineraries } from '@/utils/itineraryMatching'
 import { MAX_REIMBURSEMENT_CENTS, centsToMoney, moneyToCents } from '@/utils/money'
 import { DEFAULT_RECEIPT_LIMITS } from '@/utils/receiptFiles'

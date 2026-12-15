@@ -1,10 +1,11 @@
+import { attachmentKindLabels } from '@/utils/materialKinds'
 import { computed, nextTick, ref } from 'vue'
 import { materialUploadNeedsOcr, needsLocalUploadAction, type BatchFile, type DurableSelectionOptions, type EditorUploadTargets } from './materialUploadBatch'
 import { apiErrorCode, apiErrorMessage, withRequestId, splitRequestError } from '@/api/errors'
 import { useExpenseStore } from '@/stores/expense'
 import { useReimbursementDraftStore } from '@/stores/reimbursementDraft'
 import type { ReimbursementAttachmentKind, ReimbursementDraftFile } from '@/types/reimbursements'
-import { attachmentKindLabels, formatFileSize } from '@/utils/receiptFiles'
+import { formatFileSize } from '@/utils/receiptFiles'
 import {
   captureVerticalScroll,
   firstVisibleDialogAction,

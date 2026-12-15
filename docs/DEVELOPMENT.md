@@ -14,6 +14,12 @@
 | 预览原件、费用单与票据汇总 | `preview/` | `reimbursement/` 校验预览内容，`materials/` 处理附件，共用渲染程序在服务根目录 |
 | 核对与提交、异常恢复 | `submission/` 展示状态，`workspace/` 协调操作 | `submission/` 负责本地提交、恢复与清理，`oa/` 负责钉钉审批创建与回查 |
 
+前端扩展同一类功能时，先确认哪些规则由各入口共用。
+
+- 新增材料用途时，在 [materialKinds.ts](../frontend/src/utils/materialKinds.ts) 核对用途标识、显示名和关联字段，在 [expenseProofs.ts](../frontend/src/utils/expenseProofs.ts) 维护材料要求。业务判断使用标识，中文名称只用于显示。
+- 调整手机办理步骤时，用 [useReimbursementViewport.ts](../frontend/src/components/reimbursement/workspace/useReimbursementViewport.ts) 中的步骤标识定位，避免把差旅和普通费用的步骤序号写进校验逻辑。
+- 员工查询复用 [EmployeeDirectorySearch.vue](../frontend/src/components/EmployeeDirectorySearch.vue)，选择与确认由各弹窗处理。两类 OA 模板共用 [OaTemplateCard.vue](../frontend/src/components/settings/OaTemplateCard.vue) 展示读取状态，分别维护字段校验和保存条件。
+
 前端单测与被测文件放在一起，跨页面流程在 `frontend/src/views/` 回归。后端测试在 `backend/tests/` 下按上述五个服务目录归类。票面识别、数据库迁移和系统级检查分别放在 `ocr/`、`migrations/` 和 `system/`。共用文件位置由 [tests.paths](../backend/tests/paths.py) 提供，合成样本放在 `fixtures/`。
 
 编写后端测试时，优先从 `tests.helpers` 复用以下数据和准备步骤。

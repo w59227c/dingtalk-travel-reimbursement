@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import MaterialFileInput from './MaterialFileInput.vue'
+import { attachmentKindLabels, editorProofKinds } from '@/utils/materialKinds'
 import { type ButtonInstance } from 'element-plus'
 import { computed, nextTick, ref, useId, watch } from 'vue'
 import ActionableAlert from '@/components/ActionableAlert.vue'
@@ -18,13 +20,12 @@ import ProofMaterialList from '../ProofMaterialList.vue'
 import type { ExpenseMaterials } from './useExpenseMaterials'
 import { useExpenseStore } from '@/stores/expense'
 import type { ReimbursementDraftFile } from '@/types/reimbursements'
-import { attachmentKindLabels } from '@/utils/receiptFiles'
 import { MAX_EXPENSE_MATERIALS_PER_KIND } from '@/utils/expenseProofs'
 import { recognizedItinerarySource } from '@/utils/itineraryMatching'
 import { shortNotice } from '@/utils/shortNotice'
 import { type EditorUploads } from './useMaterialUploads'
 import { useExpenseEditorUploads } from './useExpenseEditorUploads'
-import { editorProofKinds, useExpenseItemForm } from './useExpenseItemForm'
+import { useExpenseItemForm } from './useExpenseItemForm'
 
 const props = defineProps<{
   mobile: boolean
@@ -58,7 +59,7 @@ const {
   manualReceiptBatchEntries, hasFailedManualReceiptUploads,
 } = form
 const {
-  durableItineraryInput, bindProofInput, manualReceiptInput,
+  durableItineraryInput, proofInputs, manualReceiptInput,
   onItinerarySelection, onProofSelection, onManualReceiptSelection,
   chooseItineraryFiles, chooseManualReceiptFiles, chooseProofFiles,
   manualReceiptUploadReason, itineraryUploadReason, proofUploadDisabledReason,
@@ -187,28 +188,23 @@ defineExpose({
 </script>
 
 <template>
-  <input
+  <MaterialFileInput
     ref="durableItineraryInput"
     data-testid="durable-itinerary-input"
-    hidden
-    type="file"
-    :accept="props.mobile ? undefined : '.jpg,.jpeg,.png,.pdf,image/jpeg,image/png,application/pdf'"
-    multiple
+    :mobile="props.mobile"
     :disabled="Boolean(durableActionDisabledReason)"
     @change="onItinerarySelection"
-  >
-  <input
+  />
+  <MaterialFileInput
     v-for="kind in editorProofKinds"
     :key="kind"
-    :ref="element => bindProofInput(kind, element)"
+    ref="proofInputs"
+    :kind="kind"
     :data-testid="`durable-${kind.replace('_', '-')}-input`"
-    hidden
-    type="file"
-    :accept="props.mobile ? undefined : '.jpg,.jpeg,.png,.pdf,image/jpeg,image/png,application/pdf'"
-    multiple
+    :mobile="props.mobile"
     :disabled="Boolean(durableActionDisabledReason)"
     @change="onProofSelection($event, kind)"
-  >
+  />
 
   <MaterialAssociationDialog
     ref="associationDialog"
@@ -462,16 +458,13 @@ defineExpose({
             class="expense-material-field"
             tabindex="-1"
           >
-            <input
+            <MaterialFileInput
               ref="manualReceiptInput"
               data-testid="manual-receipt-input"
-              hidden
-              type="file"
-              :accept="props.mobile ? undefined : '.jpg,.jpeg,.png,.pdf,image/jpeg,image/png,application/pdf'"
-              multiple
+              :mobile="props.mobile"
               :disabled="Boolean(durableActionDisabledReason)"
               @change="onManualReceiptSelection"
-            >
+            />
             <ExpenseFileSelect
               v-model="editor.receiptAttachmentFileIds"
               v-bind="inputAttrs"

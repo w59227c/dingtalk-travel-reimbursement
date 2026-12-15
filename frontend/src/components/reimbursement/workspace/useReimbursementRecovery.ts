@@ -12,6 +12,8 @@ import type { ReimbursementFormInput } from './useReimbursementFormInput'
 import type { ReimbursementSaving } from './useReimbursementSaving'
 import type { ReimbursementViewport } from './useReimbursementViewport'
 
+const RECOVERY_POLL_INTERVAL_MS = 3_000
+
 /** Retry recovery and follow a pending material copy until the original scope or draft changes. */
 interface RecoveryContext {
   session: ReimbursementSession
@@ -142,11 +144,11 @@ export function useReimbursementRecovery(context: RecoveryContext) {
         }
         finally {
           if (acceptsRefresh()) {
-            recoveryRefreshTimer = setTimeout(() => void refresh(), 3000)
+            recoveryRefreshTimer = setTimeout(() => void refresh(), RECOVERY_POLL_INTERVAL_MS)
           }
         }
       }
-      recoveryRefreshTimer = setTimeout(() => void refresh(), 3000)
+      recoveryRefreshTimer = setTimeout(() => void refresh(), RECOVERY_POLL_INTERVAL_MS)
     })
 
   function acceptRecoveredDraft(draft: ReimbursementDraft): void {

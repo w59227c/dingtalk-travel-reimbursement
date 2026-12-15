@@ -4,6 +4,21 @@ import { firstVisibleWorkspaceAction } from '@/utils/visibleAction'
 import type { ReimbursementSession } from './useReimbursementSession'
 import type { ReimbursementActivity } from './useReimbursementActivity'
 
+export type ReimbursementStep = 'basics' | 'subsidy' | 'materials' | 'review'
+
+const finalSteps = [
+  { id: 'materials', label: '费用材料', heading: '费用与材料' },
+  { id: 'review', label: '核对提交', heading: '核对并提交' },
+] as const
+const stepsByKind = {
+  general: [{ id: 'basics', label: '基本信息', heading: '基本信息' }, ...finalSteps],
+  travel: [
+    { id: 'basics', label: '关联审批', heading: '关联出差审批' },
+    { id: 'subsidy', label: '范围补助', heading: '范围与补助' },
+    ...finalSteps,
+  ],
+} as const
+
 /** Keep step navigation, focus and the space reserved for overlays in the same viewport. */
 export function useReimbursementViewport(
   session: ReimbursementSession,
@@ -17,12 +32,18 @@ export function useReimbursementViewport(
   const mobileFooterHeight = ref(0)
   const noticeClearance = ref(0)
   let requiredNoticeClearance = 0
-  const mobileStep = ref(0)
-  const mobileSteps = computed(() => isGeneral.value
-    ? ['基本信息', '费用材料', '核对提交']
-    : ['关联审批', '范围补助', '费用材料', '核对提交'])
-  const materialStep = computed(() => mobileSteps.value.length - 2)
-  const reviewStep = computed(() => mobileSteps.value.length - 1)
+  // Remember the logical step across history reads. Only the navigation UI uses positions.
+  const mobileStep = ref<ReimbursementStep>('basics')
+  const steps = computed(() => isGeneral.value ? stepsByKind.general : stepsByKind.travel)
+  const stepIndex = (id: ReimbursementStep) => steps.value.findIndex(step => step.id === id)
+  const mobileStepIndex = computed(() => stepIndex(mobileStep.value))
+  const mobileSteps = computed(() => steps.value.map(step => step.label))
+
+  function stepPanel(id: ReimbursementStep) {
+    const index = stepIndex(id)
+    return { index, heading: steps.value[index]!.heading, mobile: props.mobile, current: mobileStepIndex.value }
+  }
+
   const reimbursementPage = ref<HTMLElement>()
   const workspaceEnd = ref<HTMLElement>()
   let mobileFooterResizeObserver: ResizeObserver | undefined
@@ -63,7 +84,7 @@ export function useReimbursementViewport(
 
   async function returnToApprovalStep(): Promise<void> {
     const readContext = workspaceReader.capture()
-    mobileStep.value = 0
+    mobileStep.value = 'basics'
     await nextTick()
     if (workspaceReader.accepts(readContext)) scrollToWorkspaceStart()
   }
@@ -73,14 +94,18 @@ export function useReimbursementViewport(
       ?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
   }
 
-  function selectMobileStep(step: number): void {
-    if (!props.mobile || step < 0 || step >= mobileSteps.value.length) return
-    mobileStep.value = step
+  function selectMobileStep(step: ReimbursementStep): void {
+    if (props.mobile && stepIndex(step) >= 0) mobileStep.value = step
+  }
+
+  function selectStepAt(index: number): void {
+    const step = steps.value[index]
+    if (step) selectMobileStep(step.id)
   }
 
   async function focusMobileMaterial(target: ExpenseMaterialFocus): Promise<void> {
     if (props.mobile) {
-      mobileStep.value = materialStep.value
+      mobileStep.value = 'materials'
       await nextTick()
     }
     expenseItemsCard.value?.focusMaterial(target)
@@ -108,7 +133,7 @@ export function useReimbursementViewport(
   })
 
   return {
-    mobileStep, mobileSteps, materialStep, reviewStep, mobileFooterDock, mobileFooterHeight,
+    mobileStep, mobileSteps, mobileStepIndex, stepPanel, stepIndex, selectStepAt, mobileFooterDock, mobileFooterHeight,
     reimbursementPage, workspaceEnd, workspaceStyle, setNoticeClearance, restoreWorkspaceFocus,
     scrollToWorkspaceStart, returnToApprovalStep, selectMobileStep, focusMobileMaterial,
   }

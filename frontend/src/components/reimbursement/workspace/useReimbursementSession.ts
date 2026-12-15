@@ -1,3 +1,4 @@
+import type { ReimbursementStep } from './useReimbursementViewport'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useReimbursementWorkspaceReader } from '@/components/reimbursement/useReimbursementWorkspaceReader'
 import { useAuthStore } from '@/stores/auth'
@@ -26,7 +27,7 @@ export function useReimbursementSession() {
   const sessionGeneration = ref(0)
   const historyOrigin = ref<{
     draftId?: string
-    mobileStep: number
+    mobileStep: ReimbursementStep
     pendingApproval: ReimbursementRelatedApprovalSelection | null
   } | null>(null)
   let closed = false

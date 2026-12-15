@@ -1,12 +1,11 @@
+import { attachmentKindLabels, expenseProofFields, type ProofKind } from '@/utils/materialKinds'
 import { computed, onScopeDispose, ref, watch, type Ref } from 'vue'
 
 import type { ExpenseItem } from '@/types/expenses'
 import type { ReimbursementDraft, ReimbursementDraftFile } from '@/types/reimbursements'
-import { MAX_EXPENSE_MATERIALS_PER_KIND, expenseProofFields, isActiveProof } from '@/utils/expenseProofs'
+import { MAX_EXPENSE_MATERIALS_PER_KIND, isActiveProof } from '@/utils/expenseProofs'
 import { matchItineraries } from '@/utils/itineraryMatching'
-import { attachmentKindLabels } from '@/utils/receiptFiles'
 
-export type ProofKind = 'payment_proof' | 'hotel_bill' | 'waybill'
 export interface ProofUploadTarget {
   itemId: string
   draftId: string

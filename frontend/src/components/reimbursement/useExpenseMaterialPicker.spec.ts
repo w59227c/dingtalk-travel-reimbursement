@@ -1,10 +1,11 @@
+import { type ProofKind } from '@/utils/materialKinds'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { effectScope, nextTick, reactive, ref, type EffectScope, type Ref } from 'vue'
 
 import type { ExpenseItem } from '@/types/expenses'
 import type { ReimbursementDraft, ReimbursementDraftFile } from '@/types/reimbursements'
 import { matchItineraries } from '@/utils/itineraryMatching'
-import { useExpenseMaterialPicker, type ProofKind } from './useExpenseMaterialPicker'
+import { useExpenseMaterialPicker } from './useExpenseMaterialPicker'
 
 function item(overrides: Partial<ExpenseItem> = {}): ExpenseItem {
   return { id: 'synthetic-expense', category: 'local_transport', description: '合成费用',

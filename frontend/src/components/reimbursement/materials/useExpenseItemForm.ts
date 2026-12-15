@@ -1,6 +1,7 @@
+import { attachmentKindLabels, editorProofKinds, expenseProofFields } from '@/utils/materialKinds'
 import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { useMaterialPreview } from '../preview/useMaterialPreview'
-import { type ProofKind, useExpenseMaterialPicker } from '../useExpenseMaterialPicker'
+import { useExpenseMaterialPicker } from '../useExpenseMaterialPicker'
 import { type ManualReceiptTarget } from './materialUploadBatch'
 import { apiErrorMessage } from '@/api/errors'
 import type { ExpenseMaterials } from './useExpenseMaterials'
@@ -10,11 +11,11 @@ import type { ExpenseCategoryId, ExpenseItem } from '@/types/expenses'
 import { isTaxiExpense } from '@/types/expenses'
 import { receiptOcrResult } from '@/types/reimbursements'
 import type { ReimbursementAttachmentKind } from '@/types/reimbursements'
-import { attachmentKindLabels, formatFileSize } from '@/utils/receiptFiles'
+import { formatFileSize } from '@/utils/receiptFiles'
 import {
   MAX_EXPENSE_MATERIALS_PER_KIND,
+  PAYMENT_PROOF_THRESHOLD_YUAN,
   evidenceRailType,
-  expenseProofFields,
   isActiveProof,
   isCourierExpense,
   isRailExpense,
@@ -26,7 +27,6 @@ import { shortNotice } from '@/utils/shortNotice'
 import { type EditorUploads } from './useMaterialUploads'
 import { useExpenseCategories } from './useExpenseCategories'
 
-export const editorProofKinds = ['waybill', 'hotel_bill', 'payment_proof'] as const satisfies readonly ProofKind[]
 export type ExpenseItemForm = ReturnType<typeof useExpenseItemForm>
 
 export function useExpenseItemForm(props: {
@@ -168,13 +168,13 @@ export function useExpenseItemForm(props: {
       }
       if (kind === 'hotel_bill') {
         return { kind, field, options, label, visible: editorCategory.value === 'lodging' || editor[field].length > 0,
-          hint: '每笔住宿都须关联住宿明细，可选多份或与其他住宿费用共用；单张票据超过 500 元另须付款凭证。' }
+          hint: `每笔住宿都须关联住宿明细，可选多份或与其他住宿费用共用；单张票据超过 ${PAYMENT_PROOF_THRESHOLD_YUAN} 元另须付款凭证。` }
       }
       const optional = !props.submitted && isDurableDraftEditable() && options.length > 0
       return { kind, field, options, label, visible: optional || editorNeedsPaymentProof.value || editor[field].length > 0,
         hint: !editorNeedsPaymentProof.value ? '' : editorRailCategory.value
           ? '原票识别为非铁路票据，请核对费用类别或关联付款凭证。'
-          : '单张票据超过 500 元须附付款凭证。' }
+          : `单张票据超过 ${PAYMENT_PROOF_THRESHOLD_YUAN} 元须附付款凭证。` }
     }).filter(field => field.visible)
   })
   const manualReceiptLimitMessage = `每笔手工费用最多关联 ${MAX_EXPENSE_MATERIALS_PER_KIND} 份票据材料`

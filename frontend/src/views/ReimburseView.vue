@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { settingsPath, settingsHash, TEMPLATE_CATALOG_ID } from '@/router/locations'
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
@@ -98,9 +99,9 @@ const {
   generalBudgetError, needsApprovalReconfirmation,
 } = accounting
 const {
-  mobileStep, mobileSteps, materialStep, reviewStep, mobileFooterDock, mobileFooterHeight,
+  mobileStep, mobileSteps, mobileStepIndex, stepPanel, mobileFooterDock, mobileFooterHeight,
   reimbursementPage, workspaceEnd, workspaceStyle, setNoticeClearance, restoreWorkspaceFocus,
-  scrollToWorkspaceStart, returnToApprovalStep, selectMobileStep, focusMobileMaterial,
+  scrollToWorkspaceStart, returnToApprovalStep, selectStepAt, focusMobileMaterial,
 } = viewport
 const { recoverFailedReimbursement } = recovery
 const {
@@ -147,8 +148,10 @@ const newReimbursementDisabled = computed(() => changingDepartment.value || gene
 
 function openTemplateSettings(): void {
   if (!auth.isAdmin) return
-  void router.push({ path: props.mobile ? '/m/settings' : '/admin/settings',
-    hash: isGeneral.value ? '#general-oa-template' : '#oa-template-catalog' })
+  void router.push({
+    path: settingsPath(props.mobile),
+    hash: settingsHash(TEMPLATE_CATALOG_ID, isGeneral.value ? 'general' : 'travel'),
+  })
 }
 
 async function showHistoryDialog(): Promise<void> {
@@ -173,19 +176,19 @@ async function showHistoryDialog(): Promise<void> {
 }
 
 async function advanceMobileStep(): Promise<void> {
-  if (!isGeneral.value && mobileStep.value === 0 && !selectedRelatedApprovals.value.length) {
+  if (!isGeneral.value && mobileStep.value === 'basics' && !selectedRelatedApprovals.value.length) {
     shortNotice.warning('请至少关联一张已通过的出差审批')
     return
   }
-  if (mobileStep.value < mobileSteps.value.length - 1) {
-    selectMobileStep(mobileStep.value + 1)
+  if (mobileStep.value !== 'review') {
+    selectStepAt(mobileStepIndex.value + 1)
     return
   }
   await confirmAndSubmit()
 }
 
 async function handleMobilePrimaryAction(): Promise<void> {
-  if (mobileStep.value === mobileSteps.value.length - 1 && canReplaceOutdatedForm.value) {
+  if (mobileStep.value === 'review' && canReplaceOutdatedForm.value) {
     await replaceOutdatedForm()
     return
   }
@@ -454,15 +457,12 @@ onBeforeUnmount(() => submission.abort())
             <MobileStepNavigation
               v-if="props.mobile && !submittedResult"
               :steps="mobileSteps"
-              :current="mobileStep"
-              @select="selectMobileStep"
+              :current="mobileStepIndex"
+              @select="selectStepAt"
             />
             <ReimbursementStepPanel
               v-if="!submittedResult"
-              :mobile="props.mobile"
-              :index="0"
-              :current="mobileStep"
-              :heading="isGeneral ? '基本信息' : '关联出差审批'"
+              v-bind="stepPanel('basics')"
               data-testid="mobile-approval-step"
             >
               <ReimbursementBasicsCard
@@ -486,7 +486,7 @@ onBeforeUnmount(() => submission.abort())
                   :model-value="generalApprovalIds"
                   :saved-approvals="drafts.currentDraft.input.generalApprovalSummaries"
                   :mobile="props.mobile"
-                  :active="!props.mobile || mobileStep === 0"
+                  :active="!props.mobile || mobileStep === 'basics'"
                   :readonly="formReadOnly && !verifyingRelatedApprovals"
                   :busy="verifyingRelatedApprovals || drafts.processingFiles || drafts.busy"
                   :save-error="generalApprovalError"
@@ -517,16 +517,13 @@ onBeforeUnmount(() => submission.abort())
             </ReimbursementStepPanel>
             <fieldset
               v-if="!submittedResult"
-              v-show="!props.mobile || mobileStep === materialStep || (!isGeneral && mobileStep === 1)"
+              v-show="!props.mobile || mobileStep === 'materials' || (!isGeneral && mobileStep === 'subsidy')"
               class="editor-fieldset"
               :disabled="formOperationBlocked"
             >
               <ReimbursementStepPanel
                 v-if="!isGeneral"
-                :mobile="props.mobile"
-                :index="1"
-                :current="mobileStep"
-                heading="范围与补助"
+                v-bind="stepPanel('subsidy')"
                 data-testid="mobile-subsidy-step"
               >
                 <TripSubsidyCard
@@ -537,10 +534,7 @@ onBeforeUnmount(() => submission.abort())
                 />
               </ReimbursementStepPanel>
               <ReimbursementStepPanel
-                :mobile="props.mobile"
-                :index="materialStep"
-                :current="mobileStep"
-                heading="费用与材料"
+                v-bind="stepPanel('materials')"
                 :description="isGeneral ? undefined : '仅报补助，无需填写费用或上传材料。'"
                 data-testid="mobile-material-step"
               >
@@ -562,16 +556,13 @@ onBeforeUnmount(() => submission.abort())
             </fieldset>
             <ReimbursementStepPanel
               v-if="!submittedResult"
-              :mobile="props.mobile"
-              :index="reviewStep"
-              :current="mobileStep"
-              heading="核对并提交"
+              v-bind="stepPanel('review')"
               data-testid="mobile-review-step"
               tabindex="-1"
             >
               <ReimbursementReview
                 :mobile="props.mobile"
-                :active="!props.mobile || mobileStep === reviewStep"
+                :active="!props.mobile || mobileStep === 'review'"
                 :readonly="formReadOnly"
                 :session-scope="sessionScope"
                 :overview="{
@@ -606,13 +597,13 @@ onBeforeUnmount(() => submission.abort())
             >
               <MobileStepFooter
                 :steps="mobileSteps"
-                :current="mobileStep"
+                :current="mobileStepIndex"
                 :readonly="formReadOnly"
                 :can-replace="canReplaceOutdatedForm"
                 :replacing="replacingTemplate"
                 :submitting="submitFlowPending || submission.submitting"
                 :submit-reason="submissionButtonReason"
-                @previous="selectMobileStep(mobileStep - 1)"
+                @previous="selectStepAt(mobileStepIndex - 1)"
                 @primary="handleMobilePrimaryAction"
               />
             </div>

@@ -130,7 +130,7 @@ export function useReimbursementDepartment(
       generalDepartmentUnconfirmed.value = false
       changingDepartment.value = false
       generalDepartmentConfirmed.value = true
-      mobileStep.value = 0
+      mobileStep.value = 'basics'
       confirmed = true
     } catch (error) {
       if (isCurrent()) departmentBindingError.value = apiErrorMessage(error, '部门确认失败，请重试')
@@ -341,7 +341,7 @@ export function useReimbursementDepartment(
       }
       if (explicitSwitch) {
         changingDepartment.value = false
-          mobileStep.value = 0
+          mobileStep.value = 'basics'
         if (scope === previousScope) return
       }
       if (!drafts.currentDraft || sessionScope() !== previousScope) {

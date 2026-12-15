@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { subsidyRateFields as rateFields } from '@/utils/travelTypes'
 import AccessibleFormItem from '@/components/AccessibleFormItem.vue'
 import ActionableAlert from '@/components/ActionableAlert.vue'
 import PendingActionButton from '@/components/PendingActionButton.vue'
@@ -69,16 +70,6 @@ const hasUnsavedChanges = computed(() => {
   return !!saved && writableSignature({ ...saved, ...form }) !== writableSignature(saved)
 })
 defineExpose({ hasUnsavedChanges, isSaving: computed(() => !!savingSection.value) })
-const rateFields: Array<{ id: SubsidyRateType; label: string }> = [
-  { id: 'business', label: '境内商务出差' },
-  { id: 'long_term_project', label: '境内市外项目出差（长期）' },
-  { id: 'short_term_project', label: '境内市外项目出差（短期）' },
-  { id: 'same_city_project', label: '境内市内项目出差（长/短期）' },
-  { id: 'long_term_internal', label: '公司内部出差（长期）' },
-  { id: 'short_term_internal', label: '公司内部出差（短期）' },
-  { id: 'long_term_overseas', label: '境外商务出差（长期）' },
-  { id: 'short_term_overseas', label: '境外商务出差（短期）' },
-]
 const titleError = computed(() => !form.appTitle.trim() || form.appTitle.trim().length > 40
   ? '页面标题需要填写，最多 40 个字符' : '')
 const adminUsers = computed(() => form.adminUserIds.map(value => value.trim()))

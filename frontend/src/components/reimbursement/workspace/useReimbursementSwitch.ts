@@ -75,7 +75,7 @@ export function useReimbursementSwitch(
       companyValue.value = ''
       budgetCodeValue.value = ''
       initializationError.value = ''
-      mobileStep.value = 0
+      mobileStep.value = 'basics'
       drafts.reimbursementKind = kind
     } catch (error) {
       if (isDisposed() || sessionScope() !== originalScope) return
@@ -159,7 +159,7 @@ export function useReimbursementSwitch(
       auth.applyReimbursementContext(target)
       reimbursementSwitchError.value = ''
       employeePickerOpen.value = false
-      mobileStep.value = 0
+      mobileStep.value = 'basics'
       if (workspace) {
         drafts.restoreWorkspace(workspace.read, workspace.options)
         markInitialized(sessionScope())

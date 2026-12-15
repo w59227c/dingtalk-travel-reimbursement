@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { attachmentKindLabels } from '@/utils/materialKinds'
 import { computed } from 'vue'
 import RequestErrorMessage from '@/components/RequestErrorMessage.vue'
 import MaterialStateRecoveryNotice from '../MaterialStateRecoveryNotice.vue'
@@ -6,7 +7,7 @@ import PendingActionButton from '@/components/PendingActionButton.vue'
 import { useExpenseAssociation } from './useExpenseAssociation'
 import { useExpenseStore } from '@/stores/expense'
 import type { ReimbursementDraftFile, ReimbursementDraftFileRole } from '@/types/reimbursements'
-import { attachmentKindLabels, durableOcrSummary, type MaterialRecovery } from '@/utils/receiptFiles'
+import { durableOcrSummary, type MaterialRecovery } from '@/utils/receiptFiles'
 import {
   MAX_EXPENSE_MATERIALS_PER_KIND,
   materialSubmissionBlockReason,

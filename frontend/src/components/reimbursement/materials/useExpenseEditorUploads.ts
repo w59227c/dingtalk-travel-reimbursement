@@ -1,5 +1,5 @@
+import { type ProofKind } from '@/utils/materialKinds'
 import { computed, ref } from 'vue'
-import { type ProofKind } from '../useExpenseMaterialPicker'
 import {
   isDuplicateUpload,
   proofLimitMessage,
@@ -27,14 +27,10 @@ export function useExpenseEditorUploads(form: ExpenseItemForm, uploads: EditorUp
     batchActive, batchFiles, durableActionDisabledReason, receiptUploadDisabledReason,
     onDurableSelection, processDurableFiles, readableOperationError,
   } = uploads
-  const durableItineraryInput = ref<HTMLInputElement | null>(null)
-  const proofInputs = new Map<ProofKind, HTMLInputElement>()
-  function bindProofInput(kind: ProofKind, element: unknown): void {
-    if (element instanceof HTMLInputElement) proofInputs.set(kind, element)
-    else proofInputs.delete(kind)
-  }
-
-  const manualReceiptInput = ref<HTMLInputElement | null>(null)
+  type FileInput = { readonly kind?: ProofKind; open(): void }
+  const durableItineraryInput = ref<FileInput>()
+  const proofInputs = ref<FileInput[]>([])
+  const manualReceiptInput = ref<FileInput>()
   const manualReceiptTarget = ref<ManualReceiptTarget | null>(null)
   const uploadFailureHint = '处理完失败文件后可继续上传。'
   const editorItineraryUploads = computed(() => batchFiles.value.filter(entry =>
@@ -71,7 +67,7 @@ export function useExpenseEditorUploads(form: ExpenseItemForm, uploads: EditorUp
   function chooseItineraryFiles(): void {
     if (itineraryUploadReason.value || editor.transportType !== 'ride_hailing') return
     materialPicker.itinerary.armUpload()
-    durableItineraryInput.value?.click()
+    durableItineraryInput.value?.open()
   }
 
   async function onItinerarySelection(event: Event): Promise<void> {
@@ -92,7 +88,7 @@ export function useExpenseEditorUploads(form: ExpenseItemForm, uploads: EditorUp
     if (!drafts.currentDraft || manualReceiptUploadReason.value) return
     manualReceiptTarget.value = { draftId: drafts.currentDraft.id,
       editorRevision: editorRevision.value }
-    manualReceiptInput.value?.click()
+    manualReceiptInput.value?.open()
   }
 
   async function onManualReceiptSelection(event: Event): Promise<void> {
@@ -125,7 +121,7 @@ export function useExpenseEditorUploads(form: ExpenseItemForm, uploads: EditorUp
 
   function chooseProofFiles(): void {
     if (receiptUploadDisabledReason.value || !materialPicker.proof.armUpload()) return
-    proofInputs.get(proofPickerKind.value)?.click()
+    proofInputs.value.find(input => input.kind === proofPickerKind.value)?.open()
   }
 
   async function onProofSelection(event: Event, kind: ProofKind): Promise<void> {
@@ -175,7 +171,7 @@ export function useExpenseEditorUploads(form: ExpenseItemForm, uploads: EditorUp
   }
 
   return {
-    durableItineraryInput, bindProofInput, manualReceiptInput,
+    durableItineraryInput, proofInputs, manualReceiptInput,
     onItinerarySelection, onProofSelection, onManualReceiptSelection,
     chooseItineraryFiles, chooseManualReceiptFiles, chooseProofFiles,
     manualReceiptUploadReason, itineraryUploadReason, proofUploadDisabledReason,

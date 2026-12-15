@@ -1,11 +1,7 @@
 <script setup lang="ts">
-import type { InputInstance } from 'element-plus'
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { apiErrorMessage } from '@/api/errors'
+import { computed, ref, watch } from 'vue'
 import type { DirectoryEntry } from '@/api/settings'
-import ActionableAlert from '@/components/ActionableAlert.vue'
-import PendingActionButton from '@/components/PendingActionButton.vue'
-import { keepActionVisible } from '@/utils/visibleAction'
+import EmployeeDirectorySearch from '@/components/EmployeeDirectorySearch.vue'
 
 const open = defineModel<boolean>({ required: true })
 const props = withDefaults(defineProps<{
@@ -19,67 +15,10 @@ const emit = defineEmits<{ confirm: [employees: DirectoryEntry[]] }>()
 
 const chosen = ref<DirectoryEntry[]>([])
 const chosenIds = computed(() => new Set(chosen.value.map(entry => entry.id)))
-const entries = ref<DirectoryEntry[]>([])
-const query = ref('')
-const searchInput = ref<InputInstance>()
-const searched = ref(false)
-const error = ref('')
-const loading = ref(false)
-let controller: AbortController | undefined
-
-function stopSearch(): void {
-  controller?.abort()
-  controller = undefined
-  loading.value = false
-}
-
-function resetSearch(): void {
-  stopSearch()
-  entries.value = []
-  searched.value = false
-  error.value = ''
-}
 
 watch(open, visible => {
-  if (visible) {
-    chosen.value = [...props.selected]
-    query.value = ''
-    resetSearch()
-  } else {
-    stopSearch()
-  }
+  if (visible) chosen.value = [...props.selected]
 }, { flush: 'sync' })
-onBeforeUnmount(stopSearch)
-
-async function lookup(event?: Event): Promise<void> {
-  const trigger = event?.currentTarget
-  const keyword = query.value.trim()
-  if (!keyword || !open.value || props.disabled || loading.value) return
-  const keepRetryVisible = keepActionVisible(event, '.el-dialog__body')
-  const pending = new AbortController()
-  controller = pending
-  loading.value = true
-  try {
-    const found = await props.search(keyword, pending.signal)
-    if (controller === pending) {
-      entries.value = found
-      searched.value = true
-      if (error.value && trigger instanceof HTMLElement && trigger.closest('.employee-directory-feedback')
-        && document.activeElement === trigger) searchInput.value?.input?.focus({ preventScroll: true })
-      error.value = ''
-    }
-  } catch (failure) {
-    if (controller === pending) {
-      error.value = apiErrorMessage(failure, '暂时无法查找员工，请重试')
-      keepRetryVisible()
-    }
-  } finally {
-    if (controller === pending) {
-      controller = undefined
-      loading.value = false
-    }
-  }
-}
 
 function toggle(entry: DirectoryEntry): void {
   if (chosenIds.value.has(entry.id)) remove(entry.id)
@@ -112,29 +51,12 @@ function confirm(): void {
     :class="{ 'settings-dialog--mobile': mobile }"
     append-to-body
   >
-    <div class="employee-picker-search">
-      <el-input
-        ref="searchInput"
-        v-model="query"
-        aria-label="员工姓名或 userId"
-        placeholder="输入员工姓名或 userId"
-        maxlength="128"
-        class="employee-picker-search-input"
-        @input="resetSearch"
-        @keyup.enter="lookup"
-      />
-      <PendingActionButton
-        type="primary"
-        :disabled="disabled || !query.trim()"
-        :busy="loading"
-        @click="lookup"
-      >
-        搜索
-      </PendingActionButton>
-    </div>
-    <div
-      class="employee-directory-results"
-      :aria-busy="loading"
+    <EmployeeDirectorySearch
+      v-slot="{ matches: entries }"
+      picker
+      :open="open"
+      :search="search"
+      :busy="disabled"
     >
       <div
         v-if="entries.length"
@@ -162,39 +84,7 @@ function confirm(): void {
           </span>
         </label>
       </div>
-    </div>
-    <div class="employee-directory-feedback">
-      <ActionableAlert
-        v-if="error"
-        :message="error"
-        omit-retry-hint
-      >
-        <template #actions>
-          <PendingActionButton
-            type="primary"
-            link
-            :busy="loading"
-            :disabled="disabled"
-            @click="lookup"
-          >
-            重试查询
-          </PendingActionButton>
-        </template>
-      </ActionableAlert>
-      <p
-        v-else-if="loading || (searched && !entries.length)"
-        class="field-help"
-        role="status"
-      >
-        {{ loading ? (entries.length ? '上次查询 · 更新中' : '正在查找员工…') : '没有匹配的员工' }}
-      </p>
-      <p
-        v-if="error && entries.length"
-        class="field-help"
-      >
-        上次查询
-      </p>
-    </div>
+    </EmployeeDirectorySearch>
     <template #footer>
       <div class="settings-picker-footer">
         <div
@@ -236,8 +126,6 @@ function confirm(): void {
 </template>
 
 <style scoped>
-.employee-picker-search { display: flex; gap: 8px; }
-.employee-picker-search .el-button { flex: 0 0 88px; }
 .employee-picker-options { display: grid; }
 .employee-picker-options label {
   display: flex;

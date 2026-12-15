@@ -9,6 +9,8 @@ import type {
 } from '@/types/auth'
 import type { ReimbursementRelatedApprovalSelection } from '@/types/reimbursements'
 
+const DELEGATION_TIMEOUT_MS = 30_000
+
 export async function getPublicConfig(): Promise<PublicConfig> {
   const response = await http.get<ApiEnvelope<PublicConfig>>('/config/public')
   return response.data.data
@@ -34,14 +36,14 @@ export async function getMe(reimbursementContext?: string | null, signal?: Abort
 
 export async function prepareReimbursementContext(userId: string | null, signal?: AbortSignal): Promise<AuthSession> {
   const response = await http.post<ApiEnvelope<AuthSession>>(
-    '/me/reimbursement-context', { userId }, { signal, timeout: 30_000 },
+    '/me/reimbursement-context', { userId }, { signal, timeout: DELEGATION_TIMEOUT_MS },
   )
   return response.data.data
 }
 
 export async function listReimbursementEmployees(query: string, signal?: AbortSignal): Promise<ReimbursementEmployee[]> {
   const response = await http.get<ApiEnvelope<{ items: ReimbursementEmployee[] }>>(
-    '/me/reimbursement-employees', { params: { q: query }, signal, timeout: 30_000 },
+    '/me/reimbursement-employees', { params: { q: query }, signal, timeout: DELEGATION_TIMEOUT_MS },
   )
   return response.data.data.items
 }

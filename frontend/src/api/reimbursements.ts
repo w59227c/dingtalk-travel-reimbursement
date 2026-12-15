@@ -32,6 +32,10 @@ import type {
 } from '@/types/reimbursements'
 
 const DRAFT_EXCEL_PREVIEW_FILENAME = '差旅费报销单预览.xlsx'
+const APPROVAL_REQUEST_TIMEOUT_MS = 60_000
+const GENERAL_APPROVAL_QUERY_TIMEOUT_MS = 120_000
+const MATERIAL_READ_TIMEOUT_MS = 60_000
+const MAX_RECEIPT_PREVIEW_PAGES = 30
 const EXCEL_PREVIEW_REQUEST_TIMEOUT_MS = 60_000
 const OA_CONFIRMATION_REQUEST_TIMEOUT_MS = 210_000
 
@@ -110,7 +114,7 @@ export async function listOaTravelApprovals(
     {
       params,
       signal: options.signal,
-      timeout: 60_000,
+      timeout: APPROVAL_REQUEST_TIMEOUT_MS,
     },
   )
   return response.data.data
@@ -204,7 +208,7 @@ async function readGeneralApprovalBrowse(
     '/oa/general-approvals',
     { params: { from: filters.from, to: filters.to, q: filters.query, cursor: filters.cursor, processCode: filters.processCode,
       ...(filters.refresh ? { refresh: true } : {}),
-    }, timeout: 120_000, signal },
+    }, timeout: GENERAL_APPROVAL_QUERY_TIMEOUT_MS, signal },
   )
   return response.data.data
 }
@@ -212,14 +216,14 @@ async function readGeneralApprovalBrowse(
 export async function getSavedGeneralApprovals(draftId: string, instanceIds: string[], signal: AbortSignal) {
   const params = new URLSearchParams(instanceIds.map(id => ['instanceId', id]))
   const { data } = await http.get<ApiEnvelope<GeneralApproval[]> & SavedGeneralApprovalDiagnostics>(
-    `${draftUrl(draftId)}/general-approvals`, { params, timeout: 60_000, signal },
+    `${draftUrl(draftId)}/general-approvals`, { params, timeout: APPROVAL_REQUEST_TIMEOUT_MS, signal },
   )
   return { items: data.data, failures: data.failures ?? [], requestId: data.requestId }
 }
 
 export async function replaceGeneralApprovals(draftId: string, expectedRevision: number, instanceIds: string[], signal?: AbortSignal) {
   const response = await http.put<ApiEnvelope<ReimbursementDraft>>(
-    `${draftUrl(draftId)}/general-approvals`, { expectedRevision, instanceIds }, { timeout: 60_000, signal },
+    `${draftUrl(draftId)}/general-approvals`, { expectedRevision, instanceIds }, { timeout: APPROVAL_REQUEST_TIMEOUT_MS, signal },
   )
   return response.data.data
 }
@@ -273,7 +277,7 @@ export async function replaceReimbursementRelatedApprovals(
   const response = await http.put<ApiEnvelope<ReimbursementDraft>>(
     `${draftUrl(draftId)}/related-approvals`,
     { expectedRevision, selections },
-    { signal: options.signal, timeout: 60_000 },
+    { signal: options.signal, timeout: APPROVAL_REQUEST_TIMEOUT_MS },
   )
   return response.data.data
 }
@@ -458,7 +462,7 @@ export async function getReimbursementFileContent(
   const response = await http.get<Blob>(`${fileUrl(draftId, fileId)}/content`, {
     responseType: 'blob',
     signal: options.signal,
-    timeout: 60_000,
+    timeout: MATERIAL_READ_TIMEOUT_MS,
   }).catch(normalizeBlobApiError)
   return response.data
 }
@@ -469,7 +473,7 @@ export async function getReimbursementPdfPreviewPage(
   pageNumber: number,
   options: ReimbursementRequestOptions = {},
 ): Promise<ReimbursementPdfPreviewPage> {
-  if (!Number.isInteger(pageNumber) || pageNumber < 1 || pageNumber > 30) {
+  if (!Number.isInteger(pageNumber) || pageNumber < 1 || pageNumber > MAX_RECEIPT_PREVIEW_PAGES) {
     throw new Error('PDF 预览页码无效')
   }
   const response = await http.get<Blob>(
@@ -477,7 +481,7 @@ export async function getReimbursementPdfPreviewPage(
     {
       responseType: 'blob',
       signal: options.signal,
-      timeout: 60_000,
+      timeout: MATERIAL_READ_TIMEOUT_MS,
     },
   ).catch(normalizeBlobApiError)
   const pageCount = Number(response.headers['x-pdf-page-count'])
@@ -486,7 +490,7 @@ export async function getReimbursementPdfPreviewPage(
     response.data.type !== 'image/png'
     || !Number.isInteger(pageCount)
     || pageCount < pageNumber
-    || pageCount > 30
+    || pageCount > MAX_RECEIPT_PREVIEW_PAGES
     || returnedPage !== pageNumber
   ) {
     throw new Error('PDF 预览响应无效，请重试')
@@ -500,10 +504,10 @@ export async function getReimbursementPdfPreviewLayout(
   signal: AbortSignal,
 ): Promise<{ width: number; height: number }[]> {
   const response = await http.get<ApiEnvelope<{ width: number; height: number }[]>>(
-    `${fileUrl(draftId, fileId)}/preview/layout`, { signal, timeout: 60_000 },
+    `${fileUrl(draftId, fileId)}/preview/layout`, { signal, timeout: MATERIAL_READ_TIMEOUT_MS },
   )
   const pages = response.data.data
-  if (!Array.isArray(pages) || !pages.length || pages.length > 30 || pages.some(page =>
+  if (!Array.isArray(pages) || !pages.length || pages.length > MAX_RECEIPT_PREVIEW_PAGES || pages.some(page =>
     !page || !Number.isFinite(page.width) || !Number.isFinite(page.height) || page.width <= 0 || page.height <= 0,
   )) throw new Error('PDF 页面信息暂时无法读取')
   return pages
@@ -584,6 +588,6 @@ export async function correctReimbursementDepartment(
   departmentId?: string, selection?: ReimbursementRelatedApprovalSelection,
 ): Promise<WorkspaceContextResult & { draft: ReimbursementDraft }> {
   const response = await http.put<ApiEnvelope<WorkspaceContextResult & { draft: ReimbursementDraft }>>(
-    `${draftUrl(draftId)}/department`, { expectedRevision, departmentId, selection }, { timeout: 60_000 })
+    `${draftUrl(draftId)}/department`, { expectedRevision, departmentId, selection }, { timeout: APPROVAL_REQUEST_TIMEOUT_MS })
   return response.data.data
 }

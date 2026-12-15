@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { tripTypeName } from '@/utils/travelTypes'
 import { ArrowDown } from '@element-plus/icons-vue'
 import RequestErrorMessage from '@/components/RequestErrorMessage.vue'
 import { ElMessageBox, type ButtonInstance } from 'element-plus'
@@ -207,24 +208,6 @@ const subsidyCalculationError = computed(() => {
   if (!expense.includeSubsidy || expense.policyInputError || expense.itemReadinessError) return ''
   return expense.calculationError
 })
-
-const tripTypeNames: Record<TripType, string> = {
-  business: '境内商务出差',
-  project: '境内市外项目',
-  same_city_project: '境内同市项目',
-  internal: '公司内部出差',
-  overseas: '境外出差',
-  short_term_project: '境内市外项目出差（短期）',
-  long_term_project: '境内市外项目出差（长期）',
-  short_term_internal: '公司内部出差（短期）',
-  long_term_internal: '公司内部出差（长期）',
-  short_term_overseas: '境外商务出差（短期）',
-  long_term_overseas: '境外商务出差（长期）',
-}
-
-function tripTypeName(type: TripType | null | undefined): string {
-  return type ? tripTypeNames[type] : '未识别出差类别'
-}
 
 const windowErrors = ref<Record<string, string>>({})
 

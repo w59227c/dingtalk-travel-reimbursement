@@ -7,7 +7,7 @@ import { parseCalendarDate } from './calendarDate'
 
 export type ExpenseReviewField = 'category' | 'date' | 'description' | 'amount' | 'itinerary'
 export interface ExpenseReviewHint { code: string; field: ExpenseReviewField; message: string }
-const DATE_PLACEHOLDERS = ['INVOICE_DATE_USED_AS_OCCURRENCE', 'QR_ISSUE_DATE_USED']
+export const ISSUE_DATE_WARNINGS = ['INVOICE_DATE_USED_AS_OCCURRENCE', 'QR_ISSUE_DATE_USED']
 const DERIVED_WARNINGS = ['ITINERARY_AMOUNT_MISMATCH', 'ITINERARY_DATE_MISMATCH', 'ITINERARY_IDENTIFIER_MISMATCH']
 
 function itineraryEvidence(item: ExpenseItem, files: readonly ReimbursementDraftFile[], source: OcrReceiptCandidate | null, allowPurged: boolean) {
@@ -73,7 +73,7 @@ export function expenseReviewWarnings(item: ExpenseItem, files: readonly Reimbur
   const confirmedRoute = Boolean(confirmed && proof.trips.length === 1 && proof.trips[0]!.origin && proof.trips[0]!.destination
     && description === `${proof.trips[0]!.origin} → ${proof.trips[0]!.destination}`)
   if (completeDate) warnings.delete('MISSING_DATE')
-  if (confirmedDate || editedDate) for (const code of DATE_PLACEHOLDERS) warnings.delete(code)
+  if (confirmedDate || editedDate) for (const code of ISSUE_DATE_WARNINGS) warnings.delete(code)
   if (description) warnings.delete('MISSING_DESCRIPTION')
   if (confirmedRoute || editedDescription) warnings.delete('MISSING_ROUTE')
   if (amount !== null) warnings.delete('MISSING_AMOUNT')
@@ -118,7 +118,7 @@ export function expenseReviewHints(item: ExpenseItem, files: readonly Reimbursem
   return warnings.flatMap(code => {
     // The material component already provides an actionable missing-file hint.
     if (code === 'MISSING_ITINERARY') return []
-    if (DATE_PLACEHOLDERS.includes(code) && (warnings.includes('MISSING_DATE') || warnings.includes('ITINERARY_DATE_MISMATCH'))) return []
+    if (ISSUE_DATE_WARNINGS.includes(code) && (warnings.includes('MISSING_DATE') || warnings.includes('ITINERARY_DATE_MISMATCH'))) return []
     if (code === 'INVOICE_DATE_USED_AS_OCCURRENCE' && warnings.includes('QR_ISSUE_DATE_USED')) return []
     if (code === 'QR_AMOUNT_REQUIRES_REVIEW' && warnings.includes('QR_AMOUNT_MISMATCH')) return []
     const [field, message] = expenseReviewHintForWarning(code) ?? ['description', '识别内容存在疑点，请对照原件核对']

@@ -1,3 +1,5 @@
+import type { ReimbursementStep } from './useReimbursementViewport'
+import { PAYMENT_PROOF_THRESHOLD_YUAN } from '@/utils/expenseProofs'
 import { inputSignature } from '@/utils/reimbursementInput'
 import { ElMessageBox } from 'element-plus'
 import { computed, nextTick, ref, watch } from 'vue'
@@ -47,7 +49,7 @@ export function useReimbursementOutput(
     needsApprovalReconfirmation, relatedApprovalVerificationPending,
   } = accounting
   const {
-    mobileStep, materialStep, reimbursementPage, restoreWorkspaceFocus, selectMobileStep,
+    mobileStep, stepIndex, reimbursementPage, restoreWorkspaceFocus, selectMobileStep,
   } = viewport
 
   const { materialSubmissionIssues, hasActiveMaterials, hasValidSubsidy, hasClaimContent, excelOnlySubmission,
@@ -128,36 +130,36 @@ export function useReimbursementOutput(
       throw error
     }
   }
-  interface SubmissionValidationIssue extends ExpenseMaterialFocus { message: string; step: number }
+  interface SubmissionValidationIssue extends ExpenseMaterialFocus { message: string; step: ReimbursementStep }
 
   function validateSubmission(): SubmissionValidationIssue | null {
-    const issue = (message: string, step: number, itemId?: string, fileId?: string) => ({ message, step, itemId, fileId })
-    if (localUploadFailureReason.value) return { message: localUploadFailureReason.value, step: materialStep.value, upload: 'failed' }
-    if (generalCompanyError.value || generalBudgetError.value) return issue(generalCompanyError.value || generalBudgetError.value, 0)
+    const issue = (message: string, step: ReimbursementStep, itemId?: string, fileId?: string) => ({ message, step, itemId, fileId })
+    if (localUploadFailureReason.value) return { message: localUploadFailureReason.value, step: 'materials', upload: 'failed' }
+    if (generalCompanyError.value || generalBudgetError.value) return issue(generalCompanyError.value || generalBudgetError.value, 'basics')
     if (!hasClaimContent.value) {
-      return issue(isGeneral.value ? '请添加费用明细' : '请添加费用明细或申请有效的出差补助', materialStep.value)
+      return issue(isGeneral.value ? '请添加费用明细' : '请添加费用明细或申请有效的出差补助', 'materials')
     }
     if (!companyOptions.value.some((option) => option.value === companyValue.value)) {
-      return issue(isGeneral.value ? '请选择报销主体' : '请选择所属公司', 0)
+      return issue(isGeneral.value ? '请选择报销主体' : '请选择所属公司', 'basics')
     }
-    if (!budgetOptions.value.some((option) => option.value === budgetCodeValue.value)) return issue('请选择预算代码', 0)
+    if (!budgetOptions.value.some((option) => option.value === budgetCodeValue.value)) return issue('请选择预算代码', 'basics')
     if (expense.includeSubsidy && expense.tripPayloads().length !== selectedRelatedApprovals.value.length) {
-      return issue(expense.policyInputError || '请完整确认每个补助项的出发和返回时段', 1)
+      return issue(expense.policyInputError || '请完整确认每个补助项的出发和返回时段', 'subsidy')
     }
-    if (expense.subsidyCalculationReason) return issue(expense.subsidyCalculationReason, 1)
-    if (!isGeneral.value && expense.items.length && (expense.categoryLoadError || !expense.categories.length)) return issue('请先加载费用类别', materialStep.value)
-    if (expense.itemReadinessError) return issue(expense.itemReadinessError, materialStep.value)
+    if (expense.subsidyCalculationReason) return issue(expense.subsidyCalculationReason, 'subsidy')
+    if (!isGeneral.value && expense.items.length && (expense.categoryLoadError || !expense.categories.length)) return issue('请先加载费用类别', 'materials')
+    if (expense.itemReadinessError) return issue(expense.itemReadinessError, 'materials')
     if (materialSubmissionIssues.value.length) {
       const material = materialSubmissionIssues.value[0]!
-      return issue(`请先处理“${material.file.name}”：${material.reason}`, materialStep.value, material.itemId, material.itemId ? undefined : material.file.id)
+      return issue(`请先处理“${material.file.name}”：${material.reason}`, 'materials', material.itemId, material.itemId ? undefined : material.file.id)
     }
-    if (!isGeneral.value && !selectedRelatedApprovals.value.length) return issue('请至少关联一张已通过的出差审批', 0)
-    if (!hasActiveMaterials.value && !excelOnlySubmission.value) return issue('请上传报销材料', materialStep.value)
+    if (!isGeneral.value && !selectedRelatedApprovals.value.length) return issue('请至少关联一张已通过的出差审批', 'basics')
+    if (!hasActiveMaterials.value && !excelOnlySubmission.value) return issue('请上传报销材料', 'materials')
     for (const item of expense.items) {
       const missing = missingMaterialsByItem.value.get(item)
-      if (missing?.includes('住宿明细')) return issue(`“${item.description || '住宿费用'}”缺少住宿明细，请补充后提交`, materialStep.value, item.id)
-      if (missing?.includes('行程单')) return issue(`“${item.description || '网约车费用'}”缺少对应行程单，请点击编辑补齐`, materialStep.value, item.id)
-      if (missing?.includes('付款凭证')) return issue(`“${item.description || '本行费用'}”超过 500 元，请补充付款凭证`, materialStep.value, item.id)
+      if (missing?.includes('hotel_bill')) return issue(`“${item.description || '住宿费用'}”缺少住宿明细，请补充后提交`, 'materials', item.id)
+      if (missing?.includes('itinerary')) return issue(`“${item.description || '网约车费用'}”缺少对应行程单，请点击编辑补齐`, 'materials', item.id)
+      if (missing?.includes('payment_proof')) return issue(`“${item.description || '本行费用'}”超过 ${PAYMENT_PROOF_THRESHOLD_YUAN} 元，请补充付款凭证`, 'materials', item.id)
     }
     return null
   }
@@ -167,7 +169,7 @@ export function useReimbursementOutput(
     if (props.mobile) selectMobileStep(issue.step)
     await nextTick()
     if (!isCurrentDraft(scope, draftId)) return
-    const panel = document.getElementById(`reimbursement-step-${issue.step}`)
+    const panel = document.getElementById(`reimbursement-step-${stepIndex(issue.step)}`)
     const target = panel?.querySelector<HTMLElement>('.mobile-step-heading') ?? panel
     target?.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
     if (issue.itemId || issue.fileId || issue.upload) expenseItemsCard.value?.focusMaterial(issue)
@@ -175,7 +177,7 @@ export function useReimbursementOutput(
 
   async function focusReviewApprovals(): Promise<void> {
     if (isGeneral.value) generalApprovalOpen.value = true
-    if (props.mobile) selectMobileStep(0)
+    if (props.mobile) selectMobileStep('basics')
     await nextTick()
     document.getElementById(isGeneral.value ? 'general-approval-heading' : 'travel-approval-heading')
       ?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })

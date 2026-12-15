@@ -3,7 +3,7 @@ import { isCurrentItineraryOcrResult, type ItineraryOcrResult } from '@/types/re
 import { receiptOcrResult, type ReimbursementDraftFile } from '@/types/reimbursements'
 import { isActiveProof, needsMaterialConfirmation } from '@/utils/expenseProofs'
 import { moneyToCents } from '@/utils/money'
-import { expenseReviewWarnings } from './expenseReview'
+import { ISSUE_DATE_WARNINGS, expenseReviewWarnings } from './expenseReview'
 
 interface NumberedEvidence { invoiceNumbers?: string[]; orderNumbers?: string[] }
 interface SourceInvoice { item: ExpenseItem; tokens: Set<string> }
@@ -199,10 +199,9 @@ function suggestExactItineraries(items: readonly ExpenseItem[], files: readonly 
 }
 
 const MISSING_TRAVEL_WARNINGS = new Set([
-  'INVOICE_DATE_USED_AS_OCCURRENCE', 'QR_ISSUE_DATE_USED', 'MISSING_DATE',
+  ...ISSUE_DATE_WARNINGS, 'MISSING_DATE',
   'MISSING_DESCRIPTION', 'MISSING_ROUTE', 'MANUAL_REVIEW_REQUIRED',
 ])
-const ISSUE_DATE_WARNINGS = ['INVOICE_DATE_USED_AS_OCCURRENCE', 'QR_ISSUE_DATE_USED']
 
 /** Equal amounts are a weak hint, never an automatic link or evidence of travel. */
 function suggestAmountItineraries(items: readonly ExpenseItem[], files: readonly ReimbursementDraftFile[]): ItinerarySuggestion[] {

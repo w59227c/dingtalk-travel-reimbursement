@@ -1,3 +1,4 @@
+import { attachmentKindLabels, expenseProofFields } from '@/utils/materialKinds'
 import type { ExpenseItem, RailType } from '@/types/expenses'
 import type { OcrReceiptCandidate } from '@/types/receipts'
 import { receiptOcrResult, type ReimbursementAttachmentKind, type ReimbursementDraftFile } from '@/types/reimbursements'
@@ -5,18 +6,11 @@ import { moneyToCents } from '@/utils/money'
 
 export const MAX_EXPENSE_MATERIALS_PER_KIND = 100
 
-export const expenseProofFields = {
-  itinerary: 'itineraryFileIds',
-  payment_proof: 'paymentProofFileIds',
-  hotel_bill: 'hotelBillFileIds',
-  waybill: 'waybillFileIds',
-  other: 'receiptAttachmentFileIds',
-} as const satisfies Record<ReimbursementAttachmentKind, keyof ExpenseItem>
-
 type ExpenseProofReferences = Pick<ExpenseItem, typeof expenseProofFields[ReimbursementAttachmentKind]>
 type LinkedProofReferences = Pick<ExpenseItem, 'itineraryFileIds' | 'paymentProofFileIds' | 'hotelBillFileIds' | 'waybillFileIds'>
 type CourierInvoiceFields = Pick<ExpenseItem, 'category' | 'welfareType' | 'sourceFileId' | 'receiptAttachmentFileIds'>
-type RequiredExpenseMaterial = '行程单' | '付款凭证' | '住宿明细'
+type RequiredExpenseMaterial = Extract<ReimbursementAttachmentKind, 'itinerary' | 'payment_proof' | 'hotel_bill'>
+export const PAYMENT_PROOF_THRESHOLD_YUAN = 500
 
 export function isRailExpense(
   item: Pick<ExpenseItem, 'category'> & Partial<Pick<ExpenseItem, 'transportType'>>,
@@ -34,7 +28,7 @@ export function requiresPaymentProof(
   const count = item.sourceFileId || item.source === 'ocr' ? 1 : item.receiptCount ?? 1
   const exemptRail = isRailExpense(item, Boolean(item.subjectValue))
     && !hasKnownNonRailEvidence(receiptOcrResult(sourceFile))
-  return count === 1 && (moneyToCents(item.amount) ?? 0) > 50_000 && !exemptRail
+  return count === 1 && (moneyToCents(item.amount) ?? 0) > PAYMENT_PROOF_THRESHOLD_YUAN * 100 && !exemptRail
 }
 
 export function isActiveProof(file: ReimbursementDraftFile, kind: ReimbursementAttachmentKind): boolean {
@@ -117,16 +111,10 @@ export function unlinkedProofLabel(
 ): string {
   if (file.status !== 'ACTIVE' || file.role !== 'ATTACHMENT_ONLY'
     || file.ocrStatus === 'RUNNING' || needsMaterialConfirmation(file)) return ''
-  for (const [kind, label] of [
-    ['itinerary', '行程单'],
-    ['payment_proof', '付款凭证'],
-    ['hotel_bill', '住宿明细'],
-    ['waybill', '运单明细'],
-  ] as const) {
-    const field = expenseProofFields[kind]
-    if (file.attachmentKind === kind && !items.some(item => item[field]?.includes(file.id))) return label
-  }
-  return ''
+  const kind = file.attachmentKind
+  if (!kind || kind === 'other') return ''
+  const field = expenseProofFields[kind]
+  return items.some(item => item[field]?.includes(file.id)) ? '' : attachmentKindLabels[kind]
 }
 
 export function missingExpenseMaterials(
@@ -136,10 +124,10 @@ export function missingExpenseMaterials(
 ): RequiredExpenseMaterial[] {
   const missing: RequiredExpenseMaterial[] = []
   if (item.transportType !== 'taxi' && (item.requiresItinerary || item.transportType === 'ride_hailing')
-    && !linkedExpenseProofs(item, files, 'itinerary', options).length) missing.push('行程单')
+    && !linkedExpenseProofs(item, files, 'itinerary', options).length) missing.push('itinerary')
   const sourceFile = files.find(file => file.id === item.sourceFileId)
-  if (requiresPaymentProof(item, sourceFile) && !linkedExpenseProofs(item, files, 'payment_proof', options).length) missing.push('付款凭证')
-  if (item.category === 'lodging' && !linkedExpenseProofs(item, files, 'hotel_bill', options).length) missing.push('住宿明细')
+  if (requiresPaymentProof(item, sourceFile) && !linkedExpenseProofs(item, files, 'payment_proof', options).length) missing.push('payment_proof')
+  if (item.category === 'lodging' && !linkedExpenseProofs(item, files, 'hotel_bill', options).length) missing.push('hotel_bill')
   return missing
 }
 
