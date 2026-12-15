@@ -1,48 +1,90 @@
-"""Push a tested release pair and verify both remote images before promotion."""
+"""Publish the two verified OCI archives without recompressing their layers."""
 
+import hashlib
+import json
+import os
 import re
 import sys
-from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from subprocess import PIPE, run
+from pathlib import Path
+from subprocess import PIPE, check_output, run
 from time import sleep
 
+SERVICES = ("backend", "web")
 
-def push_tested_image(reference: str) -> None:
-    command = ["docker", "push", reference]
+
+def inspect_image(source: str) -> tuple[str, str]:
+    # Bake exports a single linux/amd64 image per file, with provenance disabled.
+    raw = check_output(["skopeo", "inspect", "--raw", source])
+    config = json.loads(raw).get("config", {}).get("digest")
+    if not config:
+        raise SystemExit(f"Expected a single image manifest for {source}")
+    return "sha256:" + hashlib.sha256(raw).hexdigest(), config
+
+
+def push_tested_image(source: str, destination: str) -> None:
+    command = ["skopeo", "copy", "--preserve-digests", source, destination]
     for delay in (5, 15, None):
         result = run(command, stderr=PIPE, encoding="utf-8", errors="replace")
         sys.stderr.write(result.stderr)
-        if result.returncode == 0 or delay is None or result.stderr.strip() != "unknown blob":
+        # Skopeo wraps registry errors in a timestamped manifest-write diagnostic.
+        message = result.stderr.strip()
+        missing_blob = message == "unknown blob" or re.search(
+            r'writing manifest [^\n]*: (?:unknown blob|blob unknown to registry)"?$', message
+        )
+        if result.returncode == 0 or delay is None or not missing_blob:
             result.check_returncode()
             return
-        print(f"GHCR reported unknown blob for {reference}, retrying in {delay}s.", file=sys.stderr)
+        print(
+            f"GHCR reported unknown blob for {destination}, retrying in {delay}s.", file=sys.stderr
+        )
         sleep(delay)
 
 
 def push_tested_images(
-    tested: dict[str, dict[str, str]],
-    repositories: dict[str, str],
-    release_tag: str,
-    inspect_remote: Callable[[str], tuple[str, str]],
+    tested: dict[str, dict[str, str]], repositories: dict[str, str], release_tag: str
 ) -> dict[str, str]:
-    services = ("backend", "web")
-    for service in services:
+    # Check both files against the smoke job before uploading either one.
+    sources = {service: f"oci-archive:handoff/{service}.tar" for service in SERVICES}
+    expected = {}
+    for service, source in sources.items():
         for field in ("id", "config_digest"):
             if not re.fullmatch(r"sha256:[0-9a-f]{64}", tested[service][field]):
                 raise SystemExit(f"Invalid tested image {field} for {service}")
+        expected[service] = inspect_image(source)
+        if expected[service][1] != tested[service]["config_digest"]:
+            raise SystemExit(f"Transferred {service} differs from the tested image")
 
     def upload(service: str) -> tuple[str, str]:
-        image = tested[service]
         repository = repositories[service]
-        reference = f"{repository}:{release_tag}"
-        run(["docker", "tag", image["id"], reference], check=True)
-        push_tested_image(reference)
-        digest, config_digest = inspect_remote(reference)
-        if config_digest != image["config_digest"]:
+        reference = f"docker://{repository}:{release_tag}"
+        push_tested_image(sources[service], reference)
+        if inspect_image(reference) != expected[service]:
             raise SystemExit(f"Pushed {reference} differs from the tested image")
-        return f"{service}_image", f"{repository}@{digest}"
+        return f"{service}_image", f"{repository}@{expected[service][0]}"
 
     # Only the per-attempt tags are independent. Never return a partial release.
     with ThreadPoolExecutor(max_workers=2) as pool:
-        return dict(pool.map(upload, services))
+        return dict(pool.map(upload, SERVICES))
+
+
+def main() -> None:
+    repository = os.environ["GITHUB_REPOSITORY"]
+    revision = os.environ["GITHUB_SHA"]
+    release_tag = f"sha-{revision}-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
+    tested = json.loads(Path("handoff/tested.json").read_text(encoding="utf-8"))
+    repositories = {name: f"ghcr.io/{repository.lower()}-{name}" for name in SERVICES}
+    release = {
+        "revision": revision,
+        "source": f"https://github.com/{repository}",
+        "model_manifest_sha256": hashlib.sha256(
+            Path("backend/app/ocr/model_manifest.json").read_bytes()
+        ).hexdigest(),
+        "image_tag": release_tag,
+        **push_tested_images(tested, repositories, release_tag),
+    }
+    Path("release.json").write_text(json.dumps(release, indent=2) + "\n", encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()
