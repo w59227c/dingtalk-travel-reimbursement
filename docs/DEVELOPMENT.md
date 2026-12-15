@@ -76,6 +76,8 @@
 
 按[项目验证要求](../AGENTS.md#验证要求)选择命令。后端全量测试默认使用 4 个进程，串行排查使用 `make backend-test BACKEND_TEST_WORKERS=0`。文档检查使用 `make docs-check` 核对 Git 跟踪的 Markdown 本地链接和标题锚点。接口参数、业务条件和命令示例还需与实际实现逐项比对。
 
+并行用例隔离可写数据。串行用例复用数据时，在用例结束前将其恢复原状。异步测试以对应请求的响应或目标状态判断操作完成，避免依赖固定延时。
+
 ### 交互测试数据
 
 前端报销测试共享[合成数据](../frontend/src/tests/fixtures/reimbursements.ts)中的草稿、材料、

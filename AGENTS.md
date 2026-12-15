@@ -76,6 +76,7 @@ make docs-check
 
 跨层、数据库结构、状态机、安全、OCR、Excel 或 OA 提交相关改动，应运行上面所有适用检查。仅在具备生产必需配置时运行 `make compose-config`。修改 OCR 制品、运行时、Docker 镜像或部署行为时，还要运行 `make ocr-models-check`、标准/低内存模式的 `make ocr-runtime-check`、`make ocr-memory-check` 及相关镜像 smoke 检查。
 
+- 新增耗时任务或提高并发度时，评估 CPU、内存和执行槽的峰值占用。并行和异步测试见[回归检查](docs/DEVELOPMENT.md#回归检查)。
 - 前端行为变更需要有意义的 Vitest 覆盖。共享行为新增或更新桌面与移动两种模式的参数化测试。
 - 发布配置变更运行 `make compose-config-release`。CI 的浏览器任务与前端单元测试并行，执行 `make browser-smoke`。本地修改材料预览、审批关联或保存／离页流程也须运行该检查。首次使用先运行 `make browser-smoke-install`。该检查自行准备合成数据和临时本地服务，不接受真实环境地址。
 - 推送前先在本地通过适用检查。前端和浏览器流程改动用 `make browser-smoke-ci` 验证待推送的 `HEAD`，覆盖三种视口。偶发失败先重复验证触发场景。[本地复现](docs/DEVELOPMENT.md#组合浏览器回归)
