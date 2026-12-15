@@ -2530,6 +2530,7 @@ async function historyFirstLoad(context, origin, draftPath) {
   const historyAsset = '**/assets/ReimbursementHistoryDialog-*.js'
   const asset = Promise.withResolvers()
   const save = Promise.withResolvers()
+  let savedRevision
   let requests = 0
   await page.route(historyAsset, localRoute(origin, async route => {
     if (++requests === 1) return route.abort('failed')
@@ -2571,18 +2572,27 @@ async function historyFirstLoad(context, origin, draftPath) {
     }))
     await edit.click()
     await editor.getByRole('textbox', { name: '说明', exact: true }).fill('合成慢加载验证')
-    await Promise.all([
+    const [pendingSave] = await Promise.all([
       page.waitForRequest(request => request.url() === origin + draftPath && request.method() === 'PUT'),
       editor.getByRole('button', { name: '保存', exact: true }).click(),
     ])
     asset.resolve()
     await page.getByRole('dialog', { name: '报销记录', exact: true }).waitFor()
     assert.equal(requests, 2)
+    // Closing the page with a paused PUT can let Chromium send it to the shared draft.
+    savedRevision = pendingSave.postDataJSON().expectedRevision
+    const response = page.waitForResponse(result => result.request() === pendingSave)
+    save.resolve()
+    const rejected = await response
+    assert.equal(rejected.status(), 503)
+    assert.equal((await rejected.json()).error.code, 'SYNTHETIC_TIMEOUT')
   } finally {
     asset.resolve()
     save.resolve()
     await page.close()
   }
+  assert.equal((await data(await context.request.get(draftPath))).revision, savedRevision,
+    'The simulated save failure must leave the shared draft unchanged')
   console.log(`PASS ${currentCase}`)
 }
 
