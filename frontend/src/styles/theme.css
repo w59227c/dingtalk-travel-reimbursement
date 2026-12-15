@@ -14,7 +14,7 @@ html:root {
   --expense-action-disabled-color: var(--el-color-primary-light-5);
   --expense-info-text-color: #1768cd;
   --expense-amount-color: var(--expense-info-text-color);
-  --expense-error-text-color: #b42318;
+  --expense-error-text-color: var(--el-color-danger);
   --expense-warning-text-color: var(--el-color-warning-dark-2);
   --expense-success-text-color: #21845a;
   --expense-calendar-rest-color: #b44942;
