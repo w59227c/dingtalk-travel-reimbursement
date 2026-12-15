@@ -80,13 +80,13 @@ test('forced shutdown closes descendants that ignore TERM and inherit pipes', { 
   } finally { await owned.stop(100) }
 })
 
-async function startSmokeRunner(testContext, workerSource) {
+async function startSmokeRunner(testContext, workerSource, requested = []) {
   const directory = await mkdtemp(join(tmpdir(), 'expense-smoke-runner-test-'))
   testContext.after(() => rm(directory, { recursive: true, force: true }))
   const runner = join(directory, 'run-smoke.mjs')
   await copyFile(new URL('./run-smoke.mjs', import.meta.url), runner)
   await writeFile(join(directory, 'smoke.mjs'), workerSource)
-  const child = spawn(process.execPath, [runner], { stdio: ['ignore', 'pipe', 'pipe'] })
+  const child = spawn(process.execPath, [runner, ...requested], { stdio: ['ignore', 'pipe', 'pipe'] })
   const finished = once(child, 'close')
   let stdout = ''
   child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk })
@@ -98,16 +98,30 @@ async function startSmokeRunner(testContext, workerSource) {
   return { child, finished, output: () => stdout }
 }
 
-const modes = ['desktop', 'mobile', 'narrow']
+const workers = ['desktop', 'mobile', 'narrow', 'desktop-settings', 'mobile-settings']
 
-test('each viewport group runs exactly once', { timeout: 10_000 }, async t => {
-  const run = await startSmokeRunner(t, `console.log('started ' + process.argv[2])`)
-  assert.deepEqual(await run.finished, [0, null])
-  assert.deepEqual(run.output().split('\n').filter(line => line.startsWith('started ')).sort(),
-    modes.map(mode => 'started ' + mode))
-})
+for (const [requested, expected] of [
+  [[], workers],
+  [['desktop'], ['desktop', 'desktop-settings']],
+  [['mobile', 'narrow'], ['mobile', 'narrow', 'mobile-settings']],
+  [['narrow'], ['narrow']],
+]) {
+  test(`each selected group runs exactly once: ${requested.join(',') || 'all'}`, { timeout: 10_000 }, async t => {
+    const run = await startSmokeRunner(t, `
+      const mode = process.argv[2]
+      console.log('started ' + mode)
+      process.on('exit', () => console.log('finished ' + mode))
+    `, requested)
+    assert.deepEqual(await run.finished, [0, null])
+    const lines = run.output().split('\n')
+    assert.deepEqual(lines.filter(line => line.startsWith('started ')).sort(),
+      expected.map(mode => 'started ' + mode).sort())
+    assert.deepEqual(lines.filter(line => line.endsWith('-settings')),
+      expected.filter(mode => mode.endsWith('-settings')).flatMap(mode => ['started ' + mode, 'finished ' + mode]))
+  })
+}
 
-for (const failed of modes) {
+for (const failed of workers) {
   test(`${failed} failure fails the command after the other workers finish`, { timeout: 10_000 }, async t => {
     const run = await startSmokeRunner(t, `
       import { setTimeout as delay } from 'node:timers/promises'
@@ -118,7 +132,7 @@ for (const failed of modes) {
       }
     `)
     assert.deepEqual(await run.finished, [1, null])
-    for (const mode of modes) {
+    for (const mode of workers) {
       if (mode !== failed) assert(run.output().includes(mode + ' finished'))
     }
     assert.doesNotMatch(run.output(), /PASS/)
@@ -126,6 +140,7 @@ for (const failed of modes) {
 }
 
 test('terminating browser smoke forwards the signal to all workers', { timeout: 10_000 }, async t => {
+  const running = ['desktop', 'mobile', 'narrow', 'desktop-settings']
   const run = await startSmokeRunner(t, `
     const mode = process.argv[2]
     const deadline = setTimeout(() => process.exit(2), 5000)
@@ -136,11 +151,12 @@ test('terminating browser smoke forwards the signal to all workers', { timeout: 
     console.log('started ' + mode)
   `)
   for (let attempt = 0; attempt < 100; attempt++) {
-    if (modes.every(mode => run.output().includes('started ' + mode))) break
+    if (running.every(mode => run.output().includes('started ' + mode + '\n'))) break
     await delay(20)
   }
-  for (const mode of modes) assert(run.output().includes('started ' + mode))
+  for (const mode of running) assert(run.output().includes('started ' + mode + '\n'))
   run.child.kill('SIGTERM')
   assert.deepEqual(await run.finished, [143, null])
-  for (const mode of modes) assert(run.output().includes('stopped ' + mode))
+  for (const mode of running) assert(run.output().includes('stopped ' + mode + '\n'))
+  assert.doesNotMatch(run.output(), /started mobile-settings/)
 })

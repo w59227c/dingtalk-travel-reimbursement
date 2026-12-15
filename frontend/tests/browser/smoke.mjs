@@ -10,13 +10,15 @@ import { gunzipSync } from 'node:zlib'
 import { chromium } from 'playwright'
 import { assertPdfPreview, localRoute, ownedProcess } from './runner-support.mjs'
 
-const mode = process.argv[2]
+const worker = process.argv[2] ?? ''
+const settingsOnly = worker.endsWith('-settings')
+const mode = worker.replace(/-settings$/, '')
 const profiles = {
   desktop: { viewport: { width: 1440, height: 1100 }, kind: 'travel' },
   mobile: { viewport: { width: 390, height: 844 }, kind: 'general' },
   narrow: { viewport: { width: 320, height: 568 }, kind: 'travel' },
 }
-if (!Object.hasOwn(profiles, mode)) throw new Error('Expected a desktop, mobile or narrow smoke worker')
+if (!Object.hasOwn(profiles, mode) || (settingsOnly && mode === 'narrow')) throw new Error('Invalid smoke worker')
 const { viewport: initialViewport, kind: previewKind } = profiles[mode]
 const mobile = mode !== 'desktop'
 
@@ -42,7 +44,6 @@ let launchingBrowser
 let succeeded = false
 let deadline
 let currentCase = 'startup'
-const unexpectedNetwork = []
 const actionBlue = 'rgb(64, 158, 255)'
 const actionHoverBlue = 'rgb(51, 142, 240)'
 const actionDisabledBlue = 'rgb(153, 201, 250)'
@@ -1377,7 +1378,6 @@ async function previewGeneratedAttachments(context, fixture, csrfToken) {
   const page = await context.newPage()
   try {
     currentCase = `generated-attachments-${width}`
-    await page.setViewportSize(initialViewport)
     await page.goto(mobile ? '/m' : '/')
     await openKind(page, previewKind, mobile)
     if (mobile) await page.locator('.mobile-step-nav').getByRole('button', { name: /核对提交/ }).click()
@@ -1402,9 +1402,9 @@ async function previewGeneratedAttachments(context, fixture, csrfToken) {
       let workbookPosition
       let automaticDownloads = 0
       const recordDownload = request => { if (isWorkbookDownload(request)) automaticDownloads++ }
+      if (workbook) page.on('request', recordDownload)
       if (checkDingTalk) {
         await emulateDingTalk(page, mobile)
-        page.on('request', recordDownload)
         await trigger.scrollIntoViewIfNeeded()
         workbookPosition = await workbookReadingPosition(trigger)
       }
@@ -1460,8 +1460,10 @@ async function previewGeneratedAttachments(context, fixture, csrfToken) {
         assert.equal(await dialog.getByText('125%', { exact: true }).count(), 1)
         assertStablePosition(await reader.evaluate(element => element.scrollTop), cursor, 'Document scroll after retry')
       }
-      if (checkDingTalk) page.off('request', recordDownload)
-      assert.equal(automaticDownloads, 0, 'Opening the workbook preview must not request the original file')
+      if (workbook) {
+        page.off('request', recordDownload)
+        assert.equal(automaticDownloads, 0, 'Opening the workbook preview must not request the original file')
+      }
       const [file] = await Promise.all([page.waitForEvent('download'), download.click()])
       assert(file.suggestedFilename().endsWith(workbook ? '.xlsx' : '.pdf'))
       const downloaded = await readFile(await file.path())
@@ -2975,24 +2977,20 @@ async function settingsEntryRecovery(page, mobile) {
   console.log(`PASS ${currentCase}`)
 }
 
-async function settingsNavigation(page, mobile) {
+async function settingsNavigation(page, mobile, origin) {
   currentCase = `${mobile ? 'mobile' : 'desktop'}-settings-navigation`
-  const origin = new URL(page.url()).origin
   const settings = mobile ? '/m/settings' : '/admin/settings'
   const reimbursement = mobile ? '/m' : '/'
-  const calendarPath = '**/api/admin/attendance-calendars'
-  let releaseRead, observeRead
-  const held = new Promise(resolve => { releaseRead = resolve })
-  const observed = new Promise(resolve => { observeRead = resolve })
+  const calendarPath = origin + '/api/admin/attendance-calendars'
+  const held = Promise.withResolvers()
   await page.route(calendarPath, localRoute(origin, async route => {
-    observeRead()
-    await held
+    await held.promise
     await route.continue().catch(() => {})
   }))
   const back = page.getByRole('link', { name: '返回报销单', exact: true })
-  if (!mobile) {
-    const original = page.viewportSize()
-    try {
+  const original = page.viewportSize()
+  try {
+    if (!mobile) {
       await page.setViewportSize({ width: 320, height: 480 })
       await page.goto(settings + '#approval-diagnostics')
       await page.waitForFunction(() => window.scrollY > 200)
@@ -3000,15 +2998,14 @@ async function settingsNavigation(page, mobile) {
       assert(panel && panel.y >= 0 && panel.y + panel.height < 85)
       await back.click()
       await page.waitForURL(origin + reimbursement)
-    } finally { await page.setViewportSize(original) }
-  }
-  try {
-    await page.goto(settings)
-    await observed
+      await page.setViewportSize(original)
+    }
+    // Wait for this visit's pending read, not the earlier narrow layout check.
+    await Promise.all([page.waitForRequest(calendarPath), page.goto(settings)])
     await back.click()
     await page.waitForURL(origin + reimbursement)
   } finally {
-    releaseRead()
+    held.resolve()
     await page.unroute(calendarPath)
   }
   await page.goto(settings + '#general-oa-template')
@@ -4575,6 +4572,11 @@ async function stableTemplatePicker(page, mobile) {
 
 async function templateExclusions(page, context, mobile, fixture, csrfToken) {
   currentCase = `${mobile ? 'mobile' : 'desktop'}-template-exclusions`
+  // First leave persists the travel editor defaults for the API-seeded draft.
+  // Take both snapshots after that save, before changing any template policy.
+  await page.goto(mobile ? '/m' : '/')
+  await openKind(page, 'travel', false)
+  await openKind(page, 'general', false)
   const headers = { 'X-CSRF-Token': csrfToken }
   const policyPath = '/api/admin/general-approval-query-policy'
   const generalPath = fixture.drafts.general.path
@@ -4764,7 +4766,15 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
     await dialog.waitFor()
     return dialog
   }
-  const choose = async dialog => {
+  const proofRowIn = dialog => dialog.getByTestId('proof-material-list')
+    .locator('label').filter({ hasText: '合成付款凭证.png' })
+  const selectProof = async row => {
+    const checkbox = row.getByRole('checkbox')
+    assert.equal(await checkbox.isChecked(), false)
+    await row.click()
+    assert(await checkbox.isChecked())
+  }
+  const previewAndSelect = async dialog => {
     const search = dialog.getByRole('textbox', { name: '搜索付款凭证' })
     const upload = dialog.getByRole('button', { name: '上传付款凭证', exact: true })
     const confirm = dialog.getByRole('button', { name: '确认关联', exact: true })
@@ -4789,9 +4799,8 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
     await assertColor(dialog.getByText('未找到匹配的付款凭证', { exact: true }), 'color', supportingTextColor)
     assertStablePosition(await elementTop(search), searchTop, 'Material search with one available file')
     await search.fill('合成付款')
-    const proofRow = dialog.getByTestId('proof-material-list').locator('label').filter({ hasText: '合成付款凭证.png' })
-    const checkbox = proofRow.getByRole('checkbox')
-    assert.equal(await checkbox.isChecked(), false)
+    const proofRow = proofRowIn(dialog)
+    assert.equal(await proofRow.getByRole('checkbox').isChecked(), false)
     assert.equal(await proofRow.locator('.proof-list-meta').count(), 0)
     const opener = dialog.getByRole('button', { name: '预览 合成付款凭证.png', exact: true })
     await opener.focus()
@@ -4801,17 +4810,19 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
     await page.keyboard.press('Escape')
     await preview.waitFor({ state: 'hidden' })
     await opener.and(dialog.locator(':focus')).waitFor()
-    assert.equal(await checkbox.isChecked(), false)
-    await proofRow.click()
-    assert(await checkbox.isChecked())
+    await selectProof(proofRow)
     await assertColor(upload)
     await assertColor(confirm, 'background-color')
   }
   const cancel = async dialog => {
     await dialog.getByRole('button', { name: '取消', exact: true }).click()
     await dialog.waitFor({ state: 'hidden' })
+  }
+  const cancelAndReadDraft = async dialog => {
+    await cancel(dialog)
     // Cover the autosave debounce window before asserting that cancellation wrote nothing.
     await delay(700)
+    return data(await context.request.get(draft.path))
   }
   const confirm = async dialog => {
     const saved = page.waitForResponse(response => response.request().method() === 'PUT'
@@ -4824,14 +4835,18 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
   }
 
   let dialog = await open()
-  await choose(dialog)
-  await cancel(dialog)
-  const canceled = await data(await context.request.get(draft.path))
+  await previewAndSelect(dialog)
+  const canceled = await cancelAndReadDraft(dialog)
   assert.deepEqual(canceled.input, before.input)
   assert.equal(canceled.revision, before.revision)
 
   dialog = await open()
-  await choose(dialog)
+  // Reopening after cancel should discard the filter and unconfirmed selection.
+  const reopenedSearch = dialog.getByRole('textbox', { name: '搜索付款凭证' })
+  assert.equal(await reopenedSearch.inputValue(), '')
+  assert(await dialog.getByRole('button', { name: '确认关联', exact: true }).isDisabled())
+  await reopenedSearch.fill('合成付款')
+  await selectProof(proofRowIn(dialog))
   await confirm(dialog)
   const linked = await data(await context.request.get(draft.path))
   assert.deepEqual(linked.input.items[0].paymentProofFileIds, [draft.proofId])
@@ -4840,11 +4855,10 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
   await page.reload()
   await openKind(page, kind, mobile)
   dialog = await open()
-  const proofRow = dialog.getByTestId('proof-material-list').locator('label').filter({ hasText: '合成付款凭证.png' })
+  const proofRow = proofRowIn(dialog)
   assert(await proofRow.getByRole('checkbox').isChecked())
   await proofRow.click()
-  await cancel(dialog)
-  const removalCanceled = await data(await context.request.get(draft.path))
+  const removalCanceled = await cancelAndReadDraft(dialog)
   assert.deepEqual(removalCanceled.input, linked.input)
   assert.equal(removalCanceled.revision, linked.revision)
 
@@ -5079,8 +5093,7 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
   await assertUploadPosition('after upload retry')
   assert(await newRow.getByRole('checkbox').isChecked())
   await dialog.locator('.material-association-footer button.el-button--primary:focus').waitFor()
-  await cancel(dialog)
-  const afterCanceledUpload = await data(await context.request.get(draft.path))
+  const afterCanceledUpload = await cancelAndReadDraft(dialog)
   const allFiles = await data(await context.request.get(`${draft.path}/files`))
   const proof = allFiles.items.find(file => file.name === name)
   assert(proof)
@@ -5194,7 +5207,6 @@ async function saveBeforeLeaving(page, context, mobile, kind, draft) {
   currentCase = `${mobile ? 'mobile' : 'desktop'}-${kind}-save-navigation`
   await openKind(page, kind, mobile)
   const edit = async () => {
-    if (mobile) await page.locator('.mobile-step-nav').getByRole('button', { name: /费用材料/ }).click()
     const rows = page.locator(mobile ? '.expense-mobile-card:visible' : '.expense-table .expense-table-row:visible')
     await rows.first().getByTestId('edit-expense-item').click()
     const dialog = page.getByRole('dialog', { name: '编辑费用明细' })
@@ -5594,7 +5606,6 @@ async function recoverLegacyTripAndUnlinkApprovals(context, originalPath, csrfTo
     return data(response)
   }
   try {
-    await page.setViewportSize(initialViewport)
     await page.goto(mobile ? '/m' : '/')
     await approvals()
     const linked = await select(first.title, true)
@@ -5825,7 +5836,7 @@ async function runSettingsCases(page, context, csrfToken) {
   await stableTemplatePicker(page, mobile)
 }
 
-async function runStandardCases(page, context, fixture, session, reportDesktopStage) {
+async function runStandardCases(page, context, fixture, session, reportStage) {
   await unknownRoute(page, mobile)
   await settingsEntryRecovery(page, mobile)
   await stableReimbursementHeader(page, mobile, fixture.drafts.travel.path)
@@ -5838,25 +5849,22 @@ async function runStandardCases(page, context, fixture, session, reportDesktopSt
   if (!mobile) await concurrentWorkspaceNotices(page, fixture.drafts.travel.path)
   await stableReturnToPersonal(page, mobile)
   await inlineReimbursementFeedback(page, mobile, fixture.png)
-  reportDesktopStage('workspace-and-subsidy')
+  reportStage('workspace-and-subsidy')
   for (const kind of ['travel', 'general']) await previewMaterials(page, mobile, kind, fixture.png)
   await reviewSourceReceipt(page, mobile)
   await railwayPaymentProof(page, mobile)
   await resizeItineraryEditor(page, context, mobile, fixture.drafts.travel, session.csrfToken, fixture.png)
-  reportDesktopStage('materials-preview')
+  reportStage('materials-preview')
   await approvalSelection(page, mobile)
   if (!mobile) await travelApprovalClickKeepsScroll(page)
   await travelApprovalFiltering(page, mobile)
-  reportDesktopStage('approval-selection')
-  await settingsNavigation(page, mobile)
-  await runSettingsCases(page, context, session.csrfToken)
-  await templateExclusions(page, context, mobile, fixture, session.csrfToken)
-  reportDesktopStage('settings')
+  reportStage('approval-selection')
+  await page.goto(mobile ? '/m' : '/')
   for (const kind of ['travel', 'general']) {
     await associatePaymentProof(page, context, mobile, kind, fixture.drafts[kind], session.csrfToken)
-    reportDesktopStage(`payment-proof-${kind}`)
+    reportStage(`payment-proof-${kind}`)
     await saveBeforeLeaving(page, context, mobile, kind, fixture.drafts[kind])
-    reportDesktopStage(`save-and-navigation-${kind}`)
+    reportStage(`save-and-navigation-${kind}`)
   }
   await retiredBudgetRecovery(page, context, mobile, fixture.drafts.general, session.csrfToken)
   await focusUploadIssue(page, mobile, fixture.png)
@@ -5864,7 +5872,7 @@ async function runStandardCases(page, context, fixture, session, reportDesktopSt
   await paymentProofCap(page, context, mobile, fixture.drafts.travel)
   await associatePendingWaybill(page, context, mobile, fixture.drafts.travel, session.csrfToken)
   await submissionNotices(page, mobile, fixture.drafts.travel)
-  reportDesktopStage('recovery-and-review')
+  reportStage('recovery-and-review')
 }
 
 async function runNarrowCases(page, context, fixture, session) {
@@ -5902,10 +5910,9 @@ async function runNarrowCases(page, context, fixture, session) {
 
 async function run(signal) {
   let stageStartedAt = performance.now()
-  const reportDesktopStage = (stage) => {
-    if (mode !== 'desktop') return
+  const reportStage = (stage) => {
     const now = performance.now()
-    console.log(`TIMING 1440px ${stage} ${Math.round(now - stageStartedAt)}ms`)
+    console.log(`TIMING ${initialViewport.width}px ${settingsOnly ? 'settings-' : ''}${stage} ${Math.round(now - stageStartedAt)}ms`)
     stageStartedAt = now
   }
   const { origin, date } = await originWhenReady(signal)
@@ -5917,44 +5924,52 @@ async function run(signal) {
   const bootstrap = await browser.newContext({ baseURL: origin })
   let fixture
   try { fixture = await seed(bootstrap, date) } finally { await bootstrap.close() }
-  const context = await browser.newContext({ baseURL: origin, serviceWorkers: 'block', viewport: initialViewport })
+  const errors = []
+  const unexpectedNetwork = []
+  async function guardedContext() {
+    const context = await browser.newContext({ baseURL: origin, serviceWorkers: 'block', viewport: initialViewport })
+    context.on('weberror', event => errors.push(`${currentCase}: ${event.error().message}`))
+    await context.route('**/*', route => {
+      const url = new URL(route.request().url())
+      if (!['http:', 'https:'].includes(url.protocol) || url.origin === origin) return route.continue()
+      unexpectedNetwork.push(url.hostname)
+      return route.abort('blockedbyclient')
+    })
+    return context
+  }
+  const context = await guardedContext()
   await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin })
-  await context.route('**/*', route => {
-    const url = new URL(route.request().url())
-    if (!['http:', 'https:'].includes(url.protocol)) return route.continue()
-    if (url.origin === origin) return route.continue()
-    unexpectedNetwork.push(url.hostname)
-    return route.abort('blockedbyclient')
-  })
   const page = await context.newPage()
   if (mode !== 'narrow') page.setDefaultTimeout(15_000)
-  const errors = []
-  page.on('pageerror', error => errors.push(error.message))
   try {
     const session = await data(await context.request.post('/api/auth/mock'))
-    reportDesktopStage('startup')
-    if (mode === 'narrow') await runNarrowCases(page, context, fixture, session)
-    else await runStandardCases(page, context, fixture, session, reportDesktopStage)
+    reportStage('startup')
+    if (settingsOnly) {
+      await settingsNavigation(page, mobile, origin)
+      await runSettingsCases(page, context, session.csrfToken)
+      await templateExclusions(page, context, mobile, fixture, session.csrfToken)
+      reportStage('cases')
+    } else if (mode === 'narrow') {
+      await runNarrowCases(page, context, fixture, session)
+      reportStage('narrow-cases')
+    } else await runStandardCases(page, context, fixture, session, reportStage)
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
     assert.deepEqual(errors, [])
   } catch (error) {
     await page.screenshot({ path: join(root, `${currentCase}.private.png`), animations: 'disabled' }).catch(() => {})
     throw error
   } finally { await context.close() }
-  const attachmentContext = await browser.newContext({ baseURL: origin, serviceWorkers: 'block' })
-  await attachmentContext.route('**/*', route => {
-    const url = new URL(route.request().url())
-    if (!['http:', 'https:'].includes(url.protocol) || url.origin === origin) return route.continue()
-    unexpectedNetwork.push(url.hostname)
-    return route.abort('blockedbyclient')
-  })
-  try {
-    const session = await data(await attachmentContext.request.post('/api/auth/mock'))
-    await previewGeneratedAttachments(attachmentContext, fixture, session.csrfToken)
-    reportDesktopStage('generated-attachments')
-    await recoverLegacyTripAndUnlinkApprovals(attachmentContext, fixture.drafts.travel.path, session.csrfToken)
-    reportDesktopStage('legacy-trip-recovery')
-  } finally { await attachmentContext.close() }
+  if (!settingsOnly) {
+    const attachmentContext = await guardedContext()
+    try {
+      const session = await data(await attachmentContext.request.post('/api/auth/mock'))
+      await previewGeneratedAttachments(attachmentContext, fixture, session.csrfToken)
+      reportStage('generated-attachments')
+      await recoverLegacyTripAndUnlinkApprovals(attachmentContext, fixture.drafts.travel.path, session.csrfToken)
+      reportStage('legacy-trip-recovery')
+    } finally { await attachmentContext.close() }
+  }
+  assert.deepEqual(errors, [])
   assert.deepEqual(unexpectedNetwork, [])
 }
 
@@ -5972,10 +5987,10 @@ try {
   })
   await Promise.race([run(controller.signal), interrupted])
   succeeded = true
-  console.log(`PASS ${mode} browser smoke worker`)
+  console.log(`PASS ${worker} browser smoke worker`)
 } catch (error) {
   log.write(`${error.stack}\n`)
-  console.error(`FAIL ${mode} / ${currentCase}: ${error.message}\nPrivate artifacts: ${root}`)
+  console.error(`FAIL ${worker} / ${currentCase}: ${error.message}\nPrivate artifacts: ${root}`)
   process.exitCode = 1
 } finally {
   clearTimeout(deadline)

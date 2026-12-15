@@ -29,7 +29,8 @@ describe('reimbursement save coordinator', () => {
 
   it('debounces edits for 600 ms and reads the latest form when saving', async () => {
     let input = 'first edit'
-    autosave.mockImplementation(async () => { expect(input).toBe('latest edit') })
+    const saved: string[] = []
+    autosave.mockImplementation(async () => { saved.push(input) })
     coordinator.schedule()
     await vi.advanceTimersByTimeAsync(599)
     expect(autosave).not.toHaveBeenCalled()
@@ -38,7 +39,7 @@ describe('reimbursement save coordinator', () => {
     await vi.advanceTimersByTimeAsync(599)
     expect(autosave).not.toHaveBeenCalled()
     await vi.advanceTimersByTimeAsync(1)
-    expect(autosave).toHaveBeenCalledOnce()
+    expect(saved).toEqual(['latest edit'])
   })
 
   it('rechecks whether autosaving is allowed after the debounce wait', async () => {
@@ -52,12 +53,16 @@ describe('reimbursement save coordinator', () => {
     expect(autosave).toHaveBeenCalledOnce()
   })
 
-  it('does not schedule a blocked form and does not loop on a failed autosave', async () => {
+  it('a blocked edit cancels a pending save even if the form becomes valid before the deadline', async () => {
+    coordinator.schedule()
     allowed = false
     coordinator.schedule()
+    allowed = true
     await vi.advanceTimersByTimeAsync(600)
     expect(autosave).not.toHaveBeenCalled()
-    allowed = true
+  })
+
+  it('does not loop on a failed autosave and allows the next edit to save', async () => {
     autosave.mockRejectedValueOnce(new Error('synthetic save failure'))
     coordinator.schedule()
     await vi.advanceTimersByTimeAsync(10_000)

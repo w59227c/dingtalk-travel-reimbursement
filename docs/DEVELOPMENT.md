@@ -112,15 +112,15 @@ make browser-smoke
 
 `make browser-smoke` 面向 macOS 和 Linux。先构建当前前端，执行公开资源、请求守卫和进程清理检查，再用锁定的 Playwright 和 Chromium 并行运行桌面（1440 px）、手机（390 px）和窄屏手机（320 px）三组。三组共用同一份构建产物，全部通过才算成功。浏览器安装独立于 `npm ci`。Playwright 版本变化后按[浏览器安装说明](https://playwright.dev/docs/browsers)重新安装，也可用 `BROWSER_SMOKE_EXECUTABLE_PATH` 指定已安装的 Chrome 或 Chromium。
 
-本地可用 `make browser-smoke BROWSER_SMOKE_MODES=desktop` 单独复跑桌面场景，查看 `TIMING 1440px` 分段耗时。
+本地可用 `make browser-smoke BROWSER_SMOKE_MODES=desktop` 单独复跑桌面场景，包含对应的设置测试。也可选 `mobile` 或 `narrow`。构建完成后，在 `frontend/` 运行 `npm run test:browser -- desktop` 可直接复跑。
 
 推送前用 `make browser-smoke-ci` 检查已提交的本地 `HEAD`。命令打印本次验证的提交号，未提交改动不参与。Docker 首次联网安装依赖，后续可复用缓存。测试在断网的 Ubuntu 24.04（linux/amd64）容器中执行 `make browser-smoke`，与 CI 共用浏览器、字体和 LibreOffice 安装命令。容器退出后自动移除，失败截图等临时文件只在容器内保留。需要保留现场时用本机 `make browser-smoke`。
 
-涉及焦点、布局或异步时序的偶发失败，先用旧版本验证触发条件，再反复测试受影响的操作，最后跑完整三组。构建完成后，在 `frontend/` 运行 `node tests/browser/smoke.mjs narrow` 可单独复跑窄屏组。
+涉及焦点、布局或异步时序的偶发失败，先用旧版本验证触发条件，再反复测试受影响的操作，最后跑完整三组。
 
-同一视口的场景会复用草稿。模拟写入失败时，等浏览器收到对应请求的失败响应再关闭页面，回读确认草稿版本未变，避免影响后续场景。
+同一进程内的场景会复用草稿。测试应自行准备依赖的状态，尤其要在首次保存完成后再取对比快照。模拟写入失败时，等浏览器收到对应请求的失败响应再关闭页面，回读确认草稿版本未变，避免影响后续场景。
 
-每组使用独立的操作系统临时目录、随机本地端口、SQLite 和 staging，执行当前 Alembic
+每个测试进程使用独立的操作系统临时目录、随机本地端口、SQLite 和 staging，执行当前 Alembic
 迁移并准备合成模板。测试配置忽略 `.env` 和业务环境变量；浏览器不读取现有登录状态，
 也不连接已经启动的开发或部署服务。后端使用合成审批和 Fake OCR，禁止外部钉钉请求、
 OA worker 和审批创建。合成后端仍需加载行程单 PDF 解析，因此使用锁定的 `dev` 和 `ocr` 依赖。
@@ -130,7 +130,7 @@ OA worker 和审批创建。合成后端仍需加载行程单 PDF 解析，因�
 
 检查结束后自动关闭浏览器和临时服务，超时强停覆盖服务子进程；成功时删除临时目录。
 失败时打印保留目录，内含 `server.private.log`；页面可用时另存失败场景的 `*.private.png`。
-每组场景的超时为 360 秒，随后执行有界退出清理，任一组失败时命令返回非零退出码。
+每个测试进程的超时为 360 秒，随后执行有界退出清理，任一进程失败时命令返回非零退出码。
 此命令验证附件预览生成和原件预览交互。原件单页渲染的失败模拟使用替代响应；真实 OCR 模型与钉钉／OA 使用对应专题检查。
 
 ### macOS arm64 本地 OCR 联调
