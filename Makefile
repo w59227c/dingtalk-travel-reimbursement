@@ -1,7 +1,7 @@
 .PHONY: \
 	backend-install backend-test backend-lint backend-format \
 	frontend-install frontend-test frontend-typecheck frontend-lint frontend-build \
-	browser-smoke browser-smoke-install \
+	browser-smoke browser-smoke-install browser-smoke-ci \
 	compose-config compose-config-development compose-config-release nginx-policy-check docs-check \
 	ocr-models-check ocr-runtime-check ocr-memory-check verify deploy-check clean \
 	dev dev-backend dev-frontend \
@@ -48,6 +48,9 @@ BROWSER_SMOKE_MODES ?=
 browser-smoke: frontend-build
 	cd frontend && npm run test:browser:runner
 	cd frontend && npm run test:browser -- $(BROWSER_SMOKE_MODES)
+
+browser-smoke-ci:
+	bash scripts/browser-smoke-ci.sh
 
 compose-config:
 	docker compose config --quiet

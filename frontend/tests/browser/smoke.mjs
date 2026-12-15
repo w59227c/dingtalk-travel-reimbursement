@@ -4720,6 +4720,24 @@ function longProofList(origin, proofId) {
   })
 }
 
+async function assertUnlinkFocus(page, description) {
+  try {
+    await page.locator('.expense-item-card__description:focus').filter({ hasText: description }).waitFor()
+  } catch (error) {
+    const focus = await page.evaluate(() => {
+      const active = document.activeElement
+      const row = active?.closest('.expense-mobile-card, .expense-table-row')
+      return {
+        tag: active?.tagName, inDialog: Boolean(active?.closest('[role="dialog"]')),
+        onStep: Boolean(active?.closest('.mobile-step-nav')),
+        expenseIndex: row ? [...row.parentElement.children].indexOf(row) : null,
+      }
+    })
+    console.error('Focus after unlink', focus)
+    throw error
+  }
+}
+
 async function associatePaymentProof(page, context, mobile, kind, draft, csrfToken) {
   currentCase = `${mobile ? 'mobile' : 'desktop'}-${kind}-proof-association`
   await openKind(page, kind, mobile)
@@ -4871,7 +4889,10 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
   await page.unroute(filesPath, listFixture)
   const optional = page.locator(mobile ? '.expense-mobile-card:visible' : '.expense-table .expense-table-row:visible')
     .filter({ hasText: '合成原票费用' })
-  await optional.getByTestId('payment-proof-group').getByTestId('edit-reimbursement-material').click()
+  const optionalEdit = optional.getByTestId('payment-proof-group').getByTestId('edit-reimbursement-material')
+  // Exercise pointer activation that leaves focus on the previous control.
+  await optionalEdit.evaluate(button => button.addEventListener('mousedown', event => event.preventDefault(), { once: true }))
+  await optionalEdit.click()
   const materialEditor = page.getByRole('dialog', { name: '编辑', exact: true })
   await materialEditor.getByRole('button', { name: '解除本笔关联', exact: true }).waitFor()
   const optionalUnlink = page.waitForResponse(response => response.request().method() === 'PUT'
@@ -4879,6 +4900,8 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
   void optionalUnlink.catch(() => {})
   await materialEditor.getByRole('button', { name: '解除本笔关联', exact: true }).click()
   assert((await optionalUnlink).ok())
+  await materialEditor.waitFor({ state: 'hidden' })
+  await assertUnlinkFocus(page, /^合成原票费用$/u)
   const optionalState = await data(await context.request.get(draft.path))
   assert.deepEqual(optionalState.input.items[0].paymentProofFileIds, [draft.proofId])
   assert.deepEqual(optionalState.input.items[1].paymentProofFileIds ?? [], [])
@@ -4965,7 +4988,7 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
   await materialEditor.getByRole('button', { name: '解除本笔关联', exact: true }).click()
   assert((await unlinkSave).ok())
   await materialEditor.waitFor({ state: 'hidden' })
-  await page.locator('.expense-item-card__description:focus').filter({ hasText: /^合成打印耗材$/u }).waitFor()
+  await assertUnlinkFocus(page, /^合成打印耗材$/u)
   const unlinked = await data(await context.request.get(draft.path))
   assert.deepEqual(unlinked.input.items[0].paymentProofFileIds ?? [], [])
   assert.deepEqual(unlinked.input.items[1].paymentProofFileIds, [draft.proofId])

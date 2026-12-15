@@ -106,7 +106,9 @@ make browser-smoke
 
 本地可用 `make browser-smoke BROWSER_SMOKE_MODES=desktop` 单独复跑桌面场景，查看 `TIMING 1440px` 分段耗时。
 
-涉及行高、滚动位置等像素级问题时，优先用 CI 的 Ubuntu、Chromium 和字体验证。构建完成后，在 `frontend/` 运行 `node tests/browser/smoke.mjs narrow` 可单独复跑窄屏组。
+推送前用 `make browser-smoke-ci` 检查已提交的本地 `HEAD`。命令打印本次验证的提交号，未提交改动不参与。Docker 首次联网安装依赖，后续可复用缓存。测试在断网的 Ubuntu 24.04（linux/amd64）容器中执行 `make browser-smoke`，与 CI 共用浏览器、字体和 LibreOffice 安装命令。容器退出后自动移除，失败截图等临时文件只在容器内保留。需要保留现场时用本机 `make browser-smoke`。
+
+涉及焦点、布局或异步时序的偶发失败，先用旧版本验证触发条件，再反复测试受影响的操作，最后跑完整三组。构建完成后，在 `frontend/` 运行 `node tests/browser/smoke.mjs narrow` 可单独复跑窄屏组。
 
 每组使用独立的操作系统临时目录、随机本地端口、SQLite 和 staging，执行当前 Alembic
 迁移并准备合成模板。测试配置忽略 `.env` 和业务环境变量；浏览器不读取现有登录状态，

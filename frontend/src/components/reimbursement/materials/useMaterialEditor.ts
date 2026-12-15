@@ -107,6 +107,9 @@ export function useMaterialEditor(
     const field = expenseProofFields[kind]
     item[field] = item[field]?.filter(id => id !== file.id)
     if (kind === 'itinerary') item.itineraryAutoMatchDisabled = true
+    // Unlink removes the trigger. Always return to this expense, even if activation
+    // left focus on the page or on another control when the editor opened.
+    materialEditorOpener = null
     materialEditorVisible.value = false
   }
 

@@ -1290,15 +1290,28 @@ describe('ExpenseItemsCard durable files', () => {
         amount: '600.00', receiptCount: 1, paymentProofFileIds: [proof.id],
       })
     }
-    const wrapper = mount(ExpenseItemsCard, { props: { mobile }, global: { plugins: [pinia, ElementPlus] } })
+    const wrapper = mount(ExpenseItemsCard, {
+      attachTo: document.body, props: { mobile }, global: { plugins: [pinia, ElementPlus] },
+    })
     try {
       await flushPromises()
       const item = expense.items[0]!
-      const materials = wrapper.get(`[data-expense-material-id="${item.id}"]`)
+      const rows = wrapper.findAll(mobile ? '.expense-mobile-card' : '.expense-table-row')
+      const materials = rows[0]!.get(`[data-expense-material-id="${item.id}"]`)
       const unlink = materials.get('[data-testid="edit-reimbursement-material"]')
       expect(unlink.classes()).toContain('is-plain')
       expect(unlink.classes()).not.toContain('el-button--danger')
+      // Activation without moving focus must not take the user back to a different expense.
+      const previous = rows[1]!.get<HTMLButtonElement>('[data-testid="edit-reimbursement-material"]').element
+      const description = rows[0]!.get<HTMLElement>('[data-expense-focus-id]').element
+      for (const target of [previous, description]) {
+        vi.spyOn(target, 'getClientRects').mockReturnValue([new DOMRect()] as unknown as DOMRectList)
+      }
+      previous.focus()
       await unlinkMaterial(wrapper, unlink)
+      materialEditor(wrapper).vm.$emit('closed')
+      await flushPromises()
+      expect(document.activeElement === description).toBe(true)
       expect(expense.items.map(row => row.paymentProofFileIds)).toEqual([[], [proof.id]])
       expect(drafts.files.map(file => file.id)).toEqual([proof.id])
       expect(materials.find('[data-testid="payment-proof-needed"]').exists()).toBe(true)
