@@ -2512,7 +2512,9 @@ async function stableReimbursementHeader(page, mobile, draftPath) {
 async function keyboardReimbursementKinds(page) {
   currentCase = `keyboard-reimbursement-kinds-${page.viewportSize().width}`
   const segment = page.getByRole('radiogroup', { name: '报销类型', exact: true })
-  await segment.getByRole('radio', { name: '差旅报销', exact: true }).focus()
+  // Restoring the draft can trigger an autosave. A disabled radio cannot receive focus.
+  await page.getByTestId('autosave-status').getByText('已保存', { exact: true }).waitFor()
+  await segment.getByRole('radio', { name: '差旅报销', exact: true, checked: true, disabled: false }).focus()
   for (const [key, label] of [['ArrowRight', '普通费用报销'], ['ArrowLeft', '差旅报销']]) {
     await page.keyboard.press(key)
     await segment.getByRole('radio', { name: label, exact: true, checked: true }).waitFor({ state: 'attached' })
