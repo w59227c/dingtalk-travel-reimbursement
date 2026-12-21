@@ -101,7 +101,7 @@
 | `DELETE /api/reimbursements/drafts/{draftId}?expectedRevision=` | 删除未锁定草稿及其本地文件。上传仍在写入时返回 `409 / REIMBURSEMENT_FILE_BUSY`，等本次处理结束后重新读取版本再删除 |
 | `PUT /api/reimbursements/drafts/{draftId}/related-approvals` | 按查询窗口复核，按请求顺序原子替换并返回关联审批。核验失败时仍可提交原顺序的已保存审批严格子集，剩余审批标记待核验。新增审批、更改查询凭据或重新核验全部审批仍须通过完整核验。无关联审批的旧单段补助重新关联时标记待核对。移除最后一张以 `selections: []` 携带 `expectedRevision`，在同一事务关闭补助并清除计补输入，保留原部门 |
 | `GET /api/reimbursements/drafts/{draftId}/general-approvals` | 读取已关联的普通费用审批摘要。重复传 `instanceId` 可指定子集，部分失败时信封附带 `failures` 和 `requestId` |
-| `PUT /api/reimbursements/drafts/{draftId}/general-approvals` | 传 `expectedRevision` 和 `instanceIds`，复核后替换普通费用关联审批 |
+| `PUT /api/reimbursements/drafts/{draftId}/general-approvals` | 传 `expectedRevision` 和 `instanceIds`。新增时复核全部所选审批，超时返回 `504 / OA_GENERAL_APPROVAL_CHECK_TIMEOUT`，核验期间检测到断连则取消并记录 `499 / OA_GENERAL_APPROVAL_CANCELLED`，均不写入草稿。仅移除时无需远端复核 |
 | `POST /api/reimbursements/drafts/{draftId}/review` | 实时刷新对应报销模板，校验选项及材料原件，普通费用另复核关联审批的归属和可读取性，通过后标记 `REVIEW_READY` |
 
 工作区查询一次返回完整候选集合，多笔旧稿另附 `workspaceVersion`。确认时服务端重新核对所有候选的 ID 和版本。旧客户端可用 `candidates` 代替 `workspaceVersion` 和 `expectedRevision`，两种格式不能混用。重复确认可打开已保留且版本相同的原单。成功返回 `selectedDepartment` 和适用的 `reimbursementContext`。列表及工作区 GET 仍接受旧版部门提示。[工作区切换与回读](TECHNICAL_REFERENCE.md#工作区切换与回读)
@@ -173,6 +173,8 @@ OCR 请求体可传严格布尔值 `allowUploadOverlap: true`，仅供本批新�
 | `POST /api/reimbursements/drafts/{draftId}/excel-preview-ticket` | 传 `expectedRevision`，校验归属、状态、版本、关联材料及适用的补助快照。返回 `downloadUrl`、有效期 60 秒的 `downloadToken` 和 `fileType=xlsx` |
 | `GET /api/reimbursements/drafts/{draftId}/excel-preview/native` | 用 `X-Reimbursement-Download-Token` 校验凭证与绑定的 Session，按凭证记录的版本及历史范围返回原格式 `.xlsx`，保持票据识别状态 |
 | `GET /api/reimbursements/drafts/{draftId}/excel-preview/native-failure` | 用当前登录 Session 和相同的 `X-Reimbursement-Download-Token` 查询原生下载错误及请求编号。无记录、凭证无法核验或绑定不符时返回 `data=null` |
+
+带关联审批的可编辑普通费用单生成 Excel（含打印版 PDF 和原生下载）时，模板刷新和关联复核共用 195 秒，审批读取最多 180 秒。核验超时返回 `504 / OA_GENERAL_APPROVAL_CHECK_TIMEOUT`。签发下载凭证时不执行这轮远端复核。
 
 可编辑报销的 Excel 预览、凭证签发、下载、打印、核对和提交发现已上传原件缺失或校验不一致时返回 `409 / REIMBURSEMENT_DRAFT_FILE_CHANGED`。继续恢复失败单时，已激活的目标副本不完整会返回 `409 / REIMBURSEMENT_RECOVERY_FILES_UNAVAILABLE`，保留待恢复状态。
 

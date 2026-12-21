@@ -2573,10 +2573,11 @@ def test_excel_preview_releases_sync_session_before_generation(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["initial", "retry", "itinerary"])
+@pytest.mark.parametrize("case", ["initial", "retry", "itinerary", "claim"])
 @pytest.mark.parametrize("draft_changed", [False, True])
 async def test_cancelled_ocr_finishes_as_failed_and_releases_worker_copy(
     client_factory,
+    monkeypatch,
     case,
     draft_changed,
 ) -> None:
@@ -2601,6 +2602,19 @@ async def test_cancelled_ocr_finishes_as_failed_and_releases_worker_copy(
             })
         database.commit()
     started = asyncio.Event()
+
+    release_claim = Event()
+    if case == "claim":
+        claim = reimbursement_files._claim_ocr
+        loop = asyncio.get_running_loop()
+
+        def pause_after_commit(**kwargs):
+            operation = claim(**kwargs)
+            loop.call_soon_threadsafe(started.set)
+            assert release_claim.wait(5)
+            return operation
+
+        monkeypatch.setattr(reimbursement_files, "_claim_ocr", pause_after_commit)
 
     class BlockingOcrService:
         async def recognize_file(self, *_args, **_kwargs):
@@ -2641,6 +2655,7 @@ async def test_cancelled_ocr_finishes_as_failed_and_releases_worker_copy(
             draft.revision += 1
             database.commit()
     task.cancel()
+    release_claim.set()
     with pytest.raises(asyncio.CancelledError):
         await task
 

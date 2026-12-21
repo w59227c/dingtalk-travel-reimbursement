@@ -105,12 +105,12 @@ async def verify_general_approvals(
 
 
 # Up to 20 saved approvals are read in order under the shared DingTalk rate limiter.
-_SUBMISSION_APPROVAL_READ_TIMEOUT_SECONDS = 180
+_APPROVAL_READ_TIMEOUT_SECONDS = 180
 GENERAL_PREFLIGHT_TIMEOUT_SECONDS = 195
 
 
 @asynccontextmanager
-async def general_submission_prewrite_deadline(finish_before: float) -> AsyncIterator[None]:
+async def general_approval_deadline(finish_before: float) -> AsyncIterator[None]:
     if asyncio.get_running_loop().time() >= finish_before:
         raise ApiError("OA_GENERAL_APPROVAL_CHECK_TIMEOUT", "核对关联审批超时，请稍后重试", 504)
     deadline = asyncio.timeout_at(finish_before)
@@ -131,15 +131,15 @@ async def general_submission_prewrite_deadline(finish_before: float) -> AsyncIte
         ) from error
 
 
-async def verify_general_submission_approvals(
+async def verify_general_approvals_with_deadline(
     workflow: DingTalkWorkflowClient,
     *,
     user_id: str,
     instance_ids: list[str],
-) -> None:
-    read_deadline = asyncio.get_running_loop().time() + _SUBMISSION_APPROVAL_READ_TIMEOUT_SECONDS
-    async with general_submission_prewrite_deadline(read_deadline):
-        await verify_general_approvals(workflow, user_id=user_id, instance_ids=instance_ids)
+) -> tuple[WorkflowApprovalSummary, ...]:
+    read_deadline = asyncio.get_running_loop().time() + _APPROVAL_READ_TIMEOUT_SECONDS
+    async with general_approval_deadline(read_deadline):
+        return await verify_general_approvals(workflow, user_id=user_id, instance_ids=instance_ids)
 
 
 def approval_summary(instance: WorkflowApprovalSummary) -> dict[str, object]:

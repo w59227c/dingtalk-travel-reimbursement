@@ -9,6 +9,7 @@ import tempfile
 from contextvars import copy_context
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from threading import Event
@@ -46,6 +47,7 @@ from app.models.reimbursement import (
     ReimbursementUpload,
     utc_now,
 )
+from app.ocr.types import ReceiptKeywordRule
 from app.schemas.material_details import MaterialEdits
 from app.schemas.reimbursements import ReimbursementDraftInput
 from app.services.materials.material_deadline import material_deadline
@@ -600,15 +602,19 @@ async def persist_draft_upload(
         return await asyncio.shield(writer)
     except asyncio.CancelledError:
         cancelled.set()
-        with anyio.CancelScope(shield=True):
-            while not writer.done():
-                try:
-                    await asyncio.wait((writer,))
-                except asyncio.CancelledError:
-                    continue
-            if not writer.cancelled():
-                writer.exception()
+        await _drain_writer(writer)
         raise
+
+
+async def _drain_writer(writer: asyncio.Future) -> None:
+    with anyio.CancelScope(shield=True):
+        while not writer.done():
+            try:
+                await asyncio.wait((writer,))
+            except asyncio.CancelledError:
+                continue
+        if not writer.cancelled():
+            writer.exception()
 
 
 async def validate_expense_source_conversion(
@@ -1036,20 +1042,28 @@ async def complete_draft_file_delete(
         raise
 
 
-async def recognize_draft_file(
+@dataclass(frozen=True, slots=True)
+class _OcrClaim:
+    source: DraftFileSnapshot
+    marker: str
+    operation_revision: int
+    pipeline_input_json: str | None
+    auto_classify: bool
+    attachment_kind: str
+    keyword_rules: tuple[ReceiptKeywordRule, ...]
+
+
+def _claim_ocr(
     *,
     actor: DraftActor,
     draft_id: str,
     file_id: str,
     expected_revision: int,
-    reference_year: int | None,
     settings: Settings,
     session_factory: sessionmaker[Session],
-    staging: ReimbursementStaging,
-    ocr_service: OcrService,
     allow_upload_overlap: bool = False,
     request_id: str | None = None,
-) -> DraftFileMutationResult:
+) -> _OcrClaim:
     operation_id = str(uuid4())
     pipeline_input_json: str | None = None
     with session_factory() as database:
@@ -1090,14 +1104,13 @@ async def recognize_draft_file(
             if file.processing_role == ReimbursementDraftFileRole.ATTACHMENT_ONLY.value
             else ReimbursementAttachmentKind.OTHER.value
         )
-        is_itinerary = attachment_kind == ReimbursementAttachmentKind.ITINERARY.value
-        is_hotel_bill = attachment_kind == ReimbursementAttachmentKind.HOTEL_BILL.value
-        is_waybill = attachment_kind == ReimbursementAttachmentKind.WAYBILL.value
         if (
             file.processing_role != ReimbursementDraftFileRole.EXPENSE_SOURCE.value
-            and not is_itinerary
-            and not is_hotel_bill
-            and not is_waybill
+            and attachment_kind not in (
+                ReimbursementAttachmentKind.ITINERARY.value,
+                ReimbursementAttachmentKind.HOTEL_BILL.value,
+                ReimbursementAttachmentKind.WAYBILL.value,
+            )
             and not auto_classify
         ):
             raise ApiError(
@@ -1145,9 +1158,74 @@ async def recognize_draft_file(
         keyword_rules = load_receipt_keyword_rules(database)
         database.commit()
 
+    return _OcrClaim(
+        source, marker, operation_revision, pipeline_input_json, auto_classify,
+        attachment_kind, keyword_rules,
+    )
+
+
+async def recognize_draft_file(
+    *,
+    actor: DraftActor,
+    draft_id: str,
+    file_id: str,
+    expected_revision: int,
+    reference_year: int | None,
+    settings: Settings,
+    session_factory: sessionmaker[Session],
+    staging: ReimbursementStaging,
+    ocr_service: OcrService,
+    allow_upload_overlap: bool = False,
+    request_id: str | None = None,
+) -> DraftFileMutationResult:
+    async def settle(
+        operation: _OcrClaim, status: ReimbursementOcrStatus, payload: dict[str, object],
+    ) -> DraftFileMutationResult:
+        finish = partial(
+            _finish_or_interrupt_ocr, session_factory=session_factory, actor=actor,
+            draft_id=draft_id, file_id=file_id, operation=operation,
+            final_status=status, payload=payload, request_id=request_id,
+        )
+        pending = loop.run_in_executor(None, copy_context().run, finish)
+        try:
+            return await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            await _drain_writer(pending)
+            raise
+
+    async def cancel(operation: _OcrClaim) -> None:
+        payload = failed_ocr_result(
+            file_id, operation.attachment_kind, "OCR_CANCELLED", "票据识别已中断，请重试",
+        )
+        try:
+            await settle(operation, ReimbursementOcrStatus.FAILED, payload)
+        except ApiError:
+            # A concurrent edit was already handled by _mark_ocr_interrupted.
+            pass
+
+    loop = asyncio.get_running_loop()
+    claim = partial(
+        _claim_ocr, actor=actor, draft_id=draft_id, file_id=file_id,
+        expected_revision=expected_revision, settings=settings, session_factory=session_factory,
+        allow_upload_overlap=allow_upload_overlap, request_id=request_id,
+    )
+    writer = loop.run_in_executor(None, copy_context().run, claim)
     worker_path: Path | None = None
     final_status = ReimbursementOcrStatus.COMPLETE
+    try:
+        operation = await asyncio.shield(writer)
+    except asyncio.CancelledError:
+        # The worker may have committed RUNNING while the request was cancelled.
+        await _drain_writer(writer)
+        if not writer.cancelled() and writer.exception() is None:
+            await cancel(writer.result())
+        raise
 
+    source = operation.source
+    attachment_kind = operation.attachment_kind
+    auto_classify = operation.auto_classify
+    is_hotel_bill = attachment_kind == ReimbursementAttachmentKind.HOTEL_BILL.value
+    is_waybill = attachment_kind == ReimbursementAttachmentKind.WAYBILL.value
     try:
         async with material_deadline("ocr"):
             with measure_ocr_stage("read_file"):
@@ -1164,7 +1242,7 @@ async def recognize_draft_file(
                 payload = await ocr_service.recognize_material_file(
                     stored,
                     reference_year=reference_year,
-                    keyword_rules=keyword_rules,
+                    keyword_rules=operation.keyword_rules,
                 )
                 if is_hotel_bill and not auto_classify:
                     # Explicit purpose is authoritative; OCR is advisory and must
@@ -1188,7 +1266,7 @@ async def recognize_draft_file(
                             file_id, attachment_kind,
                             "WAYBILL_NOT_RECOGNIZED", "未识别到运单明细，原文件仍可关联",
                         )
-            elif is_itinerary:
+            elif attachment_kind == ReimbursementAttachmentKind.ITINERARY.value:
                 payload = await ocr_service.recognize_itinerary_file(
                     stored,
                     reference_year=reference_year,
@@ -1197,31 +1275,11 @@ async def recognize_draft_file(
                 parsed = await ocr_service.recognize_file(
                     stored,
                     reference_year=reference_year,
-                    keyword_rules=keyword_rules,
+                    keyword_rules=operation.keyword_rules,
                 )
                 payload = parsed_expense_payload(file_id, parsed)
     except asyncio.CancelledError:
-        payload = failed_ocr_result(
-            file_id,
-            attachment_kind,
-            "OCR_CANCELLED",
-            "票据识别已中断，请重试",
-        )
-        await asyncio.shield(
-            asyncio.to_thread(
-                _settle_cancelled_ocr,
-                session_factory=session_factory,
-                actor=actor,
-                draft_id=draft_id,
-                file_id=file_id,
-                operation_revision=operation_revision,
-                marker=marker,
-                payload=payload,
-                pipeline_input_json=pipeline_input_json,
-                request_id=request_id,
-                previous=source,
-            )
-        )
+        await cancel(operation)
         raise
     except ApiError as exc:
         final_status = ReimbursementOcrStatus.FAILED
@@ -1242,31 +1300,7 @@ async def recognize_draft_file(
         if worker_path is not None:
             worker_path.unlink(missing_ok=True)
 
-    try:
-        return _finish_ocr(
-            session_factory=session_factory,
-            actor=actor,
-            draft_id=draft_id,
-            file_id=file_id,
-            operation_revision=operation_revision,
-            marker=marker,
-            final_status=final_status,
-            payload=payload,
-            pipeline_input_json=pipeline_input_json,
-            request_id=request_id,
-        )
-    except ApiError as exc:
-        _mark_ocr_interrupted(
-            session_factory=session_factory,
-            actor=actor,
-            draft_id=draft_id,
-            file_id=file_id,
-            marker=marker,
-            request_id=request_id,
-            error=exc,
-            previous=source,
-        )
-        raise
+    return await settle(operation, final_status, payload)
 
 
 def _inspect_upload_spool(
@@ -1623,30 +1657,28 @@ def _mark_ocr_interrupted(
     )
 
 
-def _settle_cancelled_ocr(
+def _finish_or_interrupt_ocr(
     *,
     session_factory: sessionmaker[Session],
     actor: DraftActor,
     draft_id: str,
     file_id: str,
-    operation_revision: int,
-    marker: str,
+    operation: _OcrClaim,
+    final_status: ReimbursementOcrStatus,
     payload: dict[str, object],
-    pipeline_input_json: str | None = None,
     request_id: str | None = None,
-    previous: DraftFileSnapshot | None = None,
-) -> None:
+) -> DraftFileMutationResult:
     try:
-        _finish_ocr(
+        return _finish_ocr(
             session_factory=session_factory,
             actor=actor,
             draft_id=draft_id,
             file_id=file_id,
-            operation_revision=operation_revision,
-            marker=marker,
-            final_status=ReimbursementOcrStatus.FAILED,
+            operation_revision=operation.operation_revision,
+            marker=operation.marker,
+            final_status=final_status,
             payload=payload,
-            pipeline_input_json=pipeline_input_json,
+            pipeline_input_json=operation.pipeline_input_json,
             request_id=request_id,
         )
     except ApiError as exc:
@@ -1655,11 +1687,12 @@ def _settle_cancelled_ocr(
             actor=actor,
             draft_id=draft_id,
             file_id=file_id,
-            marker=marker,
+            marker=operation.marker,
             request_id=request_id,
             error=exc,
-            previous=previous,
+            previous=operation.source,
         )
+        raise
 
 
 def _require_active_file(

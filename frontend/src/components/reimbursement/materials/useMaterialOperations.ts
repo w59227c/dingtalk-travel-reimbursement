@@ -121,7 +121,7 @@ export function useMaterialOperations(props: MaterialCardProps) {
     { flush: 'sync' },
   )
 
-  const itineraryEvidenceSignature = computed(() => JSON.stringify([
+  const itineraryEvidenceSignature = computed(() => durableOperating.value ? null : JSON.stringify([
     drafts.currentDraft?.id,
     drafts.files.map((file) => [file.id, file.role, file.attachmentKind, file.status,
       file.ocrResult, file.materialClassification?.manualAssociation]),
@@ -134,7 +134,7 @@ export function useMaterialOperations(props: MaterialCardProps) {
     itineraryEvidenceSignature,
     () => [durableOperating.value, drafts.pendingMutations, drafts.loadingCurrentDraft, props.readonly, drafts.currentDraft?.status],
   ], ([signature]) => {
-    if (!isDurableDraftEditable() || durableOperating.value
+    if (signature === null || !isDurableDraftEditable()
       || drafts.pendingMutations || drafts.loadingCurrentDraft) return
     // A save/re-render is not new evidence: keep an employee's cleared link empty.
     // Do not mark busy evidence processed, so the completed batch still matches.

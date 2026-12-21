@@ -1,5 +1,6 @@
 """Real request identities must survive the wait for the SQLite writer."""
 
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from threading import Event
@@ -18,10 +19,13 @@ from app.models.reimbursement import (
 )
 from app.models.session import UserSession
 from app.models.setting import Setting
+from app.ocr.engine import FakeOcrEngine
+from app.ocr.types import OcrLine
 from app.services.application_settings import _admin_department_key, _admin_user_key
 from app.services.dingtalk import DepartmentIdentity, DingTalkIdentity
 from app.services.materials import reimbursement_files
 from tests.conftest import mock_login
+from tests.helpers.general_oa import PURCHASE_INSTANCE, GeneralWorkflow, configure_profiles
 from tests.helpers.materials import insert_draft, upload_file
 from tests.helpers.oa import (
     LocalWorkflowBoundary,
@@ -39,6 +43,57 @@ from tests.submission.test_reimbursement_submission_api import (
     _persist_submission_for_mock_user,
     _stub_recovery_readback,
 )
+
+
+@pytest.mark.parametrize("action", ["general", "travel", "ocr"])
+def test_draft_writes_run_outside_event_loop(client_factory, action):
+    engine = FakeOcrEngine({"*": [OcrLine(value, 0.99) for value in (
+        "铁路电子客票 G123", "2026年6月30日", "北京南-合肥南", "票价 ￥454.00",
+    )]})
+    client = client_factory(auth_mock_enabled=True, ocr_enabled=True, ocr_engine=engine)
+    csrf = mock_login(client)["csrfToken"]
+    headers = {"X-CSRF-Token": csrf}
+    asyncio.run(configure_profiles(client.app, GeneralWorkflow()))
+    kind = "travel" if action == "travel" else "general"
+    draft = client.post(
+        "/api/reimbursements/drafts", headers=headers,
+        json={"kind": kind, "expectedRevision": 0, "input": {"items": []}},
+    ).json()["data"]
+    path = f"/api/reimbursements/drafts/{draft['id']}"
+    body = {"expectedRevision": draft["revision"]}
+    if action == "ocr":
+        uploaded = upload_file(client, csrf, draft["id"], revision=draft["revision"]).json()["data"]
+        path += f"/files/{uploaded['file']['id']}/ocr"
+        body["expectedRevision"] = uploaded["revision"]
+    elif action == "travel":
+        path += "/related-approvals"
+        body["selections"] = []
+    else:
+        path += "/general-approvals"
+        body["instanceIds"] = [PURCHASE_INSTANCE]
+
+    writes = []
+
+    def check_write(_connection, _cursor, sql, *_args):
+        if sql.startswith(("BEGIN IMMEDIATE", "UPDATE reimbursement_")):
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                writes.append("worker")
+            else:
+                writes.append("event loop")
+
+    engine = client.app.state.database_engine
+    event.listen(engine, "before_cursor_execute", check_write)
+    try:
+        send = client.post if action == "ocr" else client.put
+        response = send(path, headers=headers, json=body)
+        assert response.status_code == 200, response.text
+        assert set(writes) == {"worker"}
+        if action == "ocr":
+            assert response.json()["data"]["file"]["ocrStatus"] == "COMPLETE"
+    finally:
+        event.remove(engine, "before_cursor_execute", check_write)
 
 
 def _before_write(client, operation, revoke):

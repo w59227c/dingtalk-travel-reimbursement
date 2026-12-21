@@ -447,7 +447,8 @@ async def select_department_from_travel_approval(
     reserved_draft_id = None
     if open_first_draft:
         settings = request.app.state.settings
-        created = create_reimbursement_draft(
+        created = await run_in_threadpool(
+            create_reimbursement_draft,
             database,
             actor=replace(actor, department_id=selected.id, department_name=selected.name),
             draft_input=ReimbursementDraftInput(items=[]),

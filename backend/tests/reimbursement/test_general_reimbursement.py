@@ -13,7 +13,7 @@ from openpyxl import load_workbook
 from sqlalchemy import event, select
 from sqlalchemy.orm import Session
 
-from app.api import oa_reimbursements, reimbursement_submissions
+from app.api import oa_reimbursements, reimbursement_files, reimbursement_submissions
 from app.core.errors import ApiError
 from app.integrations.dingtalk.approval_summary import ApprovalSummaryField
 from app.integrations.dingtalk.client import DingTalkOpenAPIError
@@ -1159,6 +1159,53 @@ def test_general_approval_selection_accepts_all_owned_states(client_factory, sta
     assert current["input"]["generalApprovalSummaries"][0]["status"] == status
 
 
+def test_disconnect_during_general_approval_check_keeps_saved_selection(client_factory):
+    started = asyncio.Event()
+
+    class SlowWorkflow(GeneralWorkflow):
+        async def get_process_instance_summary(self, instance_id):
+            started.set()
+            await asyncio.sleep(1)
+            return await super().get_process_instance_summary(instance_id)
+
+    client = client_factory(auth_mock_enabled=True)
+    headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
+    asyncio.run(configure_profiles(client.app, SlowWorkflow()))
+    draft = client.post(
+        "/api/reimbursements/drafts", headers=headers,
+        json={"kind": "general", "expectedRevision": 0, "input": {"items": []}},
+    ).json()["data"]
+    path = f"/api/reimbursements/drafts/{draft['id']}"
+    request = client.build_request(
+        "PUT", f"{path}/general-approvals", headers=headers,
+        json={"expectedRevision": draft["revision"], "instanceIds": [PURCHASE_INSTANCE]},
+    )
+    body = [request.content]
+    messages = []
+
+    async def receive():
+        if body:
+            return {"type": "http.request", "body": body.pop()}
+        await started.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        messages.append(message)
+
+    client.portal.call(client.app, {
+        "type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "http_version": "1.1", "method": "PUT", "scheme": request.url.scheme,
+        "path": request.url.path, "root_path": "", "query_string": b"",
+        "headers": [(name.lower(), value) for name, value in request.headers.raw],
+        "client": ("127.0.0.1", 12345), "server": (request.url.host, 80),
+    }, receive, send)
+    assert started.is_set()
+    assert messages[0]["status"] == 499
+    current = client.get(path).json()["data"]
+    assert current["revision"] == draft["revision"]
+    assert not current["input"].get("generalApprovalIds")
+
+
 @pytest.mark.parametrize(
     "status,result",
     [("RUNNING", None), ("TERMINATED", "agree"), ("COMPLETED", "refuse"), ("COMPLETED", None)],
@@ -1244,14 +1291,19 @@ def test_general_rechecks_association_ownership_before_preview_and_submit(
         },
     )
     assert saved.status_code == 200, saved.text
-    associated = client.put(
-        f"{path}/general-approvals",
-        headers=headers,
-        json={
-            "expectedRevision": saved.json()["data"]["revision"],
-            "instanceIds": [PURCHASE_INSTANCE],
-        },
-    )
+    selection = {
+        "expectedRevision": saved.json()["data"]["revision"],
+        "instanceIds": [PURCHASE_INSTANCE],
+    }
+    with monkeypatch.context() as stalled:
+        stalled.setattr(workflow, "hold_details", True)
+        stalled.setattr(general_approvals, "_APPROVAL_READ_TIMEOUT_SECONDS", 0.01)
+        timed_out = client.put(f"{path}/general-approvals", headers=headers, json=selection)
+        assert timed_out.status_code == 504, timed_out.text
+        assert timed_out.json()["error"]["code"] == "OA_GENERAL_APPROVAL_CHECK_TIMEOUT"
+
+    assert client.get(path).json()["data"]["revision"] == selection["expectedRevision"]
+    associated = client.put(f"{path}/general-approvals", headers=headers, json=selection)
     assert associated.status_code == 200, associated.text
     draft = associated.json()["data"]
     revision = {"expectedRevision": draft["revision"]}
@@ -1284,8 +1336,9 @@ def test_general_rechecks_association_ownership_before_preview_and_submit(
     submit_headers = {**headers, "Idempotency-Key": "44000000-0000-4000-8000-000000000000"}
     with monkeypatch.context() as stalled:
         stalled.setattr(workflow, "hold_details", True)
-        stalled.setattr(general_approvals, "_SUBMISSION_APPROVAL_READ_TIMEOUT_SECONDS", 0.01)
+        stalled.setattr(general_approvals, "_APPROVAL_READ_TIMEOUT_SECONDS", 0.01)
         for endpoint, request_headers in (
+            (f"{path}/excel-preview", headers),
             (f"{path}/review", headers),
             (submit_path, submit_headers),
         ):
@@ -1294,9 +1347,10 @@ def test_general_rechecks_association_ownership_before_preview_and_submit(
             assert timed_out.json()["error"]["code"] == "OA_GENERAL_APPROVAL_CHECK_TIMEOUT"
     with monkeypatch.context() as stalled:
         stalled.setattr(workflow, "hold_schema", True)
-        for module in (reimbursement_drafts, reimbursement_submissions):
+        for module in (reimbursement_drafts, reimbursement_submissions, reimbursement_files):
             stalled.setattr(module, "GENERAL_PREFLIGHT_TIMEOUT_SECONDS", 0.01)
         for endpoint, request_headers in (
+            (f"{path}/excel-preview", headers),
             (f"{path}/review", headers),
             (submit_path, submit_headers),
         ):
@@ -1306,6 +1360,7 @@ def test_general_rechecks_association_ownership_before_preview_and_submit(
     with monkeypatch.context() as stalled:
         stalled.setattr(workflow, "timeout_details", True)
         for endpoint, request_headers in (
+            (f"{path}/excel-preview", headers),
             (f"{path}/review", headers),
             (submit_path, submit_headers),
         ):

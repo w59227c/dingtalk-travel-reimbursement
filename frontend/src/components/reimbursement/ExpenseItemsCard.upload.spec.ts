@@ -15,6 +15,8 @@ import {
 } from './ExpenseItemsCard.test-support'
 import { shortNotice } from '@/utils/shortNotice'
 import ElementPlus, { ElMessageBox } from 'element-plus'
+import { nextTick } from 'vue'
+import { useMaterialOperations } from './materials/useMaterialOperations'
 import { flushPromises, mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
 import {
@@ -40,6 +42,37 @@ import ExpenseItemsCard from './ExpenseItemsCard.vue'
 
 describe('ExpenseItemsCard durable files', () => {
   setupExpenseItemsCardTest()
+
+  it.each([false, true])('reads OCR evidence once after a batch (mobile=%s)', async (mobile) => {
+    const drafts = useReimbursementDraftStore()
+    drafts.currentDraft = draft()
+    const match = vi.spyOn(useExpenseStore(), 'matchDraftItineraries').mockReturnValue(0)
+    let operations!: ReturnType<typeof useMaterialOperations>
+    const wrapper = mount({
+      setup() {
+        operations = useMaterialOperations({ mobile, readonly: false, submitted: false, saveError: '' })
+        return () => null
+      },
+    }, { global: { plugins: [pinia] } })
+    const scope = operations.beginDurableOperation()!
+    operations.startBatch(scope)
+    match.mockClear()
+    const read = vi.fn(() => 'rail_fare')
+    for (const id of ['first', 'second', 'third']) {
+      const file = recognizedFile(id, id + '.png')
+      Object.defineProperty(file.ocrResult, 'categoryId', { get: read, enumerable: true })
+      drafts.files.push(file)
+      await nextTick()
+    }
+    expect(read).not.toHaveBeenCalled()
+    expect(match).not.toHaveBeenCalled()
+    operations.finishBatch(scope)
+    operations.finishDurableOperation(scope)
+    await nextTick()
+    expect(read).toHaveBeenCalledTimes(3)
+    expect(match).toHaveBeenCalledExactlyOnceWith(drafts.files)
+    wrapper.unmount()
+  })
 
   const proofCases = [
     { kind: 'payment_proof', label: '付款凭证', field: 'paymentProofFileIds', category: 'other' },

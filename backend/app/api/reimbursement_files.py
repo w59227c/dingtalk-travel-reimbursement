@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from collections.abc import Awaitable
+import asyncio
 from datetime import timedelta
-from typing import Annotated, Literal, TypeVar
+from typing import Annotated, Literal
 from urllib.parse import quote
 
 import anyio
@@ -11,6 +11,7 @@ from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.api.disconnect import run_until_disconnect
 from app.core.config import Settings
 from app.core.errors import ApiError, internal_api_error
 from app.core.ocr_stages import capture_ocr_stages
@@ -67,7 +68,11 @@ from app.services.materials.reimbursement_staging import (
     ReimbursementStagingError,
 )
 from app.services.materials.temp_files import close_upload_file, new_upload_budget
-from app.services.oa.general_approvals import verify_general_approvals
+from app.services.oa.general_approvals import (
+    GENERAL_PREFLIGHT_TIMEOUT_SECONDS,
+    general_approval_deadline,
+    verify_general_approvals_with_deadline,
+)
 from app.services.oa.oa_template_profiles import load_fresh_submission_catalog
 from app.services.pdf_preview import read_pdf_preview_layout_worker, render_pdf_preview_page_worker
 from app.services.process_jobs import (
@@ -304,33 +309,6 @@ def preview_file(
     )
 
 
-async def _cancel_preview_on_disconnect(request: Request, scope: anyio.CancelScope) -> None:
-    while (await request.receive())["type"] != "http.disconnect":
-        pass
-    scope.cancel()
-
-
-_PreviewResult = TypeVar("_PreviewResult")
-
-
-async def _render_until_disconnect(
-    request: Request, render: Awaitable[_PreviewResult], cancelled: ApiError,
-) -> _PreviewResult:
-    failure: Exception | None = None
-    async with anyio.create_task_group() as tasks:
-        tasks.start_soon(_cancel_preview_on_disconnect, request, tasks.cancel_scope)
-        try:
-            return await render
-        except Exception as exc:
-            # Keep the render error available for the existing HTTP error mapping.
-            failure = exc
-        finally:
-            tasks.cancel_scope.cancel()
-    if failure is not None:
-        raise failure
-    raise cancelled
-
-
 async def _run_pdf_preview(
     draft_id: str,
     file_id: str,
@@ -370,7 +348,7 @@ async def _run_pdf_preview(
         )
     )
     try:
-        result = await _render_until_disconnect(
+        result = await run_until_disconnect(
             request, render, ApiError("PDF_PREVIEW_CANCELLED", "已取消 PDF 预览", 499),
         )
     except ProcessJobBusy as exc:
@@ -673,7 +651,7 @@ async def preview_attachment(
     expected_revision = body.expected_revision
     cancelled = ApiError("DOCUMENT_PREVIEW_CANCELLED", "已取消文档预览", 499)
     if kind == "excel":
-        preview = await _render_until_disconnect(
+        preview = await run_until_disconnect(
             request,
             _generate_checked_excel(
                 draft_id=draft_id,
@@ -688,7 +666,7 @@ async def preview_attachment(
         )
         content, filename = preview.content, preview.filename
     else:
-        content = await _render_until_disconnect(
+        content = await run_until_disconnect(
             request,
             _generate_checked_bundle(
                 draft_id=draft_id,
@@ -970,17 +948,20 @@ async def _generate_checked_excel(
         else []
     )
     database.rollback()
-    if not locked:
+    factory = request.app.state.database_session_factory
+    workflow = request.app.state.dingtalk_workflow
+    if general_ids:
+        deadline = asyncio.get_running_loop().time() + GENERAL_PREFLIGHT_TIMEOUT_SECONDS
+        async with general_approval_deadline(deadline):
+            await refresh_general_catalog(factory, workflow)
+            await verify_general_approvals_with_deadline(
+                workflow, user_id=actor.user_id, instance_ids=general_ids
+            )
+    elif not locked:
         refresh_catalog = (
             refresh_general_catalog if kind == "general" else load_fresh_submission_catalog
         )
-        await refresh_catalog(
-            request.app.state.database_session_factory, request.app.state.dingtalk_workflow
-        )
-    if general_ids:
-        await verify_general_approvals(
-            request.app.state.dingtalk_workflow, user_id=actor.user_id, instance_ids=general_ids
-        )
+        await refresh_catalog(factory, workflow)
     await verify_delegated_saved_approvals(
         database,
         request.app.state.dingtalk_workflow,

@@ -1602,10 +1602,15 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     }
   }
 
+  function hasEditableGeneralApprovals(): boolean {
+    const draft = currentDraft.value
+    return draft?.kind === 'general' && draft.status !== 'LOCKED' && !!draft.input.generalApprovalIds?.length
+  }
+
   async function downloadExcelPreview(history = false): Promise<void> {
     await runSavedPreview(
       (draftId, revision, signal) => getReimbursementDraftExcelPreview(draftId, revision, {
-        signal, ...(history ? { history } : {}),
+        signal, hasGeneralApprovals: hasEditableGeneralApprovals(), ...(history ? { history } : {}),
       }),
       { accept: preview => downloadBlob(preview.blob, preview.filename) },
     )
@@ -1613,7 +1618,9 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
 
   function readAttachmentPreview(kind: 'excel' | 'bundle', signal: AbortSignal): Promise<Blob | undefined> {
     return runSavedPreview(
-      (draftId, revision, active) => getReimbursementAttachmentPreview(draftId, revision, kind, active),
+      (draftId, revision, active) => getReimbursementAttachmentPreview(
+        draftId, revision, kind, active, hasEditableGeneralApprovals(),
+      ),
       { signal },
     )
   }

@@ -38,6 +38,8 @@ const MATERIAL_READ_TIMEOUT_MS = 60_000
 const MAX_RECEIPT_PREVIEW_PAGES = 30
 const EXCEL_PREVIEW_REQUEST_TIMEOUT_MS = 60_000
 const OA_CONFIRMATION_REQUEST_TIMEOUT_MS = 210_000
+// Allow the server's 195s template and approval check before rendering Excel.
+const GENERAL_EXCEL_TIMEOUT_MS = 195_000 + EXCEL_PREVIEW_REQUEST_TIMEOUT_MS
 
 export interface ReimbursementRequestOptions {
   kind?: ReimbursementKind
@@ -223,7 +225,7 @@ export async function getSavedGeneralApprovals(draftId: string, instanceIds: str
 
 export async function replaceGeneralApprovals(draftId: string, expectedRevision: number, instanceIds: string[], signal?: AbortSignal) {
   const response = await http.put<ApiEnvelope<ReimbursementDraft>>(
-    `${draftUrl(draftId)}/general-approvals`, { expectedRevision, instanceIds }, { timeout: APPROVAL_REQUEST_TIMEOUT_MS, signal },
+    `${draftUrl(draftId)}/general-approvals`, { expectedRevision, instanceIds }, { timeout: OA_CONFIRMATION_REQUEST_TIMEOUT_MS, signal },
   )
   return response.data.data
 }
@@ -393,7 +395,7 @@ export async function recognizeReimbursementDraftFile(
 export async function getReimbursementDraftExcelPreview(
   draftId: string,
   expectedRevision: number,
-  options: ReimbursementRequestOptions = {},
+  options: ReimbursementRequestOptions & { hasGeneralApprovals?: boolean } = {},
 ): Promise<ReimbursementExcelPreview> {
   const response = await http.post<Blob>(
     `${draftUrl(draftId)}/excel-preview`,
@@ -401,7 +403,7 @@ export async function getReimbursementDraftExcelPreview(
     {
       responseType: 'blob',
       signal: options.signal,
-      timeout: EXCEL_PREVIEW_REQUEST_TIMEOUT_MS,
+      timeout: options.hasGeneralApprovals ? GENERAL_EXCEL_TIMEOUT_MS : EXCEL_PREVIEW_REQUEST_TIMEOUT_MS,
       ...personalHistoryRequest(options.history),
     },
   ).catch(normalizeBlobApiError)
@@ -419,11 +421,15 @@ export async function getReimbursementAttachmentPreview(
   expectedRevision: number,
   kind: 'excel' | 'bundle',
   signal: AbortSignal,
+  hasGeneralApprovals = false,
 ): Promise<Blob> {
   const response = await http.post<Blob>(
     `${draftUrl(draftId)}/attachment-preview/${kind}`,
     { expectedRevision },
-    { responseType: 'blob', signal, timeout: EXCEL_PREVIEW_REQUEST_TIMEOUT_MS },
+    {
+      responseType: 'blob', signal,
+      timeout: kind === 'excel' && hasGeneralApprovals ? GENERAL_EXCEL_TIMEOUT_MS : EXCEL_PREVIEW_REQUEST_TIMEOUT_MS,
+    },
   ).catch(normalizeBlobApiError)
   if (response.data.type !== 'application/pdf') throw new Error('预览响应无效，请重试')
   return response.data

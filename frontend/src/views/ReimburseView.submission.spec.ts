@@ -194,7 +194,7 @@ describe('ReimburseView single-form OA flow', () => {
       trigger.element.focus()
       await trigger.trigger('click')
       await flushPromises()
-      expect(read).toHaveBeenCalledWith(server.draft.id, server.draft.revision, 'excel', expect.any(AbortSignal))
+      expect(read).toHaveBeenCalledWith(server.draft.id, server.draft.revision, 'excel', expect.any(AbortSignal), false)
       const revision = server.draft.revision + 1
       server.draft = { ...server.draft, revision }
       response.reject({ isAxiosError: true, response: { status: 409, data: {

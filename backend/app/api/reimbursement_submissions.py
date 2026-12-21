@@ -21,8 +21,8 @@ from app.schemas.reimbursement_submissions import SubmitReimbursementRequest
 from app.schemas.responses import SubmissionData
 from app.services.oa.general_approvals import (
     GENERAL_PREFLIGHT_TIMEOUT_SECONDS,
-    general_submission_prewrite_deadline,
-    verify_general_submission_approvals,
+    general_approval_deadline,
+    verify_general_approvals_with_deadline,
 )
 from app.services.oa.oa_reimbursement_payload import (
     ReimbursementSnapshot,
@@ -181,7 +181,7 @@ async def submit_reimbursement(
         finish_before = (
             asyncio.get_running_loop().time() + GENERAL_PREFLIGHT_TIMEOUT_SECONDS
         )
-        async with general_submission_prewrite_deadline(finish_before):
+        async with general_approval_deadline(finish_before):
             await refresh_general_catalog(factory, workflow)
     else:
         await load_fresh_submission_catalog(factory, workflow)
@@ -223,9 +223,9 @@ async def submit_reimbursement(
     database.rollback()
 
     async def verify_approvals(snapshot: ReimbursementSnapshot, deadline: float) -> None:
-        async with general_submission_prewrite_deadline(deadline):
+        async with general_approval_deadline(deadline):
             if snapshot.input.general_approval_ids:
-                await verify_general_submission_approvals(
+                await verify_general_approvals_with_deadline(
                     workflow,
                     user_id=actor.user_id,
                     instance_ids=list(snapshot.input.general_approval_ids),

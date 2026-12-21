@@ -12,6 +12,8 @@ import {
   getReimbursementFileContent,
   getReimbursementPdfPreviewPage,
   getReimbursementDraftExcelPreview,
+  getReimbursementAttachmentPreview,
+  replaceGeneralApprovals,
   getOaReimbursementOptions,
   listOaTravelApprovals,
   getGeneralApprovalTemplates,
@@ -105,6 +107,20 @@ describe('persistent reimbursement API', () => {
       { expectedRevision: 9 },
       { signal: undefined, timeout: 60_000 },
     )
+  })
+
+  it('allows time for general approval checks on save and Excel generation only', async () => {
+    const signal = new AbortController().signal
+    vi.mocked(http.put).mockResolvedValueOnce({ data: { data: {} } })
+    await replaceGeneralApprovals('draft', 1, ['first'], signal)
+    expect(http.put).toHaveBeenCalledWith('/reimbursements/drafts/draft/general-approvals',
+      { expectedRevision: 1, instanceIds: ['first'] }, { signal, timeout: 210_000 })
+    const pdf = { data: new Blob([], { type: 'application/pdf' }), headers: {} }
+    vi.mocked(http.post).mockResolvedValueOnce(pdf).mockResolvedValueOnce(pdf).mockResolvedValueOnce(pdf)
+    await getReimbursementDraftExcelPreview('draft', 2, { signal, hasGeneralApprovals: true })
+    await getReimbursementAttachmentPreview('draft', 2, 'excel', signal, true)
+    await getReimbursementAttachmentPreview('draft', 2, 'bundle', signal, true)
+    expect(vi.mocked(http.post).mock.calls.map(call => call[2]?.timeout)).toEqual([255_000, 255_000, 60_000])
   })
 
   it('preserves saved approval diagnostics and still accepts responses containing summaries alone', async () => {

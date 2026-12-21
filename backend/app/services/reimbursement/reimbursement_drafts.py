@@ -60,9 +60,9 @@ from app.services.materials.reimbursement_staging import ReimbursementStaging
 from app.services.oa.general_approvals import (
     GENERAL_PREFLIGHT_TIMEOUT_SECONDS,
     approval_summary,
-    general_submission_prewrite_deadline,
+    general_approval_deadline,
     verify_general_approvals,
-    verify_general_submission_approvals,
+    verify_general_approvals_with_deadline,
 )
 from app.services.oa.oa_template_profiles import (
     OaTemplateCatalogContract,
@@ -846,10 +846,10 @@ async def mark_reimbursement_draft_review_ready(
                 "DINGTALK_REQUEST_TIMEOUT", "核对差旅模板超时，请稍后重试", 504
             ) from None
     else:
-        async with general_submission_prewrite_deadline(deadline):
+        async with general_approval_deadline(deadline):
             await refresh_general_catalog(session_factory, workflow)
             if general_ids:
-                await verify_general_submission_approvals(
+                await verify_general_approvals_with_deadline(
                     workflow, user_id=actor.user_id, instance_ids=general_ids
                 )
 
@@ -1067,7 +1067,8 @@ async def replace_related_approvals(
         department = next((d for d in departments if d.id == verified.department_id), None)
         if department is None and len(departments) == 1:
             department = departments[0]
-    return _store_related_approvals(
+    return await run_in_threadpool(
+        _store_related_approvals,
         database,
         actor=actor,
         login=login,
@@ -1111,49 +1112,53 @@ async def replace_general_approvals(
     # Removing a selection must still work when another saved approval is unavailable.
     # Verify all requested approvals when the selection adds an instance.
     if set(instance_ids) - saved_ids:
-        approvals = await verify_general_approvals(
+        approvals = await verify_general_approvals_with_deadline(
             workflow, user_id=actor.user_id, instance_ids=instance_ids
         )
         summaries = {
             item.instance_id: GeneralApprovalSummary.model_validate(approval_summary(item))
             for item in approvals
         }
-    calculation = _calculate_input(
-        database,
-        draft_input.model_copy(
-            update={
-                "general_approval_ids": instance_ids,
-                "general_approval_summaries": [
-                    summaries[instance_id]
-                    for instance_id in instance_ids
-                    if instance_id in summaries
-                ],
-            },
-        ),
-    )
-    database.connection().exec_driver_sql("BEGIN IMMEDIATE")
-    login.require_active(database)
-    current_binding = CatalogBinding.from_catalog(get_general_catalog(database))
-    require_draft_catalog_binding(draft, current_binding)
-    revision = bump_owned_draft_revision(
-        database,
-        draft_id=draft_id,
-        actor=actor,
-        expected_revision=expected_revision,
-        now=utc_now(),
-    )
-    database.execute(
-        update(ReimbursementDraft)
-        .where(
-            ReimbursementDraft.id == draft_id,
-            ReimbursementDraft.revision == revision,
+
+    def persist() -> dict[str, object]:
+        calculation = _calculate_input(
+            database,
+            draft_input.model_copy(
+                update={
+                    "general_approval_ids": instance_ids,
+                    "general_approval_summaries": [
+                        summaries[instance_id]
+                        for instance_id in instance_ids
+                        if instance_id in summaries
+                    ],
+                },
+            ),
         )
-        .values(
-            input_json=calculation.canonical_json,
-            related_instance_ids_json=json.dumps(instance_ids),
+        database.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        login.require_active(database)
+        current_binding = CatalogBinding.from_catalog(get_general_catalog(database))
+        require_draft_catalog_binding(draft, current_binding)
+        revision = bump_owned_draft_revision(
+            database,
+            draft_id=draft_id,
+            actor=actor,
+            expected_revision=expected_revision,
+            now=utc_now(),
         )
-    )
-    return commit_draft_snapshot(database, draft, calculation=calculation)
+        database.execute(
+            update(ReimbursementDraft)
+            .where(
+                ReimbursementDraft.id == draft_id,
+                ReimbursementDraft.revision == revision,
+            )
+            .values(
+                input_json=calculation.canonical_json,
+                related_instance_ids_json=json.dumps(instance_ids),
+            )
+        )
+        return commit_draft_snapshot(database, draft, calculation=calculation)
+
+    return await run_in_threadpool(persist)
 
 
 async def read_general_approval_summaries(

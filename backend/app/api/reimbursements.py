@@ -11,6 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
+from app.api.disconnect import run_until_disconnect
 from app.core.errors import ApiError
 from app.core.request_id import request_id_for
 from app.database.session import get_db
@@ -368,7 +369,8 @@ async def correct_draft_department(
     target = replace(actor, department_id=department.id, department_name=department.name)
     session = current.record if current.beneficiary is None else None
     if verified is not None:
-        result = _store_related_approvals(
+        result = await run_in_threadpool(
+            _store_related_approvals,
             database,
             actor=actor,
             login=login,
@@ -381,7 +383,8 @@ async def correct_draft_department(
             bind_department_for=session,
         )
     else:
-        result = correct_general_department(
+        result = await run_in_threadpool(
+            correct_general_department,
             database,
             actor=actor,
             target=target,
@@ -551,8 +554,9 @@ async def update_general_approvals(
     database: Annotated[Session, Depends(get_db)],
     current: Annotated[CurrentSession, Depends(require_reimbursement_csrf)],
 ) -> dict[str, object]:
-    return success(
-        await replace_general_approvals(
+    result = await run_until_disconnect(
+        request,
+        replace_general_approvals(
             database,
             request.app.state.dingtalk_workflow,
             actor=draft_actor(current),
@@ -560,8 +564,10 @@ async def update_general_approvals(
             draft_id=draft_id,
             expected_revision=body.expected_revision,
             instance_ids=body.instance_ids,
-        )
+        ),
+        ApiError("OA_GENERAL_APPROVAL_CANCELLED", "已取消保存关联审批", 499),
     )
+    return success(result)
 
 
 @router.post(
