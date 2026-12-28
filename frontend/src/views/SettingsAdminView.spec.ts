@@ -7,6 +7,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { listAttendanceCalendars } from '@/api/attendanceCalendars'
 import { ReportedApiError } from '@/api/errors'
+import { getReimbursementStatistics } from '@/api/reimbursementStatistics'
+import { shanghaiToday } from '@/utils/approvalQueryDates'
 import { getExpenseCategories } from '@/api/expenses'
 import { getGeneralApprovalQueryPolicy } from '@/api/generalApprovalQueryPolicy'
 import { confirmGeneralOaTemplate, getGeneralOaTemplate, getOaTemplateCatalog, inspectGeneralOaTemplate } from '@/api/oaTemplates'
@@ -26,6 +28,8 @@ import SettingsAdminView from './SettingsAdminView.vue'
 import ReceiptDiagnosticsCard from '@/components/settings/ReceiptDiagnosticsCard.vue'
 import ReceiptKeywordSettingsCard from '@/components/settings/ReceiptKeywordSettingsCard.vue'
 import { useAuthStore } from '@/stores/auth'
+
+vi.mock('@/api/reimbursementStatistics', () => ({ getReimbursementStatistics: vi.fn() }))
 
 function adminPinia() {
   const pinia = createPinia()
@@ -511,6 +515,41 @@ describe('SettingsAdminView receipt keywords', () => {
     } finally { wrapper.unmount() }
   })
 
+  it.each([false, true])('queries a month on demand and clears outdated reimbursement counts, mobile=%s', async (mobile) => {
+    const query = vi.mocked(getReimbursementStatistics).mockReset()
+    query.mockResolvedValueOnce({
+      month: '2026-12', travel: { people: 2, count: 3 }, general: { people: 1, count: 2 }, total: { people: 2, count: 5 },
+    }).mockRejectedValueOnce(new Error('统计读取失败'))
+    const wrapper = mount(SettingsAdminView, {
+      props: { mobile }, global: { plugins: [adminPinia(), ElementPlus], stubs: { RouterLink: true } },
+    })
+    try {
+      await flushPromises()
+      const card = wrapper.get('#reimbursement-statistics')
+      expect(query).not.toHaveBeenCalled()
+      const month = card.getComponent({ name: 'ElDatePicker' })
+      expect(month.props('modelValue')).toBe(shanghaiToday().slice(0, 7))
+      month.vm.$emit('update:modelValue', '2026-12')
+      await card.get('form').trigger('submit')
+      await flushPromises()
+      expect(query).toHaveBeenCalledWith('2026-12', expect.any(AbortSignal))
+      expect(card.findAll('td').map(cell => cell.text())).toEqual(['2', '3', '1', '2', '2', '5'])
+      month.vm.$emit('update:modelValue', '2026-11')
+      await flushPromises()
+      expect(card.find('table').exists()).toBe(false)
+      await card.get('form').trigger('submit')
+      await flushPromises()
+      expect(card.find('table').exists()).toBe(false)
+      expect(card.text()).toContain('重新加载')
+      const empty = { people: 0, count: 0 }
+      query.mockResolvedValueOnce({ month: '2026-11', travel: empty, general: empty, total: empty })
+      await card.get('.admin-load-error button').trigger('click')
+      await flushPromises()
+      expect(card.get('table').attributes('aria-label')).toBe('2026-11 报销统计')
+      expect(card.findAll('td').map(cell => cell.text())).toEqual(['0', '0', '0', '0', '0', '0'])
+    } finally { wrapper.unmount() }
+  })
+
   it.each([false, true])('uses the same order in the directory and the settings content, mobile=%s', async (mobile) => {
     const wrapper = mount(SettingsAdminView, {
       props: { mobile }, global: { plugins: [adminPinia(), ElementPlus], stubs: { RouterLink: true } },
@@ -520,7 +559,7 @@ describe('SettingsAdminView receipt keywords', () => {
     const expected = [
       'app-display', 'admin-permissions', 'reimbursement-delegation', 'oa-template-catalog',
       'general-approval-query-policy', 'subsidy-rates', 'attendance-calendar', 'receipt-keywords',
-      'approval-diagnostics', 'receipt-diagnostics', 'submission-recovery', 'request-diagnostics',
+      'reimbursement-statistics', 'approval-diagnostics', 'receipt-diagnostics', 'submission-recovery', 'request-diagnostics',
     ]
     expect(directory.findAll('a').map(link => link.attributes('href'))).toEqual(expected.map(id => `#${id}`))
     expect(wrapper.findAll('.settings-content > [id]').map(card => card.attributes('id'))).toEqual(expected)

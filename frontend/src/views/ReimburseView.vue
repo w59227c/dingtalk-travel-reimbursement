@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { settingsPath, settingsHash, TEMPLATE_CATALOG_ID } from '@/router/locations'
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, defineAsyncComponent, h, onBeforeUnmount, onMounted, ref, shallowRef, watch, type Component } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import { useHealthStore } from '@/stores/health'
@@ -23,7 +23,6 @@ import ReimbursementSaveIndicator from '@/components/reimbursement/workspace/Rei
 import ReimbursementStepPanel from '@/components/reimbursement/workspace/ReimbursementStepPanel.vue'
 import ReimbursementSubjectControls from '@/components/reimbursement/workspace/ReimbursementSubjectControls.vue'
 import ReimbursementSwitchError from '@/components/reimbursement/workspace/ReimbursementSwitchError.vue'
-import SubmittedReimbursement from '@/components/reimbursement/workspace/SubmittedReimbursement.vue'
 import TravelAccountingSummary from '@/components/reimbursement/workspace/TravelAccountingSummary.vue'
 import WorkspaceLoadNotices from '@/components/reimbursement/workspace/WorkspaceLoadNotices.vue'
 import PendingActionButton from '@/components/PendingActionButton.vue'
@@ -32,10 +31,8 @@ import ReimbursementEmployeePicker from '@/components/reimbursement/Reimbursemen
 import ReviewAttachmentPreview from '@/components/reimbursement/preview/ReviewAttachmentPreview.vue'
 import SubmissionServiceNotice from '@/components/reimbursement/submission/SubmissionServiceNotice.vue'
 import ReimbursementAttentionNotice from '@/components/reimbursement/ReimbursementAttentionNotice.vue'
-import OaSubmissionStatus from '@/components/reimbursement/submission/OaSubmissionStatus.vue'
 import TravelApprovalSelector from '@/components/reimbursement/approvals/TravelApprovalSelector.vue'
 import TripSubsidyCard from '@/components/reimbursement/approvals/TripSubsidyCard.vue'
-import GeneralApprovalPicker from '@/components/reimbursement/approvals/GeneralApprovalPicker.vue'
 import { useReimbursementAccounting } from '@/components/reimbursement/workspace/useReimbursementAccounting'
 import { useReimbursementDepartment } from '@/components/reimbursement/workspace/useReimbursementDepartment'
 import { useReimbursementEditor } from '@/components/reimbursement/workspace/useReimbursementEditor'
@@ -45,6 +42,22 @@ import { useReimbursementRecords } from '@/components/reimbursement/workspace/us
 import { useReimbursementReviewMaterials } from '@/components/reimbursement/workspace/useReimbursementReviewMaterials'
 import { useReimbursementSwitch } from '@/components/reimbursement/workspace/useReimbursementSwitch'
 import { useReimbursementWorkspace } from '@/components/reimbursement/workspace/useReimbursementWorkspace'
+
+function deferredPanel<T extends Component>(label: string, loader: () => Promise<{ default: T }>) {
+  return defineAsyncComponent<T>({
+    loader,
+    timeout: 15_000,
+    loadingComponent: () => h('p', { role: 'status' }, `正在加载${label}…`),
+    errorComponent: () => h('p', { role: 'alert' }, `${label}加载失败，请确认报销已保存后刷新页面。`),
+  })
+}
+
+const GeneralApprovalPicker = deferredPanel('普通费用关联审批',
+  () => import('@/components/reimbursement/approvals/GeneralApprovalPicker.vue'))
+const OaSubmissionStatus = deferredPanel('提交状态',
+  () => import('@/components/reimbursement/submission/OaSubmissionStatus.vue'))
+const SubmittedReimbursement = deferredPanel('已提交的报销详情',
+  () => import('@/components/reimbursement/workspace/SubmittedReimbursement.vue'))
 
 const props = withDefaults(defineProps<{
   mobile?: boolean
@@ -433,19 +446,24 @@ onBeforeUnmount(() => submission.abort())
               @retry="loadSubmittedReceipt"
               @reload="openSavedReimbursement(drafts.currentDraft.id)"
             />
-            <OaSubmissionStatus
-              v-else-if="submission.activeDraftId === drafts.currentDraft.id || drafts.currentDraft.status === 'LOCKED'"
-              :mobile="props.mobile"
-              :can-start-new="showHeaderNewReimbursement && !newReimbursementDisabled"
-              :pending-approval="Boolean(pendingNewApproval)"
-              :refreshing="refreshingServiceStatus"
-              :expired="draftExpired"
-              :can-recover="!drafts.currentDraft.workspaceRetired && !draftExpired && !draftUnavailable"
-              :recovery-disabled="workspaceConfirmationRequired || drafts.busy || reimbursementOptionsUnavailable"
-              :recovering="recoveringReimbursement"
-              @refresh="refreshSubmissionService(true)"
-              @recover="recoverFailedReimbursement"
-            />
+            <div
+              v-else-if="drafts.currentDraft.status === 'LOCKED'
+                || (submission.activeDraftId === drafts.currentDraft.id && (submission.progressLabel || submission.errorMessage))"
+              data-attention-target="submission"
+            >
+              <OaSubmissionStatus
+                :mobile="props.mobile"
+                :can-start-new="showHeaderNewReimbursement && !newReimbursementDisabled"
+                :pending-approval="Boolean(pendingNewApproval)"
+                :refreshing="refreshingServiceStatus"
+                :expired="draftExpired"
+                :can-recover="!drafts.currentDraft.workspaceRetired && !draftExpired && !draftUnavailable"
+                :recovery-disabled="workspaceConfirmationRequired || drafts.busy || reimbursementOptionsUnavailable"
+                :recovering="recoveringReimbursement"
+                @refresh="refreshSubmissionService(true)"
+                @recover="recoverFailedReimbursement"
+              />
+            </div>
             <SubmissionServiceNotice
               v-if="!submittedResult && showSubmissionServiceInWorkspace && (displayedSubmissionServiceMessage || serviceRefreshError)"
               :message="displayedSubmissionServiceMessage"

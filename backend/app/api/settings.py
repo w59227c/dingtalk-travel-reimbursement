@@ -3,7 +3,7 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.orm import Session
 
@@ -48,6 +48,7 @@ from app.services.sessions import (
     require_admin_csrf,
     require_admin_read_csrf,
 )
+from app.services.submission.reimbursement_statistics import monthly_reimbursement_statistics
 
 router = APIRouter(tags=["settings"])
 
@@ -192,6 +193,17 @@ class DelegationPolicyWrite(BaseModel):
     @classmethod
     def validate_grants(cls, values: list[str]) -> list[str]:
         return list(normalize_grant_ids(values))
+
+
+@router.get("/admin/reimbursement-statistics")
+def get_reimbursement_statistics(
+    month: Annotated[str, Query(pattern=r"^[0-9]{4}-[0-9]{2}$")],
+    response: Response,
+    database: Annotated[Session, Depends(get_db)],
+    current: Annotated[CurrentSession, Depends(require_admin)],
+) -> dict[str, object]:
+    response.headers["Cache-Control"] = "no-store"
+    return success(monthly_reimbursement_statistics(database, current.record.corp_id, month))
 
 
 @router.get("/admin/reimbursement-delegation")

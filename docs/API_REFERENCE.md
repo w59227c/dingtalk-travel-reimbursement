@@ -34,6 +34,7 @@
 | `POST /api/me/reimbursement-context` | 核实同企业目标员工并签发代报上下文，`userId=null` 返回本人 |
 | `POST /api/me/department/for-general-reimbursement` | 普通费用首次填写时，校验本人当前有效部门并更新 Session 的办理部门。已有其他部门的当前单时，使用原单部门更正接口 |
 | `POST /api/me/department/from-travel-approval` | 从已核验出差审批和报销人有效部门解析本次报销部门。首次关联可传 `openFirstDraft`。工作区为空且部门已自动匹配或手选确认时，建立草稿并返回 `reservedDraftId`。代报时更新办理上下文 |
+| `GET /api/admin/reimbursement-statistics?month=YYYY-MM` | 仅管理员。按上海时间查询本企业当月成功提交的报销。返回 `month` 和 `travel`（差旅）、`general`（普通费用）、`total`（合计），各含去重报销人数 `people` 和单量 `count`。合计人数跨类型去重，无记录返回零，月份无效返回 422 |
 | `GET/PUT /api/admin/reimbursement-delegation` | 读取或按 revision 写入企业的员工及直接部门代报授权 |
 | `GET /api/settings` | 登录员工读取报销计算设置 |
 | `GET/PUT /api/admin/settings` | 读取或按 revision 保存系统设置、当前企业的额外管理员员工和直接部门 |

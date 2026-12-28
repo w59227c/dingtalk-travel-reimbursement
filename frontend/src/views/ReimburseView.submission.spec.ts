@@ -1473,6 +1473,7 @@ describe('ReimburseView single-form OA flow', () => {
     submission.requestAction = 'discover'
     vi.mocked(getOaReimbursementSubmissionForDraft).mockResolvedValue(submissionResult())
     await nextTick()
+    await vi.dynamicImportSettled()
 
     await visibleButton(wrapper, '重新查找提交记录').trigger('click')
     await flushPromises()
@@ -1827,7 +1828,7 @@ describe('ReimburseView single-form OA flow', () => {
     expect(wrapper.find('.submitted-receipt').exists()).toBe(false)
     expect(wrapper.find('.editor-fieldset').exists()).toBe(false)
     await visibleButton(wrapper, '重新读取回执').trigger('click')
-    await flushPromises()
+    await vi.dynamicImportSettled()
     expect(drafts.currentDraft?.revision).toBe(server.draft.revision)
     expect(expense.totals?.subsidyTotal).toBe('100.00')
     const receipt = wrapper.get('.submitted-receipt')

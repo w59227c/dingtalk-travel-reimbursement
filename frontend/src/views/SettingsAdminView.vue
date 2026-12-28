@@ -7,6 +7,7 @@ import { matchedRouteKey, onBeforeRouteLeave, routerKey } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import { saveSettingsScroll, settingsScrollTargets } from '@/utils/settingsScroll'
 import AttendanceCalendarSettingsCard from '@/components/settings/AttendanceCalendarSettingsCard.vue'
+import ReimbursementStatisticsCard from '@/components/settings/ReimbursementStatisticsCard.vue'
 import ApprovalDiagnosticsCard from '@/components/settings/ApprovalDiagnosticsCard.vue'
 import ApprovalTemplateExclusionsCard from '@/components/settings/ApprovalTemplateExclusionsCard.vue'
 import ReceiptDiagnosticsCard from '@/components/settings/ReceiptDiagnosticsCard.vue'
@@ -95,6 +96,7 @@ const settingsSections = [
   { id: 'subsidy-rates', label: '补助标准' },
   { id: 'attendance-calendar', label: '节假日与调休' },
   { id: 'receipt-keywords', label: '票据分类关键词' },
+  { id: 'reimbursement-statistics', label: '报销统计' },
   { id: 'approval-diagnostics', label: '出差审批诊断' },
   { id: 'receipt-diagnostics', label: '票据识别诊断' },
   { id: 'submission-recovery', label: '异常提交恢复' },
@@ -315,6 +317,7 @@ watch(activeSection, async () => {
         ref="receiptKeywords"
         :mobile="props.mobile"
       />
+      <ReimbursementStatisticsCard />
       <ApprovalDiagnosticsCard :mobile="props.mobile" />
       <ReceiptDiagnosticsCard :mobile="props.mobile" />
       <SubmissionRecoveryCard :mobile="props.mobile" />
@@ -486,6 +489,9 @@ watch(activeSection, async () => {
 .oa-template-catalog :deep(.oa-template-card > .el-card__header) { padding: 0 0 12px; border: 0; }
 .oa-template-catalog :deep(.oa-template-card > .el-card__body) { padding: 0; }
 .oa-template-catalog :deep(.oa-template-heading h2) { font-size: var(--expense-font-size-emphasis); }
+:global(.settings-period-picker) { max-width: calc(100vw - 24px); }
+:global(.settings-period-picker .el-date-picker) { width: min(322px, calc(100vw - 24px)); }
+:global(.settings-period-picker .el-picker-panel__content) { width: auto; margin: 10px; }
 :global(.settings-dialog--mobile .el-dialog__footer .el-button) { min-height: 44px; }
 :global(.settings-picker-toolbar) {
   display: grid;

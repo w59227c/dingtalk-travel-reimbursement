@@ -353,7 +353,11 @@ export async function mountView(setup?: (auth: ReturnType<typeof useAuthStore>) 
     },
   })
   await flushPromises()
-  return { wrapper, expense, drafts: useReimbursementDraftStore(), router }
+  const drafts = useReimbursementDraftStore()
+  if (drafts.reimbursementKind === 'general' || drafts.currentDraft?.status === 'LOCKED') {
+    await vi.dynamicImportSettled()
+  }
+  return { wrapper, expense, drafts, router }
 }
 
 let restoreObservedScroll: (() => void) | undefined

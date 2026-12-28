@@ -426,7 +426,7 @@ async function remove(item: AttendanceCalendarYear): Promise<void> {
             :disabled="busy"
             :disabled-date="fetchYearOutsideRange"
             class="calendar-fetch-year"
-            popper-class="calendar-fetch-year-picker"
+            popper-class="settings-period-picker calendar-fetch-year-picker"
             placeholder="选择年份"
             aria-label="联网获取年份"
           />
@@ -1099,9 +1099,6 @@ details { font-size: var(--expense-font-size-meta); color: var(--el-text-color-s
 .notice-footer :deep(.el-button + .el-button) { margin-left: 0; }
 </style>
 <style>
-.calendar-fetch-year-picker { max-width: calc(100vw - 24px); }
-.calendar-fetch-year-picker .el-date-picker { width: min(322px, calc(100vw - 24px)); }
-.calendar-fetch-year-picker .el-picker-panel__content { width: auto; margin: 10px; }
 .calendar-notice-dialog { max-width: calc(100vw - 32px); max-height: calc(100dvh - 64px); margin: 32px auto; border-radius: 8px; display: flex; flex-direction: column; }
 .calendar-notice-dialog .el-dialog__body { flex: 1; overflow-y: auto; min-height: 0; }.calendar-notice-dialog .el-dialog__header, .calendar-notice-dialog .el-dialog__footer { flex-shrink: 0; }
 .calendar-notice-dialog .el-dialog__footer { border-top: 1px solid var(--el-border-color-lighter); padding-top: 14px; }

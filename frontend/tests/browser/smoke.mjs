@@ -2349,6 +2349,8 @@ async function checkStartupAssets(page, resources) {
     const { origin, pathname } = new URL(url)
     if (origin !== new URL(page.url()).origin || !/\.(m?js|css)$/.test(pathname)) continue
     assert.match(pathname, /^\/assets\/[^/]+$/, 'Expected a local Vite asset')
+    assert.doesNotMatch(pathname, /\/(GeneralApprovalPicker|OaSubmissionStatus|SubmittedReimbursement)-/,
+      'A travel draft should not fetch ordinary expense approvals or submission panels')
     const asset = join(repository, 'frontend/dist', pathname)
     const bytes = await readFile(asset)
     let size = bytes.length
@@ -3130,6 +3132,7 @@ async function settingsNavigation(page, mobile, origin) {
       ['subsidy-rates', '补助标准', '补助标准'],
       ['attendance-calendar', '节假日与调休', '节假日与调休'],
       ['receipt-keywords', '票据分类关键词', '票据分类关键词'],
+      ['reimbursement-statistics', '报销统计', '报销统计'],
       ['approval-diagnostics', '出差审批诊断', '出差审批诊断'],
       ['receipt-diagnostics', '票据识别诊断', '票据识别诊断'],
       ['submission-recovery', '异常提交恢复', '异常提交恢复'],
@@ -5839,6 +5842,23 @@ async function runSettingsCases(page, context, csrfToken) {
   await calendarDateAlignment(page, mobile)
   await departmentPickerLayout(page, mobile)
   await stableTemplatePicker(page, mobile)
+  currentCase = `reimbursement-statistics-${page.viewportSize().width}`
+  await page.goto((mobile ? '/m/settings' : '/admin/settings') + '#reimbursement-statistics')
+  const card = page.getByRole('region', { name: '报销统计', exact: true })
+  const month = card.getByLabel('统计月份')
+  const year = (await month.inputValue()).slice(0, 4)
+  await month.click()
+  const panel = page.locator('.statistics-month-picker .el-date-picker')
+  const box = await panel.boundingBox()
+  assert(box && box.x >= 0 && box.x + box.width <= page.viewportSize().width)
+  await panel.locator('.el-month-table td').first().click()
+  await panel.waitFor({ state: 'hidden' })
+  await card.getByRole('button', { name: '查询', exact: true }).click()
+  const table = card.getByRole('table', { name: year + '-01 报销统计' })
+  await table.waitFor()
+  assert.deepEqual(await table.locator('td').allTextContents(), ['0', '0', '0', '0', '0', '0'])
+  assert.ok(await card.evaluate(el => el.scrollWidth <= el.clientWidth))
+  console.log(`PASS ${currentCase}`)
 }
 
 async function runStandardCases(page, context, fixture, session, reportStage) {

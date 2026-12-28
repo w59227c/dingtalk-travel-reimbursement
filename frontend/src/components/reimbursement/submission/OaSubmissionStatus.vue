@@ -87,7 +87,6 @@ async function retrySubmissionRecovery(): Promise<void> {
     :type="['lookup', 'post', 'final'].includes(compactSubmissionNotice.kind) ? 'error' : 'warning'"
     class="submission-status oa-submission-notice"
     data-testid="submission-status"
-    data-attention-target="submission"
   >
     <template v-if="compactSubmissionNotice.kind === 'manual'">
       <span
@@ -218,7 +217,6 @@ async function retrySubmissionRecovery(): Promise<void> {
     aria-labelledby="submission-feedback-title"
     aria-live="polite"
     data-testid="submission-status"
-    data-attention-target="submission"
   >
     <OaSubmissionSteps
       v-if="submission.status"
