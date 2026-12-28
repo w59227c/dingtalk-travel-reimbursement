@@ -84,6 +84,13 @@
   line-height: 1.45;
 }
 
+.travel-approval-row:has(input:enabled) { cursor: pointer; }
+
+@media (hover: hover) {
+  .travel-approval-row:has(input:enabled):hover { border-color: var(--el-color-primary); }
+  .travel-approval-row:has(input:enabled):hover:not(.is-selected) { background: var(--el-fill-color-light); }
+}
+
 /* Align the visible box with the first title line while keeping the full click area. */
 .travel-approval-row > :deep(.el-checkbox) {
   box-sizing: border-box;

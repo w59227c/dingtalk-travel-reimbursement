@@ -1963,9 +1963,12 @@ async function approvalSelection(page, mobile) {
       await page.getByRole('option', { name, exact: true }).click()
       await waitForResults()
     }
-    const save = async row => {
+    const save = async (row, keyboard = false) => {
+      const checkbox = row.locator('input[type="checkbox"]:enabled')
+      await checkbox.waitFor({ state: 'attached' })
       const response = page.waitForResponse(r => r.request().method() === 'PUT' && r.url().includes('/general-approvals'))
-      await row.locator('.el-checkbox:visible').click()
+      if (keyboard) await checkbox.press('Space')
+      else await row.locator('strong').click()
       assert((await response).ok())
     }
     await expand()
@@ -2153,7 +2156,7 @@ async function approvalSelection(page, mobile) {
       page.off('request', onRequest)
       if (mobile) await page.setViewportSize(viewport)
     }
-    await save(restored)
+    await save(restored, true)
   } finally {
     page.off('response', onResponse)
     await page.unroute(browse, routeBrowse)
@@ -5602,7 +5605,7 @@ async function recoverLegacyTripAndUnlinkApprovals(context, originalPath, csrfTo
     const [response] = await Promise.all([
       page.waitForResponse(result =>
         result.url().endsWith(selectionUrl) && result.request().method() === 'PUT'),
-      row.locator('label').click(),
+      row.locator(checked ? '.travel-approval-dates' : '.approval-business-id').click(),
     ])
     if (checked) await checkbox.and(row.locator('input:checked')).waitFor()
     return data(response)

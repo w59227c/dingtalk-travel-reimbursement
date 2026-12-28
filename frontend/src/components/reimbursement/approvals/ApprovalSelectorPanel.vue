@@ -53,6 +53,21 @@ const maxReached = computed(() => props.maxSelections !== undefined && props.sel
 watch(() => props.queryNeedsAdjustment, (value) => { if (value) filtersOpen.value = true }, { immediate: true })
 watch(() => props.resultScope, () => { page.value = 1 })
 watch(pageCount, (count) => { page.value = Math.min(page.value, count) })
+
+let longPressAt = Infinity
+function startPress(event: PointerEvent) {
+  longPressAt = event.pointerType === 'touch' ? event.timeStamp + 500 : Infinity
+}
+
+function clickApprovalRow(event: MouseEvent) {
+  // A touch long press can still produce a click even if no text was selected.
+  if (event.timeStamp >= longPressAt) return
+  const row = event.currentTarget as HTMLElement
+  const selection = window.getSelection()
+  if (selection?.toString() && row.contains(selection.anchorNode)) return
+  // Keep the checkbox as the only control and use its existing disabled and change handling.
+  row.querySelector('input')?.click()
+}
 </script>
 
 <template>
@@ -209,11 +224,14 @@ watch(pageCount, (count) => { page.value = Math.min(page.value, count) })
           :key="row.processInstanceId"
           class="travel-approval-row"
           :class="{ 'is-selected': selectedIds.has(row.processInstanceId), 'is-filtered-selection': general && row.linkedOnly }"
+          @pointerdown="startPress"
+          @click="clickApprovalRow"
         >
           <el-checkbox
             :model-value="selectedIds.has(row.processInstanceId)"
             :disabled="readonly || busy || Boolean(unavailableReason?.(row)) || (maxReached && !selectedIds.has(row.processInstanceId))"
             :aria-label="`选择${general ? '' : '出差'}审批 ${row.title}`"
+            @click.stop
             @change="(checked: boolean) => emit('toggle', row, checked)"
           />
           <span class="travel-approval-main">

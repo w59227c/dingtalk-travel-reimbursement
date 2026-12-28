@@ -28,13 +28,14 @@ const types = [
 ]
 
 const mounted: VueWrapper[] = []
-function mountPicker(mobile: boolean) {
+function mountPicker(mobile: boolean, attachTo?: HTMLElement) {
   // Keep props typed for the native TypeScript pass, which uses the generic Vue shim.
   const component = GeneralApprovalPicker as DefineComponent<{
     modelValue: string[]; draftId: string; savedApprovals: GeneralApproval[]; mobile: boolean
     active: boolean; readonly: boolean; busy: boolean; saveError: string; expanded: boolean
   }>
   const wrapper = mount(component, {
+    attachTo,
     props: { modelValue: [], draftId: 'synthetic-draft', savedApprovals: [], mobile,
       active: true, readonly: false, busy: false, saveError: '', expanded: false },
     global: { plugins: [ElementPlus] },
@@ -72,6 +73,54 @@ async function openPicker(wrapper: ReturnType<typeof mountPicker>, props: {
 }
 
 describe.each([false, true])('automatic general approval search, mobile=%s', (mobile) => {
+  it('toggles general approval rows without changing selection while copying or read-only', async () => {
+    vi.mocked(listGeneralApprovals).mockResolvedValueOnce({ items: [first], complete: true })
+    const wrapper = mountPicker(mobile, document.body)
+    await openPicker(wrapper)
+    const row = wrapper.get('.travel-approval-row')
+    const number = row.get('.approval-business-id')
+    const selection = window.getSelection()!
+    selection.selectAllChildren(number.element)
+    try {
+      await number.trigger('click')
+      expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+    } finally {
+      selection.removeAllRanges()
+    }
+    // Some touch browsers dispatch a click on release without creating a selection.
+    const press = new Event('pointerdown', { bubbles: true })
+    Object.defineProperty(press, 'pointerType', { value: 'touch' })
+    number.element.dispatchEvent(press)
+    const release = new MouseEvent('click', { bubbles: true, detail: 1 })
+    Object.defineProperty(release, 'timeStamp', { value: press.timeStamp + 850 })
+    number.element.dispatchEvent(release)
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+    await row.trigger('pointerdown', { pointerType: 'touch' })
+    await row.get('strong').trigger('click')
+    expect(wrapper.emitted('update:modelValue')).toEqual([[[first.processInstanceId]]])
+    await wrapper.setProps({ modelValue: [first.processInstanceId], busy: true })
+    await wrapper.setProps({ busy: false, readonly: true })
+    await number.trigger('click')
+    expect(wrapper.emitted('update:modelValue')).toHaveLength(1)
+    await wrapper.setProps({ readonly: false })
+    await number.trigger('click')
+    expect(wrapper.emitted('update:modelValue')).toEqual([[[first.processInstanceId]], [[]]])
+  })
+
+  it('allows only removal by row click at the approval limit', async () => {
+    const savedApprovals = Array.from({ length: 20 }, (_, index) => ({
+      ...first, processInstanceId: `saved-${index}`,
+    }))
+    const modelValue = savedApprovals.map(item => item.processInstanceId)
+    vi.mocked(listGeneralApprovals).mockResolvedValueOnce({ items: [last], complete: true })
+    const wrapper = mountPicker(mobile, document.body)
+    await openPicker(wrapper, { modelValue, savedApprovals })
+    await wrapper.get('.travel-approval-row:not(.is-selected)').trigger('click')
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+    await wrapper.get('.travel-approval-row.is-selected').trigger('click')
+    expect(wrapper.emitted('update:modelValue')).toEqual([[modelValue.slice(1)]])
+  })
+
   it('keeps the last partial failure visible until the same-range retry finishes', async () => {
     const partial = (requestId: string): Awaited<ReturnType<typeof listGeneralApprovals>> => ({
       items: [first], complete: false, incompleteReasons: ['detail', 'timeout'],

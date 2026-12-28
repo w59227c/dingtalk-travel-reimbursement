@@ -291,6 +291,40 @@ describe('TravelApprovalSelector', () => {
     }
   })
 
+  it.each([false, true])('toggles a travel approval once from the row or checkbox, mobile=%s', async (mobile) => {
+    const drafts = useReimbursementDraftStore()
+    drafts.travelApprovalQueryWindow = selection.queryWindow
+    drafts.travelApprovals = [candidate, {
+      ...candidate, processInstanceId: 'missing', companyOption: null, unavailableReason: '出差审批的所属公司缺失',
+    }]
+    const selected = ref<ReimbursementRelatedApprovalSelection[]>([])
+    const busy = ref(false)
+    const update = vi.fn((value: ReimbursementRelatedApprovalSelection[]) => { selected.value = value })
+    const wrapper = mount(() => h(TravelApprovalSelector, {
+      modelValue: selected.value, 'onUpdate:modelValue': update, mobile, busy: busy.value,
+    }), { attachTo: document.body, global: { plugins: [ElementPlus] } })
+    try {
+      const [row, unavailable] = wrapper.findAll('.travel-approval-row')
+      await unavailable!.get('strong').trigger('click')
+      expect(update).not.toHaveBeenCalled()
+      await row!.get('.travel-approval-dates').trigger('click')
+      expect(update).toHaveBeenCalledExactlyOnceWith([selection])
+      busy.value = true
+      await nextTick()
+      await row!.trigger('click')
+      expect(update).toHaveBeenCalledTimes(1)
+      busy.value = false
+      await nextTick()
+      await row!.trigger('click')
+      expect(update).toHaveBeenNthCalledWith(2, [])
+      await row!.get('input[type="checkbox"]').trigger('click')
+      expect(update).toHaveBeenNthCalledWith(3, [selection])
+      expect(update).toHaveBeenCalledTimes(3)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it.each([false, true])('paginates results and preserves linked approvals, mobile=%s', async (mobile) => {
     const drafts = useReimbursementDraftStore()
     drafts.travelApprovals = Array.from({ length: 23 }, (_, i) => ({
