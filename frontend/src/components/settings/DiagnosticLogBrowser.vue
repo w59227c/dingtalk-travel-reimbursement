@@ -477,23 +477,24 @@ onBeforeUnmount(() => {
   align-items: end;
   gap: 8px 12px;
   margin-block-end: 12px;
-  --filter-min-width: 112px;
-  --filter-gap: 8px;
 }
 .diagnostic-browser__fields {
-  display: flex;
-  flex: 1 1 var(--filter-min-width);
-  flex-wrap: wrap;
-  gap: var(--filter-gap);
+  display: grid;
+  gap: 8px;
+  flex: 0 1 154px;
   min-inline-size: 0;
 }
 .diagnostic-browser__fields--requests {
-  flex-basis: calc(3 * var(--filter-min-width) + 2 * var(--filter-gap));
+  flex: 1 1 352px;
+  grid-template-columns: minmax(132px, 1fr) repeat(2, minmax(0, 1fr));
+}
+@container diagnostic-browser (width < 352px) {
+  .diagnostic-browser__fields--requests {
+    grid-template-columns: repeat(auto-fit, minmax(min(126px, 100%), 1fr));
+  }
 }
 .diagnostic-browser__filters label {
-  flex: 1 0 0;
-  min-inline-size: min(var(--filter-min-width), 100%);
-  max-inline-size: 154px;
+  min-inline-size: 0;
   display: grid;
   gap: 4px;
 }

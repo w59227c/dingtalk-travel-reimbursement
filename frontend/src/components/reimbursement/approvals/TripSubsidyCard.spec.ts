@@ -44,6 +44,13 @@ describe('TripSubsidyCard', () => {
     return mount(TripSubsidyCard as DefineComponent<typeof props>, { props, global: { plugins: [ElementPlus] } })
   }
 
+  it.each([false, true])('numbers a single subsidy period consistently with its controls, mobile=%s', mobile => {
+    const wrapper = mountCard('business', approvals.slice(0, 1), false, mobile)
+    expect(wrapper.get('.subsidy-item__title strong').text()).toBe('补助 1')
+    expect(wrapper.get('.subsidy-approval-dates').text()).toContain('2026-09-01 至 2026-09-03')
+    expect(wrapper.find('[aria-label="补助 1 出发时段"]').exists()).toBe(true)
+  })
+
   it.each([false, true])('shows compact status text until subsidy is enabled, mobile=%s', async mobile => {
     const expense = useExpenseStore()
     const props = { mobile, readonly: false, approvals: [] as Readonly<typeof approvals>, approvalTripType: 'business' as TripType }
@@ -374,6 +381,7 @@ describe('TripSubsidyCard', () => {
   it.each([false, true])('keeps one subsidy settled while editing another, mobile=%s', async (mobile) => {
     const expense = useExpenseStore()
     const wrapper = mountCard('business', approvals, false, mobile)
+    expect(wrapper.findAll('.subsidy-item__title strong').map(title => title.text())).toEqual(['补助 1', '补助 2'])
     const totals: ExpenseTotals = {
       expenseTotal: '0.00', subsidyTotal: '500.00', totalAmount: '500.00', receiptCount: 0,
       uppercaseAmount: '伍佰元整', subsidy: null, subsidies: [
@@ -440,6 +448,8 @@ describe('TripSubsidyCard', () => {
     const selected = [approvals[0]!, { ...approvals[1]!, startDate: '2026-09-03' }]
     const expense = useExpenseStore()
     const wrapper = mountCard('business', selected, false, mobile)
+    expect(wrapper.findAll('.subsidy-item__title strong').map(title => title.text())).toEqual(['补助 1'])
+    expect(wrapper.get('.subsidy-item__heading').text()).toContain('由 2 张审批合并')
     await wrapper.get('[aria-label="补助 1 添加非补助时段"]').trigger('click')
     Object.assign(expense.subsidyTrips[0]!.excludedPeriods![0]!, {
       startDate: '2026-09-02', endDate: '2026-09-04', endTime: '18:00',

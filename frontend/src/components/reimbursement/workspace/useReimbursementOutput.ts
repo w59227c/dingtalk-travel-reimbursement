@@ -170,8 +170,7 @@ export function useReimbursementOutput(
     await nextTick()
     if (!isCurrentDraft(scope, draftId)) return
     const panel = document.getElementById(`reimbursement-step-${stepIndex(issue.step)}`)
-    const target = panel?.querySelector<HTMLElement>('.mobile-step-heading') ?? panel
-    target?.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
+    panel?.scrollIntoView?.({ behavior: 'smooth', block: props.mobile ? 'start' : 'center' })
     if (issue.itemId || issue.fileId || issue.upload) expenseItemsCard.value?.focusMaterial(issue)
   }
 
@@ -179,8 +178,9 @@ export function useReimbursementOutput(
     if (isGeneral.value) generalApprovalOpen.value = true
     if (props.mobile) selectMobileStep('basics')
     await nextTick()
-    document.getElementById(isGeneral.value ? 'general-approval-heading' : 'travel-approval-heading')
-      ?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
+    const target = document.getElementById(isGeneral.value ? 'general-approval-anchor' : 'travel-approval-heading')
+    target?.focus({ preventScroll: true })
+    target?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
   }
 
   async function confirmAndSubmit(): Promise<void> {

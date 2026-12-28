@@ -409,15 +409,14 @@ function returnToList(event: MouseEvent): void {
 .request-source-actions .el-button + .el-button { margin-inline-start: 0; }
 .request-source-actions--mobile .el-button { min-height: 44px; }
 .request-diagnostics { container: request-diagnostics / inline-size; }
-.request-diagnostics :deep(.el-tabs__item.is-active),
-.request-diagnostics--mobile .request-diagnostics__tabs :deep(.el-tabs__item) { min-height: 44px; }
-.request-diagnostics__search { display: flex; align-items: flex-start; gap: 8px; margin-bottom: 12px; }
+.request-diagnostics__tabs :deep(.el-tabs__item) { min-height: 44px; }
+.request-diagnostics__search { display: flex; align-items: flex-end; gap: 8px; margin-bottom: 12px; }
 .request-diagnostics__search :deep(.el-form-item) { flex: 1; min-width: 0; max-width: 600px; margin: 0; }
+.request-diagnostics__search :deep(.el-form-item__label) { align-self: center; }
 .request-diagnostics--mobile .el-button { min-height: 44px; }
 .request-diagnostics--mobile .request-diagnostics__search :deep(.el-input__wrapper) { min-height: 44px; }
 @container request-diagnostics (width < 350px) {
   .request-diagnostics__search :deep(.el-form-item) { flex: 1; display: flex; flex-direction: column; }
   .request-diagnostics__search :deep(.el-form-item__label) { align-self: flex-start; }
-  .request-diagnostics__search > .el-button { margin-top: 32px; }
 }
 </style>

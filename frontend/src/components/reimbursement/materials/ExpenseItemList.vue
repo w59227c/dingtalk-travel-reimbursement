@@ -568,6 +568,10 @@ function retryItemRecognition(id: string, event: MouseEvent): void {
   border-radius: 10px;
   background: var(--expense-panel-background);
 }
+.expense-mobile-list .expense-item-card__materials :deep(.expense-material-group__title strong) {
+  color: var(--expense-emphasis-text-color);
+  font-size: var(--expense-font-size-supporting);
+}
 .expense-mobile-list .expense-item-card__materials :deep(.el-button) {
   margin-left: 0;
   min-height: 34px;

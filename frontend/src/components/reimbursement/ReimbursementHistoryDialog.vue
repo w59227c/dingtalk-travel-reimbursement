@@ -79,7 +79,10 @@ onBeforeUnmount(() => historyRequest?.abort())
       : { width: 'min(520px, calc(100% - 24px))' }"
     destroy-on-close
   >
-    <p class="history-caption">
+    <p
+      v-if="historyRecords.length"
+      class="history-caption"
+    >
       本人最近 10 笔成功提交的报销
     </p>
     <div
@@ -113,7 +116,7 @@ onBeforeUnmount(() => historyRequest?.abort())
         v-else-if="!historyRecords.length"
         class="history-state"
       >
-        暂无成功提交 OA 的报销记录。
+        本人暂无成功提交 OA 的报销记录。
       </p>
       <ul
         v-else

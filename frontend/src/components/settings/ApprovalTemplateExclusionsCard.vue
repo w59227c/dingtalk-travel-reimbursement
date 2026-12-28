@@ -240,7 +240,7 @@ onBeforeUnmount(() => {
       </div>
     </template>
     <p class="field-help settings-card-intro">
-      员工可在普通费用报销中查询钉钉对本人可见、且未被排除的审批类别。
+      排除的模板不再出现在员工的查询列表中，不影响已关联的审批。
     </p>
     <ActionableAlert
       v-if="loadError"

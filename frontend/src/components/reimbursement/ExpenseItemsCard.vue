@@ -35,6 +35,7 @@ const props = withDefaults(defineProps<{
   mobile?: boolean
   readonly?: boolean
   submitted?: boolean
+  hasValidSubsidy?: boolean
   dialogContainer?: HTMLElement
   refreshingMaterialStatus?: boolean
   materialStatusError?: string
@@ -149,6 +150,8 @@ const unlinkedMaterialRecovery = computed(() => materialRecoveryFileId.value ? {
 const hasOpenMaterialEditor = computed(() => Boolean(expenseEditor.value?.expenseVisible
   || expenseEditor.value?.associationVisible || expenseAssociationVisible.value || materialEditorVisible.value))
 const hasUnpersistedFailedUploads = computed(() => batchFiles.value.some(needsLocalUploadAction))
+const showSubsidyOnlyHint = computed(() => props.hasValidSubsidy && !props.submitted && !expense.generalMode
+  && !batchActive.value && !hasUnpersistedFailedUploads.value && !drafts.pendingUploads.length)
 defineExpose({ focusMaterial, hasOpenMaterialEditor, hasUnpersistedFailedUploads })
 
 const headerActionHelpId = useId()
@@ -167,6 +170,7 @@ const canAddExpenseItem = computed(
     && expenseCategoryOptions.value.length > 0
     && !categoryOptionsError.value,
 )
+const uploadHint = computed(() => `每份材料一个文件，支持批量上传${expense.ocrUnavailable ? '' : '并自动识别'}。`)
 const fileDragDepth = ref(0)
 const supportsFileDrop = computed(() => !props.mobile && !props.submitted)
 const showFileDrop = computed(() => supportsFileDrop.value && !receiptUploadDisabledReason.value)
@@ -267,12 +271,6 @@ async function removeItem(id: string): Promise<void> {
           tabindex="-1"
         >
           <strong>费用明细</strong>
-          <span
-            v-if="!props.submitted && expense.generalMode"
-            class="section-note"
-          >
-            核对识别结果，逐项选择费用科目
-          </span>
         </div>
         <div
           v-if="!props.submitted"
@@ -400,16 +398,19 @@ async function removeItem(id: string): Promise<void> {
     </ActionableAlert>
     <el-alert
       v-if="!props.submitted"
-      :description="`每份材料一个文件，可批量上传。住宿需附明细。除火车票外，单张票据超过 ${PAYMENT_PROOF_THRESHOLD_YUAN} 元需附付款凭证。`"
+      :description="`${props.mobile ? uploadHint : ''}住宿需附明细。除火车票外，单张票据超过 ${PAYMENT_PROOF_THRESHOLD_YUAN} 元需附付款凭证。`"
       :type="fileDragActive ? 'primary' : 'info'"
       :closable="false"
       show-icon
       class="upload-guidance"
       :class="{ 'upload-guidance--mobile': props.mobile }"
     >
-      <template #title>
+      <template
+        v-if="supportsFileDrop"
+        #title
+      >
         <span class="upload-guidance-heading">
-          <span>上传后自动识别</span>
+          <span>{{ uploadHint }}</span>
           <span
             v-if="previewActionReason"
             :id="previewActionReason.id"
@@ -501,8 +502,8 @@ async function removeItem(id: string): Promise<void> {
       </template>
     </ActionableAlert>
     <el-empty
-      v-if="expense.items.length === 0 && !visibleFiles.length"
-      description="还没有费用明细"
+      v-if="!expense.items.length && !visibleFiles.length"
+      :description="showSubsidyOnlyHint ? '仅报补助，无需填写费用或上传材料。' : '还没有费用明细'"
       :image-size="80"
     />
     <header
@@ -512,7 +513,7 @@ async function removeItem(id: string): Promise<void> {
       data-testid="expense-items-group"
       tabindex="-1"
     >
-      <strong>已计入费用明细</strong>
+      <strong>已计入费用</strong>
       <span>{{ expense.items.length }} 笔</span>
     </header>
     <ExpenseItemList
@@ -661,12 +662,6 @@ async function removeItem(id: string): Promise<void> {
 .reimbursement-card--mobile .pending-uploads-refresh { min-height: 44px; }
 .reimbursement-card--mobile :deep(.el-card__header) { padding: 16px; }
 .reimbursement-card--mobile :deep(.el-card__body) { padding: 16px; }
-.reimbursement-card--mobile .section-note {
-  display: block;
-  margin: 4px 0 0;
-  font-size: var(--expense-font-size-meta);
-  line-height: 1.45;
-}
 .upload-guidance:not(.upload-guidance--mobile) :deep(.el-alert__content) { flex: 1; min-width: 0; }
 .upload-guidance + .category-load-error { margin-top: 12px; }
 .upload-guidance-heading { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 16px; }

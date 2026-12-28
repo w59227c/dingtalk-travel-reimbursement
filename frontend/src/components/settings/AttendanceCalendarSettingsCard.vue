@@ -409,18 +409,14 @@ async function remove(item: AttendanceCalendarYear): Promise<void> {
       </ul>
       <section
         class="calendar-fetch"
-        :aria-labelledby="`${sourceId}-fetch-heading`"
+        aria-label="按年份获取"
       >
-        <h3 :id="`${sourceId}-fetch-heading`">
-          按年份获取
-        </h3>
         <div class="calendar-fetch-action">
-          <label :for="`${sourceId}-fetch-year`">年份</label>
           <el-date-picker
             :id="`${sourceId}-fetch-year`"
             v-model="fetchYearDate"
             type="year"
-            format="YYYY"
+            format="YYYY 年"
             :editable="false"
             :clearable="false"
             :disabled="busy"
@@ -561,7 +557,7 @@ async function remove(item: AttendanceCalendarYear): Promise<void> {
       {{ message }}
     </p>
     <p class="calendar-footnote">
-      年度安排用于带入默认出勤日。实际加班可补选，已保存的出勤选择会保留。
+      实际加班可补选，已保存的出勤选择会保留。
     </p>
     <el-dialog
       v-model="open"
@@ -594,13 +590,7 @@ async function remove(item: AttendanceCalendarYear): Promise<void> {
           </li>
         </ol>
         <template v-if="mode === 'paste'">
-          <p class="calendar-intro">
-            三种来源任选一种，打开网页后全选并复制内容到下方，系统自动识别格式。
-          </p>
-          <details
-            class="calendar-source-guide"
-            open
-          >
+          <details class="calendar-source-guide">
             <summary>去哪里复制？（3 种方式）</summary>
             <ol>
               <li>
@@ -678,7 +668,7 @@ async function remove(item: AttendanceCalendarYear): Promise<void> {
         </template>
         <template v-else-if="mode === 'correct' && correction">
           <div class="notice-correction-heading">
-            <p>{{ editing ? `已带入 ${editing.year} 年原年度安排及其跨年日期。只修改本年度来源，其他年度通知的安排会保留；生成预览后核对差异再保存。` : standalone ? '无需粘贴内容，填写完整年度放假及补班安排后生成预览。' : '修正结果需重新生成预览，确认后才会保存。' }}</p><el-button
+            <p>{{ editing ? `已带入 ${editing.year} 年原年度安排及其跨年日期。只修改本年度来源，其他年度通知的安排会保留；生成预览后核对差异再保存。` : standalone ? '填写全年放假与补班日期后生成预览。' : '修正结果需重新生成预览，确认后才会保存。' }}</p><el-button
               v-if="!standalone"
               :disabled="busy"
               @click="editText"
@@ -1027,9 +1017,8 @@ async function remove(item: AttendanceCalendarYear): Promise<void> {
 .calendar-fetch-action { display: grid;
   gap: 8px;
   align-items: center;
-  margin-top: 8px;
   font-size: var(--expense-font-size-supporting);
-  grid-template-columns: max-content minmax(0, 132px) max-content;
+  grid-template-columns: minmax(0, 132px) max-content;
   justify-content: start;
 }
 .calendar-fetch-action :deep(.el-date-editor.calendar-fetch-year) { width: 100%; min-width: 0; }

@@ -486,9 +486,7 @@ watch(activeSection, async () => {
   .settings-page:not(.page-shell--mobile) .settings-section-nav a { flex-shrink: 0; }
 }
 .oa-template-catalog :deep(.oa-template-card) { border: 0; }
-.oa-template-catalog :deep(.oa-template-card > .el-card__header) { padding: 0 0 12px; border: 0; }
 .oa-template-catalog :deep(.oa-template-card > .el-card__body) { padding: 0; }
-.oa-template-catalog :deep(.oa-template-heading h2) { font-size: var(--expense-font-size-emphasis); }
 :global(.settings-period-picker) { max-width: calc(100vw - 24px); }
 :global(.settings-period-picker .el-date-picker) { width: min(322px, calc(100vw - 24px)); }
 :global(.settings-period-picker .el-picker-panel__content) { width: auto; margin: 10px; }

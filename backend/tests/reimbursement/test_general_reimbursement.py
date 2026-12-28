@@ -492,7 +492,25 @@ def test_admin_general_template_reports_the_persisted_schema_fingerprint(client_
     stored = client.get(path).json()["data"]
     assert stored == saved.json()["data"]
     assert stored["schemaFingerprint"] == workflow.general.fingerprint
+    assert stored["confirmedSchemaFingerprint"] == workflow.general.fingerprint
     assert stored["status"] == "COMPATIBLE"
+
+    updated = oa_schema(GENERAL_CODE, tuple(
+        replace(field, options=field.options[:-1]) if field.component_id == "budget" else field
+        for field in workflow.general.components
+    ))
+    workflow.schemas[GENERAL_CODE] = updated
+    asyncio.run(refresh_general_catalog(client.app.state.database_session_factory, workflow))
+    synced = client.get(path).json()["data"]
+    assert synced["schemaFingerprint"] == updated.fingerprint != stored["schemaFingerprint"]
+    assert synced["confirmedSchemaFingerprint"] == stored["confirmedSchemaFingerprint"]
+    assert synced["configVersion"] == stored["configVersion"]
+    body.update(
+        expectedConfigVersion=stored["configVersion"], schemaFingerprint=updated.fingerprint,
+    )
+    confirmed = client.put(path, headers=headers, json=body)
+    assert confirmed.status_code == 200, confirmed.text
+    assert confirmed.json()["data"]["confirmedSchemaFingerprint"] == updated.fingerprint
 
 
 def test_general_template_save_rechecks_session_after_remote_schema(client_factory):

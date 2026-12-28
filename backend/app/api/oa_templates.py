@@ -53,6 +53,7 @@ def _general_template_data(profile: OaTemplateProfile) -> dict[str, object]:
         "configVersion": profile.config_version,
         "status": profile.compatibility_status,
         "schemaFingerprint": profile.schema_fingerprint,
+        "confirmedSchemaFingerprint": profile.confirmed_schema_fingerprint,
     }
 
 

@@ -2054,6 +2054,25 @@ describe('ExpenseItemsCard durable files', () => {
     wrapper.unmount()
   })
 
+  it.each([false, true])('hides subsidy-only guidance during a first upload and after failure, mobile=%s', async mobile => {
+    const drafts = useReimbursementDraftStore()
+    drafts.currentDraft = draft()
+    const upload = deferred<never>()
+    vi.mocked(uploadReimbursementDraftFile).mockReturnValueOnce(upload.promise)
+    const wrapper = mount(ExpenseItemsCard, { props: { mobile, hasValidSubsidy: true }, global: { plugins: [pinia, ElementPlus] } })
+    try {
+      expect(wrapper.text()).toContain('仅报补助')
+      await selectFiles(wrapper, 'durable-expense-input', [new File(['pdf'], '合成材料.pdf', { type: 'application/pdf' })])
+      await flushPromises()
+      expect(uploadReimbursementDraftFile).toHaveBeenCalledOnce()
+      expect(wrapper.text()).not.toContain('仅报补助')
+      upload.reject(new Error('本次上传失败'))
+      await flushPromises()
+      expect(wrapper.get('[data-testid="batch-progress"]').text()).toContain('本次上传失败')
+      expect(wrapper.text()).not.toContain('仅报补助')
+    } finally { wrapper.unmount() }
+  })
+
   it.each([false, true])('continues the batch after individual upload and OCR failures without replaying either request, mobile=%s', async (mobile) => {
     const expense = useExpenseStore()
     expense.categories = [{ id: 'rail_fare', name: '火车票', order: 1, manualSelectable: true }]

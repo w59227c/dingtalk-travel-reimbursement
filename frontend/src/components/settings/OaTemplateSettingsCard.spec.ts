@@ -323,10 +323,30 @@ describe('OaTemplateSettingsCard', () => {
     const summary = disclosure.get('summary')
     expect(summary.text()).toContain('差旅费报销申请')
     expect(summary.text()).toContain('检查通过')
+    expect(page.find('.oa-template-read-result .el-alert--success').exists()).toBe(false)
     await summary.trigger('click')
     expect(disclosure.element.open).toBe(true)
     expect(disclosure.get('.oa-reimbursement-disclosure__content').text()).toContain('processCode')
+    expect(page.find('.oa-template-schema-summary details').exists()).toBe(false)
+    expect(page.findAll('.oa-template-schema-summary code').map(code => code.text()))
+      .toEqual([reimbursementSchema().schemaFingerprint, travelSchema().schemaFingerprint])
     page.unmount()
+  })
+
+  it.each([false, true])('switches travel category mapping modes without changing the fixed selection, mobile=%s', async mobile => {
+    const page = mountSettingsPage(mobile)
+    try {
+      await flushPromises()
+      expect(page.text()).not.toContain('可为整个模板设置固定类别')
+      const modes = page.get('.travel-type-mode').findAll<HTMLInputElement>('input[type="radio"]')
+      const fixed = () => page.find('[aria-label$="对应的报销出差类别"]')
+      expect(modes[0]!.element.checked).toBe(true)
+      expect(fixed().exists()).toBe(true)
+      await modes[1]!.setValue()
+      expect(fixed().exists()).toBe(false)
+      await modes[0]!.setValue()
+      expect(fixed().exists()).toBe(true)
+    } finally { page.unmount() }
   })
 
   it('explains compatible full-fingerprint changes without requesting remapping', async () => {
@@ -349,6 +369,9 @@ describe('OaTemplateSettingsCard', () => {
     })
     await flushPromises()
 
+    expect(wrapper.find('.oa-template-schema-summary details').exists()).toBe(false)
+    expect(wrapper.text()).toContain('当前指纹')
+    expect(wrapper.text()).toContain('已确认指纹')
     expect(wrapper.text()).toContain('仅发布时间或选项发生兼容更新')
     expect(wrapper.text()).toContain('兼容更新已自动同步')
     wrapper.unmount()

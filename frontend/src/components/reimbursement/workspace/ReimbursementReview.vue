@@ -41,6 +41,13 @@ const usedSubjects = computed(() => {
   const selected = new Set(expense.items.map(item => item.subjectValue))
   return expense.generalSubjects.filter(option => selected.has(option.value)).map(option => option.label)
 })
+const pendingSubjects = computed(() => props.overview.general
+  ? expense.sortedItems.filter(item => !item.subjectValue || expense.generalSubjectUnavailable(item))
+  : [])
+function locateSubject() {
+  const first = pendingSubjects.value[0]
+  if (first && !props.readonly) emit('locate', { itemId: first.id, field: 'subject' })
+}
 const attachmentPendingHint = computed(() => {
   if (props.materials.awaitingUpload) {
     return !props.readonly && drafts.pendingUploads.length ? '' : '材料上传完成后会显示附件清单。'
@@ -57,6 +64,9 @@ const showAttachments = computed(() => showPreview.value || Boolean(attachmentPe
     :mobile="mobile"
     :department="drafts.currentDraft?.department.name ?? ''"
     :subjects="usedSubjects"
+    :pending-subjects="pendingSubjects.length"
+    :readonly="readonly"
+    @select-subject="locateSubject"
     @approvals="emit('approvals')"
   />
   <ExpenseSummaryCard

@@ -128,4 +128,4 @@ export function expenseReviewHints(item: ExpenseItem, files: readonly Reimbursem
   })
 }
 
-export interface ExpenseMaterialFocus { itemId?: string; fileId?: string; upload?: 'failed' | 'pending' }
+export interface ExpenseMaterialFocus { itemId?: string; fileId?: string; upload?: 'failed' | 'pending'; field?: 'subject' }

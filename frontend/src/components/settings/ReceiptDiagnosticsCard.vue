@@ -135,7 +135,7 @@ async function run(): Promise<void> {
       </div>
     </template>
     <p class="field-help settings-card-intro">
-      上传一张识别不准确的票据，核对识别文字与分类依据。使用当前关键词和正式识别流程；识别原文仅在本页临时显示，不写入报销单或日志；诊断文件在本次处理结束后清理。
+      按当前规则识别。原文仅在本页临时显示，不写入报销单或日志。处理结束后清理文件。
     </p>
     <form @submit.prevent="run">
       <div
@@ -245,7 +245,7 @@ async function run(): Promise<void> {
       <p v-if="!trace.parser">
         该材料未进入费用票据分类，未执行费用分类关键词规则。
       </p><p v-else-if="!trace.matchedRules?.length">
-        没有命中费用分类关键词；专用票据分类仍可能有效。
+        没有命中费用分类关键词。
       </p>
       <p
         v-for="(rule, index) in trace.matchedRules ?? []"
@@ -311,7 +311,7 @@ async function run(): Promise<void> {
         </el-collapse-item>
       </el-collapse>
       <p class="field-help">
-        原文缺字、错字时先检查图片或 OCR；文字正确但关键词未命中或冲突时，检查“票据分类关键词”。专用规则决定的类别不由普通关键词覆盖。
+        原文有误时检查图片或 OCR。文字正确但关键词未命中或冲突时，检查「票据分类关键词」。
       </p>
       <CopyableReference
         v-if="report.requestId"

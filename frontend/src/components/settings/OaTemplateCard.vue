@@ -24,21 +24,9 @@ const emit = defineEmits<{ retry: [] }>()
     shadow="never"
     class="oa-template-card"
   >
-    <template #header>
-      <div class="oa-template-heading">
-        <div>
-          <h2>{{ title }}</h2>
-          <p>{{ description }}</p>
-        </div>
-        <div class="oa-template-status">
-          <el-tag :type="loading ? 'info' : status.tagType ?? (status.alertType === 'error' ? 'danger' : status.alertType)">
-            {{ loading ? '读取中' : status.label }}
-          </el-tag>
-          <span v-if="version !== null">{{ versionLabel }} {{ version }}</span>
-        </div>
-      </div>
-    </template>
-
+    <h2 class="visually-hidden">
+      {{ title }}
+    </h2>
     <SettingsLoadError
       v-if="loadError"
       :message="loadError"
@@ -53,7 +41,17 @@ const emit = defineEmits<{ retry: [] }>()
         aria-label="模板读取结果"
         :aria-busy="loading || inspecting"
       >
+        <div class="oa-template-heading">
+          <div class="oa-template-status">
+            <el-tag :type="loading ? 'info' : status.tagType ?? (status.alertType === 'error' ? 'danger' : status.alertType)">
+              {{ loading ? '读取中' : status.label }}
+            </el-tag>
+            <span v-if="version !== null">{{ versionLabel }} {{ version }}</span>
+          </div>
+          <span>{{ description }}</span>
+        </div>
         <el-alert
+          v-if="status.detail"
           :title="status.detail"
           :type="status.alertType"
           show-icon
@@ -72,31 +70,17 @@ const emit = defineEmits<{ retry: [] }>()
   border-radius: 8px;
 }
 
-.oa-template-heading {
+.oa-template-heading, .oa-template-status {
   display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-}
-
-.oa-template-heading h2 {
-  margin: 0;
-}
-
-.oa-template-heading p {
-  margin: 6px 0 0;
-  color: var(--el-text-color-secondary);
-  line-height: 1.6;
-}
-
-.oa-template-status {
-  display: flex;
-  flex: 0 0 auto;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
-  color: var(--el-text-color-secondary);
+  color: var(--expense-supporting-text-color);
   font-size: var(--expense-font-size-supporting);
 }
+
+.oa-template-heading { justify-content: space-between; }
+.oa-template-heading + .el-alert { margin-top: 8px; }
 
 .oa-template-read-result {
   position: relative;
@@ -105,8 +89,4 @@ const emit = defineEmits<{ retry: [] }>()
 }
 
 .oa-template-read-result > :slotted(.oa-template-schema-summary) { margin: 8px 0 0; }
-
-@media (max-width: 720px) {
-  .oa-template-heading { flex-direction: column; }
-}
 </style>

@@ -249,7 +249,7 @@ describe('ReimburseView single-form OA flow', () => {
       const { wrapper } = await mountView(() => { useReimbursementDraftStore().reimbursementKind = 'general' }, false, mobile)
       try {
         const section = wrapper.get('[data-testid="general-approval-section"]')
-        section.findComponent({ name: 'ElSwitch' }).vm.$emit('update:modelValue', true)
+        await section.get('button[aria-controls="general-approval-content"]').trigger('click')
         await flushPromises()
       expect(listGeneralApprovals).not.toHaveBeenCalled()
       section.getComponent({ name: 'ElSelect' }).vm.$emit('change', 'synthetic-type')
@@ -286,7 +286,7 @@ describe('ReimburseView single-form OA flow', () => {
     const { wrapper, drafts } = await mountView(() => { useReimbursementDraftStore().reimbursementKind = 'general' }, false, mobile)
     try {
       const section = wrapper.get('[data-testid="general-approval-section"]')
-      section.findComponent({ name: 'ElSwitch' }).vm.$emit('update:modelValue', true)
+      await section.get('button[aria-controls="general-approval-content"]').trigger('click')
       await flushPromises()
       expect(listGeneralApprovals).not.toHaveBeenCalled()
       section.getComponent({ name: 'ElSelect' }).vm.$emit('change', 'synthetic-type')
@@ -339,7 +339,7 @@ describe('ReimburseView single-form OA flow', () => {
     const { wrapper, drafts } = await mountView(() => { useReimbursementDraftStore().reimbursementKind = 'general' }, false, mobile)
     try {
       const section = wrapper.get('[data-testid="general-approval-section"]')
-      section.findComponent({ name: 'ElSwitch' }).vm.$emit('update:modelValue', true)
+      await section.get('button[aria-controls="general-approval-content"]').trigger('click')
       await flushPromises()
       expect(section.text()).toContain(legacy.title)
       expect(section.text()).not.toContain('该关联审批未通过，请取消关联后再办理')
@@ -363,7 +363,7 @@ describe('ReimburseView single-form OA flow', () => {
     const { wrapper } = await mountView(() => { useReimbursementDraftStore().reimbursementKind = 'general' }, false, mobile)
     try {
       const section = wrapper.get('[data-testid="general-approval-section"]')
-      section.findComponent({ name: 'ElSwitch' }).vm.$emit('update:modelValue', true)
+      await section.get('button[aria-controls="general-approval-content"]').trigger('click')
       await flushPromises()
       expect(listGeneralApprovals).not.toHaveBeenCalled()
       section.getComponent({ name: 'ElSelect' }).vm.$emit('change', 'synthetic-type')
@@ -392,7 +392,7 @@ describe('ReimburseView single-form OA flow', () => {
     const { wrapper } = await mountView(() => { useReimbursementDraftStore().reimbursementKind = 'general' }, false, mobile)
     try {
       const section = wrapper.get('[data-testid="general-approval-section"]')
-      section.findComponent({ name: 'ElSwitch' }).vm.$emit('update:modelValue', true)
+      await section.get('button[aria-controls="general-approval-content"]').trigger('click')
       await flushPromises()
       expect(listGeneralApprovals).not.toHaveBeenCalled()
       section.getComponent({ name: 'ElSelect' }).vm.$emit('change', 'synthetic-type')
@@ -420,7 +420,7 @@ describe('ReimburseView single-form OA flow', () => {
     const { wrapper } = await mountView(() => { useReimbursementDraftStore().reimbursementKind = 'general' }, false, mobile)
     try {
       const section = wrapper.get('[data-testid="general-approval-section"]')
-      section.findComponent({ name: 'ElSwitch' }).vm.$emit('update:modelValue', true)
+      await section.get('button[aria-controls="general-approval-content"]').trigger('click')
       await flushPromises()
       expect(listGeneralApprovals).not.toHaveBeenCalled()
       section.getComponent({ name: 'ElSelect' }).vm.$emit('change', 'synthetic-type')
@@ -904,17 +904,19 @@ describe('ReimburseView single-form OA flow', () => {
       const form = basics.get('.general-accounting-form')
       expect(form.element.compareDocumentPosition(section.element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
       const content = section.get('#general-approval-content')
-      const toggle = section.findComponent({ name: 'ElSwitch' })
-      expect(toggle.props('modelValue')).toBe(false)
+      const toggle = section.get('button[aria-controls="general-approval-content"]')
+      expect(toggle.attributes('aria-expanded')).toBe('false')
       expect(content.isVisible()).toBe(false)
       expect(listGeneralApprovals).not.toHaveBeenCalled()
-      toggle.vm.$emit('update:modelValue', true)
+      await toggle.trigger('click')
       await flushPromises()
       expect(listGeneralApprovals).not.toHaveBeenCalled()
       section.getComponent({ name: 'ElSelect' }).vm.$emit('change', 'synthetic-type')
       await flushPromises()
       expect(section.text()).toContain('已通过')
       expect(listGeneralApprovals).toHaveBeenCalledWith({ processCode: 'synthetic-type' }, expect.any(AbortSignal))
+      expect(toggle.attributes('aria-expanded')).toBe('true')
+      expect(toggle.attributes('aria-label')).toBe('收起关联审批单')
       const filters = section.get('#general-approval-filters')
       expect(filters.isVisible()).toBe(!mobile)
       const checkbox = () => section.findAll<HTMLInputElement>('.travel-approval-list input[type="checkbox"]')[0]!
@@ -933,12 +935,12 @@ describe('ReimburseView single-form OA flow', () => {
       expect(section.text()).toContain('已选 1 张')
       await pagination.get('button.btn-prev').trigger('click')
       expect(checkbox().element.checked).toBe(true)
-      toggle.vm.$emit('update:modelValue', false)
+      await toggle.trigger('click')
       await flushPromises()
       expect(content.isVisible()).toBe(false)
       expect(section.get('.travel-approval-count').text()).toBe('已选 1 张')
       expect(replaceGeneralApprovals).toHaveBeenCalledTimes(1)
-      toggle.vm.$emit('update:modelValue', true)
+      await toggle.trigger('click')
       await flushPromises()
       expect(checkbox().element.checked).toBe(true)
       if (mobile) await section.get('button[aria-label="筛选审批"]').trigger('click')
@@ -962,6 +964,43 @@ describe('ReimburseView single-form OA flow', () => {
       await flushPromises()
       expect(replaceGeneralApprovals).toHaveBeenLastCalledWith(server.draft.id, 2, [], expect.any(AbortSignal))
       expect(section.text()).toContain('已选 0 张')
+    } finally { wrapper.unmount() }
+  })
+
+  it.each([false, true])('counts incomplete general subjects and locates the first in display order, mobile=%s', async mobile => {
+    const item = { ...baseInput.items[0]!, category: 'office' as const }
+    server.draft = makeDraft({ kind: 'general', input: { ...baseInput, items: [
+      { ...item, subjectValue: 'office', description: '已选科目' },
+      { ...item, subjectValue: 'retired', date: '2026-09-03', description: '停用科目' },
+      { ...item, subjectValue: undefined, date: '2026-09-02', description: '未选科目' },
+    ] } })
+    vi.mocked(getOaReimbursementOptions).mockResolvedValue({
+      ...options, travelProfiles: [],
+      subjectOptions: [{ value: 'office', label: '办公费', categoryId: 'office', key: null }],
+    })
+    const { wrapper, expense } = await mountView(() => {
+      useReimbursementDraftStore().reimbursementKind = 'general'
+    }, true, mobile)
+    try {
+      const review = wrapper.get('[data-testid="review-overview"]')
+      const subject = () => review.findAll('dd').at(-1)!
+      const select = wrapper.get('input[aria-label="费用科目：未选科目"]')
+      const description = select.element.closest('tr, .expense-mobile-card')!.querySelector('[data-expense-focus-id]')!
+      vi.spyOn(description, 'getClientRects').mockReturnValue([new DOMRect()] as unknown as DOMRectList)
+      const scroll = observeScrollIntoView()
+      await openReviewStep(wrapper, mobile)
+      expect(subject().text()).toBe('还有 2 笔待选择')
+      await subject().get('button').trigger('click')
+      await flushPromises()
+      expect(select.isVisible()).toBe(true)
+      expect(document.activeElement).toBe(select.element)
+      expect(scroll.mock.contexts.at(-1)).toBe(select.element)
+      for (const row of expense.items) row.subjectValue = 'office'
+      await nextTick()
+      expect(subject().text()).toBe('办公费')
+      expense.items = []
+      await nextTick()
+      expect(subject().text()).toBe('—')
     } finally { wrapper.unmount() }
   })
 
@@ -1018,6 +1057,8 @@ describe('ReimburseView single-form OA flow', () => {
       const approvals = review.findAll('button').find(button => button.text() === '查看关联审批')!
       await approvals.trigger('click')
       await flushPromises()
+      expect(scroll.mock.contexts.at(-1)).toBe(wrapper.get('#general-approval-anchor').element)
+      expect(document.activeElement).toBe(wrapper.get('#general-approval-anchor').element)
       expect(wrapper.get('[data-testid="general-approval-section"]').isVisible()).toBe(true)
       expect(wrapper.get('#general-approval-content').isVisible()).toBe(true)
       expect(drafts.files.map(file => file.id)).toEqual(['general-file'])
@@ -1504,13 +1545,13 @@ describe('ReimburseView single-form OA flow', () => {
     expect(wrapper.get('.hero-links').text()).toContain('系统设置')
     expect(wrapper.get('.hero-links a').attributes('data-to')).toBe('/m/settings')
     expect(wrapper.findAll('.mobile-step-nav button').map((button) => button.text())).toEqual([
-      '1关联审批', '2范围补助', '3费用材料', '4核对提交',
+      '1关联审批', '2出差补助', '3费用材料', '4核对提交',
     ])
     expect(wrapper.get('[data-testid="mobile-approval-step"]').isVisible()).toBe(true)
     expect(wrapper.get('[data-testid="expense-items"]').attributes('data-mobile')).toBe('true')
     expect(wrapper.findComponent(TravelApprovalSelectorStub).props('mobile')).toBe(true)
     expect(wrapper.findComponent(TripSubsidyCardStub).props('mobile')).toBe(true)
-    expect(wrapper.findAll('.mobile-step-heading p').map(hint => hint.text())).toEqual(['仅报补助，无需填写费用或上传材料。'])
+    expect(wrapper.findAll('.mobile-step-panel > h2.visually-hidden')).toHaveLength(4)
 
     await wrapper.findAll('.mobile-step-nav button')[2]!.trigger('click')
 
@@ -1523,7 +1564,7 @@ describe('ReimburseView single-form OA flow', () => {
   it('switches all four mobile steps without forcing the heading to the top', async () => {
     const { wrapper } = await mountView(undefined, false, true)
     const scrollIntoView = vi.fn()
-    for (const heading of wrapper.findAll('.mobile-step-heading')) {
+    for (const heading of wrapper.findAll('.mobile-step-panel > h2')) {
       Object.defineProperty(heading.element, 'scrollIntoView', { value: scrollIntoView })
     }
     const buttons = wrapper.findAll('.mobile-step-nav button')
@@ -2162,7 +2203,7 @@ describe('ReimburseView single-form OA flow', () => {
       const accounting = wrapper.get('[data-testid="derived-accounting-summary"]')
       expect(accounting.text()).toContain('北京分公司')
       expect(accounting.text()).toContain('DEMO-001 · 示例项目')
-      expect(accounting.find('header p').exists()).toBe(false)
+      expect(accounting.text()).not.toContain('关联审批后自动带入')
       const items = JSON.parse(JSON.stringify(expense.items))
       expense.setSubsidyIncluded(true)
       const group = groupOverlappingSubsidyTrips(expense.subsidyTrips)[0]!
@@ -2182,7 +2223,8 @@ describe('ReimburseView single-form OA flow', () => {
       await flushPromises()
       expect(replaceReimbursementRelatedApprovals).toHaveBeenCalledTimes(2)
       expect(accounting.get('h2').text()).toBe('审批信息')
-      expect(accounting.get('header p').text()).toBe('关联审批后自动带入。')
+      expect(accounting.text()).not.toContain('关联审批后自动带入')
+      expect(accounting.findAll('dt').map(label => label.text())).toEqual(['所属公司', '预算代码', '出差类别', '出差日期'])
       expect(accounting.findAll('dd').map(value => value.text())).toEqual(['—', '—', '—', '—'])
       expect(expense.items).toEqual(items)
       expect(expense.includeSubsidy).toBe(false)

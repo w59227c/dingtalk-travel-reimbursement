@@ -176,7 +176,7 @@ async function copySummary(): Promise<void> {
       </div>
     </template>
     <p class="field-help settings-card-intro">
-      管理员可按员工 userId 复现审批查询，查看查不到或不可选择的原因。诊断只读取数据，不修改审批、草稿或模板配置。
+      只读诊断，不修改审批、草稿或模板配置。
     </p>
     <el-form
       label-position="top"

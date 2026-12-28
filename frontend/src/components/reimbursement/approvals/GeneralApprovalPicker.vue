@@ -143,6 +143,8 @@ const filteredItems = computed(() => items.value.filter(entry => (
 )))
 const noKeywordMatches = computed(() => Boolean(normalizedKeyword.value && items.value.length)
   && filteredItems.value.length === 0)
+const noTemplates = computed(() => !props.readonly && !processCode.value && templatesLoaded.value
+  && !templates.value.length && !loadingTemplates.value && !error.value && !incomplete.value)
 const emptyDescription = computed(() => {
   if (props.readonly) return '未关联审批'
   if (rangeChanged.value) {
@@ -157,7 +159,9 @@ const emptyDescription = computed(() => {
     if (loadingTemplates.value) return '正在加载审批类别'
     if (directoryLimitOnly.value) return '请选择已加载的审批类别'
     if (incomplete.value) return '审批类别加载未完成，请重新加载'
-    return templatesLoaded.value && !templates.value.length ? '当前没有可查询的审批类别' : '请选择审批类别'
+    if (!noTemplates.value) return ''
+    const reason = queryPolicy.value?.restricted ? '管理员设置的范围内暂无可查审批类别' : '当前没有可查询的审批类别'
+    return props.modelValue.length ? reason + '，已有审批关联保留。' : reason
   }
   if (loading.value || nextCursor.value) return '已加载结果中暂无匹配审批，正在继续查询'
   if (incompleteReasons.value.includes('limit')) return '请缩小日期范围后再查询'
@@ -485,12 +489,12 @@ onBeforeUnmount(() => { cancelSearch(); cancelTemplateLoad() })
     :loading="loading || loadingTemplates"
     :query-needs-adjustment="queryNeedsAdjustment"
     :empty-description="emptyDescription"
-    :linked-only-empty-description="complete && !showQueryStatus && !readonly && !filteredItems.length ? emptyDescription : undefined"
+    :linked-only-empty-description="noTemplates || (complete && !showQueryStatus && !readonly && !filteredItems.length) ? emptyDescription : undefined"
     :rows="rows"
     :selected-ids="selectedIds"
     :result-scope="resultScope"
     :max-selections="limit"
-    selection-help="可关联本人发起的各状态审批，选中或取消后自动保存。"
+    :selection-help="noTemplates ? undefined : '可关联本人发起的各状态审批。'"
     @day-change="queryDay = $event"
     @search="searchOrRefresh"
     @toggle="(row, checked) => toggle(row.processInstanceId, checked)"
@@ -520,7 +524,7 @@ onBeforeUnmount(() => { cancelSearch(); cancelTemplateLoad() })
     </template>
     <template #notifications>
       <p
-        v-if="queryPolicy?.restricted && !readonly"
+        v-if="queryPolicy?.restricted && !readonly && !noTemplates"
         class="field-help"
         data-testid="general-approval-policy-help"
       >

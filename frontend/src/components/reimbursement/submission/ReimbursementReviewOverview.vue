@@ -8,8 +8,10 @@ withDefaults(defineProps<{
   approvalCount: number
   general?: boolean
   subjects?: string[]
-}>(), { mobile: false, subjects: () => [] })
-const emit = defineEmits<{ approvals: [] }>()
+  pendingSubjects?: number
+  readonly?: boolean
+}>(), { mobile: false, subjects: () => [], pendingSubjects: 0 })
+const emit = defineEmits<{ approvals: []; selectSubject: [] }>()
 </script>
 
 <template>
@@ -43,7 +45,25 @@ const emit = defineEmits<{ approvals: [] }>()
       </div>
       <template v-if="general">
         <div><dt>关联审批单</dt><dd>{{ approvalCount ? `已关联 ${approvalCount} 张` : '未关联' }}</dd></div>
-        <div><dt>费用科目</dt><dd>{{ subjects.join('、') || '待选择' }}</dd></div>
+        <div>
+          <dt>费用科目</dt>
+          <dd>
+            <el-button
+              v-if="pendingSubjects && !readonly"
+              link
+              type="primary"
+              @click="emit('selectSubject')"
+            >
+              还有 {{ pendingSubjects }} 笔待选择
+            </el-button>
+            <template v-else-if="pendingSubjects">
+              还有 {{ pendingSubjects }} 笔待选择
+            </template>
+            <template v-else>
+              {{ subjects.join('、') || '—' }}
+            </template>
+          </dd>
+        </div>
       </template>
       <div
         v-else
@@ -79,6 +99,7 @@ dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 
 dl > div { min-width: 0; }
 dt { margin-bottom: 4px; color: var(--el-text-color-secondary); line-height: 1.6; }
 dd { margin: 0; min-width: 0; overflow-wrap: anywhere; line-height: 1.6; }
+dd .el-button.is-link { display: flex; padding: 0; border: 0; font-size: inherit; line-height: inherit; }
 .review-overview__period { display: block; }
 .review-overview__period + .review-overview__period { margin-top: 4px; }
 .review-overview__date { white-space: nowrap; }

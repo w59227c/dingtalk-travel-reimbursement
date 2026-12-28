@@ -13,6 +13,7 @@ import DraftRecoveryNotices from '@/components/reimbursement/workspace/DraftReco
 import LegacyDraftChoices from '@/components/reimbursement/workspace/LegacyDraftChoices.vue'
 import MobileStepFooter from '@/components/reimbursement/workspace/MobileStepFooter.vue'
 import MobileStepNavigation from '@/components/reimbursement/workspace/MobileStepNavigation.vue'
+import PanelLoadError from '@/components/reimbursement/workspace/PanelLoadError.vue'
 import ReimbursementBasicsCard from '@/components/reimbursement/workspace/ReimbursementBasicsCard.vue'
 import ReimbursementDepartmentGate from '@/components/reimbursement/workspace/ReimbursementDepartmentGate.vue'
 import ReimbursementHeader from '@/components/reimbursement/workspace/ReimbursementHeader.vue'
@@ -48,7 +49,9 @@ function deferredPanel<T extends Component>(label: string, loader: () => Promise
     loader,
     timeout: 15_000,
     loadingComponent: () => h('p', { role: 'status' }, `正在加载${label}…`),
-    errorComponent: () => h('p', { role: 'alert' }, `${label}加载失败，请确认报销已保存后刷新页面。`),
+    errorComponent: () => h(PanelLoadError, {
+      message: `${label}加载失败。`, reloadBlock: pageReloadBlock.value, onReload: reloadPage,
+    }),
   })
 }
 
@@ -152,7 +155,7 @@ const {
   previewDisabledReason, prepareExcelPreview, focusReviewApprovals, confirmAndSubmit,
   refreshSubmissionService,
 } = output
-const { reviewMaterials, attachmentNames, awaitingMaterialUpload } = materials
+const { reviewMaterials, attachmentNames, awaitingMaterialUpload, hasValidSubsidy } = materials
 
 const showHeaderNewReimbursement = computed(() => hasReimbursementLogin.value && !historyOrigin.value)
 const newReimbursementDisabled = computed(() => changingDepartment.value || generalDepartmentUnconfirmed.value
@@ -299,23 +302,13 @@ onBeforeUnmount(() => submission.abort())
         </el-button>
       </template>
     </ActionableAlert>
-    <ActionableAlert
+    <PanelLoadError
       v-if="historyModuleState === 'failed' && hasReimbursementLogin && !historyOrigin"
       data-testid="history-load-error"
       message="报销记录界面加载失败，请刷新页面后重新打开。"
-    >
-      <span v-if="pageReloadBlock">{{ pageReloadBlock }}。</span>
-      <template #actions>
-        <el-button
-          type="primary"
-          link
-          :disabled="Boolean(pageReloadBlock)"
-          @click="reloadPage"
-        >
-          刷新页面
-        </el-button>
-      </template>
-    </ActionableAlert>
+      :reload-block="pageReloadBlock"
+      @reload="reloadPage"
+    />
     <ReimbursementLoginCard v-if="auth.status === 'loading' || auth.status === 'idle' || auth.status === 'mock_required'" />
     <LegacyDraftChoices
       v-else-if="legacyDrafts.length"
@@ -496,20 +489,28 @@ onBeforeUnmount(() => submission.abort())
                 :budget-error="generalBudgetError"
                 @change-department="openDepartmentPicker"
               >
-                <GeneralApprovalPicker
+                <div
                   v-if="isGeneral"
-                  :key="drafts.currentDraft.id"
-                  v-model:expanded="generalApprovalOpen"
-                  :draft-id="drafts.currentDraft.id"
-                  :model-value="generalApprovalIds"
-                  :saved-approvals="drafts.currentDraft.input.generalApprovalSummaries"
-                  :mobile="props.mobile"
-                  :active="!props.mobile || mobileStep === 'basics'"
-                  :readonly="formReadOnly && !verifyingRelatedApprovals"
-                  :busy="verifyingRelatedApprovals || drafts.processingFiles || drafts.busy"
-                  :save-error="generalApprovalError"
-                  @update:model-value="saveGeneralApprovalSelection"
-                />
+                  id="general-approval-anchor"
+                  role="group"
+                  aria-label="关联审批单"
+                  tabindex="-1"
+                  :class="{ 'approval-anchor--expanded': generalApprovalOpen }"
+                >
+                  <GeneralApprovalPicker
+                    :key="drafts.currentDraft.id"
+                    v-model:expanded="generalApprovalOpen"
+                    :draft-id="drafts.currentDraft.id"
+                    :model-value="generalApprovalIds"
+                    :saved-approvals="drafts.currentDraft.input.generalApprovalSummaries"
+                    :mobile="props.mobile"
+                    :active="!props.mobile || mobileStep === 'basics'"
+                    :readonly="formReadOnly && !verifyingRelatedApprovals"
+                    :busy="verifyingRelatedApprovals || drafts.processingFiles || drafts.busy"
+                    :save-error="generalApprovalError"
+                    @update:model-value="saveGeneralApprovalSelection"
+                  />
+                </div>
                 <TravelApprovalSelector
                   v-else
                   :key="reimbursementSubject"
@@ -525,7 +526,6 @@ onBeforeUnmount(() => submission.abort())
                 <TravelAccountingSummary
                   v-if="!isGeneral"
                   :mobile="props.mobile"
-                  :has-approval="selectedRelatedApprovals.length > 0"
                   :company="displayedCompanyLabel"
                   :budget="displayedBudgetLabel"
                   :travel-type="selectedTravelTypeLabel"
@@ -553,11 +553,11 @@ onBeforeUnmount(() => submission.abort())
               </ReimbursementStepPanel>
               <ReimbursementStepPanel
                 v-bind="stepPanel('materials')"
-                :description="isGeneral ? undefined : '仅报补助，无需填写费用或上传材料。'"
                 data-testid="mobile-material-step"
               >
                 <ExpenseItemsCard
                   ref="expenseItemsCard"
+                  :has-valid-subsidy="hasValidSubsidy"
                   :mobile="props.mobile"
                   :readonly="formReadOnly"
                   :dialog-container="reimbursementPage"
@@ -750,6 +750,9 @@ onBeforeUnmount(() => submission.abort())
   padding: 16px var(--workspace-inline-padding) max(var(--workspace-base-bottom), var(--workspace-notice-clearance));
 }
 .page-shell--mobile.page-shell--submitted { --workspace-base-bottom: 24px; }
+.page-shell--mobile :is(.mobile-step-panel, #general-approval-anchor) { scroll-margin-block-start: 80px; }
+/* 预留展开审批的操作区，避免慢加载时滚到页底后只露出标题。 */
+.page-shell--mobile .approval-anchor--expanded :deep(> p[role="status"]) { min-height: 160px; }
 .page-shell--mobile :deep(.content-card) { border-radius: 16px; }
 .page-shell--mobile :deep(.content-card > .el-card__header),
 .page-shell--mobile :deep(.content-card:not(.summary-card--preview-only) > .el-card__body) { padding: var(--workspace-card-padding); }

@@ -67,6 +67,7 @@ describe.each([false, true])('approval template exclusions, mobile=%s', mobile =
       .toBe(mobile ? 'min(520px, calc(100vw - 32px))' : 'min(680px, calc(100vw - 32px))')
     expect(document.querySelector('.approval-exclusions-dialog .settings-picker-toolbar button')?.textContent?.trim()).toBe('刷新模板')
     expect(wrapper.get('h2').text()).toBe('普通费用关联审批查询范围')
+    expect(wrapper.get('.settings-card-intro').text()).toContain('不影响已关联的审批')
     expect(wrapper.get('[role="status"]').text()).toBe('当前未排除任何模板')
     expect(document.querySelectorAll('[data-template-code]')).toHaveLength(3)
     const search = document.querySelector<HTMLInputElement>('input[aria-label="搜索审批模板"]')!

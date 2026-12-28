@@ -68,13 +68,10 @@ function fileName(file: ReimbursementDraftFile): string {
   <component
     :is="cardLayout ? 'section' : 'div'"
     v-if="hasMaterials"
+    :aria-label="cardLayout ? '报销材料' : undefined"
     class="expense-item-card__materials"
     :class="{ 'expense-item-card__materials--desktop': !cardLayout }"
   >
-    <strong
-      v-if="cardLayout"
-      class="expense-item-card__section-title"
-    >报销材料</strong>
     <ExpenseMaterialGroup
       v-if="source"
       :class="{ 'expense-source-materials': !cardLayout }"
@@ -215,8 +212,4 @@ function fileName(file: ReimbursementDraftFile): string {
 
 <style scoped>
 .expense-source-error { flex-basis: 100%; min-width: 0; font-size: var(--expense-font-size-meta); line-height: 1.5; }
-.expense-item-card__section-title {
-  color: var(--expense-emphasis-text-color);
-  font-size: var(--expense-font-size-supporting);
-}
 </style>

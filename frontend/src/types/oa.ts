@@ -163,6 +163,7 @@ export interface GeneralOaTemplate {
   configVersion: number
   status: 'COMPATIBLE' | 'DRIFTED'
   schemaFingerprint: string
+  confirmedSchemaFingerprint: string
 }
 
 export interface GeneralOaTemplateInspection {

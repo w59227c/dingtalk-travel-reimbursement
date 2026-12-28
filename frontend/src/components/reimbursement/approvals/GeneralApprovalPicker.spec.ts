@@ -230,6 +230,26 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     }
   })
 
+  it.each([true, false])('explains empty directories and keeps saved approvals removable (restricted=%s)', async restricted => {
+    vi.mocked(getGeneralApprovalTemplates).mockResolvedValue({
+      items: [], templates: [], complete: true,
+      queryPolicy: { revision: 'a'.repeat(64), restricted, excludedTemplateCount: restricted ? 2 : 0 },
+    })
+    const wrapper = mountPicker(mobile)
+    await wrapper.setProps({ expanded: true, savedApprovals: [first], modelValue: [first.processInstanceId] })
+    await flushPromises()
+    const reason = restricted ? '管理员设置的范围内暂无可查审批类别' : '当前没有可查询的审批类别'
+    expect(wrapper.text()).toContain(reason + '，已有审批关联保留。')
+    expect(wrapper.text()).not.toContain('部分审批类型已排除')
+    expect(wrapper.get('.travel-approval-row').text()).toContain(first.title)
+    await wrapper.get('.travel-approval-row input[type="checkbox"]').setValue(false)
+    expect(wrapper.emitted('update:modelValue')?.at(-1)).toEqual([[]])
+    await wrapper.setProps({ modelValue: [], savedApprovals: [] })
+    expect(wrapper.get('.approval-query-empty').text()).toBe(reason)
+    expect(wrapper.text()).not.toContain('已有审批关联保留')
+    expect(listGeneralApprovals).not.toHaveBeenCalled()
+  })
+
   it('describes an empty result as the configured range when some templates are excluded', async () => {
     vi.mocked(listGeneralApprovals).mockResolvedValue({
       items: [], complete: true,
@@ -1017,7 +1037,7 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     await wrapper.findAll('button').find(button => button.text() === '重新加载')!.trigger('click')
     await flushPromises()
     expect(wrapper.text()).not.toContain(message)
-    expect(wrapper.text()).toContain('请选择审批类别')
+    expect(wrapper.find('.approval-query-empty').exists()).toBe(false)
     expect(getGeneralApprovalTemplates).toHaveBeenCalledTimes(2)
     expect(listGeneralApprovals).not.toHaveBeenCalled()
   })
@@ -1231,6 +1251,7 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     const select = wrapper.getComponent({ name: 'ElSelect' })
     expect(select.isVisible()).toBe(true)
     expect(select.props('placeholder')).toBe('选择审批类别')
+    expect(wrapper.find('.approval-query-empty').exists()).toBe(false)
     expect(wrapper.findAllComponents({ name: 'ElOption' }).map(option => option.props('label')))
       .toEqual(['采购申请', '境内出差申请'])
     expect(getGeneralApprovalTemplates).toHaveBeenCalledOnce()

@@ -8,6 +8,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { listAttendanceCalendars } from '@/api/attendanceCalendars'
 import { ReportedApiError } from '@/api/errors'
 import { getReimbursementStatistics } from '@/api/reimbursementStatistics'
+import { deferred } from '@/tests/deferred'
 import { shanghaiToday } from '@/utils/approvalQueryDates'
 import { getExpenseCategories } from '@/api/expenses'
 import { getGeneralApprovalQueryPolicy } from '@/api/generalApprovalQueryPolicy'
@@ -550,6 +551,44 @@ describe('SettingsAdminView receipt keywords', () => {
     } finally { wrapper.unmount() }
   })
 
+  it.each([false, true])('keeps the last monthly counts and retry focus during a refresh, mobile=%s', async mobile => {
+    const query = vi.mocked(getReimbursementStatistics).mockReset()
+    const counts = { people: 1, count: 2 }
+    const result = { month: shanghaiToday().slice(0, 7), travel: counts, general: { people: 0, count: 0 }, total: counts }
+    const refresh = deferred<typeof result>()
+    const retry = deferred<typeof result>()
+    query.mockResolvedValueOnce(result).mockReturnValueOnce(refresh.promise).mockReturnValueOnce(retry.promise)
+    const wrapper = mount(SettingsAdminView, {
+      props: { mobile }, attachTo: document.body,
+      global: { plugins: [adminPinia(), ElementPlus], stubs: { RouterLink: true } },
+    })
+    try {
+      await flushPromises()
+      const card = wrapper.get('#reimbursement-statistics')
+      await card.get('form').trigger('submit')
+      await flushPromises()
+      const table = card.get('table').element
+      await card.get('form').trigger('submit')
+      expect(card.get('table').element).toBe(table)
+      expect(card.text()).toContain('上次查询')
+      refresh.reject(new Error('统计读取失败'))
+      await flushPromises()
+      const button = card.get<HTMLButtonElement>('.admin-load-error button')
+      button.element.focus()
+      await button.trigger('click')
+      expect(document.activeElement).toBe(button.element)
+      expect(button.attributes('aria-busy')).toBe('true')
+      expect(card.text()).toContain('统计读取失败')
+      expect(card.get('table').element).toBe(table)
+      retry.resolve({ ...result, total: { people: 1, count: 3 }, travel: { people: 1, count: 3 } })
+      await flushPromises()
+      expect(card.text()).not.toContain('上次查询')
+      expect(card.find('.admin-load-error').exists()).toBe(false)
+      expect(card.get('tfoot').text()).toContain('3')
+      expect(document.activeElement).toBe(card.get('form button[type="submit"]').element)
+    } finally { wrapper.unmount() }
+  })
+
   it.each([false, true])('uses the same order in the directory and the settings content, mobile=%s', async (mobile) => {
     const wrapper = mount(SettingsAdminView, {
       props: { mobile }, global: { plugins: [adminPinia(), ElementPlus], stubs: { RouterLink: true } },
@@ -579,7 +618,7 @@ describe('SettingsAdminView receipt keywords', () => {
       isSubmissionReady: false, requiresConfirmation: true, catalog: null,
     })
     const configured = { processCode: 'PROC-EXPENSE', templateName: '合成费用报销', configVersion: 1,
-      status: 'COMPATIBLE' as const, schemaFingerprint: 'a'.repeat(64) }
+      status: 'COMPATIBLE' as const, schemaFingerprint: 'a'.repeat(64), confirmedSchemaFingerprint: 'a'.repeat(64) }
     vi.mocked(getGeneralOaTemplate).mockReset().mockResolvedValue(configured)
     vi.mocked(inspectGeneralOaTemplate).mockReset()
       .mockRejectedValueOnce(new ReportedApiError('OA_TEMPLATE_PROCESS_CODE_INVALID', '未找到审批模板', 'fixture-unknown-template'))
@@ -625,6 +664,9 @@ describe('SettingsAdminView receipt keywords', () => {
       await button('读取并检查模板').trigger('click')
       await flushPromises()
       expect(general.text()).toContain('已核对字段：报销主体')
+      expect(general.find('.oa-template-schema-summary details').exists()).toBe(false)
+      expect(general.findAll('.oa-template-schema-summary code').map(code => code.text())).toEqual([configured.schemaFingerprint])
+      expect(general.text()).not.toContain('待确认保存')
       expect(confirmGeneralOaTemplate).not.toHaveBeenCalled()
       await button('保存模板').trigger('click')
       await flushPromises()
@@ -634,6 +676,65 @@ describe('SettingsAdminView receipt keywords', () => {
       })
       expect(general.text()).toContain('配置版本 2')
     } finally { wrapper.unmount(); confirmation.mockRestore() }
+  })
+
+  it.each([false, true])('separates pending general template inspection from saved status, mobile=%s', async mobile => {
+    const saved = { processCode: 'PROC-OLD', templateName: '原模板', configVersion: 3,
+      status: 'COMPATIBLE' as const, schemaFingerprint: 'a'.repeat(64), confirmedSchemaFingerprint: 'c'.repeat(64) }
+    const next = { ...saved, processCode: 'PROC-NEW', templateName: '新模板', configVersion: 4,
+      schemaFingerprint: 'b'.repeat(64), confirmedSchemaFingerprint: 'b'.repeat(64) }
+    vi.mocked(getGeneralOaTemplate).mockResolvedValueOnce(saved)
+    vi.mocked(inspectGeneralOaTemplate)
+      .mockResolvedValueOnce({ ...saved, fields: [] })
+      .mockResolvedValueOnce({ ...next, fields: [] })
+    vi.mocked(confirmGeneralOaTemplate).mockResolvedValueOnce(next)
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue(undefined as never)
+    const wrapper = mount(SettingsAdminView, {
+      props: { mobile }, global: { plugins: [adminPinia(), ElementPlus], stubs: { RouterLink: true } },
+    })
+    try {
+      await flushPromises()
+      await wrapper.get('#tab-general').trigger('click')
+      await flushPromises()
+      const card = wrapper.get('#general-oa-template')
+      const click = async (label: string) => {
+        await card.findAll('button').find(b => b.text().trim() === label)!.trigger('click')
+        await flushPromises()
+      }
+      const fingerprints = () => card.findAll('code').map(code => code.text())
+      await click('读取并检查模板')
+      expect(card.get('.oa-template-status .el-tag').text()).toBe('兼容')
+      expect(fingerprints()).toEqual([saved.schemaFingerprint, saved.confirmedSchemaFingerprint])
+      await card.get('input[aria-label="普通费用 processCode"]').setValue(next.processCode)
+      await click('读取并检查模板')
+      expect(card.get('.oa-template-status .el-tag').text()).toBe('待确认保存')
+      expect(card.text()).toContain('已保存版本 3')
+      expect(card.text()).toContain(next.templateName)
+      expect(card.text()).toContain(saved.templateName)
+      expect(fingerprints()).toEqual([next.schemaFingerprint, saved.confirmedSchemaFingerprint])
+      expect(card.find('details').exists()).toBe(false)
+      await click('保存模板')
+      expect(confirmGeneralOaTemplate).toHaveBeenCalledWith({
+        processCode: next.processCode, schemaFingerprint: next.schemaFingerprint, expectedConfigVersion: 3,
+      })
+      expect(card.get('.oa-template-status .el-tag').text()).toBe('兼容')
+      expect(card.text()).toContain('配置版本 4')
+      expect(card.text()).not.toContain(saved.templateName)
+      expect(card.find('.oa-template-schema-summary details').exists()).toBe(false)
+      expect(fingerprints()).toEqual([next.schemaFingerprint])
+      vi.mocked(confirmGeneralOaTemplate).mockRejectedValueOnce(
+        new ReportedApiError('OA_GENERAL_TEMPLATE_CHANGED', '模板配置已更新', 'fixture-changed'))
+      await click('保存模板')
+      expect(card.get('.oa-template-status .el-tag').text()).toBe('待重新加载')
+      expect(fingerprints()).toEqual([next.schemaFingerprint, next.confirmedSchemaFingerprint])
+      await card.get('input[aria-label="普通费用 processCode"]').setValue(next.processCode + ' ')
+      expect(card.get('.oa-template-status .el-tag').text()).toBe('待重新加载')
+      expect(card.text()).not.toContain('已保存模板')
+      vi.mocked(getGeneralOaTemplate).mockResolvedValueOnce(next)
+      await click('重新加载目录')
+      expect(card.get('.oa-template-status .el-tag').text()).toBe('兼容')
+      expect(fingerprints()).toEqual([])
+    } finally { wrapper.unmount(); confirm.mockRestore() }
   })
 
   it.each([false, true])('does not mount any settings tool for an employee, mobile=%s', async (mobile) => {
@@ -1022,7 +1123,8 @@ describe('SettingsAdminView receipt keywords', () => {
     await flushPromises()
 
     expect(wrapper.text()).toContain('票据分类关键词')
-    expect(wrapper.text()).toContain('按费用类别维护关键词')
+    expect(wrapper.get('#receipt-keywords').text()).toContain('专用规则分类')
+    expect(wrapper.get('#receipt-keywords').text()).not.toContain('暂无关键词')
     expect(wrapper.text()).toContain('关键词未命中或命中多个类别时归入此类')
     expect(wrapper.text()).toContain('钉钉 OA 模板目录')
     expect(wrapper.get('#subsidy-rates').element.compareDocumentPosition(wrapper.get('#receipt-keywords').element)
@@ -1108,14 +1210,18 @@ describe('SettingsAdminView receipt keywords', () => {
     expect(wrapper.getComponent(ReceiptDiagnosticsCard).props()).toMatchObject({ mobile })
     expect(wrapper.get('[aria-label="市内交通费通用关键词"]').text()).toContain('客运服务费')
     expect(wrapper.get('[aria-label="市内交通费出租车关键词"]').text()).toContain('出租车')
+    expect(wrapper.get('#receipt-keywords').text().match(/命中多个类别/g)).toHaveLength(1)
     const rideGroup = wrapper.get('[aria-label="市内交通费网约车关键词"]')
+    expect(wrapper.get('#receipt-keywords').text()).not.toContain('需关联行程单')
     expect(rideGroup.text()).toContain('滴滴畅行')
     await rideGroup.findAll('button').find((button) => button.text().trim() === '添加')!.trigger('click')
+    expect(wrapper.get('.el-dialog').text()).toContain('网约车需关联行程单')
     await wrapper.get('.el-dialog input').setValue('示例出行')
     await wrapper.findAll('.el-dialog button').find((button) => button.text().trim() === '保存')!.trigger('click')
     await flushPromises()
     expect(createReceiptKeyword).toHaveBeenCalledWith({ keyword: '示例出行', categoryId: 'local_transport', transportType: 'ride_hailing' })
     await wrapper.get('button[aria-label="修改关键词 滴滴畅行"]').trigger('click')
+    expect(wrapper.get('.el-dialog').text()).toContain('网约车需关联行程单')
     const typeSelect = wrapper.findAllComponents({ name: 'ElSelect' }).find((select) => select.props('ariaLabel') === '关键词交通类型')!
     typeSelect.vm.$emit('update:modelValue', 'taxi')
     await wrapper.findAll('.el-dialog button').find((button) => button.text().trim() === '保存')!.trigger('click')

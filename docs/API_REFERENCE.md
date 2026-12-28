@@ -61,9 +61,9 @@
 | `POST /api/admin/oa/templates/catalog/inspect` | 读取候选报销/出差模板 Schema，展示字段供映射 |
 | `GET /api/admin/oa/templates/catalog` | 读取当前确认配置和兼容状态 |
 | `PUT /api/admin/oa/templates/catalog` | 按配置版本确认整个模板目录 |
-| `GET /api/admin/oa/templates/general` | 管理员读取普通费用报销模板，尚未确认时返回 `data=null` |
+| `GET /api/admin/oa/templates/general` | 管理员读取普通费用报销模板。已配置时返回当前已存指纹 `schemaFingerprint` 和上次管理员确认的 `confirmedSchemaFingerprint`，尚未配置时返回 `data=null` |
 | `POST /api/admin/oa/templates/general/inspect` | 管理员带 CSRF 传 `processCode`，读取并校验模板，返回绑定字段及 `schemaFingerprint` |
-| `PUT /api/admin/oa/templates/general` | 管理员传 `processCode`、`expectedConfigVersion` 和 `schemaFingerprint`，重新核验后确认模板。版本或指纹不符返回 409 |
+| `PUT /api/admin/oa/templates/general` | 管理员传 `processCode`、`expectedConfigVersion` 和 `schemaFingerprint`，重新核验后确认模板，成功时返回与读取接口相同的配置。版本或指纹不符返回 409 |
 | `GET /api/admin/general-approval-query-policy` | 管理员读取当前企业和应用的普通费用审批查询排除规则及版本 |
 | `POST /api/admin/general-approval-query-templates` | 管理员带 CSRF 读取可选模板，查询参数 `refresh=true` 要求刷新 |
 | `PUT /api/admin/general-approval-query-policy` | 管理员按 `expectedRevision` 保存 `excludedProcessCodes`，新增排除项须经过目录核验 |

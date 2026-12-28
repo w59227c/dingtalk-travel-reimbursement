@@ -110,6 +110,15 @@ function assertStablePosition(actual, expected, label) {
   assert(Math.abs(actual - expected) <= 1, `${label} shifted from ${expected} to ${actual}`)
 }
 
+async function assertVerticallyAligned(pair, label) {
+  const centers = await pair.evaluateAll(elements => elements.map(element => {
+    const box = element.getBoundingClientRect()
+    return box.y + box.height / 2
+  }))
+  assert.equal(centers.length, 2, label)
+  assertStablePosition(centers[0], centers[1], label)
+}
+
 async function scrollListToEnd(list) {
   return list.evaluate(element => {
     element.scrollTop = element.scrollHeight
@@ -189,6 +198,12 @@ async function seed(context, date) {
   return { drafts, png }
 }
 
+async function expandGeneralApprovals(section) {
+  const toggle = section.locator('button[aria-controls="general-approval-content"]')
+  if (await toggle.getAttribute('aria-expanded') !== 'true') await toggle.click()
+  assert.equal(await toggle.getAttribute('aria-label'), '收起关联审批单')
+}
+
 async function openKind(page, kind, mobile) {
   await page.locator(`label:has([data-testid="switch-${kind}"]) input:not(:disabled)`).waitFor({ state: 'attached' })
   await page.getByTestId(`switch-${kind}`).click()
@@ -221,6 +236,10 @@ async function inlineReimbursementFeedback(page, mobile, png) {
     const row = page.locator('.expense-table-row:visible, .expense-mobile-card:visible').filter({ hasText: '合成原票.png' })
     await row.getByTestId('edit-expense-item').click()
     const editor = page.getByRole('dialog', { name: '编辑费用明细', exact: true })
+    if (mobile) {
+      await waitForDialogAnimation(editor)
+      await assertVerticallyAligned(editor.locator('.el-dialog__title, .el-dialog__close'), 'Expense editor close icon')
+    }
     const amount = editor.getByLabel('金额（元）', { exact: true })
     const error = editor.locator('.el-form-item').filter({
       has: page.getByLabel('金额（元）', { exact: true }),
@@ -407,7 +426,9 @@ async function reviewSourceReceipt(page, mobile) {
     assert.equal(await cards.count(), cardsOnly ? count : 0)
     const sourceRow = (cardsOnly ? cards : tableRows).filter({ hasText: '合成原票.png' })
     if (cardsOnly) {
-      const titleFontSize = await sourceRow.getByText('报销材料', { exact: true })
+      const materials = sourceRow.getByRole('region', { name: '报销材料', exact: true })
+      assert.equal(await materials.getByText('报销材料', { exact: true }).count(), 0)
+      const titleFontSize = await materials.getByText('来源票据', { exact: true })
         .evaluate(title => getComputedStyle(title).fontSize)
       assert.equal(titleFontSize, '13px')
       await assertColor(sourceRow.locator('.mobile-expense-meta'), 'color', supportingTextColor)
@@ -1948,9 +1969,7 @@ async function approvalSelection(page, mobile) {
     let section
     const expand = async () => {
       section = page.getByTestId('general-approval-section')
-      if (await section.getByRole('switch').getAttribute('aria-checked') !== 'true') {
-        await section.locator('.el-switch:visible').click()
-      }
+      await expandGeneralApprovals(section)
       await section.locator('.approval-category-filter input:not(:disabled)').waitFor()
     }
     const waitForResults = async () => {
@@ -1972,7 +1991,8 @@ async function approvalSelection(page, mobile) {
       assert((await response).ok())
     }
     await expand()
-    await section.getByText('请选择审批类别', { exact: true }).waitFor()
+    await waitForResults()
+    assert.equal(await section.locator('.approval-query-empty').count(), 0)
     assert.equal(reads.length, 1)
     assert.equal(reads[0].code, null)
     assert.deepEqual((await reads[0].data).items, [])
@@ -2198,7 +2218,24 @@ async function travelApprovalClickKeepsScroll(page) {
 async function travelApprovalFiltering(page, mobile) {
   currentCase = `${mobile ? 'mobile' : 'desktop'}-travel-approval-filtering`
   await openKind(page, 'travel', false)
-  if (mobile) await page.locator('.mobile-step-nav').getByRole('button', { name: /关联审批/ }).click()
+  const viewport = page.viewportSize()
+  if (mobile) {
+    await page.setViewportSize({ ...viewport, height: 568 })
+    await page.locator('.mobile-step-nav').getByRole('button', { name: /核对提交/ }).click()
+  }
+  await page.getByRole('button', { name: '查看关联审批' }).press('Enter')
+  const heading = page.locator('#travel-approval-heading')
+  if (mobile) {
+    await page.waitForFunction(() => {
+      const title = document.getElementById('travel-approval-heading')
+      const top = title.getBoundingClientRect().top
+      return top <= parseFloat(getComputedStyle(title).scrollMarginTop) + 1
+        || window.scrollY + innerHeight >= document.documentElement.scrollHeight - 1
+    })
+    assert(await elementTop(heading) >= (await page.locator('.mobile-step-nav').boundingBox()).height)
+    await page.setViewportSize(viewport)
+  }
+  assert(await heading.evaluate(el => el === document.activeElement))
   const section = page.getByTestId('travel-approval-section')
   if (mobile) await section.getByRole('button', { name: '筛选审批', exact: true }).click()
   await section.getByText(/单次最多 30 天，可查近 365 天/).waitFor()
@@ -2210,7 +2247,6 @@ async function travelApprovalFiltering(page, mobile) {
     assert.equal(await feedback.evaluate(element => element.getBoundingClientRect().height), 0)
   }
   await assertNoRangeNotice()
-  const viewport = page.viewportSize()
   const calls = []
   const isTravelQuery = request => new URL(request.url()).pathname === '/api/oa/travel-approvals'
   const onRequest = request => { if (isTravelQuery(request)) calls.push(new URL(request.url())) }
@@ -2530,6 +2566,45 @@ async function keyboardReimbursementKinds(page) {
     }, label)
   }
   console.log(`PASS ${currentCase}`)
+}
+
+async function generalApprovalFirstLoad(context, origin) {
+  currentCase = `general-approval-first-load-${initialViewport.width}`
+  const page = await context.newPage()
+  const asset = Promise.withResolvers()
+  let attempts = 0
+  await page.route('**/assets/GeneralApprovalPicker-*.js', localRoute(origin, async route => {
+    if (++attempts === 1) return route.abort('failed')
+    await asset.promise
+    await route.continue().catch(() => {})
+  }))
+  try {
+    await page.goto(mobile ? '/m' : '/')
+    await openKind(page, 'general', false)
+    const panel = page.locator('#general-approval-anchor')
+    await panel.getByText('普通费用关联审批加载失败。').waitFor()
+    await Promise.all([page.waitForEvent('load'), panel.getByRole('button', { name: '刷新页面' }).click()])
+    await openKind(page, 'general', false)
+    await panel.getByText('正在加载普通费用关联审批…').waitFor()
+    if (mobile) await page.locator('.mobile-step-nav').getByRole('button', { name: /核对提交/ }).click()
+    await page.getByRole('button', { name: '查看关联审批' }).click()
+    assert(await panel.evaluate(el => el === document.activeElement))
+    await page.waitForFunction(() => {
+      const box = document.querySelector('#general-approval-anchor').getBoundingClientRect()
+      const bottom = document.querySelector('.mobile-step-footer-dock')?.getBoundingClientRect().top ?? innerHeight
+      return box.height > 0 && box.top >= 0 && box.top + 80 < bottom
+    })
+    asset.resolve()
+    await panel.locator('#general-approval-heading').waitFor()
+    await panel.getByLabel('审批类别').waitFor()
+    assert(await panel.evaluate(el => el === document.activeElement))
+    await page.keyboard.press('Tab')
+    assert(await panel.getByRole('button', { name: '收起关联审批单' }).evaluate(el => el === document.activeElement))
+    console.log(`PASS ${currentCase}`)
+  } finally {
+    asset.resolve()
+    await page.close()
+  }
 }
 
 async function historyFirstLoad(context, origin, draftPath) {
@@ -3268,7 +3343,7 @@ async function attendanceSyncControls(page, mobile) {
     assert.equal(reads, 2)
 
     const year = calendar.getByLabel('联网获取年份')
-    const current = Number(await year.inputValue())
+    const current = Number.parseInt(await year.inputValue(), 10)
     const alternate = current % 10 === 0 ? current + 2 : current - 1
     const getYear = calendar.getByRole('button', { name: '立即获取', exact: true })
     const yearBox = await year.boundingBox()
@@ -3280,7 +3355,7 @@ async function attendanceSyncControls(page, mobile) {
     const panelBox = await panel.boundingBox()
     assert(panelBox && panelBox.x >= 0 && panelBox.x + panelBox.width <= page.viewportSize().width)
     await panel.getByText(String(alternate), { exact: true }).click()
-    assert.equal(await year.inputValue(), String(alternate))
+    assert.equal(await year.inputValue(), alternate + ' 年')
     await panel.waitFor({ state: 'hidden' })
     await assertColor(getYear)
     const fetchButtonBox = await getYear.boundingBox()
@@ -3311,11 +3386,11 @@ async function attendanceSyncControls(page, mobile) {
     await calendar.getByText(`${alternate} 年安排已维护`, { exact: true }).waitFor()
     await calendar.getByText('年度安排列表读取超时', { exact: true }).waitFor()
     assert.equal(await calendar.getByText(/尚未维护年度安排/u).count(), 0)
-    assert.equal(await year.inputValue(), String(alternate))
+    assert.equal(await year.inputValue(), alternate + ' 年')
     await refresh.click()
     await calendar.getByRole('button', { name: `查看 ${alternate} 年日历`, exact: true }).waitFor()
     assert.equal(await calendar.getByText('年度安排列表读取超时', { exact: true }).count(), 0)
-    assert.equal(await year.inputValue(), String(alternate))
+    assert.equal(await year.inputValue(), alternate + ' 年')
     assert.equal(checks, 3)
   } finally {
     finishFirstFetch.resolve()
@@ -3707,6 +3782,19 @@ async function requestDiagnostics(page, context, mobile, csrfToken) {
   const record = requestList.locator(`[data-request-id="${partialId}"]`)
   await record.getByText('读取审批详情超时', { exact: true }).waitFor()
   assert.doesNotMatch(await record.innerText(), /HTTP|\/api\//u)
+  await assertVerticallyAligned(card.getByRole('tab'), 'Request and system log tabs')
+  const search = card.locator('.request-diagnostics__search')
+  await assertVerticallyAligned(search.locator('.el-input__wrapper, button[type="submit"]'), 'Request search button')
+  if (page.viewportSize().width > 320) {
+    await assertVerticallyAligned(search.locator('label, .el-input__wrapper'), 'Inline request ID label')
+  }
+  const filters = card.locator('.diagnostic-browser__fields label')
+  const period = filters.first().locator('.el-select__selected-item').filter({ hasText: '最近 24 小时' })
+  assert(await period.evaluate(el => el.scrollWidth <= el.clientWidth), 'Time range is not truncated')
+  if (mobile) {
+    const [time, , outcome] = await filters.evaluateAll(labels => labels.map(label => label.getBoundingClientRect().width))
+    assertStablePosition(outcome, time, 'Wrapped result filter width')
+  }
   await assertStableLogRefresh(page, card, requestList, 'list')
   await assertColor(record.getByRole('button', { name: '查看时间线' }))
   assert.equal(await requestList.locator(`[data-request-id="${successId}"]`).count(), 0)
@@ -4127,9 +4215,7 @@ async function longApprovalSummary(page, mobile) {
   await openKind(page, 'general', false)
   if (mobile) await page.locator('.mobile-step-nav').getByRole('button', { name: /基本信息/ }).click()
   const section = page.getByTestId('general-approval-section')
-  if (await section.getByRole('switch').getAttribute('aria-checked') !== 'true') {
-    await section.locator('.el-switch:visible').click()
-  }
+  await expandGeneralApprovals(section)
   const path = '**/api/oa/general-approvals?*'
   const label = '合成项目核对信息'
   const longValue = '合成审批AR20261130'.repeat(12)
@@ -4514,6 +4600,9 @@ async function stableTemplatePicker(page, mobile) {
   await page.route(pattern, directory)
   try {
     await page.goto(mobile ? '/m/settings' : '/admin/settings')
+    const profile = page.locator('.oa-travel-profile-heading').first()
+    await profile.waitFor()
+    await assertVerticallyAligned(profile.locator('strong, button'), 'Travel template name and delete action')
     await page.getByTestId('choose-excluded-templates').click()
     const dialog = page.getByRole('dialog', { name: '选择要排除的审批模板', exact: true })
     await dialog.getByText('正在加载模板…', { exact: true }).waitFor()
@@ -4696,10 +4785,9 @@ async function templateExclusions(page, context, mobile, fixture, csrfToken) {
     await openKind(page, 'general', false)
     if (mobile) await page.locator('.mobile-step-nav').getByRole('button', { name: /基本信息/ }).click()
     const section = page.getByTestId('general-approval-section')
-    if (await section.getByRole('switch').getAttribute('aria-checked') !== 'true') {
-      await section.locator('.el-switch:visible').click()
-    }
-    await section.getByTestId('general-approval-policy-help').waitFor()
+    await expandGeneralApprovals(section)
+    await section.getByText('管理员设置的范围内暂无可查审批类别，已有审批关联保留。', { exact: true }).waitFor()
+    assert.equal(await section.getByText(/部分审批类型已排除/).count(), 0)
     await section.locator('.approval-category-filter .el-select:visible').click()
     assert.equal(await page.getByRole('option', { name: '合成采购申请', exact: true }).count(), 0)
     assert.equal(await section.locator('.travel-approval-row').count(), 1)
@@ -5542,7 +5630,7 @@ async function legacySubsidyDetailsRecovery(page, path, csrfToken) {
   const reset = card.getByTestId('restart-legacy-subsidy')
   const showSubsidy = async () => {
     await openKind(page, 'travel', false)
-    if (mobile) await page.locator('.mobile-step-nav').getByRole('button', { name: /范围补助/ }).click()
+    if (mobile) await page.locator('.mobile-step-nav').getByRole('button', { name: /出差补助/ }).click()
   }
   try {
     await page.route(chunk, reject)
@@ -5616,10 +5704,14 @@ async function recoverLegacyTripAndUnlinkApprovals(context, originalPath, csrfTo
   try {
     await page.goto(mobile ? '/m' : '/')
     await approvals()
+    const fieldOffset = () => page.getByTestId('derived-accounting-summary').evaluate(summary =>
+      summary.querySelector('dl').getBoundingClientRect().top - summary.getBoundingClientRect().top)
+    const initialOffset = await fieldOffset()
     const linked = await select(first.title, true)
+    assertStablePosition(await fieldOffset(), initialOffset, 'Approval fields after selecting')
     assert.equal(linked.input.editingState.legacySubsidyReviewRequired, true)
     assert.equal(linked.totals.subsidyTotal, '0.00')
-    if (mobile) await page.locator('.mobile-step-nav').getByRole('button', { name: /范围补助/ }).click()
+    if (mobile) await page.locator('.mobile-step-nav').getByRole('button', { name: /出差补助/ }).click()
     const card = page.getByTestId('mobile-subsidy-step')
     await card.getByText(`原行程为 ${trip.startDate} 下午 至 ${trip.endDate} 上午`, { exact: true }).waitFor()
     await card.getByTestId('restart-legacy-subsidy').waitFor()
@@ -5648,7 +5740,8 @@ async function recoverLegacyTripAndUnlinkApprovals(context, originalPath, csrfTo
     assert.equal(cleared.input.editingState.includeSubsidy, false)
     assert.equal(cleared.totals.subsidyTotal, '0.00')
     await count.getByText('已选 0 张', { exact: true }).waitFor()
-    if (mobile) await page.locator('.mobile-step-nav').getByRole('button', { name: /范围补助/ }).click()
+    assertStablePosition(await fieldOffset(), initialOffset, 'Approval fields after clearing')
+    if (mobile) await page.locator('.mobile-step-nav').getByRole('button', { name: /出差补助/ }).click()
     assert.equal(await card.getByRole('switch', { name: '申请出差补助' }).getAttribute('aria-checked'), 'false')
   } finally {
     await page.close()
@@ -5726,7 +5819,7 @@ async function subsidyRecalculationMask(page, path, csrfToken) {
   try {
     await page.goto(mobile ? '/m' : '/')
     await openKind(page, 'travel', false)
-    if (mobile) await page.locator('.mobile-step-nav').getByRole('button', { name: /范围补助/ }).click()
+    if (mobile) await page.locator('.mobile-step-nav').getByRole('button', { name: /出差补助/ }).click()
     const card = page.getByTestId('mobile-subsidy-step')
     const preview = card.locator('.subsidy-preview')
     await preview.getByText('补助 ¥250.00', { exact: true }).waitFor()
@@ -5767,7 +5860,7 @@ async function restoredSubsidyFieldErrors(page, path, csrfToken) {
   try {
     await page.goto('/m')
     await openKind(page, 'travel', false)
-    await page.locator('.mobile-step-nav').getByRole('button', { name: /范围补助/ }).click()
+    await page.locator('.mobile-step-nav').getByRole('button', { name: /出差补助/ }).click()
     await checkSubsidyCalculationHelp(page, page.getByTestId('mobile-subsidy-step'))
     const rows = page.locator('.excluded-period')
     const describedBy = inputs => inputs.map(input =>
@@ -5851,13 +5944,37 @@ async function runSettingsCases(page, context, csrfToken) {
   const panel = page.locator('.statistics-month-picker .el-date-picker')
   const box = await panel.boundingBox()
   assert(box && box.x >= 0 && box.x + box.width <= page.viewportSize().width)
-  await panel.locator('.el-month-table td').first().click()
+  const january = panel.locator('.el-month-table td').first()
+  assert.equal((await january.innerText()).trim(), '一月')
+  await january.click()
   await panel.waitFor({ state: 'hidden' })
+  assert.equal(await month.inputValue(), year + ' 年 1 月')
   await card.getByRole('button', { name: '查询', exact: true }).click()
   const table = card.getByRole('table', { name: year + '-01 报销统计' })
   await table.waitFor()
   assert.deepEqual(await table.locator('td').allTextContents(), ['0', '0', '0', '0', '0', '0'])
   assert.ok(await card.evaluate(el => el.scrollWidth <= el.clientWidth))
+  console.log(`PASS ${currentCase}`)
+
+  currentCase = `keyword-remove-${page.viewportSize().width}`
+  await page.getByRole('link', { name: '票据分类关键词', exact: true }).click()
+  const edit = page.getByRole('button', { name: /^修改关键词 / }).first()
+  const remove = page.getByRole('button', { name: /^删除关键词 / }).first()
+  assert.equal(await edit.evaluate(button => getComputedStyle(button).textDecorationLine), 'none')
+  await page.mouse.move(0, 0)
+  await assertColor(edit, 'color', actionBlue)
+  await assertColor(remove, 'color', actionBlue)
+  if (mobile) {
+    const size = await remove.boundingBox()
+    assert(size && size.width >= 44 && size.height >= 44)
+  }
+  await remove.hover()
+  await assertColor(remove, 'color', actionBlue)
+  await remove.click()
+  const confirm = page.getByRole('dialog', { name: '删除分类关键词', exact: true })
+  await confirm.getByRole('button', { name: '取消', exact: true }).click()
+  await confirm.waitFor({ state: 'hidden' })
+  await remove.waitFor()
   console.log(`PASS ${currentCase}`)
 }
 
@@ -5866,6 +5983,7 @@ async function runStandardCases(page, context, fixture, session, reportStage) {
   await settingsEntryRecovery(page, mobile)
   await stableReimbursementHeader(page, mobile, fixture.drafts.travel.path)
   await keyboardReimbursementKinds(page)
+  await generalApprovalFirstLoad(context, new URL(page.url()).origin)
   await historyFirstLoad(context, new URL(page.url()).origin, fixture.drafts.travel.path)
   await historyPreservesOpenEditor(context, new URL(page.url()).origin)
   await subsidyRecalculationMask(page, fixture.drafts.travel.path, session.csrfToken)
@@ -5906,6 +6024,7 @@ async function runNarrowCases(page, context, fixture, session) {
   await restoredSubsidyFieldErrors(page, fixture.drafts.travel.path, session.csrfToken)
   await stableReimbursementHeader(page, true, fixture.drafts.travel.path)
   await keyboardReimbursementKinds(page)
+  await generalApprovalFirstLoad(context, new URL(page.url()).origin)
   await historyPreservesOpenEditor(context, new URL(page.url()).origin)
   await legacySubsidyDetailsRecovery(page, fixture.drafts.travel.path, session.csrfToken)
   await inlineReimbursementFeedback(page, true, fixture.png)

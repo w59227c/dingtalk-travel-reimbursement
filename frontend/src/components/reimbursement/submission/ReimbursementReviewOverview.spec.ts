@@ -31,6 +31,17 @@ describe('reimbursement review overview', () => {
     wrapper.unmount()
   })
 
+  it.each([false, true])('keeps saved values even without a linked approval (mobile=%s)', mobile => {
+    const wrapper = mount(ReimbursementReviewOverview, {
+      props: { mobile, company: '', department: '合成部门', budget: '原预算', approvalCount: 0,
+        periods: [{ startDate: '2026-12-30', endDate: '2026-12-30' }] },
+      global: { plugins: [ElementPlus] },
+    })
+    expect(wrapper.findAll('dd').map(value => value.text())).toEqual(['—', '合成部门', '原预算', '2026-12-30'])
+    expect(wrapper.text()).toContain('尚未关联出差审批')
+    wrapper.unmount()
+  })
+
   it.each([false, true])('shows truthful empty approval information (mobile=%s)', mobile => {
     const wrapper = mount(ReimbursementReviewOverview, {
       props: { mobile, company: '', department: '合成部门', budget: '', periods: [], approvalCount: 0 },
@@ -38,6 +49,7 @@ describe('reimbursement review overview', () => {
     })
     expect(wrapper.find('small').exists()).toBe(false)
     expect(wrapper.get('.review-overview__approval-hint').text()).toBe('尚未关联出差审批')
+    expect(wrapper.findAll('dt').map(label => label.text())).toEqual(['所属公司', '报销部门', '预算代码', '出差日期'])
     expect(wrapper.findAll('dd').map(value => value.text())).toEqual(['—', '合成部门', '—', '—'])
     expect(wrapper.text()).not.toContain('张审批')
     wrapper.unmount()

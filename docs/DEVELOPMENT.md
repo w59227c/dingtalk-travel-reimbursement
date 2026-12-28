@@ -12,7 +12,7 @@
 | 选择审批、核对出勤与补助 | `approvals/` | `oa/` 查询审批，`calendar/` 维护日历，`reimbursement/` 计算补助 |
 | 上传、识别与关联材料 | `materials/` | `materials/`，票面解析在 `backend/app/ocr/` |
 | 预览原件、费用单与票据汇总 | `preview/` | `reimbursement/` 校验预览内容，`materials/` 处理附件，共用渲染程序在服务根目录 |
-| 核对与提交、异常恢复 | `submission/` 展示状态，`workspace/` 协调操作 | `submission/` 负责本地提交、恢复与清理，`oa/` 负责钉钉审批创建与回查 |
+| 核对与提交、异常恢复 | `submission/` 展示状态，`workspace/` 协调操作 | `submission/` 负责本地提交、恢复、清理和月度报销统计，`oa/` 负责钉钉审批创建与回查 |
 
 前端扩展同一类功能时，先确认哪些规则由各入口共用。
 

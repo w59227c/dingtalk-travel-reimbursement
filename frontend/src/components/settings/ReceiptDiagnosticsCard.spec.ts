@@ -81,6 +81,8 @@ describe.each([false, true])('receipt diagnostic card mobile=%s', (mobile) => {
     expect(wrapper.find('script').exists()).toBe(false)
     expect(wrapper.text()).toContain('“合成文具” → 办公费')
     expect(wrapper.text()).toContain('通用发票匹配到一个费用类别')
+    expect(wrapper.text()).not.toContain('专用规则决定的类别')
+    expect(wrapper.text()).toContain('票据分类关键词')
     expect(wrapper.get('[aria-label="诊断分类输入文字"]').text()).toBe('合成文具')
     await wrapper.findAll('button').find((button) => button.text() === '清空')!.trigger('click')
     expect(wrapper.find('[aria-label="票据诊断结果"]').exists()).toBe(false)

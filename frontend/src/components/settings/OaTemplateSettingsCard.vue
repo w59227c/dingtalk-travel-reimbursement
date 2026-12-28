@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import OaTemplateCard from './OaTemplateCard.vue'
+import OaTemplateFingerprint from './OaTemplateFingerprint.vue'
 import { confirmTemplateReload, isValidProcessCode, PROCESS_CODE_FORMAT_ERROR, PROCESS_CODE_MAX_LENGTH } from './oaTemplateSettings'
 import {
   compatibleComponents,
@@ -120,7 +121,7 @@ const statusView = computed(() => {
       tagType: 'success',
       alertType: submissionReady.value ? 'success' : 'warning',
       detail: submissionReady.value
-        ? '当前目录可以用于创建 OA 报销审批。'
+        ? ''
         : '模板结构兼容，仍需确认并保存。',
     },
     CATALOG_CHANGED: {
@@ -506,11 +507,6 @@ function travelTypeMappingChanged(): void {
   }
 }
 
-function displayFingerprint(value: string | null): string {
-  if (!value) return '尚未确认'
-  return value
-}
-
 async function saveCatalog(): Promise<void> {
   if (busy.value) return
   if (saveDisabledReason.value) {
@@ -611,7 +607,7 @@ async function saveCatalog(): Promise<void> {
   <OaTemplateCard
     id="travel-oa-template"
     title="差旅报销模板"
-    description="预算选项在报销时自动同步，无需重新保存目录。修改模板或字段映射时，先读取检查，再保存差旅模板目录。"
+    description="预算选项在报销时自动同步。"
     :version="currentCatalogVersion"
     version-label="目录版本"
     :status="statusView"
@@ -717,8 +713,11 @@ async function saveCatalog(): Promise<void> {
             aria-label="报销审批模板指纹"
             :aria-busy="loading || inspecting"
           >
-            <span>当前指纹：<code>{{ displayFingerprint(reimbursement.schema.schemaFingerprint) }}</code></span>
-            <span>已确认指纹：<code>{{ displayFingerprint(reimbursement.confirmedSchemaFingerprint) }}</code></span>
+            <OaTemplateFingerprint
+              :current="reimbursement.schema.schemaFingerprint"
+              :confirmed="reimbursement.confirmedSchemaFingerprint"
+              :ready="submissionReady && compatibilityStatus === 'COMPATIBLE'"
+            />
             <small
               v-if="compatibilityStatus === 'COMPATIBLE' && reimbursement.confirmedSchemaFingerprint !== reimbursement.schema.schemaFingerprint"
             >
@@ -795,12 +794,9 @@ async function saveCatalog(): Promise<void> {
         aria-labelledby="travel-template-heading"
       >
         <div class="oa-template-section-heading">
-          <div>
-            <h3 id="travel-template-heading">
-              可关联的出差审批模板
-            </h3>
-            <p>可为整个模板设置固定类别，也可按出差申请中的类别逐项对应。</p>
-          </div>
+          <h3 id="travel-template-heading">
+            可关联的出差审批模板
+          </h3>
           <el-button
             plain
             class="settings-card-action"
@@ -894,8 +890,11 @@ async function saveCatalog(): Promise<void> {
             :aria-busy="loading || inspecting"
           >
             <strong>{{ profile.schema.templateName || profile.schema.title }}</strong>
-            <span>当前指纹：<code>{{ displayFingerprint(profile.schema.schemaFingerprint) }}</code></span>
-            <span>已确认指纹：<code>{{ displayFingerprint(profile.confirmedSchemaFingerprint) }}</code></span>
+            <OaTemplateFingerprint
+              :current="profile.schema.schemaFingerprint"
+              :confirmed="profile.confirmedSchemaFingerprint"
+              :ready="submissionReady && compatibilityStatus === 'COMPATIBLE'"
+            />
             <small
               v-if="compatibilityStatus === 'COMPATIBLE' && profile.confirmedSchemaFingerprint !== profile.schema.schemaFingerprint"
             >
@@ -929,10 +928,11 @@ async function saveCatalog(): Promise<void> {
               </el-select>
             </el-form-item>
             <el-form-item label="出差类别对应方式">
-              <el-switch
+              <el-segmented
                 v-model="profile.dynamicTravelType"
-                active-text="按申请类别对应"
-                inactive-text="固定类别"
+                class="travel-type-mode"
+                :aria-label="`${profile.displayName} 出差类别对应方式`"
+                :options="[{ label: '固定类别', value: false }, { label: '按申请类别对应', value: true }]"
                 @change="travelContractChanged"
               />
             </el-form-item>

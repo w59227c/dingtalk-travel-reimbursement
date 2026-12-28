@@ -1,5 +1,6 @@
 <script setup lang="ts" generic="Row extends { processInstanceId: string; title: string; businessId: string; linkedOnly: boolean; linkedOnlyLabel?: string }">
 import { computed, ref, watch } from 'vue'
+import { ArrowDown, ArrowUp } from '@element-plus/icons-vue'
 import ApprovalQueryRangePicker from '@/components/ApprovalQueryRangePicker.vue'
 import {
   APPROVAL_QUERY_HINT, TRAVEL_APPROVAL_PREVIOUS_QUERY_HINT,
@@ -100,11 +101,16 @@ function clickApprovalRow(event: MouseEvent) {
           >
             已选 {{ selectedIds.size }} 张
           </el-tag>
-          <el-switch
+          <el-button
             v-if="general"
-            v-model="expanded"
-            aria-label="展开关联审批单"
+            link
+            type="primary"
+            class="approval-disclosure"
+            :icon="expanded ? ArrowUp : ArrowDown"
+            :aria-label="expanded ? '收起关联审批单' : '展开关联审批单'"
+            :aria-expanded="expanded"
             :aria-controls="contentId"
+            @click="expanded = !expanded"
           />
         </div>
       </div>
@@ -125,7 +131,7 @@ function clickApprovalRow(event: MouseEvent) {
         >
           <slot name="category-filter" />
         </div>
-        <span v-else>{{ previousResults ? '上次查询结果' : general ? '近期审批' : '近期已通过的审批' }}</span>
+        <span v-else>{{ previousResults ? '上次查询结果' : hasFilters ? '筛选结果' : '近期审批' }}</span>
         <el-button
           link
           type="primary"
@@ -197,7 +203,7 @@ function clickApprovalRow(event: MouseEvent) {
       />
       <div :aria-live="general ? 'polite' : undefined">
         <el-empty
-          v-if="!loading && rows.length === 0"
+          v-if="!loading && !rows.length && emptyDescription"
           class="approval-query-empty"
           :description="emptyDescription"
           :image-size="48"

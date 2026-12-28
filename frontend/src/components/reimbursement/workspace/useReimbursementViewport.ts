@@ -14,7 +14,7 @@ const stepsByKind = {
   general: [{ id: 'basics', label: '基本信息', heading: '基本信息' }, ...finalSteps],
   travel: [
     { id: 'basics', label: '关联审批', heading: '关联出差审批' },
-    { id: 'subsidy', label: '范围补助', heading: '范围与补助' },
+    { id: 'subsidy', label: '出差补助', heading: '出差补助' },
     ...finalSteps,
   ],
 } as const

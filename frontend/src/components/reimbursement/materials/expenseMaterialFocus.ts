@@ -14,14 +14,15 @@ export function focusMaterialDestination(target: HTMLElement, reveal: boolean): 
   else if ((isButton ? box.bottom : box.top) > bottom) window.scrollBy(0, Math.ceil(box.bottom - bottom) + 4)
 }
 
-function expenseEditTarget(itemId: string, scope: Element | typeof document = document): HTMLElement | undefined {
+function expenseEditTarget(itemId: string, scope: Element | typeof document = document, subject = false): HTMLElement | undefined {
   const description = [...scope.querySelectorAll<HTMLElement>('[data-expense-focus-id]')]
     .find(entry => entry.dataset.expenseFocusId === itemId && entry.getClientRects().length > 0)
-  return description?.closest('tr, .expense-mobile-card')
-    ?.querySelector<HTMLElement>('[data-testid="edit-expense-item"]:not(:disabled)') ?? description
+  const row = description?.closest('tr, .expense-mobile-card')
+  const select = subject && row?.querySelector<HTMLInputElement>('.expense-category-select input:enabled')
+  return select || row?.querySelector<HTMLElement>('[data-testid="edit-expense-item"]:not(:disabled)') || description
 }
 
-export function focusMaterial({ itemId, fileId, upload }: ExpenseMaterialFocus, preferExpenseEdit = false): void {
+export function focusMaterial({ itemId, fileId, upload, field }: ExpenseMaterialFocus, preferExpenseEdit = false): void {
   const selector = upload === 'failed' ? '[data-testid="batch-progress"]'
     : upload === 'pending' ? '[data-pending-uploads]'
       : itemId ? '[data-expense-material-id]' : '[data-material-file-id]'
@@ -29,8 +30,8 @@ export function focusMaterial({ itemId, fileId, upload }: ExpenseMaterialFocus, 
     (!itemId || entry.dataset.expenseMaterialId === itemId)
     && (!fileId || entry.dataset.materialFileId === fileId)
     && entry.getClientRects().length > 0)
-  if (itemId && (preferExpenseEdit || !element)) {
-    element = expenseEditTarget(itemId) ?? element
+  if (itemId && (field === 'subject' || preferExpenseEdit || !element)) {
+    element = expenseEditTarget(itemId, document, field === 'subject') ?? element
   }
   element?.scrollIntoView({ behavior: 'smooth', block: 'center' })
   element?.focus({ preventScroll: true })

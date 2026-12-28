@@ -40,6 +40,33 @@ import ExpenseItemsCard from './ExpenseItemsCard.vue'
 describe('ExpenseItemsCard durable files', () => {
   setupExpenseItemsCardTest()
 
+  it.each([false, true])('explains subsidy-only claims only for empty subsidy claims, mobile=%s', async mobile => {
+    const expense = useExpenseStore()
+    expense.items = []
+    expense.includeSubsidy = false
+    const hasValidSubsidy = ref(false)
+    const wrapper = mount({ render: () => h(ExpenseItemsCard, { mobile, hasValidSubsidy: hasValidSubsidy.value }) },
+      { global: { plugins: [pinia, ElementPlus] } })
+    await flushPromises()
+    expect(wrapper.text()).toContain('还没有费用明细')
+    expense.includeSubsidy = true
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('仅报补助')
+    hasValidSubsidy.value = true
+    await flushPromises()
+    expect(wrapper.text()).toContain('仅报补助，无需填写费用或上传材料。')
+    const drafts = useReimbursementDraftStore()
+    drafts.pendingUploads = [{ id: 'writing', name: '待上传.pdf', status: 'WRITING' }]
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('仅报补助')
+    drafts.pendingUploads = []
+    expense.items = [{ id: 'single', source: 'manual', category: 'office', date: '2026-09-01',
+      displayDate: '2026-09-01', description: '合成耗材', amount: '12.00', receiptCount: 1 }]
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('仅报补助')
+    wrapper.unmount()
+  })
+
   const interactionOrders = [
     ['amount', 'category', 'payment'], ['amount', 'payment', 'category'],
     ['category', 'amount', 'payment'], ['category', 'payment', 'amount'],
@@ -517,7 +544,7 @@ describe('ExpenseItemsCard durable files', () => {
     expect(wrapper.get('.expense-mobile-list').classes()).toContain('expense-mobile-list--active')
     expect(wrapper.get('.expense-mobile-card').text()).toContain('市内交通费')
     const guidance = wrapper.get('.upload-guidance--mobile').text()
-    expect(guidance).toContain('每份材料一个文件，可批量上传。')
+    expect(guidance).toContain('每份材料一个文件，支持批量上传并自动识别。')
     expect(guidance).toContain('住宿需附明细。除火车票外，单张票据超过 500 元需附付款凭证。')
     await wrapper.get('.expense-mobile-card .mobile-actions button').trigger('click')
     expect(wrapper.get('.expense-editor-form').classes()).toContain('expense-editor-form--mobile')
@@ -570,7 +597,7 @@ describe('ExpenseItemsCard durable files', () => {
       ['待处理材料', '2 份', true],
       ['待关联材料', '2 份', true],
       ['其他报销材料', '1 份', false],
-      ['已计入费用明细', '1 笔', false],
+      ['已计入费用', '1 笔', false],
     ])
     const lists = wrapper.findAll('.receipt-list')
     expect(lists.map(list => list.findAll('.receipt-row').map(row => row.attributes('data-material-file-id'))))
@@ -784,7 +811,7 @@ describe('ExpenseItemsCard durable files', () => {
     const pending = wrapper.get('[data-testid="material-workbench"]')
     const items = wrapper.get('[data-testid="expense-items-group"]')
     expect(pending.text()).toContain('待处理材料')
-    expect(items.text()).toContain('已计入费用明细')
+    expect(items.text()).toContain('已计入费用')
     expect(items.text()).toContain('1 笔')
     expect(pending.element.compareDocumentPosition(items.element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     wrapper.unmount()
@@ -812,7 +839,7 @@ describe('ExpenseItemsCard durable files', () => {
 
     const pending = wrapper.get('[data-testid="material-workbench"]')
     const items = wrapper.get('[data-testid="expense-items-group"]')
-    expect(items.text()).toContain('已计入费用明细')
+    expect(items.text()).toContain('已计入费用')
     expect(items.classes()).toContain('expense-section-heading')
     expect(pending.element.compareDocumentPosition(items.element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     expect(wrapper.get('.receipt-guidance').text()).toBe('请确认用途')
@@ -3167,7 +3194,7 @@ describe('ExpenseItemsCard durable files', () => {
     await flushPromises()
 
     const heading = wrapper.get('[data-testid="expense-items-group"]')
-    expect(heading.text()).toContain('已计入费用明细')
+    expect(heading.text()).toContain('已计入费用')
     const row = wrapper.get('.expense-table-row')
     expect(row.get('.expense-summary-cell').text()).toContain('¥60.00')
     expect(row.get('.expense-summary-cell').text()).toContain('1 张')

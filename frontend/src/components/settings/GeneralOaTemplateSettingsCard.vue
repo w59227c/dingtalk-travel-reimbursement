@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import OaTemplateCard from './OaTemplateCard.vue'
+import OaTemplateFingerprint from './OaTemplateFingerprint.vue'
 import { confirmTemplateReload, isValidProcessCode, PROCESS_CODE_MAX_LENGTH } from './oaTemplateSettings'
 import { GENERAL_TEMPLATE_ID } from '@/router/locations'
 import ActionableAlert from '@/components/ActionableAlert.vue'
@@ -31,10 +32,13 @@ defineExpose({ hasUnsavedChanges, isSaving: saving })
 const status = computed(() => confirmed.value?.status ?? 'UNCONFIGURED')
 const statuses = {
   UNCONFIGURED: { label: '未配置', alertType: 'info', detail: '填写模板并完成检查后，即可确认保存。' },
-  COMPATIBLE: { label: '兼容', alertType: 'success', detail: '已保存的模板可以用于创建普通费用 OA 审批。' },
+  COMPATIBLE: { label: '兼容', alertType: 'success', detail: '' },
   DRIFTED: { label: '结构已变化', alertType: 'error', detail: '请重新读取和检查普通费用模板，再确认保存。' },
 } as const
-const statusView = computed(() => statuses[status.value])
+const pendingConfirmation = computed(() => needsReload.value || (!!inspected.value && hasUnsavedChanges.value))
+const statusView = computed(() => pendingConfirmation.value
+  ? { label: needsReload.value ? '待重新加载' : '待确认保存', alertType: 'warning' as const, detail: '' }
+  : statuses[status.value])
 const saveDisabledReason = computed(() => {
   if (needsReload.value) return '请先重新加载已保存的配置'
   if (inspected.value?.processCode !== processCode.value.trim()) return '请先读取并检查当前钉钉模板'
@@ -135,9 +139,9 @@ async function save(): Promise<void> {
   <OaTemplateCard
     :id="GENERAL_TEMPLATE_ID"
     title="普通费用报销模板"
-    description="预算选项在报销时自动同步。读取模板后，系统按正式字段自动核对。"
+    description="预算选项在报销时自动同步。"
     :version="confirmed?.configVersion ?? null"
-    version-label="配置版本"
+    :version-label="pendingConfirmation ? '已保存版本' : '配置版本'"
     :status="statusView"
     :loading="loading"
     :inspecting="inspecting"
@@ -150,7 +154,16 @@ async function save(): Promise<void> {
         class="oa-template-schema-summary"
       >
         <strong>{{ inspected?.templateName ?? confirmed?.templateName }}</strong>
+        <span v-if="inspected && confirmed && inspected.processCode !== confirmed.processCode">
+          已保存模板：{{ confirmed.templateName }}（{{ confirmed.processCode }}）
+        </span>
         <span v-if="inspected">已核对字段：{{ inspected.fields.map(field => field.label).join('、') }}</span>
+        <OaTemplateFingerprint
+          v-if="inspected"
+          :current="inspected.schemaFingerprint"
+          :confirmed="confirmed?.confirmedSchemaFingerprint ?? null"
+          :ready="!pendingConfirmation"
+        />
       </div>
     </template>
     <ActionableAlert

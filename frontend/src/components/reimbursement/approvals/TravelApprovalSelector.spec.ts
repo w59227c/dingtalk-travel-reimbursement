@@ -406,7 +406,7 @@ describe('TravelApprovalSelector', () => {
 
     const header = wrapper.get('.travel-approval-heading')
     expect(header.classes().includes('travel-approval-heading--mobile')).toBe(mobile)
-    expect(header.get('h2').text()).toBe('关联已通过的出差审批')
+    expect(header.get('h2').text()).toBe('已通过的出差审批')
     expect(header.get('.travel-approval-count').text()).toBe('已选 1 张')
     expect(wrapper.get('.travel-query-grid').classes().includes('travel-query-grid--mobile')).toBe(mobile)
     expect(wrapper.get('.travel-query-button').classes()).toContain('travel-query-button')

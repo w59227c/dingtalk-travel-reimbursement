@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import ActionableAlert from '@/components/ActionableAlert.vue'
+import PendingActionButton from '@/components/PendingActionButton.vue'
 
 defineProps<{ message: string; loading?: boolean }>()
 const emit = defineEmits<{ retry: [] }>()
@@ -12,14 +13,14 @@ const emit = defineEmits<{ retry: [] }>()
     class="admin-load-error"
   >
     <template #actions>
-      <el-button
+      <PendingActionButton
         link
         type="primary"
-        :loading="loading"
+        :busy="Boolean(loading)"
         @click="emit('retry')"
       >
         重新加载
-      </el-button>
+      </PendingActionButton>
     </template>
   </ActionableAlert>
 </template>

@@ -315,7 +315,7 @@ function departmentLabelFor(row: ApprovalRow): string {
     v-model:date-range="dateRange"
     v-model:keyword="keyword"
     kind="travel"
-    :title="props.single ? '选择本次出差申请' : '关联已通过的出差审批'"
+    :title="props.single ? '选择本次出差申请' : '已通过的出差审批'"
     :mobile="mobile"
     :readonly="readonly"
     :busy="busy"
@@ -343,7 +343,7 @@ function departmentLabelFor(row: ApprovalRow): string {
         v-else
         class="field-help"
       >
-        可关联公司、预算和出差类别相同的多张审批，发起部门可不同，日期可不连续。
+        多选须同公司、同预算、同出差类别。发起部门可不同，日期可不连续。
       </p>
       <p
         v-if="props.delegated"

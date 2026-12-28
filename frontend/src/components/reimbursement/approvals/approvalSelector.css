@@ -35,8 +35,11 @@
   font-size: var(--expense-font-size-emphasis);
 }
 
+.travel-approval-heading--mobile h2 { scroll-margin-block-start: 80px; }
 .travel-approval-heading--mobile .travel-approval-heading-row { gap: 8px; }
 .travel-approval-heading-actions { display: flex; flex: none; align-items: center; gap: 8px; }
+.travel-approval-heading .approval-disclosure { width: 32px; height: 32px; font-size: 18px; }
+.travel-approval-heading--mobile .approval-disclosure { width: 44px; height: 44px; }
 
 .travel-query-grid {
   display: grid;

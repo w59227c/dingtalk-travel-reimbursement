@@ -1,7 +1,6 @@
 <script setup lang="ts">
 defineProps<{
   mobile: boolean
-  hasApproval: boolean
   company: string
   budget: string
   travelType: string
@@ -15,14 +14,9 @@ defineProps<{
     data-testid="derived-accounting-summary"
     aria-labelledby="derived-accounting-heading"
   >
-    <header class="derived-accounting-heading">
-      <h2 id="derived-accounting-heading">
-        审批信息
-      </h2>
-      <p v-if="!hasApproval">
-        关联审批后自动带入。
-      </p>
-    </header>
+    <h2 id="derived-accounting-heading">
+      审批信息
+    </h2>
     <dl
       :class="{ 'derived-accounting-list--desktop': !mobile }"
       class="derived-accounting-list"
@@ -91,8 +85,7 @@ defineProps<{
 
 <style scoped>
 .derived-accounting-section { container: derived-accounting / inline-size; margin-top: 22px; padding-top: 22px; border-top: 1px solid var(--el-border-color-lighter); }
-.derived-accounting-heading h2 { margin: 0; color: var(--el-text-color-primary); font-size: var(--expense-font-size-emphasis); }
-.derived-accounting-heading p { margin: 6px 0 14px; color: var(--el-text-color-secondary); font-size: var(--expense-font-size-supporting); }
+h2 { margin: 0 0 12px; color: var(--el-text-color-primary); font-size: var(--expense-font-size-emphasis); }
 .derived-accounting-list {
   display: grid;
   grid-template-columns: minmax(0, 1fr);

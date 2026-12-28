@@ -269,17 +269,9 @@ async function remove(mapping: ReceiptKeywordMapping): Promise<void> {
       :message="deleteError"
       class="settings-card-feedback"
     />
-    <div class="settings-card-intro keyword-help">
-      <p class="field-help">
-        按费用类别维护关键词。选择关键词可修改，选择旁边的 × 可删除。
-      </p>
-      <p class="field-help">
-        按关键词分类时，命中多个类别会归为「其他」。专用票据可由版式和专用规则确定类别。
-      </p>
-      <p class="field-help">
-        市内交通费分为通用、网约车和出租车。最终选定的交通类型为网约车时，需关联行程单。
-      </p>
-    </div>
+    <p class="settings-card-intro field-help">
+      专用票据可按版式和专用规则分类。
+    </p>
     <SettingsLoadError
       v-if="loadError"
       :message="loadError"
@@ -293,6 +285,7 @@ async function remove(mapping: ReceiptKeywordMapping): Promise<void> {
         v-for="group in keywordGroups"
         :key="group.category.id"
         class="settings-keyword-group"
+        :class="{ 'settings-keyword-group--empty': !group.mappings.length && !['local_transport', 'employee_welfare', 'other'].includes(group.category.id) }"
         :aria-label="`${group.category.name}分类关键词`"
       >
         <strong>{{ group.category.name }}</strong>
@@ -347,10 +340,6 @@ async function remove(mapping: ReceiptKeywordMapping): Promise<void> {
                   />
                 </button>
               </el-tag>
-              <span
-                v-if="subgroup.mappings.length === 0"
-                class="settings-keyword-empty"
-              >暂无关键词</span>
             </div>
             <el-button
               link
@@ -486,12 +475,10 @@ async function remove(mapping: ReceiptKeywordMapping): Promise<void> {
 </template>
 
 <style scoped>
-.keyword-help { display: grid; gap: 4px; }
-.keyword-help .field-help { margin: 0; }
 .settings-keyword-tag { max-width: 100%; height: auto; padding: 0; }
 .settings-keyword-tag :deep(.el-tag__content) { min-width: 0; display: flex; align-items: stretch; }
 .keyword-edit, .keyword-remove {
-  color: inherit;
+  color: var(--el-color-primary);
   font: inherit;
   background: transparent;
   border: 0;
@@ -499,18 +486,19 @@ async function remove(mapping: ReceiptKeywordMapping): Promise<void> {
   cursor: pointer;
 }
 .keyword-edit { min-width: 0; min-height: 22px; padding: 2px 6px; text-align: start; overflow-wrap: anywhere; }
-.keyword-remove { display: grid; place-items: center; min-width: 22px; padding: 0 4px; color: var(--el-color-danger); }
+.keyword-remove { display: grid; place-items: center; min-width: 22px; padding: 0 4px; }
 .keyword-remove-icon { width: 14px; height: 14px; }
-.keyword-edit:enabled:hover { background: var(--el-color-primary-light-8); }
-.keyword-remove:enabled:hover { background: var(--el-color-danger-light-9); }
+.keyword-edit:enabled:hover, .keyword-remove:enabled:is(:hover, :active) {
+  background: var(--el-color-primary-light-8);
+}
 .keyword-edit:focus-visible, .keyword-remove:focus-visible { outline: 2px solid var(--el-color-primary); outline-offset: -2px; }
 .keyword-edit:disabled, .keyword-remove:disabled { cursor: not-allowed; }
 .keyword-remove:disabled { color: var(--el-disabled-text-color); }
-:global(.page-shell--mobile) .keyword-remove { min-width: 44px; }
+:global(.page-shell--mobile .keyword-remove) { min-width: 44px; }
 .settings-keyword-subgroups { min-width: 0; grid-column: 2 / -1; }
 .settings-keyword-subgroup { display: flex; align-items: center; gap: 12px; }
 .settings-keyword-subgroup + .settings-keyword-subgroup { margin-top: 12px; }
-.settings-keyword-subgroup-label { flex: 0 0 3em; color: var(--el-text-color-secondary); }
+.settings-keyword-subgroup-label { flex: 0 0 5.5em; color: var(--el-text-color-secondary); }
 .settings-keyword-subgroup .settings-keyword-tags { flex: 1; min-width: 0; }
 .settings-keyword-subgroups--transport .settings-keyword-subgroup { padding: 16px 0; }
 .settings-keyword-subgroups--transport .settings-keyword-subgroup:first-child { padding-top: 4px; }
@@ -524,10 +512,16 @@ async function remove(mapping: ReceiptKeywordMapping): Promise<void> {
   font-weight: 600;
 }
 @media (max-width: 700px) {
+  .settings-keyword-group--empty { align-items: center; padding-block: 4px; }
+  .settings-keyword-group--empty .settings-keyword-subgroups { grid-column: 2; grid-row: 1; }
+  .settings-keyword-group--empty .settings-keyword-tags { display: none; }
   .settings-keyword-subgroups { grid-column: 1 / -1; grid-row: 2; }
 }
 @media (max-width: 420px) {
-  .settings-keyword-subgroup { flex-wrap: wrap; gap: 8px; }
-  .settings-keyword-subgroup-label { flex-basis: 100%; }
+  .settings-keyword-subgroups--transport .settings-keyword-subgroup {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 8px;
+  }
 }
 </style>

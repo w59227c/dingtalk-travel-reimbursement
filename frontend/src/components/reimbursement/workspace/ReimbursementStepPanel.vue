@@ -4,7 +4,6 @@ defineProps<{
   index: number
   current: number
   heading: string
-  description?: string
 }>()
 </script>
 
@@ -14,22 +13,16 @@ defineProps<{
     :id="`reimbursement-step-${index}`"
     class="mobile-step-panel"
   >
-    <header
+    <h2
       v-if="mobile"
-      class="mobile-step-heading"
+      class="visually-hidden"
     >
-      <h2>{{ heading }}</h2>
-      <p v-if="description">
-        {{ description }}
-      </p>
-    </header>
+      {{ heading }}
+    </h2>
     <slot />
   </section>
 </template>
 
 <style scoped>
 .mobile-step-panel { min-width: 0; }
-.mobile-step-heading { padding: 2px 2px 12px; scroll-margin-block-start: 76px; }
-.mobile-step-heading h2 { margin: 0; font-size: 20px; }
-.mobile-step-heading p { margin: 6px 0 0; color: var(--el-text-color-secondary); font-size: var(--expense-font-size-supporting); line-height: 1.55; }
 </style>
