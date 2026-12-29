@@ -301,7 +301,6 @@ export function useExpenseItemForm(props: {
         warnings: [],
       })
       editorVisible.value = false
-      void expense.refreshCalculations()
     } catch (error) {
       editorSaveError.value = apiErrorMessage(error, '费用明细保存失败，请核对后重试')
     }

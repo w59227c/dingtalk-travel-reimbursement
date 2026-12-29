@@ -8,7 +8,7 @@ import type { ExpenseItem } from '@/types/expenses'
 import type { ReimbursementDraftFile } from '@/types/reimbursements'
 import type { ExpenseMaterialFocus } from '@/utils/expenseReview'
 import {
-  countsTowardBatchProgress, describeBatchFile, isDuplicateUpload, materialUploadNeedsOcr, needsLocalUploadAction,
+  describeBatchFile, filesForBatchProgress, isDuplicateUpload, materialUploadNeedsOcr, needsLocalUploadAction,
   showsUploadFailure, type BatchFile,
 } from './materialUploadBatch'
 
@@ -48,12 +48,13 @@ const duplicateUploadCount = computed(() => props.entries.filter(isDuplicateUplo
 const batchRejectedCount = computed(() => props.entries.filter(file => file.status === 'rejected' && !file.error).length)
 const batchTitle = computed(() => batchBusy.value ? '正在处理材料'
   : batchPendingCount.value ? '本批处理结果' : '本批材料已处理')
-const batchProgressFiles = computed(() => props.entries.filter(countsTowardBatchProgress))
+const batchProgressFiles = computed(() => filesForBatchProgress(props.entries, props.retryingKey))
 const batchStages = computed(() => {
   const files = batchProgressFiles.value
   if (!files.length) return []
   const upload = { key: 'upload', label: '已上传', count: files.filter(file => file.uploaded).length, total: files.length }
-  const recognitionFiles = files.filter(file => file.includeInRecognitionProgress ?? materialUploadNeedsOcr(file))
+  const recognitionFiles = files.filter(file => (file.status !== 'failed' || file.uploaded)
+    && (file.includeInRecognitionProgress ?? materialUploadNeedsOcr(file)))
   return recognitionFiles.length ? [upload, {
     key: 'recognition', label: '已识别',
     count: recognitionFiles.filter(file => file.recognized).length, total: recognitionFiles.length,

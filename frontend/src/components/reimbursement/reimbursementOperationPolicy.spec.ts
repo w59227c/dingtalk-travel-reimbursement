@@ -104,6 +104,14 @@ describe('reimbursement operation policy', () => {
     expect(availability(observation).previewReason).toBe('保留的材料已过期，请新开报销并重新上传材料')
   })
 
+  it.each([false, true])('honors reported expiry before readback but preserves locked history, mobile=%s', mobile => {
+    const observation = state()
+    observation.draft!.expired = true
+    expect(availability(observation, output({ mobile })).previewReason).toBe('本次填写内容已过期，请重新填写')
+    Object.assign(observation.draft!, { status: 'LOCKED', retired: true, trackedSubmission: true })
+    expect(availability(observation, output({ mobile })).previewReason).toBe('')
+  })
+
   it('preserves unsaved conflict checks before configuration errors', () => {
     const observation = state()
     observation.verification.reloadRequired = true

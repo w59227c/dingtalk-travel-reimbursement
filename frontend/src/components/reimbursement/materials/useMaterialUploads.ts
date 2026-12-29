@@ -228,6 +228,8 @@ export function useMaterialUploads(
     const role = 'ATTACHMENT_ONLY'
     const batchNeedsOcr = materialUploadNeedsOcr({ role, attachmentKind, autoClassify })
     const unresolvedUploads = batchFiles.value.filter(needsLocalUploadAction)
+    // Previous failures remain actionable, but only the new selection is uploaded.
+    for (const file of unresolvedUploads) file.carriedOver = true
     const selectedEntries: BatchFile[] = files.map((file, index) => ({
       key: `${scope.generation}-${index}`,
       name: file.name,
@@ -383,6 +385,7 @@ export function useMaterialUploads(
 
     operations.startBatch(scope, pipelineId)
     retryingBatchFile.value = entry.key
+    entry.carriedOver = false
     try {
       const uploaded = await uploadBatchEntry(entry, scope, pipelineId).catch((error: unknown) => {
         if (acceptsDurableOperation(scope)) {

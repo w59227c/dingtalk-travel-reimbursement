@@ -301,7 +301,7 @@ describe('ExpenseItemsCard durable files', () => {
         originalCurrency: 'USD', originalAmount: '1234567890.1234', originalDetailsEdited: true,
       })
       expect(wrapper.findAllComponents({ name: 'ElDialog' }).some(dialog => dialog.props('modelValue'))).toBe(false)
-      expect(refresh).toHaveBeenCalledTimes(2)
+      expect(refresh).not.toHaveBeenCalled()
       expect(expense.hasEmployeeEditsForOcrFile(source)).toBe(true)
       const savedItems = expense.buildDraftExpenseItems()
       expense.hydrateFromDraft({ ...drafts.currentDraft!, input: { ...drafts.currentDraft!.input, items: savedItems } }, drafts.files)
@@ -541,18 +541,17 @@ describe('ExpenseItemsCard durable files', () => {
     wrapper.unmount()
   })
 
-  it('warns about zero amounts on desktop and mobile and clears the hint after correction', async () => {
+  it.each([false, true])('warns about zero amounts and clears the hint after correction, mobile=%s', async mobile => {
     const expense = useExpenseStore()
     expense.items = [{ id: 'zero', source: 'manual', category: 'local_transport',
       date: '2026-09-01', displayDate: '2026-09-01', description: '出租车车费',
       amount: '0.00', receiptCount: 1 }]
-    const wrapper = mount(ExpenseItemsCard, { global: { plugins: [pinia, ElementPlus] } })
+    const wrapper = mount(ExpenseItemsCard, { props: { mobile }, global: { plugins: [pinia, ElementPlus] } })
     await flushPromises()
     for (const amount of ['0.00', '0', '0.0']) {
       expense.items[0]!.amount = amount
       await flushPromises()
-      expect(wrapper.find('.expense-table-row').text()).toContain('金额为 0，请核实原票据')
-      expect(wrapper.find('.expense-mobile-card').text()).toContain('金额为 0，请核实原票据')
+      expect(wrapper.get(mobile ? '.expense-mobile-card' : '.expense-table-row').text()).toContain('金额为 0，请核实原票据')
     }
     for (const amount of ['0.01', '25.00', '']) {
       expense.items[0]!.amount = amount
@@ -575,7 +574,7 @@ describe('ExpenseItemsCard durable files', () => {
     await flushPromises()
 
     expect(wrapper.find('.expense-table').exists()).toBe(false)
-    expect(wrapper.get('.expense-mobile-list').classes()).toContain('expense-mobile-list--active')
+    expect(wrapper.findAll('.expense-category-select')).toHaveLength(1)
     expect(wrapper.get('.expense-mobile-card').text()).toContain('市内交通费')
     const guidance = wrapper.get('.upload-guidance--mobile').text()
     expect(guidance).toContain('每份材料一个文件，支持批量上传并自动识别。')
@@ -599,7 +598,8 @@ describe('ExpenseItemsCard durable files', () => {
     await flushPromises()
 
     expect(wrapper.get('table.expense-table').attributes('aria-label')).toBe('费用明细')
-    expect(wrapper.get('.expense-mobile-list').classes()).not.toContain('expense-mobile-list--active')
+    expect(wrapper.find('.expense-mobile-list').exists()).toBe(false)
+    expect(wrapper.findAll('.expense-category-select')).toHaveLength(1)
     await wrapper.get('.expense-table-row button').trigger('click')
     const editorDialog = wrapper.findAllComponents({ name: 'ElDialog' })
       .find((dialog) => dialog.props('modelValue'))
@@ -1053,7 +1053,7 @@ describe('ExpenseItemsCard durable files', () => {
       await flushPromises()
       const rowSelector = mobile ? '.expense-mobile-card' : '.expense-table-row'
       const edit = wrapper.get<HTMLButtonElement>(`${rowSelector} [data-testid="edit-reimbursement-material"]`)
-      const description = wrapper.get<HTMLElement>('.expense-mobile-card [data-expense-focus-id]').element
+      const description = wrapper.get<HTMLElement>(`${rowSelector} [data-expense-focus-id]`).element
       vi.spyOn(description, 'getClientRects').mockReturnValue([new DOMRect()] as unknown as DOMRectList)
       edit.element.focus()
       await edit.trigger('click')
@@ -1528,7 +1528,9 @@ describe('ExpenseItemsCard durable files', () => {
     wrapper.unmount()
   })
 
-  it.each([false, true])('confirms an amount-only proposal with one click and preserves edits (%s)', async (edited) => {
+  it.each(
+    [false, true].flatMap(mobile => [false, true].map(edited => ({ mobile, edited }))),
+  )('confirms an amount-only proposal and preserves edits (edited=$edited, mobile=$mobile)', async ({ mobile, edited }) => {
     const expense = useExpenseStore()
     expense.categories = [{ id: 'local_transport', name: '市内交通', order: 1, manualSelectable: true }]
     const drafts = useReimbursementDraftStore()
@@ -1544,11 +1546,10 @@ describe('ExpenseItemsCard durable files', () => {
     if (edited) Object.assign(expense.items[0]!, { date: '2026-08-12', displayDate: '2026-08-12', description: '手动核对过的路线' })
     const before = JSON.stringify(expense.items)
     const originalOcr = JSON.stringify(invoice.ocrResult)
-    const wrapper = mount(ExpenseItemsCard, { global: { plugins: [pinia, ElementPlus] } })
+    const wrapper = mount(ExpenseItemsCard, { props: { mobile }, global: { plugins: [pinia, ElementPlus] } })
     await flushPromises()
     expect(JSON.stringify(expense.items)).toBe(before)
-    // The same recommendation is available in the desktop row and mobile card.
-    expect(wrapper.findAll('.itinerary-suggestion')).toHaveLength(2)
+    expect(wrapper.findAll('.itinerary-suggestion')).toHaveLength(1)
     expect(wrapper.text()).toContain('仅金额相同，请核对是否为同一笔')
     expect(wrapper.text()).not.toContain('待补行程单 · 网约车费用')
     expect(wrapper.text().includes('确认后补全：乘车日期、路线说明')).toBe(!edited)

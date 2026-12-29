@@ -23,6 +23,7 @@ export interface EditorUploadTargets {
 
 export interface BatchFile extends DurableSelectionOptions {
   key: string
+  carriedOver?: boolean
   uploadOperationId?: string
   name: string
   source?: File
@@ -51,8 +52,9 @@ export function isDuplicateUpload(file: BatchFile): boolean {
   return file.status === 'skipped' && !file.skippedForLimit
 }
 
-export function countsTowardBatchProgress(file: BatchFile): boolean {
-  return file.status !== 'skipped' && file.status !== 'rejected'
+export function filesForBatchProgress(entries: readonly BatchFile[], retryingKey?: string): BatchFile[] {
+  return entries.filter(file => file.status !== 'skipped' && file.status !== 'rejected'
+    && (retryingKey ? file.key === retryingKey : !file.carriedOver))
 }
 
 const batchStatusLabels: Record<BatchFileStatus, string> = {

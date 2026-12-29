@@ -1001,9 +1001,19 @@ describe('ExpenseItemsCard durable files', () => {
       const failed = new File(['synthetic-failed'], 'failed-file.pdf', { type: 'application/pdf' })
       const added = serverFile('next-file', 'next-file.pdf', 'ATTACHMENT_ONLY', { attachmentKind: next === 'proof' ? 'payment_proof' : 'other' })
       const retried = serverFile('retry-file', failed.name, 'ATTACHMENT_ONLY', { attachmentKind: 'payment_proof' })
+      const nextUpload = deferred<void>()
+      const retryUpload = deferred<void>()
       const upload = vi.spyOn(drafts, 'uploadFile').mockRejectedValueOnce(new Error('合成网络中断'))
-        .mockImplementationOnce(async () => { drafts.files.push(added); return { draftId: 'draft-1', revision: 2, file: added } })
-        .mockImplementationOnce(async () => { drafts.files.push(retried); return { draftId: 'draft-1', revision: 3, file: retried } })
+        .mockImplementationOnce(async () => {
+          await nextUpload.promise
+          drafts.files.push(added)
+          return { draftId: 'draft-1', revision: 2, file: added }
+        })
+        .mockImplementationOnce(async () => {
+          await retryUpload.promise
+          drafts.files.push(retried)
+          return { draftId: 'draft-1', revision: 3, file: retried }
+        })
       vi.spyOn(drafts, 'finishFilePipeline').mockResolvedValue(true)
       vi.spyOn(drafts, 'recognizeFile').mockResolvedValue({ draftId: 'draft-1', revision: 3, file: { ...added, ocrStatus: 'COMPLETE' } })
       const wrapper = mount(ExpenseItemsCard, { props: { mobile }, global: { plugins: [pinia, ElementPlus] } })
@@ -1016,15 +1026,28 @@ describe('ExpenseItemsCard durable files', () => {
           await openProofPicker(wrapper)
           await wrapper.get('[data-testid="proof-picker-upload"]').trigger('click')
           await selectFiles(wrapper, 'durable-payment-proof-input', [new File(['second'], added.name, { type: 'application/pdf' })])
-          await proofPicker(wrapper).findAll('button').find(button => button.text() === '取消')!.trigger('click')
         } else await selectFiles(wrapper, 'durable-expense-input', [new File(['second'], added.name, { type: 'application/pdf' })])
         await flushPromises()
+        const batch = wrapper.get('[data-testid="batch-progress"]')
+        expect(batch.get('.batch-progress-summary').text()).toBe('共 1 份')
+        expect(batch.get('[data-stage="upload"] strong').text()).toBe('0/1')
+        expect(wrapper.get('.receipt-operation-status').text()).toBe('正在上传本批 1 个文件')
+        nextUpload.resolve()
+        await flushPromises()
+        if (next === 'proof') await proofPicker(wrapper).findAll('button').find(button => button.text() === '取消')!.trigger('click')
         const state = wrapper.vm as unknown as { hasUnpersistedFailedUploads: boolean }
         expect(state.hasUnpersistedFailedUploads).toBe(true)
         const failedRow = wrapper.findAll('[data-testid="batch-file"]').find(row => row.text().includes(failed.name))!
         expect(failedRow.text()).toContain('合成网络中断')
+        expect(failedRow.get('.el-button--danger').attributes('disabled')).toBeUndefined()
         expect(drafts.files.map(file => file.id)).toEqual([added.id])
         await failedRow.findAll('button').find(button => button.text() === '重试上传')!.trigger('click'); await flushPromises()
+        expect(batch.get('[data-stage="upload"] strong').text()).toBe('0/1')
+        expect(batch.find('[data-stage="recognition"]').exists()).toBe(false)
+        expect(wrapper.get('.receipt-operation-status').text()).toBe('正在上传本批 1 个文件')
+        retryUpload.resolve()
+        await flushPromises()
+        expect(batch.get('[data-stage="upload"] strong').text()).toBe('2 份')
         expect(upload).toHaveBeenCalledTimes(3)
         expect(upload.mock.calls.map(args => args[0].name)).toEqual([failed.name, added.name, failed.name])
         expect(upload.mock.calls[2]![0]).toBe(failed)
@@ -2283,6 +2306,8 @@ describe('ExpenseItemsCard durable files', () => {
     drafts.currentDraft = draft()
     let revision = 1
     let failedUploadAttempts = 0
+    const lastRecognition = deferred<void>()
+    const retryRecognition = deferred<void>()
     const retained: ReimbursementDraftFile[] = []
     vi.mocked(getReimbursementDraft).mockImplementation(async () => draft(revision))
     vi.mocked(listReimbursementDraftFiles).mockImplementation(async () => ({ draftId: 'draft-1', revision, items: [...retained] }))
@@ -2297,6 +2322,8 @@ describe('ExpenseItemsCard durable files', () => {
       expect(input.expectedRevision).toBeLessThanOrEqual(revision)
       const uploaded = retained.find((file) => file.id === fileId)!
       if (uploaded.name === '识别失败.pdf') throw new Error('单张识别失败')
+      if (uploaded.name === '成功二.pdf') await lastRecognition.promise
+      if (uploaded.name === '上传失败.pdf') await retryRecognition.promise
       const result = recognizedFile(fileId, uploaded.name)
       retained[retained.indexOf(uploaded)] = result
       return { draftId, revision, file: result }
@@ -2308,6 +2335,11 @@ describe('ExpenseItemsCard durable files', () => {
     await flushPromises()
     expect(uploadReimbursementDraftFile).toHaveBeenCalledTimes(4)
     expect(recognizeReimbursementDraftFile).toHaveBeenCalledTimes(3)
+    const batch = wrapper.get('[data-testid="batch-progress"]')
+    expect(batch.get('[data-stage="upload"] strong').text()).toBe('3/4')
+    expect(batch.get('[data-stage="recognition"] strong').text()).toBe('1/3')
+    lastRecognition.resolve()
+    await flushPromises()
     expect(expense.items.map((item) => item.description)).toEqual(['成功一.pdf 的行程', '成功二.pdf 的行程'])
     expect(wrapper.get('[data-testid="batch-progress"]').text()).toContain('单张上传失败')
     expect(wrapper.get('[data-testid="batch-progress"]').text()).not.toContain('单张识别失败')
@@ -2322,6 +2354,10 @@ describe('ExpenseItemsCard durable files', () => {
     await retry.trigger('click')
     await flushPromises()
     expect(uploadReimbursementDraftFile).toHaveBeenCalledTimes(5)
+    expect(batch.get('[data-stage="upload"] strong').text()).toBe('1/1')
+    expect(batch.get('[data-stage="recognition"] strong').text()).toBe('0/1')
+    retryRecognition.resolve()
+    await flushPromises()
     expect(expense.items.map((item) => item.description)).toContain('上传失败.pdf 的行程')
     expect(failedUploadRow!.text()).toContain('已完成')
     expect(drafts.processingFiles).toBe(false)
@@ -2682,7 +2718,7 @@ describe('ExpenseItemsCard durable files', () => {
       await selectFiles(wrapper, 'durable-payment-proof-input', [new File(['image'], proof.name, { type: 'image/jpeg' })])
       await flushPromises()
       await picker.findAll('button').find(button => button.text() === '取消')!.trigger('click')
-      expect(progress()).toBe('0 份')
+      expect(wrapper.find('[data-stage="recognition"]').exists()).toBe(false)
 
       const row = wrapper.get('[data-material-file-id="payment-1"]')
       await row.findAll('button').find(button => button.text() === '编辑')!.trigger('click')
@@ -2692,7 +2728,7 @@ describe('ExpenseItemsCard durable files', () => {
       vi.mocked(recognizeReimbursementDraftFile).mockReturnValueOnce(recognition.promise)
       await editor.findAll('button').find(button => button.text() === '保存')!.trigger('click')
       await flushPromises()
-      expect(progress()).toBe('0/2')
+      expect(progress()).toBe('0/1')
       expect(wrapper.get('.batch-progress-title').text()).toBe('正在处理材料')
 
       recognition.resolve({ draftId: 'draft-1', revision: 4, file: { ...recognizedItinerary(proof.id), name: proof.name } })
@@ -2796,9 +2832,10 @@ describe('ExpenseItemsCard durable files', () => {
     if (pollsRetry) vi.useFakeTimers()
     const splitReason = '此 PDF 有多页，请上传单页发票原件。'
     const measure = HTMLElement.prototype.getClientRects
+    const expenseRow = mobile ? '.expense-mobile-card' : '.expense-table-row'
     const layout = action === 'retryRunning' ? vi.spyOn(HTMLElement.prototype, 'getClientRects')
       .mockImplementation(function (this: HTMLElement) {
-        if (this.matches('.expense-mobile-card [data-expense-focus-id]')) return { length: 1 } as DOMRectList
+        if (this.matches(`${expenseRow} [data-expense-focus-id]`)) return { length: 1 } as DOMRectList
         return measure.call(this)
       }) : undefined
     const wrapper = mount(ExpenseItemsCard, { props: { mobile }, attachTo: document.body, global: { plugins: [pinia, ElementPlus] } })
@@ -2881,7 +2918,7 @@ describe('ExpenseItemsCard durable files', () => {
           expect(document.activeElement).toBe(retryButton.element)
         } else {
           expect(batch.find('[data-batch-retry]').exists()).toBe(false)
-          const edit = wrapper.get('.expense-mobile-card [data-testid="edit-expense-item"]')
+          const edit = wrapper.get(`${expenseRow} [data-testid="edit-expense-item"]`)
           expect(document.activeElement).toBe(edit.element)
         }
       }

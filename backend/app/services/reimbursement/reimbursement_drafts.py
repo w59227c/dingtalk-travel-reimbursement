@@ -623,6 +623,12 @@ def _initiated_submissions(
             ReimbursementDraft.locked_at.is_not(None),
             ReimbursementSubmission.corp_id == corp_id,
             ReimbursementSubmission.originator_user_id == ReimbursementDraft.owner_user_id,
+            # Skip unrelated snapshots before parsing JSON. Legacy snapshots without
+            # oaInitiator use the beneficiary even when an operator is recorded.
+            or_(
+                ReimbursementSubmission.originator_user_id == user_id,
+                ReimbursementSubmission.operator_user_id == user_id,
+            ),
             func.coalesce(initiator, ReimbursementSubmission.originator_user_id) == user_id,
             or_(initiator.is_(None), initiator == ReimbursementSubmission.operator_user_id),
             ReimbursementSubmission.operator_user_id.is_not_distinct_from(

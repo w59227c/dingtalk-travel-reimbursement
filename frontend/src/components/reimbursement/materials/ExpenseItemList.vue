@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { type ProofKind } from '@/utils/materialKinds'
-import { computed } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import ExpenseItemActions from '../ExpenseItemActions.vue'
 import ExpenseItemCategory from '../ExpenseItemCategory.vue'
 import ExpenseItemMaterials from '../ExpenseItemMaterials.vue'
@@ -17,6 +17,7 @@ import { moneyToCents } from '@/utils/money'
 import { shortNotice } from '@/utils/shortNotice'
 import { type MaterialRecognitionDisplay } from './useMaterialRecognition'
 import { useExpenseCategories } from './useExpenseCategories'
+import { expenseEditTarget } from './expenseMaterialFocus'
 
 const props = defineProps<{
   readonly: boolean
@@ -43,6 +44,29 @@ const emit = defineEmits<{
   itinerary: [item: ExpenseItem]
 }>()
 const expense = useExpenseStore()
+const list = ref<HTMLElement>()
+const narrow = ref(false)
+// Use the card body's content width, just like the other material rows.
+watch(() => props.mobile ? null : list.value?.parentElement, (container, _, onCleanup) => {
+  if (!container || typeof ResizeObserver === 'undefined') return
+  const observer = new ResizeObserver(([entry]) => {
+    const width = entry?.contentRect.width
+    if (!width) return
+    const useCards = width < 765
+    if (narrow.value === useCards) return
+    const active = document.activeElement
+    const row = list.value?.contains(active) ? active?.closest('tr, .expense-mobile-card') : null
+    const id = row?.querySelector<HTMLElement>('[data-expense-focus-id]')?.dataset.expenseFocusId
+    const category = Boolean(active?.closest('.expense-category-select'))
+    narrow.value = useCards
+    if (id) void nextTick(() => {
+      if (document.activeElement === document.body) expenseEditTarget(id, container, category)?.focus({ preventScroll: true })
+    })
+  })
+  observer.observe(container)
+  onCleanup(() => observer.disconnect())
+}, { flush: 'post' })
+
 const { expenseCategoryOptions, expenseCategoryName, categoryOptionsLoading, expenseCategoryLabel } = useExpenseCategories()
 const {
   materialEditDisabledReason, materialDeleteDisabledReason, isDurableRecognitionRunning,
@@ -57,7 +81,7 @@ function reviewHintsFor(item: ExpenseItem, field: ExpenseReviewField) {
 function changeItemCategory(itemId: string, value: unknown): void {
   if (props.inlineCategoryDisabled || typeof value !== 'string') return
   try {
-    if (expense.changeItemCategory(itemId, value)) void expense.refreshCalculations()
+    expense.changeItemCategory(itemId, value)
   } catch (error) {
     shortNotice.error(error instanceof Error ? error.message : `${expenseCategoryLabel.value}修改失败`)
   }
@@ -178,7 +202,8 @@ function retryItemRecognition(id: string, event: MouseEvent): void {
 
 <template>
   <table
-    v-if="!props.mobile && expense.items.length > 0"
+    v-if="!props.mobile && !narrow && expense.items.length > 0"
+    ref="list"
     class="expense-table"
     aria-label="费用明细"
   >
@@ -308,9 +333,9 @@ function retryItemRecognition(id: string, event: MouseEvent): void {
     </tbody>
   </table>
   <div
-    v-if="expense.items.length > 0"
+    v-else-if="expense.items.length > 0"
+    ref="list"
     class="expense-mobile-list expense-item-list"
-    :class="{ 'expense-mobile-list--active': props.mobile }"
     data-presentation="mobile"
   >
     <article
@@ -408,7 +433,7 @@ function retryItemRecognition(id: string, event: MouseEvent): void {
 
 <style scoped>
 .reimbursement-card--submitted .expense-table:first-child,
-.reimbursement-card--submitted .expense-mobile-list--active:first-child { margin-top: 0; }
+.reimbursement-card--submitted .expense-mobile-list:first-child { margin-top: 0; }
 .expense-table {
   width: 100%;
   margin-top: 12px;
@@ -501,19 +526,13 @@ function retryItemRecognition(id: string, event: MouseEvent): void {
 .expense-item-card__materials--desktop :deep(.expense-materials) { gap: 6px; margin-top: 0; padding-top: 6px; }
 .expense-item-card__materials--desktop > :deep(.expense-materials:first-child) { padding-top: 0; border-top: 0; }
 .expense-mobile-list {
-  display: none;
+  display: grid;
   gap: 12px;
   margin-top: 12px;
   padding: 14px;
   border: 1px solid var(--el-border-color-light);
   border-radius: 14px;
   background: var(--expense-list-background);
-}
-.expense-mobile-list.expense-mobile-list--active { display: grid; }
-/* Fixed columns need 529px; leave at least 200px for the description. */
-@container expense-card (width < 765px) {
-  .expense-table { display: none; }
-  .expense-mobile-list { display: grid; }
 }
 .expense-mobile-list .expense-mobile-card {
   padding: 14px;

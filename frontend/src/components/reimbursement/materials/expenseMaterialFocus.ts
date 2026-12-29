@@ -14,7 +14,7 @@ export function focusMaterialDestination(target: HTMLElement, reveal: boolean): 
   else if ((isButton ? box.bottom : box.top) > bottom) window.scrollBy(0, Math.ceil(box.bottom - bottom) + 4)
 }
 
-function expenseEditTarget(itemId: string, scope: Element | typeof document = document, subject = false): HTMLElement | undefined {
+export function expenseEditTarget(itemId: string, scope: Element | typeof document = document, subject = false): HTMLElement | undefined {
   const description = [...scope.querySelectorAll<HTMLElement>('[data-expense-focus-id]')]
     .find(entry => entry.dataset.expenseFocusId === itemId && entry.getClientRects().length > 0)
   const row = description?.closest('tr, .expense-mobile-card')

@@ -2585,6 +2585,34 @@ describe('ReimburseView single-form OA flow', () => {
     wrapper.unmount()
   })
 
+  it.each([false, true].flatMap(mobile => ['load', 'save'].map(when => ({ mobile, when }))))(
+    'disables both attachment previews when a draft expires on $when, mobile=$mobile', async ({ mobile, when }) => {
+      vi.useFakeTimers()
+      server.draft = makeDraft({ status: when === 'load' ? 'EXPIRED' : 'DRAFT', input: canonicalNoSubsidyInput() })
+      const { wrapper, expense } = await mountView(undefined, false, mobile, true)
+      try {
+        await openReviewStep(wrapper, mobile)
+        if (when === 'save') {
+          vi.mocked(updateReimbursementDraft).mockRejectedValueOnce({
+            isAxiosError: true, response: { status: 409, data: {
+              error: { code: 'REIMBURSEMENT_DRAFT_EXPIRED', message: '本次填写内容已过期' },
+            } },
+          })
+          expense.items[0]!.description = '保存前修改的费用说明'
+          await vi.advanceTimersByTimeAsync(650)
+          await flushPromises()
+          expect(updateReimbursementDraft).toHaveBeenCalledOnce()
+        }
+        const excel = mobile ? 'mobile-excel-preview-button' : 'excel-preview-button'
+        for (const id of [excel, 'bundle-preview-button']) {
+          const button = wrapper.get<HTMLButtonElement>(`[data-testid="${id}"]`)
+          expect(button.element.disabled).toBe(true)
+          expect(wrapper.get(`[id="${button.attributes('aria-describedby')}"]`).text()).toContain('已过期')
+        }
+      } finally { wrapper.unmount() }
+    },
+  )
+
   it.each([false, true])('replaces expired material recovery with an actionable new form, mobile=%s', async (mobile) => {
     vi.useFakeTimers()
     server.draft = makeDraft({ status: 'EXPIRED', recoverySourceDraftId: 'failed-source', recoveryPending: true, input: canonicalNoSubsidyInput() })

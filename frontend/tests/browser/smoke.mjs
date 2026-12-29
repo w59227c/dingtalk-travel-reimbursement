@@ -435,12 +435,16 @@ async function reviewSourceReceipt(page, mobile) {
   const rows = mobile ? cards : tableRows
   await rows.filter({ hasText: '合成原票.png' }).waitFor()
   const count = await rows.count()
+  const editAction = page.getByTestId('edit-expense-item')
+  await rows.filter({ hasText: '合成原票.png' }).getByTestId('edit-expense-item').focus()
   for (const width of [690, 850, 320, viewport.width]) {
     await page.setViewportSize({ width, height: viewport.height })
     const cardsOnly = mobile || width <= 690
+    const sourceRow = (cardsOnly ? cards : tableRows).filter({ hasText: '合成原票.png' })
+    await sourceRow.locator(':focus').and(editAction).waitFor()
     assert.equal(await tableRows.count(), cardsOnly ? 0 : count)
     assert.equal(await cards.count(), cardsOnly ? count : 0)
-    const sourceRow = (cardsOnly ? cards : tableRows).filter({ hasText: '合成原票.png' })
+    assert.equal(await page.locator('.expense-category-select').count(), count)
     if (cardsOnly) {
       const materials = sourceRow.getByRole('region', { name: '报销材料', exact: true })
       assert.equal(await materials.getByText('报销材料', { exact: true }).count(), 0)

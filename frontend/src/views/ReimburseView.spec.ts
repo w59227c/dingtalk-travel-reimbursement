@@ -1596,6 +1596,31 @@ describe('ReimburseView single-form OA flow', () => {
     wrapper.unmount()
   })
 
+  it.each([false, true])('calculates once per category change and saved expense, mobile=%s', async mobile => {
+    vi.useFakeTimers()
+    server.draft.input = canonicalNoSubsidyInput()
+    const { wrapper, expense } = await mountView(undefined, true, mobile)
+    try {
+      if (mobile) await wrapper.findAll('.mobile-step-nav button').at(-2)!.trigger('click')
+      expense.categories.push({ id: 'office', name: '办公费', order: 2, manualSelectable: true })
+      await vi.advanceTimersByTimeAsync(300)
+      vi.mocked(calculateTotals).mockClear()
+      const row = wrapper.get(mobile ? '.expense-mobile-card' : '.expense-table-row')
+      row.findComponent({ name: 'ElSelect' }).vm.$emit('update:modelValue', 'office')
+      await vi.advanceTimersByTimeAsync(300)
+      expect(expense.items[0]?.category).toBe('office')
+      expect(calculateTotals).toHaveBeenCalledOnce()
+
+      vi.mocked(calculateTotals).mockClear()
+      await row.get('[data-testid="edit-expense-item"]').trigger('click')
+      await wrapper.get('.expense-item-editor textarea').setValue('更新后的合成用途')
+      await visibleButton(wrapper, '保存').trigger('click')
+      await vi.advanceTimersByTimeAsync(300)
+      expect(expense.items[0]?.description).toBe('更新后的合成用途')
+      expect(calculateTotals).toHaveBeenCalledOnce()
+    } finally { wrapper.unmount() }
+  })
+
   it.each(['mock_required', 'department_required'] as const)(
     'does not calculate before authentication and department selection (%s), then calculates after login',
     async (status) => {

@@ -46,6 +46,8 @@ function editingBlocked(reason: string, noticeType: NonNullable<EditingAvailabil
   return { allowed: false, reason, noticeType }
 }
 
+const expiredDraftReason = '本次填写内容已过期，请重新填写'
+
 /** One ordered decision supplies the form lock and its visible explanation. */
 export function reimbursementEditingAvailability(state: ReimbursementOperationState): EditingAvailability {
   const { draft, activity, options, verification } = state
@@ -57,7 +59,7 @@ export function reimbursementEditingAvailability(state: ReimbursementOperationSt
   if (verification.workspaceUncertain) return editingBlocked('请先核对当前报销，确认新开结果后继续', 'warning')
   if (draft.retired) return editingBlocked('已新开另一笔报销，请重新进入当前报销', 'warning')
   if (draft.unavailable) return editingBlocked('当前报销记录已不可用，请新开一笔重新填写', 'warning')
-  if (draft.expired) return editingBlocked('本次填写内容已过期，请重新填写', 'warning')
+  if (draft.expired) return editingBlocked(expiredDraftReason, 'warning')
   if (draft.recoveryPending || activity.recovering) {
     return editingBlocked('材料尚在恢复，请等待恢复完成', activity.recovering ? 'primary' : 'warning')
   }
@@ -183,6 +185,7 @@ export function reimbursementOutputAvailability(
   }
   const unavailableReason = (draft?.unavailable ? '当前报销记录已不可用，请新开一笔重新填写' : '')
     || (draft?.recoveryPending && draft.expired ? '保留的材料已过期，请新开报销并重新上传材料' : '')
+    || (draft?.expired && draft.status !== 'LOCKED' ? expiredDraftReason : '')
   if (unavailableReason) return { previewReason: unavailableReason, submitReason }
   if (draft?.recoveryPending || activity.recovering) {
     return { previewReason: '请等待材料恢复完成后再预览报销单', submitReason, previewPending: true }
