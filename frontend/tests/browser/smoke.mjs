@@ -311,6 +311,20 @@ async function inlineReimbursementFeedback(page, mobile, png) {
   console.log(`PASS ${currentCase}`)
 }
 
+// Vue can clear a dialog's accessible name before its overlay releases focus.
+// Wait through the transition without Playwright backing off between clicks.
+async function waitForDialogClosed(dialog) {
+  await dialog.page().waitForFunction(() => !document.querySelector('.el-overlay[class*="-leave-active"]'))
+  await dialog.waitFor({ state: 'hidden' })
+}
+
+async function clickExpenseOption(page, name) {
+  const option = page.getByRole('option', { name, exact: true })
+  await option.waitFor()
+  await page.waitForFunction(() => !document.querySelector('.el-popper[class*="-enter-active"]'))
+  await option.click()
+}
+
 async function railwayPaymentProof(page, mobile) {
   for (const kind of ['travel', 'general']) {
     currentCase = `railway-payment-proof-${kind}-${page.viewportSize().width}`
@@ -323,18 +337,19 @@ async function railwayPaymentProof(page, mobile) {
     const required = dialog.getByText('单张票据超过 500 元须附付款凭证。', { exact: true })
     await dialog.getByLabel('金额（元）', { exact: true }).fill('680.00')
     await required.waitFor()
+    await waitForDialogAnimation(dialog)
     await dialog.locator('.expense-editor-basics .el-select__wrapper').click()
-    await page.getByRole('option', { name: kind === 'travel' ? '火车票' : '交通费', exact: true }).click()
+    await clickExpenseOption(page, kind === 'travel' ? '火车票' : '交通费')
     if (kind === 'general') {
       await dialog.locator('.el-select__wrapper').filter({
         has: page.getByRole('combobox', { name: '打车类型', exact: true }),
       }).click()
-      await page.getByRole('option', { name: '铁路', exact: true }).click()
+      await clickExpenseOption(page, '铁路')
     }
     await required.waitFor({ state: 'hidden' })
     assert.equal(await dialog.getByText('铁路票种', { exact: true }).count(), 0)
     await dialog.getByRole('button', { name: '取消', exact: true }).click()
-    await dialog.waitFor({ state: 'hidden' })
+    await waitForDialogClosed(dialog)
     console.log(`PASS ${currentCase}`)
   }
 }
@@ -404,7 +419,7 @@ async function reviewSourceReceipt(page, mobile) {
       assert(await history.locator('.history-body').evaluate(body => body === document.activeElement))
       assertStablePosition((await history.boundingBox()).height, bodyHeight, 'History popup height after retry success')
       await history.locator('.el-dialog__headerbtn,.el-drawer__close-btn').click()
-      await history.waitFor({ state: 'hidden' })
+      await waitForDialogClosed(history)
     } finally {
       repeatFailure.resolve()
       finish.resolve()
@@ -512,7 +527,7 @@ async function reviewSourceReceipt(page, mobile) {
     await page.unroute(contents, originalRoute)
   }
   await page.keyboard.press('Escape')
-  await materialDialog.waitFor({ state: 'hidden' })
+  await waitForDialogClosed(materialDialog)
   await page.waitForFunction(() => {
     const row = document.activeElement?.closest('.expense-mobile-card')
     return row?.textContent.includes('合成原票.png') && row.getBoundingClientRect().width > 0
@@ -547,7 +562,7 @@ async function reviewSourceReceipt(page, mobile) {
     assert.equal(await amount.inputValue(), '42.50')
   }
   await dialog.getByRole('button', { name: '取消', exact: true }).click()
-  await dialog.waitFor({ state: 'hidden' })
+  await waitForDialogClosed(dialog)
   await rows.filter({ hasNotText: '合成原票.png' }).getByTestId('edit-expense-item').click()
   assert.equal(await dialog.getByTestId('receipt-preview-page').count(), 0)
   assert.equal(await dialog.getByLabel('金额（元）', { exact: true }).inputValue(), '586.50')
@@ -595,7 +610,7 @@ async function reviewSourceReceipt(page, mobile) {
     const preview = page.getByRole('dialog', { name: '票据预览：合成凭据.png', exact: true })
     await preview.getByTestId('receipt-preview-page').waitFor()
     await preview.locator('.el-dialog__headerbtn').click()
-    await preview.waitFor({ state: 'hidden' })
+    await waitForDialogClosed(preview)
     assert.equal(await materialPicker.getAttribute('aria-expanded'), 'true')
     assert.equal(await search.inputValue(), '合成凭据')
     assert(await selectedReceipt.isChecked())
@@ -621,12 +636,12 @@ async function reviewSourceReceipt(page, mobile) {
     await page.setViewportSize(pickerViewport)
   }
   await basics.locator('.el-select__wrapper').click()
-  await page.getByRole('option', { name: '市内交通费', exact: true }).click()
+  await clickExpenseOption(page, '市内交通费')
   const transport = dialog.locator('.el-select__wrapper').filter({
     has: page.getByRole('combobox', { name: '打车类型', exact: true }),
   })
   await transport.click()
-  await page.getByRole('option', { name: '网约车', exact: true }).click()
+  await clickExpenseOption(page, '网约车')
   const itineraryUpload = dialog.getByRole('button', { name: '上传行程单', exact: true })
   await itineraryUpload.waitFor()
   assert.match(await itineraryUpload.getAttribute('class'), /\bis-plain\b/)
@@ -707,10 +722,10 @@ async function reviewSourceReceipt(page, mobile) {
     await page.setViewportSize(originalViewport)
   }
   await transport.click()
-  await page.getByRole('option', { name: '出租车', exact: true }).click()
+  await clickExpenseOption(page, '出租车')
   await itineraryUpload.waitFor({ state: 'hidden' })
   await basics.locator('.el-select__wrapper').click()
-  await page.getByRole('option', { name: '福利费', exact: true }).click()
+  await clickExpenseOption(page, '福利费')
   const welfare = dialog.getByRole('radiogroup', { name: '福利费细分', exact: true })
   await welfare.getByText('其他', { exact: true }).click()
   await page.keyboard.press('Tab')
@@ -723,7 +738,7 @@ async function reviewSourceReceipt(page, mobile) {
     getComputedStyle(segments.at(-1)).borderRightWidth,
   ]), ['1px', '1px'])
   await dialog.getByRole('button', { name: '取消', exact: true }).click()
-  await dialog.waitFor({ state: 'hidden' })
+  await waitForDialogClosed(dialog)
   console.log(`PASS ${currentCase}`)
 }
 
@@ -770,12 +785,13 @@ async function resizeItineraryEditor(page, context, mobile, draft, csrfToken, pn
     const dialog = page.getByRole('dialog', { name: '编辑费用明细', exact: true })
     const showItineraries = async () => {
       await edit.click()
+      await waitForDialogAnimation(dialog)
       await dialog.locator('.expense-editor-basics .el-select__wrapper').click()
-      await page.getByRole('option', { name: '市内交通费', exact: true }).click()
+      await clickExpenseOption(page, '市内交通费')
       await dialog.locator('.el-select__wrapper').filter({
         has: page.getByRole('combobox', { name: '打车类型', exact: true }),
       }).click()
-      await page.getByRole('option', { name: '网约车', exact: true }).click()
+      await clickExpenseOption(page, '网约车')
     }
     const search = dialog.getByRole('textbox', { name: '搜索行程单', exact: true })
     const checkbox = dialog.getByRole('checkbox', { name, exact: true })
@@ -863,12 +879,12 @@ async function resizeItineraryEditor(page, context, mobile, draft, csrfToken, pn
     await shownRoute.filter({ hasText: /示例东区火车站/ }).waitFor()
     assert(await checkbox.isChecked())
     await dialog.getByRole('button', { name: '取消', exact: true }).click()
-    await dialog.waitFor({ state: 'hidden' })
+    await waitForDialogClosed(dialog)
     await showItineraries()
     assert.equal(await search.inputValue(), '')
     assert.equal(await checkbox.isChecked(), false)
     await dialog.getByRole('button', { name: '取消', exact: true }).click()
-    await dialog.waitFor({ state: 'hidden' })
+    await waitForDialogClosed(dialog)
 
     const draftUrl = new URL(draft.path, page.url()).href
     const linkedItinerary = localRoute(new URL(page.url()).origin, async request => {
@@ -937,7 +953,7 @@ async function resizeItineraryEditor(page, context, mobile, draft, csrfToken, pn
         assert(header && (await elementTop(notice)) >= header.y + header.height,
           'The notice stays below the short-screen dialog header')
         await dialog.getByRole('button', { name: '取消', exact: true }).click()
-        await dialog.waitFor({ state: 'hidden' })
+        await waitForDialogClosed(dialog)
       }
       await page.setViewportSize({ width: 320, height: 568 })
       const file = group.locator('.expense-material-file').filter({ hasText: name })
@@ -1107,7 +1123,7 @@ async function previewMaterials(page, mobile, kind, png) {
     assert.match(await status.textContent(), /12 \/ 18/)
     assert.equal(await dialog.locator('iframe').count(), 0)
     await dialog.locator('.el-dialog__headerbtn').click()
-    await dialog.waitFor({ state: 'hidden' })
+    await waitForDialogClosed(dialog)
     if (page.viewportSize().width === 320) {
       const layout = '**/files/*/preview/layout'
       const releaseLayoutRetry = Promise.withResolvers()
@@ -1142,7 +1158,7 @@ async function previewMaterials(page, mobile, kind, png) {
         await assertPreviewToolbar(dialog, mode)
         assertStablePosition(await elementTop(frame), surfaceTop, 'PDF layout retry recovered')
         await dialog.locator('.el-dialog__headerbtn').click()
-        await dialog.waitFor({ state: 'hidden' })
+        await waitForDialogClosed(dialog)
       } finally {
         releaseLayoutRetry.resolve()
         await page.unroute(layout)
@@ -1192,7 +1208,7 @@ async function previewMaterials(page, mobile, kind, png) {
         assertStablePosition((await readingPosition()).top, scroll, 'Reading scroll after retrying the mode switch')
         await client.and(dialog.locator(':focus')).waitFor()
         await dialog.locator('.el-dialog__headerbtn').click()
-        await dialog.waitFor({ state: 'hidden' })
+        await waitForDialogClosed(dialog)
       } finally {
         firstRead.resolve()
         failedRead.resolve()
@@ -1244,7 +1260,7 @@ async function previewMaterials(page, mobile, kind, png) {
       assert(Math.abs(width - initialWidth * percentage / 100) < 2, `${percentage}% rendered at ${width}px from ${initialWidth}px`)
     }
     await imageDialog.locator('.el-dialog__headerbtn').click()
-    await imageDialog.waitFor({ state: 'hidden' })
+    await waitForDialogClosed(imageDialog)
     await imageTrigger.and(page.locator(':focus')).waitFor()
     assertStablePosition(await elementTop(imageTrigger), readingTop, 'Material list after closing the image preview')
     await page.waitForFunction(() => window.smokePreviewUrls.size === 0)
@@ -4851,15 +4867,20 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
   await openKind(page, kind, mobile)
   const before = await data(await context.request.get(draft.path))
   const filesBefore = await data(await context.request.get(`${draft.path}/files`))
+  assert.deepEqual(before.input.items.map(item => item.description), ['合成打印耗材', '合成原票费用'])
   assert.deepEqual(before.input.items[0].paymentProofFileIds ?? [], [])
+  const rows = page.locator(mobile ? '.expense-mobile-card:visible' : '.expense-table .expense-table-row:visible')
+  const required = rows.filter({ hasText: '合成打印耗材' })
+  const optional = rows.filter({ hasText: '合成原票费用' })
   const open = async () => {
-    const associate = page.getByRole('button', { name: '关联付款凭证', exact: true }).first()
+    const associate = required.getByRole('button', { name: '关联付款凭证', exact: true })
     await associate.click()
     const { width, height } = await associate.boundingBox()
     assertStablePosition(width, mobile ? 112 : 96, 'Payment proof association width')
     assertStablePosition(height, mobile ? 40 : 24, 'Payment proof association height')
     const dialog = page.getByRole('dialog', { name: '关联付款凭证', exact: true })
     await dialog.waitFor()
+    await waitForDialogAnimation(dialog)
     return dialog
   }
   const proofRowIn = dialog => dialog.getByTestId('proof-material-list')
@@ -4874,7 +4895,6 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
     const search = dialog.getByRole('textbox', { name: '搜索付款凭证' })
     const upload = dialog.getByRole('button', { name: '上传付款凭证', exact: true })
     const confirm = dialog.getByRole('button', { name: '确认关联', exact: true })
-    await waitForDialogAnimation(dialog)
     const viewport = page.viewportSize()
     const buttonHeights = () => Promise.all([upload, confirm].map(button => button.evaluate(element => element.offsetHeight)))
     const height = viewport.width <= 640 && mobile ? 40 : 32
@@ -4904,7 +4924,7 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
     const preview = page.getByRole('dialog', { name: /票据预览.*合成付款凭证/ })
     await preview.getByTestId('receipt-preview-page').waitFor()
     await page.keyboard.press('Escape')
-    await preview.waitFor({ state: 'hidden' })
+    await waitForDialogClosed(preview)
     await opener.and(dialog.locator(':focus')).waitFor()
     await selectProof(proofRow)
     await assertColor(upload)
@@ -4912,7 +4932,7 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
   }
   const cancel = async dialog => {
     await dialog.getByRole('button', { name: '取消', exact: true }).click()
-    await dialog.waitFor({ state: 'hidden' })
+    await waitForDialogClosed(dialog)
   }
   const cancelAndReadDraft = async dialog => {
     await cancel(dialog)
@@ -4920,13 +4940,14 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
     await delay(700)
     return data(await context.request.get(draft.path))
   }
-  const confirm = async dialog => {
-    const saved = page.waitForResponse(response => response.request().method() === 'PUT'
-      && new URL(response.url()).pathname === draft.path)
-    void saved.catch(() => {})
-    await dialog.getByRole('button', { name: '确认关联', exact: true }).click()
-    await dialog.waitFor({ state: 'hidden' })
-    assert((await saved).ok())
+  const saveProofChange = async (dialog, name) => {
+    const [response] = await Promise.all([
+      page.waitForResponse(response => response.request().method() === 'PUT'
+        && new URL(response.url()).pathname === draft.path),
+      dialog.getByRole('button', { name, exact: true }).click(),
+    ])
+    assert(response.ok())
+    await waitForDialogClosed(dialog)
     await page.getByTestId('autosave-status').getByText('已保存', { exact: true }).waitFor()
   }
 
@@ -4943,7 +4964,7 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
   assert(await dialog.getByRole('button', { name: '确认关联', exact: true }).isDisabled())
   await reopenedSearch.fill('合成付款')
   await selectProof(proofRowIn(dialog))
-  await confirm(dialog)
+  await saveProofChange(dialog, '确认关联')
   const linked = await data(await context.request.get(draft.path))
   assert.deepEqual(linked.input.items[0].paymentProofFileIds, [draft.proofId])
   assert.deepEqual(linked.input.items[0].receiptAttachmentFileIds, before.input.items[0].receiptAttachmentFileIds)
@@ -4972,7 +4993,6 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
   const originalViewport = page.viewportSize()
   if (mobile) await page.setViewportSize({ width: 320, height: originalViewport.height })
   dialog = await open()
-  await waitForDialogAnimation(dialog)
   const list = dialog.getByTestId('proof-material-list')
   assert.equal(await list.getByRole('checkbox').count(), 25)
   assert(await list.evaluate(el => el.scrollHeight > el.clientHeight && el.scrollWidth <= el.clientWidth + 1))
@@ -5007,20 +5027,13 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
   assert.deepEqual(labels.map(label => label.trim()), ['关联费用', '编辑', '删除'])
   assert(await actions.evaluate(el => el.scrollWidth <= el.clientWidth + 1))
   await page.unroute(filesPath, listFixture)
-  const optional = page.locator(mobile ? '.expense-mobile-card:visible' : '.expense-table .expense-table-row:visible')
-    .filter({ hasText: '合成原票费用' })
   const optionalEdit = optional.getByTestId('payment-proof-group').getByTestId('edit-reimbursement-material')
   // Exercise pointer activation that leaves focus on the previous control.
   await optionalEdit.evaluate(button => button.addEventListener('mousedown', event => event.preventDefault(), { once: true }))
   await optionalEdit.click()
   const materialEditor = page.getByRole('dialog', { name: '编辑', exact: true })
-  await materialEditor.getByRole('button', { name: '解除本笔关联', exact: true }).waitFor()
-  const optionalUnlink = page.waitForResponse(response => response.request().method() === 'PUT'
-    && new URL(response.url()).pathname === draft.path)
-  void optionalUnlink.catch(() => {})
-  await materialEditor.getByRole('button', { name: '解除本笔关联', exact: true }).click()
-  assert((await optionalUnlink).ok())
-  await materialEditor.waitFor({ state: 'hidden' })
+  await waitForDialogAnimation(materialEditor)
+  await saveProofChange(materialEditor, '解除本笔关联')
   await assertUnlinkFocus(page, /^合成原票费用$/u)
   const optionalState = await data(await context.request.get(draft.path))
   assert.deepEqual(optionalState.input.items[0].paymentProofFileIds, [draft.proofId])
@@ -5028,18 +5041,13 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
   assert.equal(await optional.getByTestId('payment-proof-group').count(), 0)
   await optional.getByTestId('edit-expense-item').click()
   const optionalEditor = page.getByRole('dialog', { name: '编辑费用明细', exact: true })
+  await waitForDialogAnimation(optionalEditor)
   await optionalEditor.getByText('选择已上传的付款凭证', { exact: true }).click()
-  await page.getByRole('option', { name: '合成付款凭证.png', exact: true }).click()
-  const optionalSave = page.waitForResponse(response => response.request().method() === 'PUT'
-    && new URL(response.url()).pathname === draft.path)
-  void optionalSave.catch(() => {})
-  await optionalEditor.getByRole('button', { name: '保存', exact: true }).click()
-  assert((await optionalSave).ok())
-  await optionalEditor.waitFor({ state: 'hidden' })
+  await clickExpenseOption(page, '合成付款凭证.png')
+  await saveProofChange(optionalEditor, '保存')
   assert.deepEqual((await data(await context.request.get(draft.path))).input.items[1].paymentProofFileIds, [draft.proofId])
   await page.setViewportSize(originalViewport)
-  const edit = page.locator(mobile ? '.expense-mobile-card:visible' : '.expense-table .expense-table-row:visible')
-    .getByTestId('payment-proof-group').getByTestId('edit-reimbursement-material').first()
+  const edit = required.getByTestId('payment-proof-group').getByTestId('edit-reimbursement-material')
   await edit.focus()
   await edit.press('Enter')
   await materialEditor.getByTestId('material-edit-filename').waitFor()
@@ -5093,7 +5101,7 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
     }), { times: 1 })
   }
   await materialEditor.getByRole('button', { name: '保存', exact: true }).click()
-  await materialEditor.waitFor({ state: 'hidden' })
+  await waitForDialogClosed(materialEditor)
   const applied = await data(await context.request.get(`${draft.path}/files`))
   assert.deepEqual(applied.items.find(file => file.id === draft.proofId).materialEdits,
     { kind: 'payment_proof', amount: correctedAmount })
@@ -5101,13 +5109,9 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
   await openKind(page, kind, mobile)
   await edit.focus()
   await edit.press('Enter')
+  await waitForDialogAnimation(materialEditor)
   assert.equal(await proofAmount.inputValue(), correctedAmount)
-  const unlinkSave = page.waitForResponse(response => response.request().method() === 'PUT'
-    && new URL(response.url()).pathname === draft.path)
-  void unlinkSave.catch(() => {})
-  await materialEditor.getByRole('button', { name: '解除本笔关联', exact: true }).click()
-  assert((await unlinkSave).ok())
-  await materialEditor.waitFor({ state: 'hidden' })
+  await saveProofChange(materialEditor, '解除本笔关联')
   await assertUnlinkFocus(page, /^合成打印耗材$/u)
   const unlinked = await data(await context.request.get(draft.path))
   assert.deepEqual(unlinked.input.items[0].paymentProofFileIds ?? [], [])
@@ -5127,7 +5131,6 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
   await openKind(page, kind, mobile)
 
   dialog = await open()
-  await waitForDialogAnimation(dialog)
   const uploadSearch = dialog.getByTestId('proof-material-search')
   const uploadConfirm = dialog.getByRole('button', { name: '确认关联', exact: true })
   const uploadSearchTop = await elementTop(uploadSearch)
@@ -5201,7 +5204,7 @@ async function associatePaymentProof(page, context, mobile, kind, draft, csrfTok
   dialog = await open()
   assert.equal(await newRow.getByRole('checkbox').isChecked(), false)
   await newRow.click()
-  await confirm(dialog)
+  await saveProofChange(dialog, '确认关联')
   const unlinkedUpload = await data(await context.request.get(draft.path))
   assert.deepEqual(unlinkedUpload.input.items[0].paymentProofFileIds, [proof.id])
   assert((await data(await context.request.get(`${draft.path}/files`))).items.some(file => file.id === proof.id))
