@@ -421,6 +421,33 @@ describe('ReimburseView single-form OA flow', () => {
     } finally { wrapper.unmount() }
   })
 
+  it.each([false, true].flatMap(mobile => [
+    { mobile, status: 409, code: 'OA_DELEGATED_FIELDS_NOT_CONFIGURED', message: '请联系管理员配置代报字段' },
+    { mobile, status: 504, code: 'OA_GENERAL_APPROVAL_CHECK_TIMEOUT', message: '核对关联审批超时，请稍后重试' },
+  ]))('keeps a definite $status rejection in the submission card, mobile=$mobile', async ({ mobile, status, code, message }) => {
+    vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue(undefined as never)
+    server.draft = makeDraft({
+      input: { ...canonicalNoSubsidyInput(), accountingSourceVerified: true },
+      relatedApprovals: [linkedApproval], relatedApprovalCount: 1,
+    })
+    const requestId = 'synthetic-submit-rejection'
+    vi.mocked(submitOaReimbursement).mockRejectedValueOnce({
+      isAxiosError: true, response: { status, data: { error: { code, message }, requestId } },
+    })
+    const { wrapper } = await mountView(undefined, false, mobile, true)
+    try {
+      await openReviewStep(wrapper, mobile)
+      await visibleButton(wrapper, '提交 OA').trigger('click')
+      await flushPromises()
+      await vi.dynamicImportSettled()
+      const card = wrapper.get('[data-testid="submission-status"]')
+      expect(card.text()).toContain(message)
+      expect(card.text()).toContain(`请求编号 ${requestId}`)
+      expect(card.text()).not.toContain('重试本次提交')
+      expect(card.text()).not.toContain('刷新提交进度')
+    } finally { wrapper.unmount() }
+  })
+
   it.each([false, true])('recalculates and permits confirmation again after a total-change rejection, mobile=%s', async (mobile) => {
     vi.useFakeTimers()
     vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue(undefined as never)

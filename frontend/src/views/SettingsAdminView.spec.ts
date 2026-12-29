@@ -196,6 +196,31 @@ describe('SettingsAdminView receipt keywords', () => {
     } finally { wrapper.unmount(); refresh.mockRestore() }
   })
 
+  it.each([false, true])('allows an explicit empty repair of invalid grants, mobile=%s', async mobile => {
+    vi.mocked(getReimbursementDelegationSettings).mockResolvedValueOnce({
+      employeeUserIds: [], departmentIds: [], revision: 'invalid-v1', valid: false,
+    })
+    const pinia = adminPinia()
+    vi.spyOn(useAuthStore(pinia), 'refreshMe').mockResolvedValue(undefined)
+    const wrapper = mount(SettingsAdminView, {
+      props: { mobile }, global: { plugins: [pinia, ElementPlus], stubs: { RouterLink: true } },
+    })
+    try {
+      await flushPromises()
+      const card = wrapper.get('#reimbursement-delegation')
+      expect(card.text()).toContain('代报权限配置损坏')
+      expect(updateReimbursementDelegationSettings).not.toHaveBeenCalled()
+      const save = card.findAll('button').find(button => button.text() === '保存代报权限')!
+      await save.trigger('click')
+      await flushPromises()
+      expect(updateReimbursementDelegationSettings).toHaveBeenCalledWith({
+        employeeUserIds: [], departmentIds: [], revision: 'invalid-v1',
+      }, expect.any(AbortSignal))
+      expect(card.text()).not.toContain('代报权限配置损坏')
+      expect(save.attributes('disabled')).toBeDefined()
+    } finally { wrapper.unmount() }
+  })
+
   it.each([false, true])('keeps delegation edits and blocks stale saves until reload succeeds, mobile=%s', async mobile => {
     const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
     vi.mocked(updateReimbursementDelegationSettings).mockRejectedValueOnce({

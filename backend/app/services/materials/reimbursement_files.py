@@ -546,13 +546,13 @@ async def persist_draft_upload(
                 "pageCount": page_count,
             },
         }
-    elif manual_itinerary_association:
+    elif manual_itinerary_association or page_count > 1:
         metadata[MATERIAL_CLASSIFICATION_KEY] = {
             "status": "confirmed",
-            "kind": "itinerary",
+            "kind": attachment_kind.value,
             "reason": None,
             "pageCount": page_count,
-            "manualAssociation": True,
+            **({"manualAssociation": True} if manual_itinerary_association else {}),
         }
     cancelled = Event()
 

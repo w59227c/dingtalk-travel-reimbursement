@@ -389,6 +389,47 @@ def _add_active_file(
         return file.id
 
 
+@pytest.mark.parametrize("with_subsidy", [False, True])
+def test_incomplete_amount_counts_toward_limit_but_not_saved_totals(
+    client_factory, monkeypatch, with_subsidy
+):
+    _install_catalog(monkeypatch)
+    client = client_factory(auth_mock_enabled=True)
+    headers = {"X-CSRF-Token": mock_login(client)["csrfToken"]}
+    body = _input()
+    if not with_subsidy:
+        body["trip"] = None
+    body["items"][0]["amount"] = "999999999799.98" if with_subsidy else "999999999999.98"
+    body["items"].append({"category": "other", "description": "未填日期", "amount": "0.01"})
+    created = _create(client, headers, body)
+    assert created.status_code == 201, created.text
+    draft = created.json()["data"]
+    assert draft["totals"]["totalAmount"] == "999999999999.98"
+    assert draft["totals"]["receiptCount"] == 1
+    path = f"/api/reimbursements/drafts/{draft['id']}"
+    body["items"][1]["amount"] = "0.02"
+    update = {"expectedRevision": draft["revision"], "input": body}
+    rejected = client.put(path, headers=headers, json=update)
+    assert rejected.status_code == 422, rejected.text
+    assert rejected.json()["error"]["code"] == "REIMBURSEMENT_TOTAL_EXCEEDED"
+    assert client.get(path).json()["data"]["input"] == draft["input"]
+
+    # A previous version could already have saved the incomplete row over the cap.
+    with client.app.state.database_session_factory.begin() as database:
+        stored = database.get(ReimbursementDraft, draft["id"])
+        previous = json.loads(stored.input_json)
+        previous["items"][1]["amount"] = "0.02"
+        stored.input_json = json.dumps(previous)
+    reopened = client.get(path).json()["data"]
+    assert reopened["totals"]["totalExceeded"] is True
+    assert reopened["totals"]["totalAmount"] is None
+    assert reopened["input"]["items"][1]["amount"] == "0.02"
+    body["items"][1].update(amount="0.01", date="2026-09-02", displayDate="2026-09-02")
+    saved = client.put(path, headers=headers, json=update)
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["data"]["totals"]["totalAmount"] == "999999999999.99"
+
+
 def test_create_list_read_and_update_draft_are_persistent_and_canonical(
     client_factory,
     monkeypatch,

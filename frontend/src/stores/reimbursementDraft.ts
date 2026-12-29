@@ -1,6 +1,6 @@
 import axios from 'axios'
 import { defineStore } from 'pinia'
-import { computed, ref } from 'vue'
+import { computed, ref, shallowRef } from 'vue'
 
 import { apiErrorCode, apiErrorMessage, isDelegationContextError, withApiErrorRequestId } from '@/api/errors'
 import {
@@ -124,7 +124,7 @@ interface MutationOptions<T extends RevisionedResult> {
   reconcileReadback?: (draft: ReimbursementDraft, error: unknown) => T | undefined
 }
 
-function inputAfterRemovingFiles(input: ReimbursementDraftInput, ids: ReadonlySet<string>): ReimbursementDraftInput {
+export function inputAfterRemovingFiles(input: ReimbursementDraftInput, ids: ReadonlySet<string>): ReimbursementDraftInput {
   if (!ids.size) return input
   const retain = (id: string) => !ids.has(id)
   return {
@@ -199,6 +199,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
   const travelApprovalQueryWindow = ref<OaTravelApprovalQueryWindow | null>(null)
   const travelApprovalTemplateConfigVersion = ref<number | null>(null)
   const currentDraft = ref<ReimbursementDraft | null>(null)
+  const lastDetachedFileIds = shallowRef<ReadonlySet<string>>()
   const files = ref<ReimbursementDraftFile[]>([])
   const pendingUploads = ref<ReimbursementPendingUpload[]>([])
   const fileReadVersion = ref(0)
@@ -544,14 +545,18 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     draftId: string,
     revision: number,
     context: RequestContext,
+    detached?: ReadonlySet<string>,
   ): boolean {
     if (!accepts(context) || currentDraft.value?.id !== draftId) return false
     if (revision < currentDraft.value.revision) return false
     currentDraft.value = {
       ...currentDraft.value,
+      // The server detaches old references in the same transaction as the revision.
+      input: detached ? inputAfterRemovingFiles(currentDraft.value.input, detached) : currentDraft.value.input,
       status: 'DRAFT',
       revision,
     }
+    if (detached?.size) lastDetachedFileIds.value = detached
     return true
   }
 
@@ -1012,6 +1017,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
               || !['DRAFT', 'REVIEW_READY'].includes(readback.status))
           if (refreshed && readback && !(error instanceof UnconfirmedSaveConflict || error instanceof MaterialEditConflict) && !inputChanged
             && accepts(context) && intentVersion === currentIntentVersion) {
+            if (!conflict && removedFileIds.size) lastDetachedFileIds.value = removedFileIds
             const reconciled = options.reconcileReadback?.(readback, error)
             if (reconciled) return reconciled
           }
@@ -1103,7 +1109,10 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     context: RequestContext,
   ): void {
     if (result.draftId !== draftId) return
-    if (adoptFileRevision(draftId, result.revision, context)) upsertFile(result.file)
+    const previous = files.value.find(file => file.id === result.file.id)
+    const detached = previous && (previous.role !== result.file.role || previous.attachmentKind !== result.file.attachmentKind)
+      ? new Set([result.file.id]) : undefined
+    if (adoptFileRevision(draftId, result.revision, context, detached)) upsertFile(result.file)
   }
 
   async function reconcileUnconfirmedSave(
@@ -1430,7 +1439,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
       ),
       (result, draftId, context) => {
         if (result.draftId !== draftId) return
-        if (adoptFileRevision(draftId, result.revision, context)) {
+        if (adoptFileRevision(draftId, result.revision, context, new Set([result.deletedFileId]))) {
           files.value = files.value.filter((file) => file.id !== result.deletedFileId)
         }
       },
@@ -1447,8 +1456,8 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
       },
       (result, draftId, context) => {
         if (result.draftId !== draftId) return
-        if (adoptFileRevision(draftId, result.revision, context)) {
-          const removed = new Set(result.deletedFileIds)
+        const removed = new Set(result.deletedFileIds)
+        if (adoptFileRevision(draftId, result.revision, context, removed)) {
           files.value = files.value.filter((file) => !removed.has(file.id))
         }
       },
@@ -1690,6 +1699,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     reimbursementOptions.value = null
     clearTravelApprovals()
     currentDraft.value = null
+    lastDetachedFileIds.value = undefined
     files.value = []
     pendingUploads.value = []
     loadingCurrentDraft.value = false
@@ -1725,6 +1735,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     travelApprovalQueryWindow,
     travelApprovalTemplateConfigVersion,
     currentDraft,
+    lastDetachedFileIds,
     files,
     runningOcrFiles,
     pendingUploads,

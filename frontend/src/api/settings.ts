@@ -72,6 +72,7 @@ export interface ReimbursementDelegationSettings {
   employeeUserIds: string[]
   departmentIds: string[]
   revision: string
+  valid?: boolean
 }
 
 export async function getReimbursementDelegationSettings(signal?: AbortSignal): Promise<ReimbursementDelegationSettings> {

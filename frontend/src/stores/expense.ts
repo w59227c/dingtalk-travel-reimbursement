@@ -101,18 +101,10 @@ function legacyOriginalDetailsEdited(
     || (persisted.originalAmount ?? '') !== (candidate.originalAmount ?? '')
 }
 
-const TOTAL_LIMIT_ERROR = '报销金额合计不能超过 999999999999.99 元'
-
-export const useExpenseStore = defineStore('expense', () => {
-  const drafts = useReimbursementDraftStore()
-  const generalMode = computed(() => (drafts.currentDraft?.status === 'LOCKED'
-    ? drafts.currentDraft.kind : drafts.reimbursementKind) === 'general')
-  const generalSubjects = computed(() => drafts.reimbursementOptions?.subjectOptions ?? [])
-  const attendanceCalendar = ref<AttendanceCalendar>()
-  const manualProjectText = ref('')
-  const trip = reactive({
+function emptyTrip(tripType: TripType = 'business') {
+  return {
     relatedApprovalId: undefined as string | undefined,
-    tripType: 'business' as TripType,
+    tripType,
     startDate: '',
     startTime: '09:00',
     endDate: '',
@@ -122,7 +114,19 @@ export const useExpenseStore = defineStore('expense', () => {
     confirmedEffectiveDays: '',
     noSubsidyException: false,
     excludedPeriods: [] as ExcludedPeriodInput[],
-  })
+  }
+}
+
+const TOTAL_LIMIT_ERROR = '报销金额合计不能超过 999999999999.99 元'
+
+export const useExpenseStore = defineStore('expense', () => {
+  const drafts = useReimbursementDraftStore()
+  const generalMode = computed(() => (drafts.currentDraft?.status === 'LOCKED'
+    ? drafts.currentDraft.kind : drafts.reimbursementKind) === 'general')
+  const generalSubjects = computed(() => drafts.reimbursementOptions?.subjectOptions ?? [])
+  const attendanceCalendar = ref<AttendanceCalendar>()
+  const manualProjectText = ref('')
+  const trip = reactive(emptyTrip())
   const subsidyTrips = ref<TripInput[]>([])
   const pendingAdjustmentKeys = ref<string[]>([])
   const pendingAdjustmentGroups = computed(() => pendingAdjustmentKeys.value.length
@@ -241,7 +245,7 @@ export const useExpenseStore = defineStore('expense', () => {
     const sum = localExpenseCents.value + subsidyCents
     return sum > MAX_REIMBURSEMENT_CENTS ? null : centsToMoney(sum)
   })
-  const itemReadinessError = computed(() => {
+  const itemInputError = computed(() => {
     const unavailable = items.value.find(generalSubjectUnavailable)
     if (unavailable) return `“${unavailable.description || '本笔费用'}”的费用科目已停用，请重新选择`
     if (generalMode.value && items.value.some(item => !item.subjectValue)) {
@@ -262,8 +266,9 @@ export const useExpenseStore = defineStore('expense', () => {
     if (items.value.some((item) => !item.displayDate.trim() || !item.description.trim())) {
       return '请补全每条费用明细的日期说明和用途说明'
     }
-    return expenseLimitError.value
+    return ''
   })
+  const itemReadinessError = computed(() => itemInputError.value || expenseLimitError.value)
   function generalSubjectUnavailable(item: Pick<ExpenseItem, 'subjectValue'>): boolean {
     return generalMode.value && !snapshotLocked.value && Boolean(drafts.reimbursementOptions)
       && Boolean(item.subjectValue) && !generalSubjects.value.some(option => option.value === item.subjectValue)
@@ -271,7 +276,8 @@ export const useExpenseStore = defineStore('expense', () => {
 
   function invalidateCalculations(): void {
     totals.value = null
-    exceededTotal.value = null
+    // Approval sync can normalize editing defaults without changing the calculation input.
+    if (!calculationLimitError.value) exceededTotal.value = null
     calculatedSignature.value = ''
   }
 
@@ -397,6 +403,8 @@ export const useExpenseStore = defineStore('expense', () => {
     if (changed) subsidyTrips.value = nextTrips
     if (!nextTrips.length) {
       if (!changed) return
+      // A summary left after removing all approval rows would read back as a legacy single trip.
+      Object.assign(trip, emptyTrip(trip.tripType))
       invalidateCalculations()
       return
     }
@@ -864,7 +872,6 @@ export const useExpenseStore = defineStore('expense', () => {
     const version = ++calculationVersion
     calculatedSignature.value = ''
     subsidyPreviewFailures.value = new Set()
-    exceededTotal.value = null
     calculationError.value = ''
     if (includeSubsidy.value && (policyInputError.value || !payload || (Array.isArray(payload)
       && payload.length !== subsidyTrips.value.length))) {
@@ -874,11 +881,13 @@ export const useExpenseStore = defineStore('expense', () => {
         && !['project', 'internal', 'overseas'].includes(trip.tripType)) await refreshSubsidyPreviews(version)
       return
     }
-    if (itemReadinessError.value) {
+    if (itemInputError.value || localExpenseCents.value === null) {
       totals.value = null
       calculating.value = false
       return
     }
+    // Keep the saved limit warning for unchanged input until we can actually recalculate.
+    exceededTotal.value = null
     calculating.value = true
     const signature = calculationSignature(payload)
     const acceptsResult = () => version === calculationVersion && signature === calculationSignature(
@@ -1030,19 +1039,7 @@ export const useExpenseStore = defineStore('expense', () => {
     snapshotLocked.value = false
     legacySubsidyReviewRequired.value = false
     manualProjectText.value = ''
-    Object.assign(trip, {
-      relatedApprovalId: undefined,
-      tripType: 'business' as TripType,
-      startDate: '',
-      startTime: '09:00',
-      endDate: '',
-      endTime: '18:00',
-      policyConfirmed: false,
-      attendanceDates: undefined,
-      confirmedEffectiveDays: '',
-      noSubsidyException: false,
-      excludedPeriods: [],
-    })
+    Object.assign(trip, emptyTrip())
     subsidyTrips.value = []
     items.value = []
     dismissedOcrFileIds.value = []

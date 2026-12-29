@@ -16,7 +16,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
 import { getMe, prepareReimbursementContext } from '@/api/auth'
 import {
-  correctReimbursementDepartment, createReimbursementDraft, getReimbursementDraft, listReimbursementDraftFiles, replaceGeneralApprovals,
+  correctReimbursementDepartment, createReimbursementDraft, deleteReimbursementDraftFile, getReimbursementDraft, listReimbursementDraftFiles, replaceGeneralApprovals,
   replaceReimbursementRelatedApprovals, updateReimbursementDraft,
   updateReimbursementDraftFile, uploadReimbursementDraftFile,
 } from '@/api/reimbursements'
@@ -296,6 +296,55 @@ describe('ReimburseView concurrent writes', () => {
           other.map(({ processInstanceId }) => ({ ...selection, processInstanceId })),
         )
         expect(wrapper.text()).not.toContain('核对最新报销内容')
+      } finally { wrapper.unmount() }
+    },
+  )
+
+  it.each([false, true].flatMap(mobile => ['saved', 'lost deletion', 'lost approval', 'conflict'].map(outcome => ({ mobile, outcome }))))(
+    'checks a travel approval immediately after deleting a saved receipt, $outcome mobile=$mobile', async ({ mobile, outcome }) => {
+      vi.useFakeTimers()
+      const { readback } = savedExpenseReadbackFixture()
+      delete readback.items[0]!.sourceFileId
+      const input = { ...readback, companyValue: '', budgetCodeValue: '', accountingSourceVerified: false,
+        items: [...noSubsidyReceiptInputFixture().items, ...readback.items] }
+      server.draft = reimbursementDraftFixture({ input })
+      vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+      vi.mocked(deleteReimbursementDraftFile).mockImplementationOnce(async (draftId, deletedFileId, revision) => {
+        server.files = []
+        server.draft = { ...server.draft, revision: revision + 1, input: { ...input, items: readback.items } }
+        if (outcome === 'lost deletion') throw new Error('删除响应丢失')
+        return { draftId, deletedFileId, revision: revision + 1 }
+      })
+      vi.mocked(replaceReimbursementRelatedApprovals).mockImplementationOnce(async (_id, revision) => {
+        const saved = structuredClone(readback)
+        if (outcome === 'conflict') saved.items[0]!.amount = '99.00'
+        server.draft = { ...server.draft, revision: revision + 1, input: saved,
+          relatedApprovals: [linkedApproval], relatedApprovalCount: 1 }
+        if (outcome === 'lost approval' || outcome === 'conflict') throw new Error('审批响应丢失')
+        return server.draft
+      })
+      const { wrapper, expense, drafts } = await mountView(undefined, true, mobile)
+      try {
+        if (mobile) await wrapper.findAll('.mobile-step-nav button').at(-2)!.trigger('click')
+        expense.items[1]!.description = '待保存的另一笔费用'
+        const row = wrapper.get(mobile ? '.expense-mobile-card' : '.expense-table-row')
+        await row.findAll('button').find(button => button.text() === '删除')!.trigger('click')
+        await flushPromises()
+        expect(deleteReimbursementDraftFile).toHaveBeenCalledOnce()
+        expect(expense.items).toHaveLength(1)
+        if (mobile) await wrapper.findAll('.mobile-step-nav button')[0]!.trigger('click')
+        const selector = wrapper.getComponent(TravelApprovalSelectorStub)
+        expect(selector.props('busy')).toBe(false)
+        selector.vm.$emit('update:modelValue', [selection])
+        await flushPromises()
+        expect(replaceReimbursementRelatedApprovals).toHaveBeenCalledWith('draft-1', 2, [selection], expect.anything())
+        expect(updateReimbursementDraft).not.toHaveBeenCalled()
+        expect(drafts.currentDraft?.revision).toBe(3)
+        expect(expense.items[0]).toMatchObject({ amount: '44.80', description: '待保存的另一笔费用' })
+        expect(wrapper.text().includes('核对最新报销内容')).toBe(outcome === 'conflict')
+        await vi.advanceTimersByTimeAsync(650)
+        expect(updateReimbursementDraft).toHaveBeenCalledTimes(outcome === 'conflict' ? 0 : 1)
+        expect(server.draft.input.items[0]?.amount).toBe(outcome === 'conflict' ? '99.00' : '44.80')
       } finally { wrapper.unmount() }
     },
   )

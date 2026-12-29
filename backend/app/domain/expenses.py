@@ -41,17 +41,21 @@ class ExpenseTotals:
         }
 
 
+def require_total_within_limit(amount: Decimal) -> None:
+    if amount > MAX_REIMBURSEMENT_AMOUNT:
+        raise ApiError(
+            "REIMBURSEMENT_TOTAL_EXCEEDED",
+            f"报销金额合计不能超过 {MAX_REIMBURSEMENT_AMOUNT} 元",
+            422,
+        )
+
+
 def calculate_expense_totals(
     items: list[ExpenseLineBase],
     subsidy: SubsidyCalculation | list[SubsidyCalculation] | tuple[SubsidyCalculation, ...] | None,
 ) -> ExpenseTotals:
     expense_sum = sum((item.amount for item in items), Decimal("0.00"))
-    if expense_sum > MAX_REIMBURSEMENT_AMOUNT:
-        raise ApiError(
-            "REIMBURSEMENT_TOTAL_EXCEEDED",
-            "报销金额合计不能超过 999999999999.99 元",
-            422,
-        )
+    require_total_within_limit(expense_sum)
     expense_total = quantize_money(expense_sum)
     subsidies = (
         []
@@ -60,12 +64,7 @@ def calculate_expense_totals(
     )
     subsidy_total = quantize_money(sum((item.total for item in subsidies), Decimal("0.00")))
     combined_total = expense_total + subsidy_total
-    if combined_total > MAX_REIMBURSEMENT_AMOUNT:
-        raise ApiError(
-            "REIMBURSEMENT_TOTAL_EXCEEDED",
-            "报销金额合计不能超过 999999999999.99 元",
-            422,
-        )
+    require_total_within_limit(combined_total)
     total_amount = quantize_money(combined_total)
     receipt_count = sum(item.receipt_count for item in items)
     return ExpenseTotals(

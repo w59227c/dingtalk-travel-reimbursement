@@ -15,12 +15,14 @@ from fastapi.testclient import TestClient
 
 from app.api import reimbursement_files, reimbursement_submissions, reimbursements
 from app.integrations.dingtalk.workflow import FormOption
+from app.models.setting import Setting
 from app.services import dingtalk
 from app.services.reimbursement import (
     reimbursement_approval_scope,
     reimbursement_drafts,
     reimbursement_options_reader,
 )
+from app.services.reimbursement.reimbursement_delegation_policy import _policy_key
 from tests.helpers.general_oa import (
     GeneralWorkflow,
     configure_profiles,
@@ -195,6 +197,34 @@ def test_options_recheck_reimbursement_grants_after_refresh(delegation_api, monk
 def _assert_error(response: httpx.Response, status: int, code: str) -> None:
     assert response.status_code == status, response.text
     assert response.json()["error"]["code"] == code
+
+
+def test_invalid_grants_allow_personal_login_and_revision_checked_admin_repair(delegation_api):
+    client, _ = delegation_api.connect()
+    state = client.app.state
+    key = _policy_key(state.settings.dingtalk_corp_id)
+    with state.database_session_factory.begin() as database:
+        database.add(Setting(key=key, value="{}"))
+
+    operator, session = delegation_api.connect(OPERATOR)
+    admin, admin_session = delegation_api.connect(ADMIN)
+    for user, login in ((operator, session), (admin, admin_session)):
+        assert not login.get("canDelegateReimbursements")
+        assert user.get("/api/me").status_code == 200
+        _assert_error(_context(user, login, EMPLOYEE), 503, "REIMBURSEMENT_DELEGATION_INVALID")
+    assert operator.get(ADMIN_GRANTS).status_code == 403
+    broken = admin.get(ADMIN_GRANTS).json()["data"]
+    assert broken["valid"] is False
+    assert broken["employeeUserIds"] == broken["departmentIds"] == []
+    with state.database_session_factory.begin() as database:
+        database.get(Setting, key).value = "invalid"
+    stale = _write_grants(admin, admin_session, revision=broken["revision"])
+    _assert_error(stale, 409, "SETTINGS_REVISION_CONFLICT")
+    assert _write_grants(admin, admin_session).status_code == 200
+    assert admin.get(ADMIN_GRANTS).json()["data"]["valid"] is True
+    _assert_error(_context(operator, session, EMPLOYEE), 403, "REIMBURSEMENT_DELEGATION_FORBIDDEN")
+    assert _write_grants(admin, admin_session, employees=(OPERATOR,)).status_code == 200
+    assert _context(operator, session, EMPLOYEE).status_code == 200
 
 
 def test_delegation_defaults_to_denied_even_for_a_system_administrator(delegation_api):

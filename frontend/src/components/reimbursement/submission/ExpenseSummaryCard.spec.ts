@@ -10,6 +10,7 @@ import { useExpenseStore } from '@/stores/expense'
 import { useReimbursementDraftStore } from '@/stores/reimbursementDraft'
 import type { CalculatedDraftFixture } from '@/tests/fixtures/reimbursements'
 import type { ReimbursementDraft } from '@/types/reimbursements'
+import MobileStepFooter from '../workspace/MobileStepFooter.vue'
 import ExpenseSummaryCard from './ExpenseSummaryCard.vue'
 
 function draft(): CalculatedDraftFixture {
@@ -404,6 +405,45 @@ describe('ExpenseSummaryCard', () => {
       await nextTick()
       expect(wrapper.get('.grand-total').text()).toContain('¥0.00')
       expect(wrapper.find('.el-alert').exists()).toBe(false)
+    } finally { wrapper.unmount() }
+  })
+
+  it.each([false, true])('keeps the saved limit warning when an incomplete row blocks recalculation, mobile=%s', async mobile => {
+    const saved: ReimbursementDraft = draft()
+    saved.input.items = [{
+      category: 'other', date: null, displayDate: '', description: '合成待补费用',
+      amount: '999999999800.00', receiptCount: 1,
+    }]
+    saved.input.trips = [{
+      relatedApprovalId: 'synthetic-trip', tripType: 'business',
+      startDate: '2026-09-01', startTime: '09:00', endDate: '2026-09-02', endTime: '18:00',
+    }]
+    saved.totals = {
+      totalExceeded: true, totalAmount: null, uppercaseAmount: null, expenseTotal: '0.00',
+      subsidyTotal: '200.00', receiptCount: 0,
+      subsidy: { tripType: 'business', calendarDays: 2, effectiveDays: '2', dailyRate: '100.00', total: '200.00' },
+    }
+    useReimbursementDraftStore().currentDraft = saved
+    const expense = useExpenseStore()
+    expense.hydrateFromDraft(saved, [])
+    const calculate = vi.spyOn(expenseApi, 'calculateTotals').mockRejectedValue(new Error('未完成行不能重算'))
+    const global = { plugins: [ElementPlus] }
+    const wrapper = mobile ? mount(MobileStepFooter, {
+      global, props: { steps: ['费用', '核对'], current: 0, readonly: false, canReplace: false,
+        replacing: false, submitting: false, submitReason: '' },
+    }) : mount(ExpenseSummaryCard, { global })
+    try {
+      const total = wrapper.get(mobile ? '.mobile-footer-total strong' : '.grand-total strong')
+      expect(total.text()).toBe('超出上限')
+      expense.syncSubsidyApprovals([
+        { processInstanceId: 'synthetic-trip', startDate: '2026-09-01', endDate: '2026-09-02' },
+      ])
+      await expense.refreshCalculations()
+      expect(calculate).not.toHaveBeenCalled()
+      expect(total.text()).toBe('超出上限')
+      expense.items[0]!.amount = '999999999799.99'
+      await nextTick()
+      expect(total.text()).toBe('待计算')
     } finally { wrapper.unmount() }
   })
 

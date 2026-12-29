@@ -79,7 +79,7 @@ def _verify_token(
 
 
 def can_delegate_reimbursements(database: Session, record: UserSession) -> bool:
-    policy = get_delegation_policy(database, record.corp_id)
+    policy = get_delegation_policy(database, record.corp_id, allow_invalid=True)
     return policy.permits(record.dingtalk_user_id, session_directory_department_ids(record))
 
 

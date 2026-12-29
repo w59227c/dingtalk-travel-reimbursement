@@ -34,6 +34,7 @@ def normalize_grant_ids(values: Iterable[str]) -> tuple[str, ...]:
 class DelegationPolicy:
     employee_user_ids: tuple[str, ...] = ()
     department_ids: tuple[str, ...] = ()
+    invalid_revision: str | None = None
 
     def serialize(self) -> str:
         return json.dumps(
@@ -43,13 +44,14 @@ class DelegationPolicy:
 
     @property
     def revision(self) -> str:
-        return hashlib.sha256(self.serialize().encode()).hexdigest()
+        return self.invalid_revision or hashlib.sha256(self.serialize().encode()).hexdigest()
 
     def as_dict(self) -> dict[str, object]:
         return {
             "employeeUserIds": list(self.employee_user_ids),
             "departmentIds": list(self.department_ids),
             "revision": self.revision,
+            "valid": self.invalid_revision is None,
         }
 
     def permits(self, user_id: str, department_ids: Iterable[str]) -> bool:
@@ -62,7 +64,9 @@ def _policy_key(corp_id: str) -> str:
     return f"reimbursement_delegation:{hashlib.sha256(corp_id.encode()).hexdigest()}"
 
 
-def get_delegation_policy(database: Session, corp_id: str) -> DelegationPolicy:
+def get_delegation_policy(
+    database: Session, corp_id: str, *, allow_invalid: bool = False
+) -> DelegationPolicy:
     row = database.get(Setting, _policy_key(corp_id), populate_existing=True)
     if row is None:
         return DelegationPolicy()
@@ -78,6 +82,9 @@ def get_delegation_policy(database: Session, corp_id: str) -> DelegationPolicy:
             raise ValueError
         return DelegationPolicy(normalize_grant_ids(employees), normalize_grant_ids(departments))
     except (KeyError, TypeError, ValueError):
+        # Only personal login and the admin editor may see a denied, repairable policy.
+        if allow_invalid:
+            return DelegationPolicy(invalid_revision=hashlib.sha256(row.value.encode()).hexdigest())
         raise ApiError(
             "REIMBURSEMENT_DELEGATION_INVALID",
             "代报授权配置无效，请联系管理员",
@@ -95,7 +102,7 @@ def update_delegation_policy(
     database.rollback()
     database.connection().exec_driver_sql("BEGIN IMMEDIATE")
     try:
-        current = get_delegation_policy(database, corp_id)
+        current = get_delegation_policy(database, corp_id, allow_invalid=True)
         if current == proposed:
             database.rollback()
             return current

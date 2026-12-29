@@ -33,7 +33,7 @@ defineEmits<{ change: [value: unknown] }>()
         :disabled="disabled"
         :loading="loading"
         :filterable="generalMode"
-        :popper-class="cardLayout ? 'expense-card-category-options' : undefined"
+        :popper-class="cardLayout ? 'expense-category-options' : undefined"
         class="expense-category-select"
         @update:model-value="$emit('change', $event)"
       >
@@ -76,13 +76,4 @@ defineEmits<{ change: [value: unknown] }>()
 .mobile-expense-title > .expense-category-control { flex: 1 1 100%; min-width: 0; }
 .mobile-expense-title .expense-category-select { max-inline-size: 176px; }
 .mobile-expense-category-review { flex-basis: 100%; }
-:global(.el-select__popper.expense-card-category-options) { max-inline-size: calc(100vw - 24px); }
-:global(.expense-card-category-options .el-select-dropdown__item) {
-  height: auto;
-  min-height: 34px;
-  padding-block: 7px;
-  line-height: 20px;
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
 </style>

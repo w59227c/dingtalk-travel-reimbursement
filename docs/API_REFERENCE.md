@@ -35,7 +35,7 @@
 | `POST /api/me/department/for-general-reimbursement` | 普通费用首次填写时，校验本人当前有效部门并更新 Session 的办理部门。已有其他部门的当前单时，使用原单部门更正接口 |
 | `POST /api/me/department/from-travel-approval` | 传 `processInstanceId`、`profileKey` 和 `queryWindow`，按核验后的出差审批确定办理部门。返回 `selectionRequired=true` 时，从 `departments` 选择部门，带上 `selectedDepartmentId` 再请求。代报时返回更新后的办理上下文 |
 | `GET /api/admin/reimbursement-statistics?month=YYYY-MM` | 仅管理员。按上海时间查询本企业当月成功提交的报销。返回 `month` 和 `travel`（差旅）、`general`（普通费用）、`total`（合计），各含去重报销人数 `people` 和单量 `count`。合计人数跨类型去重，无记录返回零，月份无效返回 422 |
-| `GET/PUT /api/admin/reimbursement-delegation` | 读取或按 revision 写入企业的员工及直接部门代报授权 |
+| `GET/PUT /api/admin/reimbursement-delegation` | 按企业读取或保存员工及直接部门代报授权。配置损坏时管理员读取到 `valid=false`、空名单和原配置的 `revision`，用该版本作为 `expectedRevision` 重新保存。修复前代报请求返回 `503 / REIMBURSEMENT_DELEGATION_INVALID` |
 | `GET /api/settings` | 登录员工读取报销计算设置 |
 | `GET/PUT /api/admin/settings` | 读取或按 revision 保存系统设置、当前企业的额外管理员员工和直接部门 |
 | `GET /api/admin/directory/departments` | 系统管理员读取企业的部门目录和同步状态，无成功目录时 `items` 为 `null` |
@@ -115,7 +115,7 @@
 
 差旅草稿 PUT 可以保留原关联中已经停用的公司或预算，以便先保存费用再重选审批。公司、预算和项目以服务端已保存的关联为准。仅修改这些输入字段不能更换财务选项。
 
-若 `DRAFT` 或 `REVIEW_READY` 的原有费用仍合法，但重算补助使整单超限，读取详情、通过 `reuseExisting` 复用已有单据、恢复失败单及重试恢复时均保留真实版本、输入和分项金额，返回 `totals.totalExceeded=true`，`totalAmount` 和 `uppercaseAmount` 均为 `null`。恢复中仍以 `recoveryPending` 限制编辑。合计仍超限时保存、Excel 与票据汇总预览、复核和提交均拒绝。正常及已锁定响应格式不变。
+保存草稿时，已填金额（含未完成行）与可计算的补助合计超限返回 `422 / REIMBURSEMENT_TOTAL_EXCEEDED`。若历史未完成行或补助调标使 `DRAFT` 或 `REVIEW_READY` 超限，读取详情、通过 `reuseExisting` 复用已有单据、恢复失败单及重试恢复时均保留真实版本、输入和分项金额，返回 `totals.totalExceeded=true`，`totalAmount` 和 `uppercaseAmount` 均为 `null`。恢复中仍以 `recoveryPending` 限制编辑。合计仍超限时保存、Excel 与票据汇总预览、复核和提交均拒绝。正常及已锁定响应格式不变。
 
 差旅可编辑草稿的 `input.editingState` 可含严格布尔值 `legacySubsidyReviewRequired`，为 `false` 时省略。其 `trip` 和 `trips[]` 可含 `pendingAttendanceDates`，最多 3,660 个日期，空时省略。申请补助且仍需核对旧稿或出勤时，预览、复核和新提交返回 `409 / REIMBURSEMENT_DRAFT_NOT_READY`。确认没有出勤的 `attendanceDates: []` 仍须保留。
 
@@ -162,7 +162,7 @@ OCR 请求体可传严格布尔值 `allowUploadOverlap: true`，仅供本批新�
 }
 ```
 
-`reason` 和 `pageCount` 可为 `null`。可选的 `reasonCode` 区分需上传单页票据的 `single_page_required` 和未读全、可重试的 `incomplete_read`。状态转换与重识别规则见[文件角色、预览和保存位置](TECHNICAL_REFERENCE.md#文件角色预览和保存位置)。识别失败保存原请求编号，普通 OCR 从 `ocrResult.error.requestId` 回读，分类失败从 `materialClassification.error.requestId` 回读。已进入执行的请求中断时沿用同一编号。
+`reason` 和 `pageCount` 可为 `null`。指定用途上传多页 PDF 时，`materialClassification` 返回 `status=confirmed`、指定的 `kind` 和已验证的 `pageCount`。历史文件可能缺少页数，改为票据时仍复验原件。可选的 `reasonCode` 区分需上传单页票据的 `single_page_required` 和未读全、可重试的 `incomplete_read`。状态转换与重识别规则见[文件角色、预览和保存位置](TECHNICAL_REFERENCE.md#文件角色预览和保存位置)。识别失败保存原请求编号，普通 OCR 从 `ocrResult.error.requestId` 回读，分类失败从 `materialClassification.error.requestId` 回读。已进入执行的请求中断时沿用同一编号。
 
 材料 PATCH 支持 `materialEdits`。上传或编辑的响应丢失时，读取当前草稿和文件确认结果。对比实际文件修改和费用引用，发现真实冲突时要求重新核对。服务端按当前或同时更新的材料用途校验字段，并沿用草稿 revision 检查。人工编辑保存在 OCR JSON 的独立内部键中，文件响应以 `materialEdits` 返回，OCR 重新识别和中断恢复保留同用途下的修正。改用途清理旧用途字段。明确清空的字段用 `null` 表示，空明细集合可清除已识别的逐条数据。人工元数据用于展示和核对，费用计算和最终材料仍使用已保存的费用字段及原件，自动匹配继续依据原始识别证据。运单识别输出独立的 `waybillDetails`，包含可选抬头字段及逐条运单，有原生文字的续页可沿用已确认的运单表格信息。明确用途的运单未提取到字段时保留识别失败状态，原件仍可关联。
 

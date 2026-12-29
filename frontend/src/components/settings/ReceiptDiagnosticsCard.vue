@@ -50,10 +50,8 @@ function diagnosticWarningMessage(code: string): string {
   return diagnosticWarningMessages.get(code) ?? expenseReviewHintForWarning(code)?.[1] ?? '识别结果需核对，请对照原件'
 }
 const materialNames: Record<string, string> = {
+  ...attachmentKindLabels,
   expense: '费用票据',
-  itinerary: attachmentKindLabels.itinerary,
-  payment_proof: attachmentKindLabels.payment_proof,
-  hotel_bill: attachmentKindLabels.hotel_bill,
   unknown: '用途待确认',
 }
 

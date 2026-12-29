@@ -106,6 +106,18 @@ describe.each([false, true])('receipt diagnostic card mobile=%s', (mobile) => {
     expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:test')
   })
 
+  it('shows the recognized waybill purpose even without an expense category', async () => {
+    vi.mocked(diagnoseReceipt).mockResolvedValueOnce({ ...report, recognition: {
+      diagnostic: report.recognition.diagnostic,
+      _materialClassification: { kind: 'waybill', reason: null, pageCount: 1 },
+    } })
+    const wrapper = card()
+    await choose(wrapper)
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.text()).toContain('识别用途：运单明细')
+  })
+
   it('rejects invalid input and reports errors without a false empty result', async () => {
     const wrapper = card()
     await wrapper.get('form').trigger('submit')

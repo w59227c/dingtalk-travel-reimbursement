@@ -98,11 +98,6 @@ export function useExpenseEditorUploads(form: ExpenseItemForm, uploads: EditorUp
       (event.target as HTMLInputElement).value = ''
       return
     }
-    if (((event.target as HTMLInputElement).files?.length ?? 0) + editor.receiptAttachmentFileIds.length > MAX_EXPENSE_MATERIALS_PER_KIND) {
-      (event.target as HTMLInputElement).value = ''
-      shortNotice.warning(manualReceiptLimitMessage)
-      return
-    }
     try {
       await onDurableSelection(event, 'other', false, { manualReceiptTarget: target })
     } catch (error) {
@@ -151,14 +146,14 @@ export function useExpenseEditorUploads(form: ExpenseItemForm, uploads: EditorUp
 
   function checkUpload(options: DurableSelectionOptions, retry: boolean): { error?: string; slots?: number } {
     const { manualReceiptTarget, target, manualItineraryAssociation, itineraryEditorRevision } = options
-    if (manualReceiptTarget && retry) {
+    if (manualReceiptTarget) {
       if (manualReceiptTarget.draftId !== drafts.currentDraft?.id) {
         return { error: '报销表单已变化，请在当前手工费用中重新选择文件' }
       }
-      if (acceptsManualReceiptTarget(manualReceiptTarget)
-        && editor.receiptAttachmentFileIds.length >= MAX_EXPENSE_MATERIALS_PER_KIND) {
-        return { error: `${manualReceiptLimitMessage}。请先取消一份关联，或移除此失败项。` }
-      }
+      if (!acceptsManualReceiptTarget(manualReceiptTarget)) return {}
+      const slots = MAX_EXPENSE_MATERIALS_PER_KIND - editor.receiptAttachmentFileIds.length
+      if (slots > 0) return { slots }
+      return { error: retry ? `${manualReceiptLimitMessage}。请先取消一份关联，或移除此失败项。` : manualReceiptLimitMessage }
     }
     if (target && !materialPicker.proof.acceptsUploadTarget(target)) {
       return { error: '费用或报销表单已变化，请在当前费用下重新选择证明材料' }

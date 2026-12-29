@@ -111,6 +111,15 @@ html .el-select-dropdown__item.is-selected {
   background: var(--el-color-primary-light-9);
   box-shadow: inset 2px 0 var(--expense-action-color);
 }
+.el-select__popper.expense-category-options { max-inline-size: calc(100vw - 24px); }
+.expense-category-options .el-select-dropdown__item {
+  height: auto;
+  min-height: 34px;
+  padding-block: 7px;
+  line-height: 20px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 html .el-tabs__item.is-active { color: var(--expense-info-text-color); }
 html .el-tabs__item:hover:not(.is-active, .is-disabled) { color: var(--expense-action-hover-color); }
 html .el-pager li.is-active {

@@ -28,7 +28,9 @@ export function apiErrorCode(error: unknown): string | null {
 
 export function isDelegationContextError(error: unknown): boolean {
   const code = apiErrorCode(error)
-  return code === 'REIMBURSEMENT_DELEGATION_FORBIDDEN' || code === 'REIMBURSEMENT_CONTEXT_INVALID'
+  return code === 'REIMBURSEMENT_DELEGATION_FORBIDDEN'
+    || code === 'REIMBURSEMENT_DELEGATION_INVALID'
+    || code === 'REIMBURSEMENT_CONTEXT_INVALID'
 }
 
 const expectedInputErrorCodes = new Set([

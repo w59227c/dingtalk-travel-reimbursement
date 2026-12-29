@@ -26,7 +26,7 @@ from app.services.materials.reimbursement_evidence import validate_draft_file_re
 from app.services.materials.reimbursement_files import recognize_draft_file
 from app.services.reimbursement.reimbursement_drafts import DraftActor
 from tests.conftest import mock_login
-from tests.helpers.materials import insert_draft, material_draft_input
+from tests.helpers.materials import insert_draft, material_draft_input, upload_file
 from tests.helpers.receipts import named_image_bytes, upload_image_bytes
 from tests.ocr.test_itinerary_ocr import _digital_pdf
 
@@ -936,16 +936,35 @@ def test_manual_confirmation_same_other_value_clears_pending_and_prevents_reclas
     assert retry.status_code == 409
 
 
-def test_multi_page_material_cannot_be_manually_promoted_to_expense(client_factory, tmp_path):
+@pytest.mark.parametrize("kind", ["auto", "payment_proof", "other"])
+def test_multi_page_material_cannot_be_manually_promoted_to_expense(client_factory, tmp_path, kind):
     client = client_factory(auth_mock_enabled=True)
     csrf = str(mock_login(client)["csrfToken"])
     draft_id = insert_draft(client)
     stored = _digital_pdf(tmp_path / "multi.pdf", ("", ""))
-    uploaded = _auto_upload(
-        client, csrf, draft_id, content=stored.path.read_bytes(), name="multi.pdf"
+    response = upload_file(
+        client,
+        csrf,
+        draft_id,
+        revision=1,
+        content=stored.path.read_bytes(),
+        name="multi.pdf",
+        role="ATTACHMENT_ONLY",
+        auto_classify=kind == "auto",
+        attachment_kind="other" if kind == "auto" else kind,
+        upload_operation_id=None if kind == "auto" else "b" * 32,
     )
-    file_id = uploaded["file"]["id"]
-    assert uploaded["file"]["materialClassification"]["pageCount"] == 2
+    assert response.status_code == 201, response.text
+    uploaded = response.json()["data"]["file"]
+    file_id = uploaded["id"]
+    classification = uploaded["materialClassification"]
+    assert classification["pageCount"] == 2
+    if kind != "auto":
+        assert classification["status"] == "confirmed"
+        assert classification["kind"] == kind
+        assert uploaded["ocrStatus"] == "NOT_REQUESTED"
+    listed = client.get(f"/api/reimbursements/drafts/{draft_id}/files")
+    assert listed.json()["data"]["items"] == [uploaded]
     response = client.patch(
         f"/api/reimbursements/drafts/{draft_id}/files/{file_id}",
         headers={"X-CSRF-Token": csrf},

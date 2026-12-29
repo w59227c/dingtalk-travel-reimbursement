@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
+from threading import Event
 
 import pytest
+from sqlalchemy import event
 
 from app.core.errors import ApiError
 from app.integrations.dingtalk.workflow import (
@@ -212,6 +215,26 @@ def test_removing_exclusions_works_when_directory_is_incomplete_and_retains_miss
     assert result.json()["data"]["excludedTemplates"][0]["processCode"] == "PROC-00"
     assert save_policy(admin, []).status_code == 200
     assert workflow.directory_reads == before
+
+
+def test_directory_cache_and_policy_writes_allow_event_loop_progress(admin):
+    loop = admin.portal.call(asyncio.get_running_loop)
+    progress = []
+
+    def before_write(_conn, _cursor, statement, *_args):
+        if statement.startswith("INSERT INTO settings "):
+            completed = Event()
+            loop.call_soon_threadsafe(completed.set)
+            progress.append(completed.wait(timeout=2))
+
+    engine = admin.app.state.database_engine
+    event.listen(engine, "before_cursor_execute", before_write)
+    try:
+        assert admin.post("/api/admin/general-approval-query-templates").status_code == 200
+        assert save_policy(admin, ["PROC-00"]).status_code == 200
+    finally:
+        event.remove(engine, "before_cursor_execute", before_write)
+    assert progress == [True, True]
 
 
 def test_setting_revision_prevents_overwriting_and_repeated_save_is_idempotent(admin):

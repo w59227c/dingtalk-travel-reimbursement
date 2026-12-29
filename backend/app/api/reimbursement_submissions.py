@@ -138,13 +138,24 @@ async def submit_reimbursement(
 
     normalized_key = _normalized_idempotency_key(idempotency_key)
     actor = draft_actor(current)
-    existing = find_owned_submission_for_draft(
-        database,
-        actor=actor,
-        draft_id=draft_id,
-    )
+
+    def existing_submission() -> dict[str, object] | None:
+        task = find_owned_submission_for_draft(database, actor=actor, draft_id=draft_id)
+        return success(_submission_data(database, task)) if task is not None else None
+
+    existing = existing_submission()
     if existing is not None:
-        return success(_submission_data(database, existing))
+        return existing
+
+    async def recover_concurrent_submission(error: ApiError) -> dict[str, object]:
+        # A concurrent submit can lock the draft after the first lookup, before
+        # the final CAS. Read the committed task under the same actor's scope.
+        if error.code in {"REIMBURSEMENT_DRAFT_LOCKED", "REIMBURSEMENT_DRAFT_REVISION_CONFLICT"}:
+            database.rollback()
+            result = await run_in_threadpool(existing_submission)
+            if result is not None:
+                return result
+        raise error
 
     settings = request.app.state.settings
     if not settings.dingtalk_oa_worker_enabled:
@@ -168,7 +179,10 @@ async def submit_reimbursement(
         # another tab logs out before the later live-session check.
         preferred_department_id = current.record.current_department_id
     draft = require_owned_draft(database, draft_id=draft_id, actor=actor)
-    require_submission_revision(draft, expected_revision=body.expected_revision)
+    try:
+        require_submission_revision(draft, expected_revision=body.expected_revision)
+    except ApiError as error:
+        return await recover_concurrent_submission(error)
     draft_kind = draft.kind
     # Verify the live OA schemas before producing an immutable snapshot or
     # locking the draft. The helper persists DRIFTED so every session stops
@@ -213,14 +227,6 @@ async def submit_reimbursement(
             union_id=operator.union_id,
             department_id=departments[0].id,
         )
-    await verify_delegated_saved_approvals(
-        database,
-        request.app.state.dingtalk_workflow,
-        actor=actor,
-        draft_id=draft_id,
-        expected_revision=body.expected_revision,
-    )
-    database.rollback()
 
     async def verify_approvals(snapshot: ReimbursementSnapshot, deadline: float) -> None:
         async with general_approval_deadline(deadline):
@@ -281,7 +287,18 @@ async def submit_reimbursement(
             )
             return success(_submission_data(writer, submission))
 
-    return await run_in_threadpool(prepare_and_lock)
+    try:
+        await verify_delegated_saved_approvals(
+            database,
+            workflow,
+            actor=actor,
+            draft_id=draft_id,
+            expected_revision=body.expected_revision,
+        )
+        database.rollback()
+        return await run_in_threadpool(prepare_and_lock)
+    except ApiError as error:
+        return await recover_concurrent_submission(error)
 
 
 @router.get(

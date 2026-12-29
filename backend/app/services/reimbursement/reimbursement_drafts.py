@@ -18,7 +18,7 @@ from starlette.concurrency import run_in_threadpool
 from app.core.config import Settings
 from app.core.errors import ApiError
 from app.domain.categories import ExpenseCategory
-from app.domain.expenses import calculate_expense_totals
+from app.domain.expenses import calculate_expense_totals, require_total_within_limit
 from app.domain.money import money_string
 from app.integrations.dingtalk.client import DINGTALK_ACCESS_CONFIGURATION_ERRORS
 from app.integrations.dingtalk.workflow import DingTalkWorkflowClient, FormOption
@@ -1458,14 +1458,16 @@ def _calculate_input(
     allow_partial: bool = True,
     read_for_correction: bool = False,
 ) -> DraftCalculation:
+    incomplete_amount = Decimal("0.00")
     if allow_partial:
-        # Keep unfinished rows in the saved input, but count only complete amounts.
+        # Incomplete rows count toward the save limit but not the workbook totals.
         complete = []
         for item in draft_input.items:
             try:
                 complete.append(_workbook_item(item))
             except ValueError:
-                continue
+                if item.amount is not None:
+                    incomplete_amount += item.amount
     else:
         complete = require_complete_draft_input(draft_input)
     subsidies = []
@@ -1479,12 +1481,14 @@ def _calculate_input(
         if not allow_partial:
             raise
     try:
-        totals = calculate_expense_totals(complete, subsidies).as_api_dict()
+        calculated = calculate_expense_totals(complete, subsidies)
+        require_total_within_limit(calculated.total_amount + incomplete_amount)
+        totals = calculated.as_api_dict()
     except ApiError as error:
-        # A new daily rate can put a previously saved draft over the cap.
+        # A rate change or an older save with unfinished rows can exceed the cap.
         # Reopening or restoring saved input can show the parts for correction.
         # User edits, previews, review and locking still require a valid total.
-        if not read_for_correction or not subsidies or error.code != "REIMBURSEMENT_TOTAL_EXCEEDED":
+        if not read_for_correction or error.code != "REIMBURSEMENT_TOTAL_EXCEEDED":
             raise
         totals = calculate_expense_totals(complete, None).as_api_dict()
         totals.update(

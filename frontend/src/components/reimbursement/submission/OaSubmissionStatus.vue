@@ -33,12 +33,8 @@ const compactSubmissionNotice = computed(() => {
     } as const
   }
 
-  if (!record && submission.requestAction === 'discover' && submission.requestError) {
-    return { kind: 'lookup', title: submission.requestError } as const
-  }
-
-  if (!record && submission.requestAction === 'retry' && submission.requestError) {
-    return { kind: 'post', title: submission.requestError } as const
+  if (!record && submission.requestError) {
+    return { kind: 'request', title: submission.requestError, action: submission.requestAction } as const
   }
 
   if (record?.status === 'FAILED_RETRYABLE') {
@@ -83,8 +79,8 @@ async function retrySubmissionRecovery(): Promise<void> {
   <ActionableAlert
     v-if="compactSubmissionNotice"
     :message="compactSubmissionNotice.title"
-    :omit-retry-hint="compactSubmissionNotice.kind === 'lookup' || compactSubmissionNotice.kind === 'post'"
-    :type="['lookup', 'post', 'final'].includes(compactSubmissionNotice.kind) ? 'error' : 'warning'"
+    :omit-retry-hint="compactSubmissionNotice.kind === 'request' && !!compactSubmissionNotice.action"
+    :type="['request', 'final'].includes(compactSubmissionNotice.kind) ? 'error' : 'warning'"
     class="submission-status oa-submission-notice"
     data-testid="submission-status"
   >
@@ -153,7 +149,7 @@ async function retrySubmissionRecovery(): Promise<void> {
       :request-id="compactSubmissionNotice.requestId"
     />
     <RequestErrorMessage
-      v-if="!['lookup', 'post'].includes(compactSubmissionNotice.kind) && submission.requestError"
+      v-if="compactSubmissionNotice.kind !== 'request' && submission.requestError"
       class="oa-submission-notice-detail"
       :message="submission.requestError"
     />
@@ -169,7 +165,7 @@ async function retrySubmissionRecovery(): Promise<void> {
         重新核对（不会重复提交）
       </el-button>
       <el-button
-        v-if="compactSubmissionNotice.kind === 'lookup'"
+        v-if="compactSubmissionNotice.kind === 'request' && compactSubmissionNotice.action === 'discover'"
         type="primary"
         link
         :loading="submission.polling"
@@ -178,7 +174,7 @@ async function retrySubmissionRecovery(): Promise<void> {
         重新查找提交记录
       </el-button>
       <el-button
-        v-else-if="compactSubmissionNotice.kind === 'post'"
+        v-else-if="compactSubmissionNotice.kind === 'request' && compactSubmissionNotice.action === 'retry'"
         type="primary"
         link
         :loading="submission.submitting || submission.polling"
@@ -272,15 +268,6 @@ async function retrySubmissionRecovery(): Promise<void> {
         @click="emit('refresh')"
       >
         刷新提交进度
-      </el-button>
-      <el-button
-        v-if="submission.requestError && !submission.submission && submission.requestAction"
-        type="primary"
-        :loading="submission.submitting || submission.polling"
-        :disabled="submission.requestAction === 'retry' && submission.oaSubmissionEnabled !== true"
-        @click="submission.requestAction === 'retry' ? retrySameSubmission() : retrySubmissionRecovery()"
-      >
-        {{ submission.requestAction === 'retry' ? '重试本次提交' : '重新查找提交记录' }}
       </el-button>
     </div>
   </section>

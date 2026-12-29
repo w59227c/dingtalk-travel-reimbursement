@@ -6,6 +6,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.core.errors import ApiError
 from app.core.request_id import request_id_for
@@ -211,7 +212,8 @@ def get_reimbursement_delegation_settings(
     database: Annotated[Session, Depends(get_db)],
     current: Annotated[CurrentSession, Depends(require_admin)],
 ) -> dict[str, object]:
-    return success(get_delegation_policy(database, current.record.corp_id).as_dict())
+    policy = get_delegation_policy(database, current.record.corp_id, allow_invalid=True)
+    return success(policy.as_dict())
 
 
 @router.put("/admin/reimbursement-delegation")
@@ -250,8 +252,8 @@ class GeneralApprovalQueryPolicyWrite(BaseModel):
 async def _recheck_policy_admin(
     request: Request, database: Session, actor: tuple[str, str, str],
 ) -> None:
-    database.expire_all()
-    live = get_current_session(request, database)
+    database.rollback()
+    live = await run_in_threadpool(get_current_session, request, database)
     live_actor = (
         live.record.session_id_hash, live.reimbursement_user_id,
         live.reimbursement_union_id,
@@ -295,7 +297,9 @@ async def read_general_approval_query_templates(
     else:
         database.rollback()
         async with request.app.state.enterprise_approval_directory_lock:
-            previous, cached = read_cached_enterprise_directory(database, corp_id, client_id)
+            previous, cached = await run_in_threadpool(
+                read_cached_enterprise_directory, database, corp_id, client_id
+            )
             database.rollback()
             updated_while_waiting = cached is not None and previous != observed
             if cached is not None and updated_while_waiting:
@@ -310,8 +314,14 @@ async def read_general_approval_query_templates(
                     templates, complete, limit_reached = exc.templates, False, True
             await _recheck_policy_admin(request, database, actor)
             if complete and not updated_while_waiting:
-                cache_enterprise_directory(
-                    database, corp_id, client_id, previous=previous, templates=templates,
+                database.rollback()
+                await run_in_threadpool(
+                    cache_enterprise_directory,
+                    database,
+                    corp_id,
+                    client_id,
+                    previous=previous,
+                    templates=templates,
                 )
     if not complete:
         request.state.diagnostic_incomplete_reasons = [
@@ -356,9 +366,14 @@ async def write_general_approval_query_policy(
                 503,
             )
         directory_names = {item.process_code: item.name for item in templates}
-    saved = update_general_approval_query_policy(
-        database, corp_id=corp_id, client_id=client_id,
+    database.rollback()
+    saved = await run_in_threadpool(
+        update_general_approval_query_policy,
+        database,
+        corp_id=corp_id,
+        client_id=client_id,
         excluded_codes=tuple(body.excluded_process_codes),
-        expected_revision=body.expected_revision, directory_names=directory_names,
+        expected_revision=body.expected_revision,
+        directory_names=directory_names,
     )
     return success(saved.as_dict())

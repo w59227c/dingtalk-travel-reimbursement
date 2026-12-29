@@ -4239,13 +4239,14 @@ async function longApprovalSummary(page, mobile) {
   await openKind(page, 'general', false)
   if (mobile) await page.locator('.mobile-step-nav').getByRole('button', { name: /基本信息/ }).click()
   const section = page.getByTestId('general-approval-section')
-  await expandGeneralApprovals(section)
-  const path = '**/api/oa/general-approvals?*'
+  const path = '**/api/oa/general-approvals*'
+  const duplicateCode = 'PROC-' + 'AB'.repeat(20)
   const label = '合成项目核对信息'
   const longValue = '合成审批AR20261130'.repeat(12)
   await page.route(path, localRoute(new URL(page.url()).origin, async route => {
     const response = await route.fetch()
     const envelope = await response.json()
+    envelope.data?.templates?.push({ name: '合成采购申请', processCode: duplicateCode })
     const item = envelope.data?.items?.[0]
     if (item) {
       item.summaryFields = [{ label, value: longValue }]
@@ -4254,8 +4255,17 @@ async function longApprovalSummary(page, mobile) {
     return route.fulfill({ response, json: envelope })
   }))
   try {
+    await expandGeneralApprovals(section)
+    await section.locator('.approval-category-filter input:not(:disabled)').waitFor()
     await section.locator('.approval-category-filter .el-select:visible').click()
-    await page.getByRole('option', { name: '合成采购申请', exact: true }).click()
+    const duplicate = page.getByRole('option', { name: `合成采购申请（${duplicateCode}）`, exact: true })
+    await duplicate.waitFor()
+    await page.waitForFunction(() => !document.querySelector('.el-popper[class*="-enter-active"]'))
+    assert(await duplicate.evaluate(el => {
+      const { left, right } = el.getBoundingClientRect()
+      return left >= 0 && right <= innerWidth + 1 && el.scrollWidth <= el.clientWidth + 1
+    }))
+    await page.getByRole('option', { name: '合成采购申请（PROC-SYNTHETIC-PURCHASE）', exact: true }).click()
     const field = section.getByTestId('approval-summary-fields').locator('small').filter({ hasText: label }).first()
     await field.waitFor()
     assert((await field.textContent()).includes(longValue))

@@ -13,13 +13,14 @@ defineEmits<{ retry: [entry: Entry, event: MouseEvent]; remove: [entry: Entry, e
 const uploaded = computed(() => props.entries.filter(entry => entry.uploaded).length)
 const uploading = computed(() => props.entries.filter(entry => entry.status === 'queued' || entry.status === 'uploading').length)
 const duplicates = computed(() => props.entries.filter(entry => entry.status === 'skipped' && !entry.skippedForLimit).length)
+const overLimit = computed(() => props.entries.filter(entry => entry.skippedForLimit).length)
 const failures = computed(() => props.entries.filter(entry => !entry.uploaded
   && (entry.status === 'failed' || (entry.status === 'uploading' && entry.error))))
 </script>
 
 <template>
   <section
-    v-if="uploaded || uploading || failures.length || duplicates"
+    v-if="uploaded || uploading || failures.length || duplicates || overLimit"
     class="expense-upload-batch"
     :aria-label="label"
   >
@@ -33,6 +34,8 @@ const failures = computed(() => props.entries.filter(entry => !entry.uploaded
         ，{{ uploading }} 份上传中
       </template><template v-if="duplicates">
         ，已跳过 {{ duplicates }} 份重复文件
+      </template><template v-if="overLimit">
+        ，超出关联上限 {{ overLimit }} 份
       </template>
     </p>
     <UploadFailureRow

@@ -150,6 +150,23 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     expect(wrapper.find('[data-testid="general-approval-query-count"]').exists()).toBe(false)
   })
 
+  it('adds codes only to duplicate template names and queries the selected code', async () => {
+    const duplicate = { processCode: 'synthetic-other', name: '采购申请' }
+    vi.mocked(getGeneralApprovalTemplates).mockResolvedValueOnce({
+      items: [], complete: true, templates: [...types, duplicate],
+    })
+    const wrapper = mountPicker(mobile)
+    await wrapper.setProps({ expanded: true })
+    await flushPromises()
+    const options = wrapper.findAllComponents({ name: 'ElOption' })
+    expect(options.map(option => option.props('label'))).toEqual([
+      '采购申请（synthetic-purchase）', '境内出差申请', '采购申请（synthetic-other）',
+    ])
+    wrapper.getComponent({ name: 'ElSelect' }).vm.$emit('change', options[2]!.props('value'))
+    await flushPromises()
+    expect(listGeneralApprovals).toHaveBeenCalledWith({ processCode: duplicate.processCode }, expect.any(AbortSignal))
+  })
+
   it('keeps a known category usable when a later directory page times out', async () => {
     vi.mocked(getGeneralApprovalTemplates).mockResolvedValueOnce({
       items: [], templates: types.slice(0, 1), complete: false,
@@ -475,6 +492,31 @@ describe.each([false, true])('automatic general approval search, mobile=%s', (mo
     expect(list).toHaveBeenLastCalledWith({ processCode: types[0]!.processCode, ...range }, expect.any(AbortSignal))
     expect(wrapper.text()).toContain(first.title)
     expect(wrapper.text()).toContain('合成查询暂时不可用')
+  })
+
+  it.each([false, true])('restarts an in-flight default query on a date picker day change, retry=%s', async retry => {
+    vi.setSystemTime(new Date('2026-11-26T15:59:59Z'))
+    const yesterday = deferred<GeneralApprovalSearchResult>()
+    const list = vi.mocked(listGeneralApprovals)
+      .mockResolvedValueOnce({ items: [first], complete: false, nextCursor: 'yesterday' })
+    if (retry) list.mockRejectedValueOnce(new Error('等待合成审批超时'))
+    list.mockReturnValueOnce(yesterday.promise)
+    const wrapper = mountPicker(mobile)
+    await openPicker(wrapper, { modelValue: [last.processInstanceId], savedApprovals: [last] })
+    expect(wrapper.text()).toContain(first.title)
+    if (retry) await wrapper.get('[data-general-approval-retry]').trigger('click')
+    const [query, signal] = list.mock.calls.at(-1)!
+    expect(query.cursor).toBe('yesterday')
+    vi.setSystemTime(new Date('2026-11-26T16:00:00Z'))
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flushPromises()
+    expect(list).toHaveBeenLastCalledWith({ processCode: types[0]!.processCode }, expect.any(AbortSignal))
+    expect(signal.aborted).toBe(true)
+    yesterday.resolve({ items: [first], complete: true })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain(first.title)
+    expect(wrapper.text()).toContain(last.title)
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined()
   })
 
   it.each([false, true])('auto-restarts across Shanghai midnight, cursor already sent=%s', async cursorSent => {

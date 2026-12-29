@@ -739,6 +739,34 @@ describe('ExpenseItemsCard durable files', () => {
     } finally { wrapper.unmount() }
   })
 
+  it.each([false, true])('uses the last manual receipt slot for a valid file in a mixed batch, mobile=%s', async mobile => {
+    const expense = useExpenseStore()
+    expense.categories = [{ id: 'office', name: '办公费', order: 1, manualSelectable: true }]
+    expense.setReceiptUploadLimits({ ...expense.receiptUploadLimits, maxFileBytes: 7 })
+    const drafts = useReimbursementDraftStore()
+    drafts.currentDraft = draft()
+    drafts.files = Array.from({ length: 99 }, (_, i) => serverFile(`receipt-${i}`, `票据${i}.png`, 'ATTACHMENT_ONLY'))
+    const ids = drafts.files.map(file => file.id)
+    const receipt = serverFile('valid', '合规.png', 'ATTACHMENT_ONLY')
+    vi.mocked(uploadReimbursementDraftFile).mockResolvedValueOnce({ draftId: 'draft-1', revision: 2, file: receipt })
+    const wrapper = mount(ExpenseItemsCard, { props: { mobile }, global: { plugins: [pinia, ElementPlus] } })
+    try {
+      await wrapper.findAll('button').find(button => button.text() === '手动添加')!.trigger('click')
+      const selector = wrapper.findComponent({ name: 'ExpenseFileSelect' })
+      selector.vm.$emit('update:modelValue', ids)
+      await flushPromises()
+      await wrapper.get('[data-testid="manual-receipt-upload"]').trigger('click')
+      await selectFiles(wrapper, 'manual-receipt-input', [
+        new File(['12345678'], '过大.png'), new File(['1234567'], receipt.name), new File(['123'], '超额.png'),
+      ])
+      await flushPromises()
+      expect(vi.mocked(uploadReimbursementDraftFile).mock.calls.map(([, , file]) => file.name)).toEqual([receipt.name])
+      expect(selector.props('modelValue')).toEqual([...ids, receipt.id])
+      expect(wrapper.get('.editor-upload-rejection').text()).toContain('过大.png')
+      expect(wrapper.get('[aria-label="本批票据上传结果"]').text()).toContain('超出关联上限 1 份')
+    } finally { wrapper.unmount() }
+  })
+
   it.each([false, true])('rechecks manual receipt slots before retry and keeps existing selections, mobile=%s', async mobile => {
     const expense = useExpenseStore()
     expense.categories = [{ id: 'office', name: '办公费', order: 1, manualSelectable: true }]
@@ -2058,7 +2086,37 @@ describe('ExpenseItemsCard durable files', () => {
     } finally { wrapper.unmount() }
   })
 
-  it('changes an existing material purpose, clears incompatible proof links and recognizes without reupload', async () => {
+  it.each([false, true])('does not mistake a prior successful deletion for a concurrent edit, mobile=%s', async mobile => {
+    const drafts = useReimbursementDraftStore()
+    const expense = useExpenseStore()
+    const source = recognizedFile('source', '合成原票.pdf')
+    const other = serverFile('other', '附件.pdf', 'ATTACHMENT_ONLY')
+    drafts.files = [source, other]
+    drafts.currentDraft = draft()
+    expense.upsertDraftOcrItem(source)
+    drafts.currentDraft.input.items = expense.buildDraftExpenseItems()
+    vi.mocked(deleteReimbursementDraftFile)
+      .mockResolvedValueOnce({ draftId: 'draft-1', revision: 2, deletedFileId: source.id })
+      .mockRejectedValueOnce(new Error('合成连接中断'))
+    vi.mocked(getReimbursementDraft).mockResolvedValueOnce(draft(2))
+    vi.mocked(listReimbursementDraftFiles).mockResolvedValue({ draftId: 'draft-1', revision: 2, items: [other] })
+    vi.spyOn(expense, 'refreshCalculations').mockResolvedValue()
+    vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue({} as never)
+    const wrapper = mount(ExpenseItemsCard, { props: { mobile }, global: { plugins: [pinia, ElementPlus] } })
+    try {
+      const row = wrapper.get(mobile ? '.expense-mobile-card' : '.expense-table-row')
+      await row.findAll('button').find(button => button.text() === '删除')!.trigger('click')
+      await flushPromises()
+      await wrapper.get('[data-material-file-id="other"] .receipt-action--delete').trigger('click')
+      await flushPromises()
+      expect(deleteReimbursementDraftFile).toHaveBeenCalledTimes(2)
+      expect(getReimbursementDraft).toHaveBeenCalledOnce()
+      expect(drafts.files).toEqual([other])
+      expect(drafts.revisionConflict).toBe(false)
+    } finally { wrapper.unmount() }
+  })
+
+  it.each([false, true])('changes an existing material purpose, clears incompatible proof links and recognizes without reupload, mobile=%s', async (mobile) => {
     const expense = useExpenseStore()
     expense.categories = [{ id: 'local_transport', name: '市内交通', order: 1, manualSelectable: true }]
     const drafts = useReimbursementDraftStore()
@@ -2068,9 +2126,10 @@ describe('ExpenseItemsCard durable files', () => {
     drafts.files = [source, { ...proof, attachmentKind: 'payment_proof', ocrResult: null }]
     expense.upsertDraftOcrItem(source)
     expense.items[0]!.paymentProofFileIds = [proof.id]
+    drafts.currentDraft.input.items = expense.buildDraftExpenseItems()
     vi.mocked(updateReimbursementDraftFile).mockResolvedValue({ draftId: 'draft-1', revision: 2, file: { ...proof, ocrResult: null } })
     vi.mocked(recognizeReimbursementDraftFile).mockResolvedValue({ draftId: 'draft-1', revision: 3, file: proof })
-    const wrapper = mount(ExpenseItemsCard, { global: { plugins: [pinia, ElementPlus] } })
+    const wrapper = mount(ExpenseItemsCard, { props: { mobile }, global: { plugins: [pinia, ElementPlus] } })
     // A reused proof is deliberately not deleted when unlinked, then its purpose can be changed.
     await flushPromises()
     await openProofPicker(wrapper)
@@ -2086,6 +2145,7 @@ describe('ExpenseItemsCard durable files', () => {
     expect(recognizeReimbursementDraftFile).toHaveBeenCalledOnce()
     expect(uploadReimbursementDraftFile).not.toHaveBeenCalled()
     expect(expense.items[0]).toMatchObject({ itineraryFileIds: [proof.id], paymentProofFileIds: [] })
+    expect(drafts.currentDraft.input.items[0]?.paymentProofFileIds).toEqual([])
     expect(expense.items).toHaveLength(1)
     wrapper.unmount()
   })
@@ -3414,7 +3474,7 @@ describe('ExpenseItemsCard durable files', () => {
     expect(recognizeReimbursementDraftFile).not.toHaveBeenCalled()
   })
 
-  it('clears uploaded materials after one confirmation and preserves manual expenses and form data', async () => {
+  it.each([false, true])('clears uploaded materials after one confirmation and preserves manual expenses and form data, mobile=%s', async (mobile) => {
     const expense = useExpenseStore()
     expense.categories = [{ id: 'rail_fare', name: '火车票', order: 1, manualSelectable: true }]
     const drafts = useReimbursementDraftStore()
@@ -3425,11 +3485,15 @@ describe('ExpenseItemsCard durable files', () => {
     drafts.files = [source, itinerary, payment]
     expense.upsertDraftOcrItem(source)
     expense.upsertManualItem({ category: 'rail_fare', description: '手工费用', date: '2026-09-01', displayDate: '2026-09-01', amount: '20.00', receiptCount: 1, itineraryFileIds: [itinerary.id], paymentProofFileIds: [payment.id] })
-    const formBefore = JSON.stringify(drafts.currentDraft)
+    drafts.currentDraft.input.items = expense.buildDraftExpenseItems()
+    const expected = JSON.parse(JSON.stringify(drafts.currentDraft)) as ReimbursementDraft
+    expected.revision = 9
+    expected.input.items = expected.input.items.filter(item => !item.sourceFileId)
+      .map(item => ({ ...item, itineraryFileIds: [], paymentProofFileIds: [] }))
     const recalculate = vi.spyOn(expense, 'refreshCalculations').mockResolvedValue()
     vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue({} as never)
     vi.mocked(clearReimbursementDraftFiles).mockResolvedValue({ draftId: 'draft-1', deletedFileIds: ['file-1', 'file-2', 'file-3'], revision: 9 })
-    const wrapper = mount(ExpenseItemsCard, { global: { plugins: [pinia, ElementPlus] } })
+    const wrapper = mount(ExpenseItemsCard, { props: { mobile }, global: { plugins: [pinia, ElementPlus] } })
     await wrapper.findAll('button').find((button) => button.text().trim() === '清空文件')!.trigger('click')
     await flushPromises()
     expect(ElMessageBox.confirm).toHaveBeenCalledOnce()
@@ -3440,7 +3504,7 @@ describe('ExpenseItemsCard durable files', () => {
     expect(drafts.files).toEqual([])
     expect(expense.items).toHaveLength(1)
     expect(expense.items[0]).toMatchObject({ description: '手工费用', amount: '20.00', itineraryFileIds: [], paymentProofFileIds: [] })
-    expect({ ...drafts.currentDraft, revision: 8 }).toEqual(JSON.parse(formBefore))
+    expect(drafts.currentDraft).toEqual(expected)
     expect(drafts.processingFiles).toBe(false)
     expect(recalculate).toHaveBeenCalledOnce()
     wrapper.unmount()

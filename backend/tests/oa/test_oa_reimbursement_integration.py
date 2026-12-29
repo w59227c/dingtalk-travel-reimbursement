@@ -1881,6 +1881,53 @@ def test_submission_revision_checks_bracket_live_schema_reads(
     assert workflow.create_calls == 0
 
 
+def test_submit_recovers_a_concurrent_lock_during_preflight(
+    enabled_manual_worker_client,
+    monkeypatch,
+):
+    client = enabled_manual_worker_client
+    headers = {
+        "X-CSRF-Token": mock_login(client)["csrfToken"],
+        "Idempotency-Key": "40404040-4040-4040-8040-404040404040",
+    }
+    reimbursement, travel, travel_type = oa_schemas()
+    workflow = LocalWorkflowBoundary(reimbursement, travel)
+    draft_id, _ = persist_ready_draft(client, workflow, travel_type, subsidy_only=True)
+    url = f"/api/oa/reimbursements/{draft_id}/submit"
+    payload = {"expectedRevision": 4}
+    accepted = None
+
+    async def submit_during_refresh(factory, workflow):
+        nonlocal accepted
+        monkeypatch.setattr(
+            submission_api, "load_fresh_submission_catalog", load_fresh_submission_catalog
+        )
+        other = await asyncio.to_thread(client.post, url, headers=headers, json=payload)
+        assert other.status_code == 202, other.text
+        accepted = other.json()["data"]
+        return await load_fresh_submission_catalog(factory, workflow)
+
+    monkeypatch.setattr(submission_api, "load_fresh_submission_catalog", submit_during_refresh)
+    response = client.post(url, headers=headers, json=payload)
+    assert response.status_code == 202, response.text
+    assert response.json()["data"] == accepted
+
+    # The same lock may also land between the first lookup and the revision check.
+    lookup = submission_api.find_owned_submission_for_draft
+
+    def miss_first_lookup(*args, **kwargs):
+        monkeypatch.setattr(submission_api, "find_owned_submission_for_draft", lookup)
+        return None
+
+    monkeypatch.setattr(submission_api, "find_owned_submission_for_draft", miss_first_lookup)
+    replay = client.post(url, headers=headers, json=payload)
+    assert replay.status_code == 202, replay.text
+    assert replay.json()["data"] == accepted
+    with client.app.state.database_session_factory() as database:
+        assert database.query(ReimbursementSubmission).one().id == accepted["submissionId"]
+    assert workflow.create_calls == 0
+
+
 def _review_near_total_limit(client):
     headers = {
         "X-CSRF-Token": mock_login(client)["csrfToken"],

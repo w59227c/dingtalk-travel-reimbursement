@@ -1,7 +1,7 @@
 import { inputSignature } from '@/utils/reimbursementInput'
-import { computed, nextTick, ref } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { useExpenseStore } from '@/stores/expense'
-import { useReimbursementDraftStore } from '@/stores/reimbursementDraft'
+import { inputAfterRemovingFiles, useReimbursementDraftStore } from '@/stores/reimbursementDraft'
 import type {
   ReimbursementDraft, ReimbursementDraftInput, ReimbursementRelatedApproval,
   ReimbursementRelatedApprovalSelection,
@@ -44,6 +44,15 @@ export function useReimbursementFormInput(session: ReimbursementSession) {
   // Returning to the last acknowledged input cannot undo a write whose response was lost.
   const unverifiedSave = ref<'normalization' | 'edit' | null>(null)
   const savedRelatedSignature = ref('')
+
+  // Approval verification can run before autosave. Carry only confirmed file
+  // detachments into both baselines, without acknowledging unrelated live edits.
+  watch(() => drafts.lastDetachedFileIds, ids => {
+    if (!ids) return
+    for (const baseline of [savedInputSignature, editableInputBaseline]) {
+      if (baseline.value) baseline.value = inputSignature(inputAfterRemovingFiles(JSON.parse(baseline.value), ids))
+    }
+  }, { flush: 'sync' })
 
   const currentFormInput = computed<ReimbursementDraftInput>(() => {
     if (isGeneral.value) return {

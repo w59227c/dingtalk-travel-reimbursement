@@ -32,6 +32,11 @@ const dateRange = ref<ApprovalQueryRange>(null)
 const keyword = ref('')
 const processCode = ref('')
 const templates = ref<GeneralApprovalTemplate[]>([])
+const templateNameCounts = computed(() => {
+  const counts = new Map<string, number>()
+  for (const { name } of templates.value) counts.set(name, (counts.get(name) ?? 0) + 1)
+  return counts
+})
 const queryDay = ref(shanghaiToday())
 const visibleRange = computed(() => {
   const [from, to] = dateRange.value ?? ['', '']
@@ -456,7 +461,9 @@ function statusLabel(entry: GeneralApproval): string {
 watch(() => props.busy, (busy) => { if (!busy) pendingIds.value = null })
 watch([queryAvailable, () => props.busy, rangeChanged], ([available, busy, changed]) => {
   if (!available) { cancelSearch(); cancelTemplateLoad(); return }
-  if (changed) { cancelSearch(); return }
+  if (selectionRangeChanged.value) { cancelSearch(); return }
+  // Restart only in-flight work on a new day. Paused errors still need an explicit retry.
+  if (changed && request) resetResults()
   if (busy || request || templateRequest || error.value || incomplete.value) return
   if (!templatesLoaded.value && !processCode.value) void loadTemplates()
   else if (processCode.value && !complete.value) {
@@ -513,6 +520,7 @@ onBeforeUnmount(() => { cancelSearch(); cancelTemplateLoad() })
           :model-value="processCode"
           aria-label="审批类别"
           placeholder="选择审批类别"
+          popper-class="expense-category-options"
           :disabled="busy || loadingTemplates"
           filterable
           clearable
@@ -521,7 +529,7 @@ onBeforeUnmount(() => { cancelSearch(); cancelTemplateLoad() })
           <el-option
             v-for="item in templates"
             :key="item.processCode"
-            :label="item.name"
+            :label="templateNameCounts.get(item.name) === 1 ? item.name : `${item.name}（${item.processCode}）`"
             :value="item.processCode"
           />
         </el-select>

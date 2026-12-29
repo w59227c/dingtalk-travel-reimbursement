@@ -1347,7 +1347,10 @@ describe('ReimburseView single-form OA flow', () => {
     } finally { wrapper.unmount() }
   })
 
-  it.each([false, true])('preserves edits until returning from a revoked delegate is confirmed, mobile=%s', async (mobile) => {
+  it.each([false, true].flatMap(mobile => [
+    { mobile, status: 403, code: 'REIMBURSEMENT_DELEGATION_FORBIDDEN' },
+    { mobile, status: 503, code: 'REIMBURSEMENT_DELEGATION_INVALID' },
+  ]))('preserves edits until returning to personal reimbursement is confirmed, $code mobile=$mobile', async ({ mobile, status, code }) => {
     server.draft = makeDraft({ id: 'revoked-delegate', department: coworkerDepartment, input: canonicalNoSubsidyInput() })
     const ownDraft = makeDraft({ id: 'own-draft', input: canonicalNoSubsidyInput() })
     vi.mocked(listWorkspaceReimbursements).mockImplementation(async request => ({
@@ -1359,7 +1362,7 @@ describe('ReimburseView single-form OA flow', () => {
     }))
     vi.mocked(prepareReimbursementContext).mockResolvedValue(sessions.personal)
     vi.mocked(updateReimbursementDraft).mockRejectedValueOnce(Object.assign(new Error('合成撤权'), {
-      isAxiosError: true, response: { status: 403, data: { error: { code: 'REIMBURSEMENT_DELEGATION_FORBIDDEN' } } },
+      isAxiosError: true, response: { status, data: { error: { code } } },
     }))
     const confirm = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValueOnce('cancel')
       .mockResolvedValue('confirm' as never)
@@ -2185,6 +2188,29 @@ describe('ReimburseView single-form OA flow', () => {
     expect(wrapper.text()).toContain('原币金额格式不符合要求')
     expect(expense.items[0]?.originalAmount).toBe(invalid)
     wrapper.unmount()
+  })
+
+  it.each([false, true])('clears derived dates before re-linking an approval without a subsidy, mobile=%s', async mobile => {
+    vi.useFakeTimers()
+    server.draft.input = { ...canonicalNoSubsidyInput(), companyValue: '', budgetCodeValue: '' }
+    const { wrapper, expense } = await mountView(undefined, false, mobile)
+    try {
+      const selector = wrapper.getComponent(TravelApprovalSelectorStub)
+      selector.vm.$emit('update:modelValue', [selection])
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(650)
+      expect(server.draft.input.editingState?.trips).toHaveLength(1)
+      selector.vm.$emit('update:modelValue', [])
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(650)
+      expect(server.draft.input.editingState).toMatchObject({
+        includeSubsidy: false, trip: { startDate: '', endDate: '' }, trips: [],
+      })
+      selector.vm.$emit('update:modelValue', [selection])
+      await flushPromises()
+      expect(expense.legacySubsidyReviewRequired).toBe(false)
+      expect(expense.subsidyTrips[0]?.relatedApprovalId).toBe(selection.processInstanceId)
+    } finally { wrapper.unmount() }
   })
 
   it.each([false, true].flatMap(mobile => [false, true].map(responseLost => ({ mobile, responseLost }))))(

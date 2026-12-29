@@ -30,6 +30,8 @@ const formValue = computed(() => ({
 const dirty = computed(() => snapshot.value !== null
   && (JSON.stringify(formValue.value.employeeUserIds) !== JSON.stringify([...snapshot.value.employeeUserIds].sort())
     || JSON.stringify(formValue.value.departmentIds) !== JSON.stringify([...snapshot.value.departmentIds].sort())))
+const canSave = computed(() => !loading.value && !saving.value && !conflict.value
+  && (dirty.value || snapshot.value?.valid === false))
 defineExpose({ hasUnsavedChanges: dirty, isSaving: saving })
 watch(formValue, () => { notice.value = '' }, { flush: 'sync' })
 
@@ -78,7 +80,7 @@ async function reload(): Promise<void> {
 }
 
 async function save(): Promise<void> {
-  if (!snapshot.value || !dirty.value || conflict.value || loading.value || saving.value || !auth.isAdmin) return
+  if (!snapshot.value || !canSave.value || !auth.isAdmin) return
   const request = new AbortController()
   activeRequest = request
   saving.value = true
@@ -204,6 +206,12 @@ onBeforeUnmount(() => activeRequest?.abort())
       omit-retry-hint
       class="settings-card-feedback"
     />
+    <ActionableAlert
+      v-else-if="snapshot?.valid === false"
+      message="代报权限配置损坏，已暂停代报。请重新授权并保存，保存空名单将关闭全部代报权限。"
+      omit-retry-hint
+      class="settings-card-feedback"
+    />
     <div class="settings-card-actions">
       <p
         v-if="notice"
@@ -226,7 +234,7 @@ onBeforeUnmount(() => activeRequest?.abort())
         </el-button>
         <el-button
           type="primary"
-          :disabled="!dirty || loading || conflict"
+          :disabled="!canSave"
           :loading="saving"
           @click="save"
         >
