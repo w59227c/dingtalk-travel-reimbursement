@@ -172,7 +172,7 @@ OCR 请求体可传严格布尔值 `allowUploadOverlap: true`，仅供本批新�
 
 | 方法与路径 | 用途 |
 |---|---|
-| `POST /api/reimbursements/drafts/{draftId}/attachment-preview/{kind}` | 使用有效 Session、CSRF 和已保存的 `expectedRevision`。`excel` 返回报销单打印版式 PDF，`bundle` 返回票据汇总 PDF。两种预览均复核可编辑普通费用的 OA 模板选项和可编辑代报草稿的审批抄送，锁定单沿用冻结快照。生成槽忙时返回 429，生成超时返回 504。客户端断开会取消生成并在收尾后释放槽位 |
+| `POST /api/reimbursements/drafts/{draftId}/attachment-preview/{kind}` | 使用有效 Session、CSRF 和已保存的 `expectedRevision`。`excel` 返回报销单打印版式 PDF，`bundle` 返回票据汇总 PDF。两种预览均按报销类型刷新可编辑单据的 OA 模板，复核选项、明细及材料，代报另查审批抄送。普通费用须有至少一笔费用和一份有效材料。锁定单沿用冻结快照。生成槽忙时返回 429，生成超时返回 504。客户端断开会取消生成并在收尾后释放槽位 |
 | `POST /api/reimbursements/drafts/{draftId}/excel-preview` | 传保存后的 `expectedRevision`，返回原格式 `.xlsx`。对可编辑单据，生成前将已中断的识别任务标为失败 |
 | `GET /api/reimbursements/drafts/{draftId}/excel-preview?expectedRevision=` | 使用当前登录 Session，按指定 revision 返回原格式 `.xlsx`，保持票据识别状态 |
 | `POST /api/reimbursements/drafts/{draftId}/excel-preview-ticket` | 传 `expectedRevision`，校验归属、状态、版本、关联材料及适用的补助快照。返回 `downloadUrl`、有效期 60 秒的 `downloadToken` 和 `fileType=xlsx` |

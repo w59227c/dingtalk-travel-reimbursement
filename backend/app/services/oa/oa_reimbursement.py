@@ -49,12 +49,15 @@ from app.models.reimbursement import (
     utc_now,
 )
 from app.services.oa.oa_submission_job import (
+    EMPTY_DETAIL_RETRY,
+    EmptyRelatedApproval,
     LeaseHeartbeat,
     SubmissionJob,
     SubmissionLease,
     SubmissionUpload,
     WorkHeartbeat,
     finish_checkpoint,
+    public_submission_error_code,
 )
 from app.services.oa.oa_submission_uploads import (
     AttachmentReviewRequired,
@@ -70,7 +73,6 @@ _T = TypeVar("_T")
 _RECONCILIATION_PAGE_SIZE = 20
 _MAX_RECONCILIATION_PAGES = 100
 _RECONCILIATION_CLOCK_SKEW = timedelta(minutes=5)
-_EMPTY_DETAIL_RETRY = "DINGTALK_OA_EMPTY_DETAIL_RETRY"
 
 
 class SubmissionStatePort(UploadState, Protocol):
@@ -1070,17 +1072,33 @@ class OAReimbursementProcessor:
         )
 
     async def _retry_empty_detail(
-        self, lease: SubmissionLease, job: SubmissionJob, error: ApiError,
+        self,
+        lease: SubmissionLease,
+        job: SubmissionJob,
+        error: ApiError,
     ) -> bool:
-        # last_error_code survives a reclaim and is cleared on phase advancement.
-        # Do not spend the reread on earlier unrelated upload retries.
-        if not isinstance(error, DingTalkEmptyWorkflowDetail) or (
-            job.last_error_code == _EMPTY_DETAIL_RETRY
-        ):
+        # Phase advancement clears the marker. A bare marker is a readback or a
+        # legacy retry whose original approval position is unknown.
+        previous = job.last_error_code or ""
+        if previous == EMPTY_DETAIL_RETRY:
+            return False
+        code = EMPTY_DETAIL_RETRY
+        if isinstance(error, EmptyRelatedApproval):
+            # Persist only frozen positions (at most 20), never approval IDs.
+            prefix = EMPTY_DETAIL_RETRY + ":"
+            seen = previous.removeprefix(prefix).split(",") if previous.startswith(prefix) else []
+            position = str(error.position)
+            if position in seen:
+                return False
+            code = prefix + ",".join([*seen, position])
+        elif not isinstance(error, DingTalkEmptyWorkflowDetail):
             return False
         await self._schedule_retry(
-            lease, resume_status=job.status, code=_EMPTY_DETAIL_RETRY,
-            message="钉钉未返回审批详情，系统将稍后重新核对", attempt_count=job.attempt_count,
+            lease,
+            resume_status=job.status,
+            code=code,
+            message="钉钉未返回审批详情，系统将稍后重新核对",
+            attempt_count=job.attempt_count,
         )
         return True
 
@@ -1140,7 +1158,7 @@ class OAReimbursementProcessor:
             if args[0].status is not result.status or code:
                 record_diagnostic(
                     "oa", operation="worker_transition", phase=result.status.value,
-                    errorCode=code if isinstance(code, str) else None,
+                    errorCode=public_submission_error_code(code) if isinstance(code, str) else None,
                     nextAttemptAt=(
                         naive_utc(next_attempt_at).isoformat()
                         if isinstance(next_attempt_at, datetime) else None

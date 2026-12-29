@@ -17,9 +17,9 @@ export function useReimbursementEditor(props: { readonly mobile: boolean }) {
   const drafts = useReimbursementDraftStore()
   const submission = useReimbursementSubmissionStore()
   const session = useReimbursementSession()
-  const activity = useReimbursementActivity(session)
-  const viewport = useReimbursementViewport(session, activity, props)
   const form = useReimbursementFormInput(session)
+  const activity = useReimbursementActivity(session, form)
+  const viewport = useReimbursementViewport(session, activity, props)
   const attention = useReimbursementAttention(session, activity)
   const { sessionScope, isDisposed, isGeneral } = session
   const { formReadOnly, initializationError } = activity

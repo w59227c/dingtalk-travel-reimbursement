@@ -33,6 +33,7 @@ from app.integrations.dingtalk.workflow import (
     FormSchema,
     WorkflowFormValue,
     WorkflowInstanceIdPage,
+    normalize_process_instance_summary,
     schema_fingerprint,
 )
 from app.models.oa_template_profile import OaTemplateProfile
@@ -1404,9 +1405,10 @@ def test_removed_travel_option_allows_saving_expenses_before_reselecting_approva
     path = f"/api/reimbursements/drafts/{draft_id}"
     original = client.get(path).json()["data"]["input"]
     files = client.get(path + "/files").json()["data"]["items"]
-    preview = client.post(path + "/excel-preview", json={"expectedRevision": 4}, headers=headers)
-    assert preview.status_code == 422, preview.text
-    assert preview.json()["error"]["code"] == error
+    for preview_path in ("/attachment-preview/bundle", "/excel-preview"):
+        preview = client.post(path + preview_path, json={"expectedRevision": 4}, headers=headers)
+        assert preview.status_code == 422, preview.text
+        assert preview.json()["error"]["code"] == error
     assert client.get("/api/oa/reimbursements/options").status_code == 200
     with client.app.state.database_session_factory() as database:
         assert database.get(OaTemplateProfile, "reimbursement").compatibility_status == "COMPATIBLE"
@@ -2745,13 +2747,13 @@ def test_expense_only_travel_rechecks_each_approval_after_upload_retry(
         assert storage.recycled == storage.committed
 
 
-@pytest.mark.parametrize("phase", ["validation", "readback"])
+@pytest.mark.parametrize("phase", ["validation", "legacy_validation", "readback"])
 @pytest.mark.parametrize("recovers", [True, False])
 def test_empty_approval_detail_retries_the_original_phase_once_across_worker_restart(
     enabled_manual_worker_client, phase, recovers,
 ) -> None:
     client = enabled_manual_worker_client
-    target = TRAVEL_INSTANCE_ID if phase == "validation" else OA_INSTANCE_ID
+    target = OA_INSTANCE_ID if phase == "readback" else TRAVEL_INSTANCE_ID
     reads = []
 
     def upstream(request):
@@ -2797,6 +2799,13 @@ def test_empty_approval_detail_retries_the_original_phase_once_across_worker_res
     assert waiting["processInstanceId"] == (OA_INSTANCE_ID if phase == "readback" else None)
     assert workflow.create_calls == storage.commit_calls == int(phase == "readback")
 
+    if phase == "legacy_validation":
+        # Older workers persisted the public code without a frozen position.
+        with client.app.state.database_session_factory() as database:
+            task = database.get(ReimbursementSubmission, waiting["submissionId"])
+            task.last_error_code = "DINGTALK_OA_EMPTY_DETAIL_RETRY"
+            database.commit()
+
     now += timedelta(minutes=10)
     restarted = build_worker(client, workflow, storage, clock=lambda: now)
     assert asyncio.run(restarted.run_once())
@@ -2809,6 +2818,66 @@ def test_empty_approval_detail_retries_the_original_phase_once_across_worker_res
     assert not storage.recycled
     now += timedelta(minutes=10)
     assert not asyncio.run(restarted.run_once())
+
+
+@pytest.mark.parametrize("repeated", [None, TRAVEL_INSTANCE_ID, TRAVEL_INSTANCE_ID_2])
+def test_empty_details_retry_each_frozen_approval_once_per_phase(
+    enabled_manual_worker_client, repeated
+) -> None:
+    client = enabled_manual_worker_client
+    approvals = (TRAVEL_INSTANCE_ID, TRAVEL_INSTANCE_ID_2)
+    empty = set()
+
+    class IntermittentWorkflow(LocalWorkflowBoundary):
+        async def get_process_instance(self, instance_id):
+            key = (bool(storage.committed), instance_id)
+            if key in empty:
+                empty.remove(key)
+                return normalize_process_instance_summary(
+                    instance_id, {"success": True, "result": {}}
+                )
+            return await super().get_process_instance(instance_id)
+
+    reimbursement, travel, travel_type = oa_schemas()
+    workflow = IntermittentWorkflow(reimbursement, travel, membership_pages=(approvals,))
+    storage = LocalStorageBoundary()
+    csrf = mock_login(client)["csrfToken"]
+    draft_id, _ = persist_ready_draft(
+        client,
+        workflow,
+        travel_type,
+        travel_instance_ids=approvals,
+        subsidy_only=True,
+        with_materials=False,
+    )
+    accepted = client.post(
+        f"/api/oa/reimbursements/{draft_id}/submit",
+        json={"expectedRevision": 4},
+        headers={"X-CSRF-Token": csrf, "Idempotency-Key": "aaaacccc-1111-4111-8111-111111111111"},
+    )
+    assert accepted.status_code == 202, accepted.text
+    url = f"/api/oa/reimbursements/submissions/{accepted.json()['data']['submissionId']}"
+    now = utc_now()
+    for after_upload in (False, True):
+        for instance_id in approvals:
+            empty.add((after_upload, instance_id))
+            worker = build_worker(client, workflow, storage, clock=lambda now=now: now)
+            assert asyncio.run(worker.run_once())
+            waiting = client.get(url).json()["data"]
+            assert waiting["status"] == "FAILED_RETRYABLE"
+            assert waiting["error"]["code"] == "DINGTALK_OA_EMPTY_DETAIL_RETRY"
+            assert workflow.create_calls == 0 and not empty
+            assert storage.commit_calls == int(after_upload)
+            now += timedelta(minutes=10)
+
+    if repeated:
+        empty.add((True, repeated))
+    worker = build_worker(client, workflow, storage, clock=lambda: now)
+    assert asyncio.run(worker.run_once())
+    assert client.get(url).json()["data"]["status"] == ("FAILED_FINAL" if repeated else "SUBMITTED")
+    assert workflow.create_calls == int(not repeated)
+    assert storage.commit_calls == 1
+    assert not empty and not asyncio.run(worker.run_once())
 
 
 def test_validation_shares_membership_pages_across_related_approvals(

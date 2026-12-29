@@ -3543,7 +3543,7 @@ describe('ExpenseItemsCard durable files', () => {
     expect(expense.items[0]).toMatchObject({ description: '手工费用', amount: '20.00', itineraryFileIds: [], paymentProofFileIds: [] })
     expect(drafts.currentDraft).toEqual(expected)
     expect(drafts.processingFiles).toBe(false)
-    expect(recalculate).toHaveBeenCalledOnce()
+    expect(recalculate).not.toHaveBeenCalled() // The workspace schedules one calculation after removal.
     wrapper.unmount()
   })
 

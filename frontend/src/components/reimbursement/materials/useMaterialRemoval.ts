@@ -94,10 +94,7 @@ export function useMaterialRemoval(operations: MaterialOperations, recognition: 
     } catch (error) {
       if (acceptsDurableOperation(scope)) drafts.mutationError = readableOperationError(error, '材料读取失败，请重试')
     } finally {
-      if (operations.current(scope)) {
-        operations.finishBatch(scope)
-        if (deletedCount) void expense.refreshCalculations()
-      }
+      if (operations.current(scope)) operations.finishBatch(scope)
       finishDurableOperation(scope)
     }
   }
@@ -138,7 +135,6 @@ export function useMaterialRemoval(operations: MaterialOperations, recognition: 
       forgetDeletedFile(file.id)
       expense.removeDraftFileAssociation(file.id)
       shortNotice.success('已从本次报销移除该文件')
-      void expense.refreshCalculations()
     } catch (error) {
       if (!acceptsDurableOperation(scope)) return
       const remaining = drafts.files.find((current) => current.id === file.id)
@@ -147,7 +143,6 @@ export function useMaterialRemoval(operations: MaterialOperations, recognition: 
         expense.removeDraftFileAssociation(file.id)
         drafts.mutationError = ''
         shortNotice.success('文件已删除，相关费用明细已更新')
-        void expense.refreshCalculations()
         return
       }
       if (remaining.status === 'DELETING') {
@@ -155,7 +150,6 @@ export function useMaterialRemoval(operations: MaterialOperations, recognition: 
         // cleanup retry visible without sending obsolete expense references.
         forgetDeletedFile(file.id)
         expense.removeDraftFileAssociation(file.id)
-        void expense.refreshCalculations()
       }
       recordFileFailure(file.id, readableOperationError(error, '文件删除失败，请重试'))
     } finally {

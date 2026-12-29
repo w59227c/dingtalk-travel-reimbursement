@@ -727,6 +727,46 @@ def test_upload_waiting_for_sqlite_write_does_not_block_health(client_factory, m
         assert posting.result(timeout=10).status_code == 201
 
 
+@pytest.mark.parametrize("action", ["rename", "delete", "clear"])
+def test_file_mutation_waiting_for_sqlite_write_does_not_block_health(client_factory, action):
+    client = client_factory(auth_mock_enabled=True)
+    csrf = str(mock_login(client)["csrfToken"])
+    draft_id = insert_draft(client)
+    uploaded = upload_file(client, csrf, draft_id, revision=1).json()["data"]
+    base = f"/api/reimbursements/drafts/{draft_id}/files"
+    path = f"{base}/{uploaded['file']['id']}"
+    headers = {"X-CSRF-Token": csrf}
+    revision = {"expectedRevision": uploaded["revision"]}
+    engine = client.app.state.database_engine
+    write_requested = Event()
+
+    def mutate():
+        if action == "rename":
+            return client.patch(path, headers=headers, json={**revision, "name": "updated.png"})
+        if action == "delete":
+            return client.delete(path, headers=headers, params=revision)
+        return client.post(f"{base}/clear", headers=headers, json=revision)
+
+    def observe_write(_connection, _cursor, statement, *_):
+        if statement.startswith("UPDATE reimbursement_drafts "):
+            write_requested.set()
+
+    with ThreadPoolExecutor(max_workers=2) as executor, engine.connect() as lock:
+        lock.exec_driver_sql("BEGIN IMMEDIATE")
+        event.listen(engine, "before_cursor_execute", observe_write)
+        try:
+            pending = executor.submit(mutate)
+            assert write_requested.wait(5)
+            assert executor.submit(client.get, "/api/health").result(timeout=2).status_code == 200
+            assert not pending.done()
+        finally:
+            lock.rollback()
+            event.remove(engine, "before_cursor_execute", observe_write)
+        result = pending.result(timeout=10)
+    assert result.status_code == 200, result.text
+    assert result.json()["data"]["revision"] == uploaded["revision"] + 1
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancellation", ["repeated", "shutdown"])
 async def test_cancel_keeps_draft_reservation_until_disk_writer_finishes(
@@ -1614,7 +1654,7 @@ def test_delete_releases_sync_session_before_physical_cleanup(
 
     client.app.dependency_overrides[get_db] = database_override
     monkeypatch.setattr(
-        reimbursement_files_api,
+        reimbursement_files,
         "complete_draft_file_delete",
         stop_before_cleanup,
     )

@@ -105,7 +105,7 @@ const {
   canRecoverTravelDepartmentFromApproval, departmentGateError, needsReimbursementDepartment,
   showWorkspaceDuringRetry, travelDepartmentNeedsChoice, formOperationBlocked,
 } = activity
-const { companyValue, budgetCodeValue, generalApprovalIds, selectedRelatedApprovals, formDirty } = form
+const { companyValue, budgetCodeValue, generalApprovalIds, queuedGeneralApprovalIds, selectedRelatedApprovals, formDirty } = form
 const {
   generalApprovalError, saveGeneralApprovalSelection, reconfirmRelatedApprovals, retrySave,
 } = savingFlow
@@ -501,7 +501,7 @@ onBeforeUnmount(() => submission.abort())
                     :key="drafts.currentDraft.id"
                     v-model:expanded="generalApprovalOpen"
                     :draft-id="drafts.currentDraft.id"
-                    :model-value="generalApprovalIds"
+                    :model-value="queuedGeneralApprovalIds ?? generalApprovalIds"
                     :saved-approvals="drafts.currentDraft.input.generalApprovalSummaries"
                     :mobile="props.mobile"
                     :active="!props.mobile || mobileStep === 'basics'"

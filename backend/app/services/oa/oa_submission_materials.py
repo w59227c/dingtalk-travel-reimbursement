@@ -47,6 +47,7 @@ from app.services.oa.oa_submission_job import (
     SubmissionUpload,
     WorkHeartbeat,
     call_with_heartbeat,
+    read_related_approval,
 )
 from app.services.oa.oa_submission_readback import matches_checkpointed_instance
 from app.services.oa.oa_template_compatibility import (
@@ -235,9 +236,10 @@ class SnapshotSubmissionMaterializer:
                     409,
                 )
 
-        for related, profile in related_with_profiles:
-            instance = await call_with_heartbeat(
+        for position, (related, profile) in enumerate(related_with_profiles, 1):
+            instance = await read_related_approval(
                 heartbeat,
+                position,
                 lambda instance_id=related.process_instance_id: self._workflow.get_process_instance(
                     instance_id
                 ),
@@ -455,9 +457,10 @@ class SnapshotSubmissionMaterializer:
     async def _validate_general_approvals(
         self, snapshot: ReimbursementSnapshot, *, heartbeat: WorkHeartbeat
     ) -> None:
-        for instance_id in snapshot.input.general_approval_ids:
-            await call_with_heartbeat(
+        for position, instance_id in enumerate(snapshot.input.general_approval_ids, 1):
+            await read_related_approval(
                 heartbeat,
+                position,
                 lambda instance_id=instance_id: verify_general_approvals(
                     self._workflow,
                     user_id=snapshot.identity.user_id,

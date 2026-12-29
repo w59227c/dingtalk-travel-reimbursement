@@ -45,10 +45,8 @@ from app.services.materials.reimbursement_evidence import (
     verify_draft_originals,
 )
 from app.services.materials.reimbursement_files import (
-    begin_draft_file_delete,
-    begin_draft_files_clear,
-    complete_draft_file_delete,
-    complete_draft_files_clear,
+    DraftFileMutationResult,
+    delete_draft_files,
     list_draft_files,
     map_reimbursement_storage_error,
     persist_draft_upload,
@@ -451,18 +449,25 @@ async def patch_file(
             staging=request.app.state.reimbursement_staging,
             process_runner=request.app.state.file_validation_runner,
         )
-    result = update_draft_file(
-        database,
-        actor=actor,
-        draft_id=draft_id,
-        file_id=file_id,
-        expected_revision=body.expected_revision,
-        processing_role=body.role,
-        attachment_kind=body.attachment_kind,
-        original_name=body.name,
-        edits=body.material_edits,
-        settings=request.app.state.settings,
-    )
+    else:
+        database.rollback()
+
+    def persist() -> DraftFileMutationResult:
+        with request.app.state.database_session_factory() as writer:
+            return update_draft_file(
+                writer,
+                actor=actor,
+                draft_id=draft_id,
+                file_id=file_id,
+                expected_revision=body.expected_revision,
+                processing_role=body.role,
+                attachment_kind=body.attachment_kind,
+                original_name=body.name,
+                edits=body.material_edits,
+                settings=request.app.state.settings,
+            )
+
+    result = await asyncio.to_thread(persist)
     return success(
         {
             "draftId": draft_id,
@@ -482,23 +487,16 @@ async def delete_file(
     expected_revision: Annotated[int, Query(alias="expectedRevision", ge=1)],
 ) -> dict[str, object]:
     actor = draft_actor(current)
-    deletion = begin_draft_file_delete(
-        database,
+    database.rollback()
+    revision, _ = await delete_draft_files(
         actor=actor,
         draft_id=draft_id,
         file_id=file_id,
         expected_revision=expected_revision,
         settings=request.app.state.settings,
+        session_factory=request.app.state.database_session_factory,
+        staging=request.app.state.reimbursement_staging,
     )
-    try:
-        revision = await complete_draft_file_delete(
-            deletion=deletion,
-            actor=actor,
-            session_factory=request.app.state.database_session_factory,
-            staging=request.app.state.reimbursement_staging,
-        )
-    except ReimbursementStagingError as exc:
-        raise map_reimbursement_storage_error(exc) from exc
     return success(
         {
             "draftId": draft_id,
@@ -517,22 +515,16 @@ async def clear_files(
     current: Annotated[CurrentSession, Depends(require_reimbursement_csrf)],
 ) -> dict[str, object]:
     actor = draft_actor(current)
-    revision, deletions = begin_draft_files_clear(
-        database,
+    database.rollback()
+    revision, deletions = await delete_draft_files(
         actor=actor,
         draft_id=draft_id,
+        file_id=None,
         expected_revision=body.expected_revision,
         settings=request.app.state.settings,
+        session_factory=request.app.state.database_session_factory,
+        staging=request.app.state.reimbursement_staging,
     )
-    try:
-        await complete_draft_files_clear(
-            deletions=deletions,
-            actor=actor,
-            session_factory=request.app.state.database_session_factory,
-            staging=request.app.state.reimbursement_staging,
-        )
-    except ReimbursementStagingError as exc:
-        raise map_reimbursement_storage_error(exc) from exc
     return success(
         {
             "draftId": draft_id,
@@ -888,10 +880,13 @@ async def _generate_checked_bundle(
     draft = require_previewable_draft(
         database, actor=actor, draft_id=draft_id, expected_revision=expected_revision
     )
-    refresh_options = draft.kind == "general" and draft.status != "LOCKED"
+    kind, locked = draft.kind, draft.status == "LOCKED"
     database.rollback()
-    if refresh_options:
-        await refresh_general_catalog(
+    if not locked:
+        refresh_catalog = (
+            refresh_general_catalog if kind == "general" else load_fresh_submission_catalog
+        )
+        await refresh_catalog(
             request.app.state.database_session_factory, request.app.state.dingtalk_workflow
         )
     await verify_delegated_saved_approvals(
@@ -910,7 +905,7 @@ async def _generate_checked_bundle(
             staging=request.app.state.reimbursement_staging,
             session_factory=request.app.state.database_session_factory,
             runner=request.app.state.bundle_preview_runner,
-            worker_limits=request.app.state.settings.file_worker_limits,
+            settings=request.app.state.settings,
         ),
     )
     login.require_active(database)

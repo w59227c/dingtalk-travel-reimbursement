@@ -62,7 +62,6 @@ const headerError = ref<{ field: TemplateHeaderField; message: string; profileId
 const saveError = ref('')
 const catalogWarning = ref('')
 const inspected = ref(false)
-const expectedConfigVersion = ref<number | null>(null)
 const compatibilityStatus = ref<OaTemplateCompatibilityStatus>('UNCONFIGURED')
 const submissionReady = ref(false)
 const currentCatalogVersion = ref<number | null>(null)
@@ -259,7 +258,6 @@ async function load(preserveOnError = false): Promise<void> {
     compatibilityStatus.value = state.compatibilityStatus
     submissionReady.value = state.isSubmissionReady
     currentCatalogVersion.value = state.configVersion
-    expectedConfigVersion.value = state.configVersion
     if (state.catalog !== null) {
       applyCatalog(state.catalog)
     } else {
@@ -307,7 +305,6 @@ function applyCatalog(catalog: OaTemplateCatalog): void {
   compatibilityStatus.value = catalog.compatibilityStatus
   submissionReady.value = catalog.isSubmissionReady
   currentCatalogVersion.value = catalog.configVersion
-  expectedConfigVersion.value = catalog.configVersion
 }
 
 function addTravelProfile(): void {
@@ -342,6 +339,12 @@ function invalidateInspection(): void {
 
 function invalidateContractProof(): void {
   invalidateInspection()
+}
+
+function markCatalogConflict(requestId?: string): void {
+  catalogConflict.value = true
+  invalidateContractProof()
+  saveError.value = withRequestId('目录已被其他管理员更新，本页修改已保留。', requestId)
 }
 
 function reimbursementProcessCodeChanged(): void {
@@ -451,6 +454,11 @@ async function inspectCatalog(event?: MouseEvent): Promise<void> {
       })),
     })
     if (requestId !== inspectionRequestId) return
+    // Inspection keeps local mappings, so it cannot advance their save version.
+    if (result.configuredConfigVersion !== currentCatalogVersion.value) {
+      markCatalogConflict()
+      return
+    }
     applyInspection(result)
     if (reimbursementTemplateStatus.value.type !== 'success') reimbursementExpanded.value = true
   } catch (error) {
@@ -481,8 +489,6 @@ function applyInspection(result: OaTemplateCatalogInspection): void {
     const existing = travelProfiles.value[index] ?? blankTravelProfile()
     return profileFromInspection(item, existing, travelTypeOptions.value)
   })
-  expectedConfigVersion.value = result.configuredConfigVersion
-  currentCatalogVersion.value = result.configuredConfigVersion
   compatibilityStatus.value = result.compatibilityStatus
   submissionReady.value = result.isSubmissionReady
   inspected.value = true
@@ -530,7 +536,7 @@ async function saveCatalog(): Promise<void> {
   })
   if (profiles.some((profile) => profile === null)) return
   const payload: ConfirmOaTemplateCatalogInput = {
-    expectedConfigVersion: expectedConfigVersion.value,
+    expectedConfigVersion: currentCatalogVersion.value,
     reimbursement: {
       processCode: reimbursement.processCode,
       schemaFingerprint: reimbursementSchema.schemaFingerprint,
@@ -571,7 +577,6 @@ async function saveCatalog(): Promise<void> {
     const saved = await confirmOaTemplateCatalog(payload)
     if (inputSignature() !== sentInput) {
       currentCatalogVersion.value = saved.configVersion
-      expectedConfigVersion.value = saved.configVersion
       invalidateContractProof()
       unsavedAfterSave.value = true
     } else {
@@ -586,9 +591,7 @@ async function saveCatalog(): Promise<void> {
     const message = apiErrorMessage(error, 'OA 模板目录保存失败，请重试')
     const { requestId } = splitRequestError(message)
     if (code === 'OA_TEMPLATE_CONFIGURATION_CHANGED') {
-      catalogConflict.value = true
-      invalidateContractProof()
-      saveError.value = withRequestId('目录已被其他管理员更新，本页修改已保留。', requestId)
+      markCatalogConflict(requestId)
     } else if (code === 'OA_TEMPLATE_SCHEMA_CHANGED') {
       saveError.value = withRequestId('钉钉模板在保存前发生变化，请核对字段后再保存。', requestId)
       invalidateContractProof()

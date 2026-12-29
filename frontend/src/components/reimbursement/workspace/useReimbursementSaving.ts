@@ -31,7 +31,7 @@ export function useReimbursementSaving(
     verifyingRelatedApprovals, relatedApprovalRetry,
   } = activity
   const {
-    selectedRelatedApprovals, currentFormInput, inputDirty, relatedDirty, formDirty,
+    generalApprovalIds, queuedGeneralApprovalIds, selectedRelatedApprovals, currentFormInput, inputDirty, relatedDirty, formDirty,
     acceptAuthoritativeRelatedApprovals, hasSavedInput, matchesSavedInput, matchesSavedApprovals, applyInput, beginSave,
     acknowledgeSave,
   } = form
@@ -39,7 +39,10 @@ export function useReimbursementSaving(
   const { hydrate, revealAttention, refreshOptionsAfterError } = actions
 
   const generalApprovalError = ref('')
-  watch([sessionScope, () => drafts.currentDraft?.id], () => { generalApprovalError.value = '' }, { flush: 'sync' })
+  watch([sessionScope, () => drafts.currentDraft?.id], () => {
+    generalApprovalError.value = ''
+    queuedGeneralApprovalIds.value = null
+  }, { flush: 'sync' })
   const saveBlockedByMaterials = computed(() => drafts.busy || drafts.runningOcrFiles.length > 0)
   const saveCoordinator = useReimbursementSaveCoordinator({
     target: () => ({ scope: sessionScope(), draftId: drafts.currentDraft?.id }),
@@ -56,13 +59,24 @@ export function useReimbursementSaving(
     const draftId = drafts.currentDraft?.id
     verifyingRelatedApprovals.value = true
     generalApprovalError.value = ''
+    const changed = JSON.stringify(ids) !== JSON.stringify(generalApprovalIds.value)
+    let sent = false
     try {
       await flushAutosave()
-      if (!isCurrentDraft(scope, draftId) || formDirty.value) return
+      if (!isCurrentDraft(scope, draftId) || inputDirty.value || saveRequiresReload.value) return
+      if (!changed) {
+        queuedGeneralApprovalIds.value = null
+        return
+      }
+      sent = true
       const saved = await drafts.saveGeneralApprovals(ids)
       if (isCurrentDraft(scope, draftId)) hydrate(saved)
     } catch (error) {
       if (isCurrentDraft(scope, draftId)) {
+        // A rejected approval write restores the server's choice. An unsent
+        // choice stays editable until the expense write can be confirmed.
+        queuedGeneralApprovalIds.value = !sent && changed ? [...ids] : null
+        if (!sent) return
         const latest = drafts.currentDraft
         if (latest && ['DRAFT', 'REVIEW_READY'].includes(latest.status)
           && !latest.workspaceRetired && !latest.recoveryPending
@@ -219,6 +233,7 @@ export function useReimbursementSaving(
 
   async function retrySave(): Promise<void> {
     if (verifyingRelatedApprovals.value || formReadOnly.value) return
+    if (queuedGeneralApprovalIds.value) return saveGeneralApprovalSelection(queuedGeneralApprovalIds.value)
     const retry = relatedApprovalRetry.value
     if (!retry || (saveError.value && !retry.queued)) return flushAutosave().catch(() => undefined)
     const removalBase = retry.lastRemovalScope ? drafts.currentDraft : undefined
@@ -326,10 +341,12 @@ export function useReimbursementSaving(
   function resetSave(): void {
     saveCoordinator.reset()
     relatedApprovalRetry.value = null
+    queuedGeneralApprovalIds.value = null
   }
 
   function restoreInput(draft: ReimbursementDraft): void {
     applyInput(draft)
+    queuedGeneralApprovalIds.value = null
     saveError.value = ''
     saveRequiresReload.value = false
     drafts.revisionConflict = false

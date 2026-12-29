@@ -114,7 +114,7 @@ export function sameDepartment(a: ReimbursementDraftDepartment, b: Reimbursement
 
 interface MutationOptions<T extends RevisionedResult> {
   reloadAfterFailure?: boolean
-  retryRevisionConflictOnce?: 'input' | 'ocr'
+  retryRevisionConflictOnce?: boolean
   reconcileApprovalReadback?: boolean
   removingFileIds?: readonly string[]
   detachedFileAfterReadback?: () => string | undefined
@@ -961,8 +961,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
     let target = requireCurrentDraft()
     const draftId = target.id
     let expectedRevision = options.pipeline?.unverifiedRevision ?? target.revision
-    let canRetryRevisionConflict = options.retryRevisionConflictOnce !== undefined
-    const retryScope = options.retryRevisionConflictOnce === 'input' ? saveScope(target, files.value, pendingUploads.value) : null
+    let retryScope = options.retryRevisionConflictOnce ? saveScope(target, files.value, pendingUploads.value) : null
     const intentVersion = currentIntentVersion
     advanceDraftState(draftId)
     const refreshGuard = draftReadGuard(draftId, intentVersion)
@@ -1025,15 +1024,15 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
             errorCode === 'REIMBURSEMENT_DRAFT_REVISION_CONFLICT'
             && refreshed
             && !inputChanged
-            && canRetryRevisionConflict
+            && retryScope !== null
             && readback && refreshedRevision !== null
             && refreshedRevision > expectedRevision
-            && (retryScope === null || (sameDepartment(readback.department, target.department)
-              && retryScope === saveScope(readback, files.value, pendingUploads.value)))
+            && sameDepartment(readback.department, target.department)
+            && retryScope === saveScope(readback, files.value, pendingUploads.value)
             && accepts(context)
             && intentVersion === currentIntentVersion
           ) {
-            canRetryRevisionConflict = false
+            retryScope = null
             expectedRevision = refreshedRevision
             continue
           }
@@ -1201,7 +1200,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
       },
       applyDraftMutation,
       '报销内容保存失败，请重试',
-      { retryRevisionConflictOnce: 'input' },
+      { retryRevisionConflictOnce: true },
     )
   }
 
@@ -1505,7 +1504,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
         '票据识别失败，请重试或手工填写',
         pipeline ? { pipeline, reportFailureInFileRow: true } : {
           reloadAfterFailure: true,
-          retryRevisionConflictOnce: 'ocr',
+          retryRevisionConflictOnce: true,
           reconcileReadback: (draft, error) => {
             if (!attempt || draft.revision !== attempt.revision + 1
               || (axios.isAxiosError(error) && error.response && error.response.status < 500)) return

@@ -556,11 +556,25 @@ def test_general_attachment_preview_rechecks_template_after_rendering(
     )
     assert uploaded.status_code == 201, uploaded.text
     path = f"{root}/{draft['id']}"
+    accounting = {"companyValue": "synthetic-company", "budgetCodeValue": "synthetic-budget"}
+    empty = client.put(
+        path,
+        headers=headers,
+        json={
+            "expectedRevision": uploaded.json()["data"]["revision"],
+            "input": {**accounting, "items": []},
+        },
+    )
+    revision = empty.json()["data"]["revision"]
+    response = client.post(
+        f"{path}/attachment-preview/{kind}", headers=headers, json={"expectedRevision": revision}
+    )
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "REIMBURSEMENT_DRAFT_NOT_READY"
     saved = client.put(path, headers=headers, json={
-        "expectedRevision": uploaded.json()["data"]["revision"],
+        "expectedRevision": revision,
         "input": {
-            "companyValue": "synthetic-company",
-            "budgetCodeValue": "synthetic-budget",
+            **accounting,
             "items": [{
                 "category": "office", "subjectValue": "synthetic-subject-0", "date": "2026-11-10",
                 "displayDate": "11月10日", "amount": "12.50", "description": "合成费用",

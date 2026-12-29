@@ -37,6 +37,7 @@ from app.services.oa.oa_reimbursement_payload import (
     snapshot_sha256,
     total_changed_error,
 )
+from app.services.oa.oa_submission_job import public_submission_error_code
 from app.services.oa.oa_submission_readback import matches_checkpointed_instance
 from app.services.oa.oa_template_profiles import load_fresh_submission_catalog
 from app.services.reimbursement.general_reimbursement import refresh_general_catalog
@@ -443,7 +444,7 @@ def _submission_data(database: Session, submission: ReimbursementSubmission) -> 
     error = None
     if submission.last_error_code is not None:
         error = {
-            "code": submission.last_error_code,
+            "code": public_submission_error_code(submission.last_error_code),
             "message": submission.last_error_message or "提交处理遇到问题",
             "requestId": submission_request_id(submission.id),
         }

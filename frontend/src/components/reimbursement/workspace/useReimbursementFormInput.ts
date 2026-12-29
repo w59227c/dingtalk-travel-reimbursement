@@ -38,6 +38,8 @@ export function useReimbursementFormInput(session: ReimbursementSession) {
   const companyValue = ref('')
   const budgetCodeValue = ref('')
   const generalApprovalIds = computed(() => drafts.currentDraft?.input.generalApprovalIds ?? [])
+  // Only the dedicated approval write may change the saved IDs in currentFormInput.
+  const queuedGeneralApprovalIds = ref<string[] | null>(null)
   const selectedRelatedApprovals = ref<ReimbursementRelatedApprovalSelection[]>([])
   const editableInputBaseline = ref('')
   const savedInputSignature = ref('')
@@ -97,10 +99,11 @@ export function useReimbursementFormInput(session: ReimbursementSession) {
   })
   const inputDirty = computed(() => unverifiedSave.value !== null || inputSignature(currentFormInput.value) !== savedInputSignature.value)
   const relatedDirty = computed(() => relatedSignature(selectedRelatedApprovals.value) !== savedRelatedSignature.value)
-  const formDirty = computed(() => inputDirty.value || relatedDirty.value)
+  const approvalDirty = computed(() => relatedDirty.value || queuedGeneralApprovalIds.value !== null)
+  const formDirty = computed(() => inputDirty.value || approvalDirty.value)
   // Saved legacy input may gain defaults or half-day time encoding on hydration.
   // It still needs canonical saving when editable, but is not an employee edit.
-  const hasUnsavedUserChanges = computed(() => relatedDirty.value || unverifiedSave.value === 'edit'
+  const hasUnsavedUserChanges = computed(() => approvalDirty.value || unverifiedSave.value === 'edit'
     || (inputDirty.value && inputSignature(currentFormInput.value) !== editableInputBaseline.value))
 
   function withoutActiveSubsidy(
@@ -220,7 +223,7 @@ export function useReimbursementFormInput(session: ReimbursementSession) {
   }
 
   return {
-    companyValue, budgetCodeValue, generalApprovalIds, selectedRelatedApprovals, currentFormInput,
+    companyValue, budgetCodeValue, generalApprovalIds, queuedGeneralApprovalIds, selectedRelatedApprovals, currentFormInput,
     inputDirty, relatedDirty, formDirty, hasUnsavedUserChanges, acceptAuthoritativeRelatedApprovals,
     hasSavedInput, matchesSavedInput, matchesSavedApprovals, applyInput, clearInput, beginSave,
     acknowledgeSave,

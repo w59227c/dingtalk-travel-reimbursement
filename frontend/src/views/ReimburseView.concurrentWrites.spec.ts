@@ -16,7 +16,8 @@ import { describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
 import { getMe, prepareReimbursementContext } from '@/api/auth'
 import {
-  correctReimbursementDepartment, createReimbursementDraft, deleteReimbursementDraftFile, getReimbursementDraft, listReimbursementDraftFiles, replaceGeneralApprovals,
+  correctReimbursementDepartment, createReimbursementDraft, deleteReimbursementDraftFile, getReimbursementDraft,
+  listGeneralApprovals, listReimbursementDraftFiles, replaceGeneralApprovals,
   replaceReimbursementRelatedApprovals, updateReimbursementDraft,
   updateReimbursementDraftFile, uploadReimbursementDraftFile,
 } from '@/api/reimbursements'
@@ -93,6 +94,94 @@ describe('ReimburseView concurrent writes', () => {
             expect(drafts.files).toEqual(server.files)
           }
         }
+      } finally { wrapper.unmount() }
+    },
+  )
+
+  it.each([false, true].flatMap(mobile => ['retry', 'remove', 'cancel', 'separate save', 'conflict'].map(outcome => ({ mobile, outcome }))))(
+    'retains a general approval change when its preceding expense save fails, $outcome mobile=$mobile', async ({ mobile, outcome }) => {
+      vi.useFakeTimers()
+      const id = 'synthetic-purchase'
+      const removing = outcome === 'remove'
+      const originalIds = removing ? [id] : []
+      const input = noSubsidyReceiptInputFixture()
+      const { request, readback } = savedExpenseReadbackFixture()
+      for (const value of [input, readback]) {
+        delete value.editingState
+        value.generalApprovalIds = originalIds
+      }
+      server.draft = reimbursementDraftFixture({ kind: 'general', input })
+      vi.mocked(listGeneralApprovals).mockResolvedValueOnce({
+        items: [{ processInstanceId: id, title: '合成采购审批', businessId: 'PUR-01', status: 'COMPLETED',
+          result: 'agree', createdAt: '2026-09-01T00:00:00Z' }], complete: true,
+      })
+      vi.mocked(updateReimbursementDraft).mockRejectedValueOnce({
+        isAxiosError: true, response: { status: 503, data: { error: { code: 'TEMPORARY', message: '费用保存暂时不可用' } } },
+      }).mockImplementationOnce(async () => {
+        server.draft = { ...server.draft, revision: 2, input: readback }
+        return server.draft
+      })
+      vi.mocked(replaceGeneralApprovals).mockImplementationOnce(async (_id, revision, ids) => {
+        server.draft = { ...server.draft, revision: revision + 1, input: { ...server.draft.input, generalApprovalIds: ids } }
+        return server.draft
+      })
+      const { wrapper, expense } = await mountView(() => {
+        useReimbursementDraftStore().reimbursementKind = 'general'
+      }, false, mobile)
+      try {
+        const section = wrapper.get('[data-testid="general-approval-section"]')
+        await section.get('button[aria-controls="general-approval-content"]').trigger('click')
+        await flushPromises()
+        section.getComponent({ name: 'ElSelect' }).vm.$emit('change', 'synthetic-type')
+        await flushPromises()
+        const checkbox = () => section.get<HTMLInputElement>('.travel-approval-list input[type="checkbox"]')
+        expense.items[0]!.description = request.items[0]!.description
+        expense.items[0]!.amount = request.items[0]!.amount!
+        await checkbox().setValue(!removing)
+        await flushPromises()
+        await vi.advanceTimersByTimeAsync(700)
+        expect(updateReimbursementDraft).toHaveBeenCalledOnce()
+        expect(replaceGeneralApprovals).not.toHaveBeenCalled()
+        expect(wrapper.get('[data-testid="autosave-error"]').text()).toContain('费用保存暂时不可用')
+        expect(checkbox().element.checked).toBe(!removing)
+        if (outcome === 'cancel') {
+          await checkbox().setValue(false)
+        } else {
+          if (outcome === 'conflict') {
+            server.draft = { ...server.draft, revision: 2, input: { ...input, generalApprovalIds: ['another-tab'] } }
+          } else if (outcome === 'separate save') {
+            expense.items[0]!.description = '继续编辑'
+            await nextTick()
+            expense.items[0]!.description = request.items[0]!.description
+            await vi.advanceTimersByTimeAsync(620)
+            expect(replaceGeneralApprovals).not.toHaveBeenCalled()
+            expect(checkbox().element.checked).toBe(true)
+            const unload = new Event('beforeunload', { cancelable: true })
+            window.dispatchEvent(unload)
+            expect(unload.defaultPrevented).toBe(true)
+          }
+          await visibleButton(wrapper, '重试保存').trigger('click')
+        }
+        await flushPromises()
+        if (outcome === 'conflict') {
+          vi.spyOn(ElMessageBox, 'confirm').mockResolvedValueOnce('confirm' as never)
+          await visibleButton(wrapper, '核对最新报销内容').trigger('click')
+          await flushPromises()
+          expect(wrapper.getComponent({ name: 'GeneralApprovalPicker' }).props('modelValue')).toEqual(['another-tab'])
+          expect(replaceGeneralApprovals).not.toHaveBeenCalled()
+          return
+        }
+        expect(updateReimbursementDraft).toHaveBeenCalledTimes(2)
+        expect(vi.mocked(updateReimbursementDraft).mock.calls[1]![2].generalApprovalIds).toEqual(originalIds)
+        expect(server.draft.input.items[0]?.description).toBe(request.items[0]!.description)
+        if (outcome === 'cancel') expect(replaceGeneralApprovals).not.toHaveBeenCalled()
+        else {
+          expect(replaceGeneralApprovals).toHaveBeenCalledOnce()
+          expect(replaceGeneralApprovals).toHaveBeenCalledWith('draft-1', 2, removing ? [] : [id], expect.any(AbortSignal))
+        }
+        expect(checkbox().element.checked).toBe(!removing && outcome !== 'cancel')
+        expect(wrapper.find('[data-testid="autosave-error"]').exists()).toBe(false)
+        expect(section.text()).not.toContain('费用保存暂时不可用')
       } finally { wrapper.unmount() }
     },
   )

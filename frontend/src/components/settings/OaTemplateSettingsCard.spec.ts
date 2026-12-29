@@ -171,7 +171,7 @@ function catalog(version = 3): OaTemplateCatalog {
       processCode: travel.processCode,
       schema: travel,
       logicalFields: travelFields,
-      mappings: travelMappings,
+      mappings: { ...travelMappings },
       travelTypeOption: businessOption,
       confirmedSchemaFingerprint: travel.schemaFingerprint,
       schemaFingerprint: travel.schemaFingerprint,
@@ -449,7 +449,9 @@ describe('OaTemplateSettingsCard', () => {
     wrapper.unmount()
   })
 
-  it('preserves per-source category mappings through inspection and save', async () => {
+  it.each(
+    [false, true].flatMap(mobile => [false, true].map(fixed => ({ mobile, fixed }))),
+  )('keeps the chosen category mode through inspection and save, fixed=$fixed mobile=$mobile', async ({ mobile, fixed }) => {
     const saved = catalog()
     const profile = saved.travelProfiles[0]!
     profile.logicalFields = [...profile.logicalFields, { key: 'travelType', label: '出差类别', supportedComponentTypes: ['DDSelectField'] }]
@@ -459,16 +461,22 @@ describe('OaTemplateSettingsCard', () => {
     vi.mocked(getOaTemplateCatalog).mockResolvedValue({ configured: true, configVersion: 3, compatibilityStatus: 'COMPATIBLE', isSubmissionReady: true, requiresConfirmation: false, catalog: saved })
     vi.mocked(inspectOaTemplateCatalog).mockResolvedValue({ ...inspection(), travelProfiles: [profile] })
     const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue({} as never)
-    const wrapper = mount(OaTemplateSettingsCard, { global: { plugins: [ElementPlus] } })
+    const page = mountSettingsPage(mobile)
+    const wrapper = page.getComponent(OaTemplateSettingsCard)
     await flushPromises()
     expect(wrapper.text()).toContain('商务出差 → 报销类别')
+    if (fixed) await wrapper.get('.travel-type-mode input[type="radio"]').setValue()
     await findButton(wrapper, '读取并检查模板')!.trigger('click')
     await flushPromises()
+    expect(wrapper.get<HTMLInputElement>('.travel-type-mode input[type="radio"]').element.checked).toBe(fixed)
     await findButton(wrapper, '保存差旅模板目录')!.trigger('click')
     await flushPromises()
-    expect(vi.mocked(confirmOaTemplateCatalog).mock.calls[0]![0].travelProfiles[0]).toMatchObject({ mappings: { travelType: 'source-type' }, travelTypeMappings: profile.travelTypeMappings })
+    const sent = vi.mocked(confirmOaTemplateCatalog).mock.calls[0]![0].travelProfiles[0]!
+    expect(sent.travelTypeOption).toEqual(businessOption)
+    expect(sent.mappings.travelType).toBe(fixed ? undefined : 'source-type')
+    expect(sent.travelTypeMappings).toEqual(fixed ? undefined : profile.travelTypeMappings)
     confirm.mockRestore()
-    wrapper.unmount()
+    page.unmount()
   })
 
   it('uses refreshed category mappings when a changed template invalidates stored option identities', async () => {
@@ -698,8 +706,11 @@ describe('OaTemplateSettingsCard', () => {
     }
   })
 
-  it.each([false, true])('preserves conflicting mappings until an explicit successful reload, mobile=%s', async (mobile) => {
+  it.each(
+    [false, true].flatMap(mobile => ['inspect', 'save'].map(stage => ({ mobile, stage }))),
+  )('preserves conflicting mappings on $stage until an explicit successful reload, mobile=$mobile', async ({ mobile, stage }) => {
     const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue({} as never)
+    if (stage === 'inspect') vi.mocked(inspectOaTemplateCatalog).mockResolvedValueOnce(inspection('COMPATIBLE', 4))
     vi.mocked(confirmOaTemplateCatalog).mockRejectedValue({
       isAxiosError: true,
       response: {
@@ -739,7 +750,7 @@ describe('OaTemplateSettingsCard', () => {
     await findButton(wrapper, '保存差旅模板目录')!.trigger('click')
     await flushPromises()
 
-    expect(confirmOaTemplateCatalog).toHaveBeenCalledOnce()
+    expect(confirmOaTemplateCatalog).toHaveBeenCalledTimes(stage === 'inspect' ? 0 : 1)
     expect(getOaTemplateCatalog).toHaveBeenCalledOnce()
     expect(wrapper.findAllComponents(ElSelect)[reimbursementFields.length]!.props('modelValue'))
       .toBe('travel-startDate-alternative-id')

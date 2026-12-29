@@ -10,7 +10,7 @@ from datetime import datetime
 from typing import Protocol, TypeVar
 
 from app.core.errors import ApiError
-from app.integrations.dingtalk.client import DingTalkOpenAPIError
+from app.integrations.dingtalk.client import DingTalkEmptyWorkflowDetail, DingTalkOpenAPIError
 from app.integrations.dingtalk.storage import ApprovalAttachment, ApprovalFile
 from app.models.reimbursement import (
     ReimbursementSubmissionStatus,
@@ -18,6 +18,16 @@ from app.models.reimbursement import (
 )
 
 _T = TypeVar("_T")
+EMPTY_DETAIL_RETRY = "DINGTALK_OA_EMPTY_DETAIL_RETRY"
+
+
+def public_submission_error_code(code: str) -> str:
+    return EMPTY_DETAIL_RETRY if code.startswith(EMPTY_DETAIL_RETRY + ":") else code
+
+
+@dataclass(slots=True, kw_only=True)
+class EmptyRelatedApproval(ApiError):
+    position: int
 
 
 class WorkHeartbeat(Protocol):
@@ -42,6 +52,17 @@ async def call_with_heartbeat(
         raise
     await heartbeat()
     return result
+
+
+async def read_related_approval(
+    heartbeat: WorkHeartbeat, position: int, operation: Callable[[], Awaitable[_T]]
+) -> _T:
+    try:
+        return await call_with_heartbeat(heartbeat, operation)
+    except DingTalkEmptyWorkflowDetail as error:
+        raise EmptyRelatedApproval(
+            error.code, error.message, error.status_code, position=position
+        ) from error
 
 
 @dataclass(frozen=True, slots=True)

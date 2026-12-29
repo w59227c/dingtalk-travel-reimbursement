@@ -47,7 +47,10 @@ from app.services.oa.oa_reimbursement_payload import (
     snapshot_excel_input,
     verify_excel_template,
 )
-from app.services.oa.oa_template_profiles import require_submission_ready_catalog
+from app.services.oa.oa_template_profiles import (
+    OaTemplateCatalogContract,
+    require_submission_ready_catalog,
+)
 from app.services.process_jobs import (
     KillableProcessRunner,
     ProcessJobBusy,
@@ -82,12 +85,60 @@ class WorkbookPreviewSnapshot:
     originals: tuple[DraftOriginal, ...] = ()
 
 
+def _editable_preview_input(
+    database: Session, draft: ReimbursementDraft, settings: Settings
+) -> tuple[ReimbursementDraftInput, OaTemplateCatalogContract, tuple[DraftOriginal, ...]]:
+    # Options and rates can change without a draft revision. Both previews
+    # validate the saved input before rendering and again before delivery.
+    try:
+        draft_input = ReimbursementDraftInput.model_validate_json(draft.input_json)
+    except ValidationError as exc:
+        raise ApiError(
+            "REIMBURSEMENT_DRAFT_INVALID",
+            "报销内容无法预览，请重新确认填写内容",
+            409,
+        ) from exc
+    if len(draft_input.items) > settings.expense_max_items:
+        raise ApiError(
+            "TOO_MANY_EXPENSE_LINES",
+            f"当前部署每张报销单最多处理 {settings.expense_max_items} 条费用明细",
+            422,
+        )
+    # A locked draft keeps the exact receipt counts and evidence it was reviewed with.
+    if draft.locked_at is None:
+        draft_input = apply_ocr_evidence(database, draft_id=draft.id, draft_input=draft_input)
+    require_complete_draft_input(draft_input)
+    catalog = (
+        get_general_catalog if draft.kind == "general" else require_submission_ready_catalog
+    )(database)
+    if catalog.is_general:
+        require_general_draft_options(draft, catalog)
+    calculation = validate_and_calculate_input(
+        database,
+        catalog=catalog,
+        draft_input=draft_input,
+        max_items=settings.expense_max_items,
+    )
+    draft_input = ReimbursementDraftInput.model_validate(calculation.input_data)
+    active_files = validate_draft_file_references(
+        database,
+        draft_id=draft.id,
+        draft_input=draft_input,
+        require_terminal_disposition=True,
+        require_submission_proofs=False,
+    )
+    if catalog.is_general and not active_files:
+        raise draft_not_ready_error("请先上传至少一个有效附件")
+    return draft_input, catalog, draft_originals(active_files)
+
+
 def _bundle_preview_manifest(
     database: Session,
     *,
     actor: DraftActor,
     draft_id: str,
     expected_revision: int,
+    settings: Settings,
 ) -> tuple[list[ReceiptBundleEntry], AttachmentContext]:
     # Only the workspace actor can read original material, including a locked draft.
     require_owned_draft(database, draft_id=draft_id, actor=actor)
@@ -107,25 +158,8 @@ def _bundle_preview_manifest(
             )
         manifest = [ReceiptBundleEntry.from_snapshot(item) for item in originals]
     else:
-        draft_input = ReimbursementDraftInput.model_validate_json(draft.input_json)
-        items = require_complete_draft_input(draft_input)
-        # Rates can change without a draft revision. Check the live cap both
-        # before rendering and when rebuilding the manifest for delivery.
-        calculate_expense_totals(
-            items,
-            calculate_trip_subsidies(
-                database, request_trips(trip=draft_input.trip, trips=draft_input.trips)
-            ),
-        )
-        validate_draft_file_references(
-            database,
-            draft_id=draft.id,
-            draft_input=draft_input,
-            require_terminal_disposition=True,
-        )
-        if draft.kind == "general":
-            catalog = get_general_catalog(database)
-            require_general_draft_options(draft, catalog)
+        draft_input, catalog, _ = _editable_preview_input(database, draft, settings)
+        if catalog.is_general:
             subjects = general_options(catalog, "subjects")
             order = general_detail_order(draft_input.items, subjects)
             ordered_items = [draft_input.items[index] for index in order]
@@ -162,16 +196,24 @@ async def generate_draft_bundle_preview(
     staging: ReimbursementStaging,
     session_factory: sessionmaker[Session],
     runner: KillableProcessRunner,
-    worker_limits: dict[str, int],
+    settings: Settings,
 ) -> bytes:
     with session_factory() as database:
         manifest, context = _bundle_preview_manifest(
-            database, actor=actor, draft_id=draft_id, expected_revision=expected_revision
+            database,
+            actor=actor,
+            draft_id=draft_id,
+            expected_revision=expected_revision,
+            settings=settings,
         )
 
     try:
         content = await runner.run(
-            render_receipt_bundle, manifest, staging, worker_limits, context,
+            render_receipt_bundle,
+            manifest,
+            staging,
+            settings.file_worker_limits,
+            context,
             timeout_seconds=BUNDLE_TIMEOUT_SECONDS,
         )
     except ProcessJobBusy as exc:
@@ -182,10 +224,13 @@ async def generate_draft_bundle_preview(
         raise ApiError("DOCUMENT_PREVIEW_UNAVAILABLE", "票据汇总暂时无法预览，请重试", 503) from exc
     if not isinstance(content, bytes):
         raise ApiError(*content)
-    # Ordinary expense templates can change independently of the draft revision.
     with session_factory() as database:
         current = _bundle_preview_manifest(
-            database, actor=actor, draft_id=draft_id, expected_revision=expected_revision
+            database,
+            actor=actor,
+            draft_id=draft_id,
+            expected_revision=expected_revision,
+            settings=settings,
         )
         if current != (manifest, context):
             raise ApiError(
@@ -301,45 +346,7 @@ def _workbook_preview_snapshot(
             excel=snapshot_excel_input(submission_snapshot),
             filename=submission_snapshot.excel.file_name,
         )
-    try:
-        draft_input = ReimbursementDraftInput.model_validate_json(draft.input_json)
-    except ValidationError as exc:
-        raise ApiError(
-            "REIMBURSEMENT_DRAFT_INVALID",
-            "报销内容无法生成 Excel，请重新确认填写内容",
-            409,
-        ) from exc
-    if len(draft_input.items) > settings.expense_max_items:
-        raise ApiError(
-            "TOO_MANY_EXPENSE_LINES",
-            f"当前部署每张报销单最多处理 {settings.expense_max_items} 条费用明细",
-            422,
-        )
-    # A locked draft keeps the exact receipt counts and evidence it was reviewed with.
-    if draft.locked_at is None:
-        draft_input = apply_ocr_evidence(database, draft_id=draft.id, draft_input=draft_input)
-    require_complete_draft_input(draft_input)
-    catalog = (
-        get_general_catalog if draft.kind == "general" else require_submission_ready_catalog
-    )(database)
-    if catalog.is_general:
-        require_general_draft_options(draft, catalog)
-    calculation = validate_and_calculate_input(
-        database,
-        catalog=catalog,
-        draft_input=draft_input,
-        max_items=settings.expense_max_items,
-    )
-    draft_input = ReimbursementDraftInput.model_validate(calculation.input_data)
-    active_files = validate_draft_file_references(
-        database,
-        draft_id=draft.id,
-        draft_input=draft_input,
-        require_terminal_disposition=True,
-        require_submission_proofs=False,
-    )
-    if catalog.is_general and not active_files:
-        raise draft_not_ready_error("请先上传至少一个有效附件")
+    draft_input, catalog, originals = _editable_preview_input(database, draft, settings)
     project = ResolvedProject(
         display_text=draft_input.project.text, filename_component=draft_input.project.text
     )
@@ -363,7 +370,7 @@ def _workbook_preview_snapshot(
         expense_labels = tuple(by_value[draft_input.items[index].subject_value] for index in order)
     return WorkbookPreviewSnapshot(
         canonical_input_json=draft.input_json,
-        originals=draft_originals(active_files),
+        originals=originals,
         excel=ExcelGenerationInput(
             employee_name=employee_name,
             department_name=draft.department_name,

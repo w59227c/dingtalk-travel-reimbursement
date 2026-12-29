@@ -630,13 +630,10 @@ async def validate_expense_source_conversion(
 ) -> None:
     draft = require_owned_draft(database, draft_id=draft_id, actor=actor, mutable=True)
     _require_revision(draft, expected_revision)
-    recover_stale_running_ocr(
-        database,
-        draft_id=draft.id,
-        ocr_timeout_seconds=settings.ocr_operation_timeout_seconds,
-    )
+    # This read is rolled back before conversion. Recover stale OCR in the
+    # actual update transaction, where it can be committed with the edit.
     file = _require_active_file(database, draft_id=draft.id, file_id=file_id)
-    if file.ocr_status == ReimbursementOcrStatus.RUNNING.value:
+    if ocr_is_actively_running(file, ocr_timeout_seconds=settings.ocr_operation_timeout_seconds):
         raise ApiError("REIMBURSEMENT_FILE_BUSY", "材料正在识别，请稍后再修改", 409)
     source = _snapshot(file)
     database.rollback()
@@ -855,13 +852,36 @@ def begin_draft_files_clear(
     return revision, deletions
 
 
-async def complete_draft_files_clear(
+async def delete_draft_files(
     *,
-    deletions: list[DraftFileDeletion],
     actor: DraftActor,
+    draft_id: str,
+    file_id: str | None,
+    expected_revision: int,
+    settings: Settings,
     session_factory: sessionmaker[Session],
     staging: ReimbursementStaging,
-) -> None:
+) -> tuple[int, list[DraftFileDeletion]]:
+    def begin() -> tuple[int, list[DraftFileDeletion]]:
+        with session_factory() as database:
+            if file_id is None:
+                return begin_draft_files_clear(
+                    database,
+                    actor=actor,
+                    draft_id=draft_id,
+                    expected_revision=expected_revision,
+                    settings=settings,
+                )
+            deletion = begin_draft_file_delete(
+                database,
+                actor=actor,
+                draft_id=draft_id,
+                file_id=file_id,
+                expected_revision=expected_revision,
+                settings=settings,
+            )
+            return deletion.revision, [deletion]
+
     # Bound disk work, but await every started deletion even when one fails.
     # Durable DELETING intents remain resumable by retry and the existing sweeper.
     semaphore = asyncio.Semaphore(2)
@@ -875,20 +895,26 @@ async def complete_draft_files_clear(
                 staging=staging,
             )
 
-    async def finish() -> None:
+    async def finish() -> tuple[int, list[DraftFileDeletion]]:
+        revision, deletions = await asyncio.to_thread(begin)
         results = await asyncio.gather(
             *(remove(item) for item in deletions), return_exceptions=True
         )
         for result in results:
             if isinstance(result, BaseException):
                 raise result
+        return revision, deletions
 
+    # Cancellation while waiting for the write lock must not strand a committed
+    # delete intent between the database transaction and physical cleanup.
     task = asyncio.create_task(finish())
     try:
-        await asyncio.shield(task)
+        return await asyncio.shield(task)
     except asyncio.CancelledError:
-        await task
+        await _drain_writer(task)
         raise
+    except ReimbursementStagingError as exc:
+        raise map_reimbursement_storage_error(exc) from exc
 
 
 def begin_draft_file_delete(

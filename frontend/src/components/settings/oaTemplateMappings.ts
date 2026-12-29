@@ -151,7 +151,7 @@ export function profileFromInspection(
     logicalFields: item.logicalFields,
     mappings,
     travelTypeOptionIdentity: selectedOption,
-    dynamicTravelType: existing.dynamicTravelType || Boolean(Object.keys(item.travelTypeMappings ?? {}).length),
+    dynamicTravelType: existing.dynamicTravelType,
     travelTypeMappings,
     confirmedSchemaFingerprint: item.confirmedSchemaFingerprint,
   }

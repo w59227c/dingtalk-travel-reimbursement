@@ -1474,7 +1474,7 @@ describe('persistent reimbursement draft store', () => {
     expect(store.mutationError).toContain('已同步报销内容最新状态')
   })
 
-  it('reloads and retries OCR once when its draft revision changed', async () => {
+  it('reloads and retries OCR once when only the draft revision changed', async () => {
     vi.mocked(createReimbursementDraft).mockResolvedValue(draft())
     vi.mocked(recognizeReimbursementDraftFile)
       .mockRejectedValueOnce(responseError(
@@ -1493,6 +1493,7 @@ describe('persistent reimbursement draft store', () => {
     })
     const store = useReimbursementDraftStore()
     await store.createDraft(input)
+    store.files = [serverFile()]
 
     await expect(store.recognizeFile('file-1', 2026)).resolves.toMatchObject({ revision: 3 })
 
@@ -1597,6 +1598,7 @@ describe('persistent reimbursement draft store', () => {
       .mockResolvedValueOnce({ draftId: 'draft-1', revision: 3, items: [serverFile()] })
     const store = useReimbursementDraftStore()
     await store.createDraft(input)
+    store.files = [serverFile()]
 
     await expect(store.recognizeFile('file-1', 2026)).rejects.toBe(conflict)
 

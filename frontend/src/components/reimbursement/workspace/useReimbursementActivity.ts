@@ -9,10 +9,11 @@ import type { ExpenseMaterialFocus } from '@/utils/expenseReview'
 import { useReimbursementSubmissionStore } from '@/stores/reimbursementSubmission'
 import type { ReimbursementRelatedApprovalSelection } from '@/types/reimbursements'
 import { reimbursementOptionErrorKind } from '@/utils/reimbursementOptionErrors'
+import type { ReimbursementFormInput } from './useReimbursementFormInput'
 import type { ReimbursementSession } from './useReimbursementSession'
 
 /** Share activity flags and the resulting operation policy across one mounted workspace. */
-export function useReimbursementActivity(session: ReimbursementSession) {
+export function useReimbursementActivity(session: ReimbursementSession, form: ReimbursementFormInput) {
   const auth = useAuthStore()
   const drafts = useReimbursementDraftStore()
   const submission = useReimbursementSubmissionStore()
@@ -44,7 +45,7 @@ export function useReimbursementActivity(session: ReimbursementSession) {
   const saveRequiresReload = ref(false)
   const visibleSaveError = computed(() => saveError.value
     || (saveRequiresReload.value && drafts.revisionConflict ? drafts.mutationError : '')
-    || relatedApprovalRetry.value?.message || '')
+    || relatedApprovalRetry.value?.message || (form.queuedGeneralApprovalIds.value ? '关联审批尚未保存，请重试保存' : ''))
   const expiredDraftId = ref('')
   const unavailableDraftId = ref('')
   const workspaceErrorMessage = ref('')

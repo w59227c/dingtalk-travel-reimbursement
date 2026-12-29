@@ -44,6 +44,7 @@ import {
 import { calculateTotals, getExpenseCategories } from '@/api/expenses'
 import { fetchReadiness } from '@/api/health'
 import {
+  clearReimbursementDraftFiles,
   correctReimbursementDepartment,
   openReimbursementWorkspace,
   createReimbursementDraft,
@@ -60,6 +61,7 @@ import {
   listWorkspaceReimbursements,
   recoverReimbursementDraft,
   markReimbursementDraftReviewReady,
+  recognizeReimbursementDraftFile,
   replaceGeneralApprovals,
   replaceReimbursementRelatedApprovals,
   submitOaReimbursement,
@@ -1595,6 +1597,67 @@ describe('ReimburseView single-form OA flow', () => {
     expect(wrapper.get('.mobile-step-footer-dock').find('.mobile-step-footer').exists()).toBe(true)
     wrapper.unmount()
   })
+
+  it.each([false, true].flatMap(mobile => ['delete', 'lost response', 'clear'].map(action => ({ mobile, action }))))(
+    'recalculates once with the remaining items after receipt removal ($action, mobile=$mobile)', async ({ mobile, action }) => {
+      vi.useFakeTimers()
+      const { readback } = savedExpenseReadbackFixture()
+      delete readback.items[0]!.sourceFileId
+      server.draft.input = { ...readback, items: [...canonicalNoSubsidyInput().items, ...readback.items] }
+      vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+      if (action === 'clear') {
+        vi.mocked(clearReimbursementDraftFiles).mockResolvedValueOnce({ draftId: 'draft-1', revision: 2, deletedFileIds: ['file-1'] })
+      } else {
+        vi.mocked(deleteReimbursementDraftFile).mockImplementationOnce(async (draftId, deletedFileId, revision) => {
+          server.files = []
+          server.draft = { ...server.draft, revision: revision + 1, input: readback }
+          if (action === 'lost response') throw new Error('删除响应丢失')
+          return { draftId, deletedFileId, revision: revision + 1 }
+        })
+      }
+      const { wrapper, expense } = await mountView(undefined, true, mobile)
+      try {
+        if (mobile) await wrapper.findAll('.mobile-step-nav button').at(-2)!.trigger('click')
+        await vi.advanceTimersByTimeAsync(300)
+        vi.mocked(calculateTotals).mockClear()
+        const row = wrapper.get(mobile ? '.expense-mobile-card' : '.expense-table-row')
+        const button = action === 'clear' ? visibleButton(wrapper, '清空文件') : row.findAll('button').find(b => b.text() === '删除')!
+        await button.trigger('click')
+        await flushPromises()
+        await vi.advanceTimersByTimeAsync(300)
+        expect(expense.items).toHaveLength(1)
+        expect(calculateTotals).toHaveBeenCalledOnce()
+        expect(vi.mocked(calculateTotals).mock.calls[0]![1]).toMatchObject([{ amount: '44.80' }])
+      } finally { wrapper.unmount() }
+    },
+  )
+
+  it.each([false, true].flatMap(mobile => ['add', 'remove'].map(change => ({ mobile, change }))))(
+    'pauses saving when a different attachment changes during OCR retry ($change, mobile=$mobile)', async ({ mobile, change }) => {
+      vi.useFakeTimers()
+      server.draft.input = canonicalNoSubsidyInput()
+      const attachment = reimbursementFileFixture({ id: 'other', role: 'ATTACHMENT_ONLY', sortOrder: 1 })
+      if (change === 'remove') server.files.push(attachment)
+      vi.mocked(recognizeReimbursementDraftFile).mockImplementationOnce(async () => {
+        server.draft = { ...server.draft, revision: 2 }
+        server.files = change === 'add' ? [activeFile, attachment] : [activeFile]
+        throw { isAxiosError: true, response: { status: 409, data: { error: { code: 'REIMBURSEMENT_DRAFT_REVISION_CONFLICT' } } } }
+      })
+      const { wrapper, expense, drafts } = await mountView(undefined, true, mobile)
+      try {
+        if (mobile) await wrapper.findAll('.mobile-step-nav button').at(-2)!.trigger('click')
+        expense.items[0]!.description = '本页未保存的费用'
+        await visibleButton(wrapper, '重试识别').trigger('click')
+        await flushPromises()
+        await vi.advanceTimersByTimeAsync(1000)
+        expect(recognizeReimbursementDraftFile).toHaveBeenCalledOnce()
+        expect(drafts.revisionConflict).toBe(true)
+        expect(wrapper.text()).toContain('核对最新报销内容')
+        expect(expense.items[0]?.description).toBe('本页未保存的费用')
+        expect(updateReimbursementDraft).not.toHaveBeenCalled()
+      } finally { wrapper.unmount() }
+    },
+  )
 
   it.each([false, true])('calculates once per category change and saved expense, mobile=%s', async mobile => {
     vi.useFakeTimers()
