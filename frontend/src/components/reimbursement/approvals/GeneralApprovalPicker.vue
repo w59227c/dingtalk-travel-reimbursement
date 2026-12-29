@@ -5,7 +5,13 @@ import RequestErrorMessage from '@/components/RequestErrorMessage.vue'
 import { computed, nextTick, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue'
 import { apiErrorCode, apiErrorMessage, withRequestId } from '@/api/errors'
 import { getGeneralApprovalTemplates, getSavedGeneralApprovals, listGeneralApprovals } from '@/api/reimbursements'
-import type { GeneralApproval, GeneralApprovalIncompleteReason, GeneralApprovalTemplate, GeneralApprovalSearchResult } from '@/types/reimbursements'
+import {
+  MAX_RELATED_APPROVALS,
+  type GeneralApproval,
+  type GeneralApprovalIncompleteReason,
+  type GeneralApprovalTemplate,
+  type GeneralApprovalSearchResult,
+} from '@/types/reimbursements'
 import { APPROVAL_QUERY_UPSTREAM_DATE_ERROR, approvalQueryDateError, shanghaiToday, type ApprovalQueryRange } from '@/utils/approvalQueryDates'
 import { firstVisibleWorkspaceAction, workspaceViewport } from '@/utils/visibleAction'
 import ApprovalSelectorPanel from './ApprovalSelectorPanel.vue'
@@ -197,7 +203,6 @@ const rows = computed(() => [
   ...props.modelValue.filter(id => !filteredItems.value.some(entry => entry.processInstanceId === id))
     .map(id => approvalRow(id, known.get(id) ?? saved.value.get(id), true)),
 ])
-const limit = 20
 let request: AbortController | undefined
 let templateRequest: AbortController | undefined
 const queryAvailable = computed(() => expanded.value && props.active && !props.readonly)
@@ -396,7 +401,7 @@ async function search(cursor?: string, refresh = false, recoverExpiredCursor = t
 }
 
 function toggle(id: string, checked: boolean): void {
-  if (props.readonly || props.busy || pendingIds.value || (checked && props.modelValue.length >= limit)) return
+  if (props.readonly || props.busy || pendingIds.value || (checked && props.modelValue.length >= MAX_RELATED_APPROVALS)) return
   if (checked && !(known.get(id) ?? saved.value.get(id))) return
   pendingIds.value = checked ? [...props.modelValue, id] : props.modelValue.filter(value => value !== id)
   emit('update:modelValue', pendingIds.value)
@@ -493,7 +498,7 @@ onBeforeUnmount(() => { cancelSearch(); cancelTemplateLoad() })
     :rows="rows"
     :selected-ids="selectedIds"
     :result-scope="resultScope"
-    :max-selections="limit"
+    :max-selections="MAX_RELATED_APPROVALS"
     :selection-help="noTemplates ? undefined : '可关联本人发起的各状态审批。'"
     @day-change="queryDay = $event"
     @search="searchOrRefresh"

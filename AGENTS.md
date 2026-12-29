@@ -67,7 +67,7 @@
 make backend-test
 make backend-lint
 make frontend-test
-make frontend-typecheck
+make frontend-typecheck  # 开发时可单独运行，frontend-build 已包含此检查
 make frontend-lint
 make frontend-build
 make compose-config-development
@@ -75,20 +75,21 @@ make nginx-policy-check
 make docs-check
 ```
 
-跨层、数据库结构、状态机、安全、OCR、Excel 或 OA 提交相关改动，应运行上面所有适用检查。仅在具备生产必需配置时运行 `make compose-config`。修改 OCR 制品、运行时、Docker 镜像或部署行为时，还要运行 `make ocr-models-check`、标准/低内存模式的 `make ocr-runtime-check`、`make ocr-memory-check` 及相关镜像 smoke 检查。
+跨层、数据库结构、状态机、安全、OCR、Excel 或 OA 提交相关改动，应运行上面所有适用检查。仅在具备生产必需配置时运行 `make compose-config`。发布配置变更运行 `make compose-config-release`。
 
+- 镜像或部署变更按影响范围运行[镜像冒烟检查](docs/CI_AND_RELEASE.md#镜像验证)。影响 OCR 制品、运行环境、推理或资源配置时，运行 `make ocr-models-check` 和 `make ocr-runtime-check`。影响推理或资源配置时，按[运维步骤](docs/OPERATIONS.md#本地-ocr-制品上架步骤)加跑低内存模式、内存峰值检查和离线镜像冒烟。
 - 新增耗时任务或提高并发度时，评估 CPU、内存和执行槽的峰值占用。并行和异步测试见[回归检查](docs/DEVELOPMENT.md#回归检查)。
 - 前端行为变更需要有意义的 Vitest 覆盖。共享行为新增或更新桌面与移动两种模式的参数化测试。
-- 发布配置变更运行 `make compose-config-release`。CI 的浏览器任务与前端单元测试并行，执行 `make browser-smoke`。本地修改材料预览、审批关联或保存／离页流程也须运行该检查。首次使用先运行 `make browser-smoke-install`。该检查自行准备合成数据和临时本地服务，不接受真实环境地址。
-- 推送前先在本地通过适用检查。前端和浏览器流程改动用 `make browser-smoke-ci` 验证待推送的 `HEAD`，覆盖三种视口。偶发失败先重复验证触发场景。[本地复现](docs/DEVELOPMENT.md#组合浏览器回归)
+- 修改材料预览、审批关联或保存／离页流程时，须用 `make browser-smoke` 验证当前工作区。首次使用先运行 `make browser-smoke-install`。该检查自行准备合成数据和临时本地服务，不接受真实环境地址。
+- 推送前先在本地通过适用检查。前端和浏览器流程改动须运行 `make browser-smoke-ci`，覆盖三种视口。该命令仅验证已提交的 `HEAD`，不包含未提交修改。偶发失败先重复验证触发场景。[本地复现](docs/DEVELOPMENT.md#组合浏览器回归)
 - 保存回读的 mock/fixture 应覆盖真实后端序列化，不能只原样返回请求；至少检查正常回读、成功但响应丢失、自有删除和真实并发差异，防止格式变化误报冲突或掩盖内容变化。
 - 后端 API 或 service 变更应按实际影响覆盖成功、拒绝、鉴权/归属、revision 冲突、幂等和异常恢复。
 - 新增 Python 代码遵循项目的 Ruff 格式规范，避免重排无关的历史代码。
-- 修改完成后运行 `git diff --check`。没有在当前工作区实际运行的检查，不得声称已经通过。
+- 修改完成后运行 `git diff --check`。未在当前工作区实际执行的检查不得声称已完成或通过，包括浏览器自动化、生产验证、模型可用性检查和外部钉钉/OA 验证。
 
 ## 文档维护
 
 - 业务规则、支持行为或限制变化时更新产品契约。运行和部署变化更新对应专题文档。README 保留概览与启动入口。
 - 文档或其引用的文件有变动时运行 `make docs-check`。检查覆盖 Git 跟踪的 Markdown 内联链接和本地标题锚点。
 - 状态转换、持久化、异常恢复、安全边界或清理流程变化时更新技术参考。接口路径、鉴权、参数、返回约定或钉钉调用变化时更新 API 参考。[技术参考](docs/TECHNICAL_REFERENCE.md) · [API 参考](docs/API_REFERENCE.md)
-- 只记录已经实现的行为。未实际执行时，不得声称已经完成浏览器自动化、生产验证、模型可用性检查或外部钉钉/OA 验证。
+- 只记录已经实现的行为。

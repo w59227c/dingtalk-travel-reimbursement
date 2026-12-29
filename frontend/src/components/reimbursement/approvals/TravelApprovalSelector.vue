@@ -3,10 +3,11 @@ import ActionableAlert from '@/components/ActionableAlert.vue'
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 
 import { useReimbursementDraftStore } from '@/stores/reimbursementDraft'
-import type {
-  OaTravelApproval,
-  ReimbursementRelatedApproval,
-  ReimbursementRelatedApprovalSelection,
+import {
+  MAX_RELATED_APPROVALS,
+  type OaTravelApproval,
+  type ReimbursementRelatedApproval,
+  type ReimbursementRelatedApprovalSelection,
 } from '@/types/reimbursements'
 import { mappedTravelTypeOption } from '@/utils/travelTypes'
 import { approvalQueryDateError, defaultApprovalQueryWindow, shanghaiToday, type ApprovalQueryRange } from '@/utils/approvalQueryDates'
@@ -222,6 +223,7 @@ function toggle(row: ApprovalRow, checked: boolean): void {
     )
     return
   }
+  if (!props.single && selectedIds.value.size >= MAX_RELATED_APPROVALS) return
   const reason = unavailableReason(row)
   if (reason) { localError.value = reason; return }
   const selection = selectionForRow(row)
@@ -326,6 +328,7 @@ function departmentLabelFor(row: ApprovalRow): string {
     :result-scope="resultScope"
     :previous-results="!readonly && showingPreviousResults && Boolean(drafts.travelApprovals.length && rows.length)"
     :selected-ids="selectedIds"
+    :max-selections="single ? undefined : MAX_RELATED_APPROVALS"
     :unavailable-reason="unavailableReason"
     :selection-help="departmentChoices ? '选择审批并确认后更换部门。找不到时可筛选日期或标题。' : undefined"
     @search="retrySearch"

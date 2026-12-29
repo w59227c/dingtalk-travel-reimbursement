@@ -33,7 +33,7 @@
 | `GET /api/me/reimbursement-employees?q=` | 有代报权限时查询同企业可用的员工候选 |
 | `POST /api/me/reimbursement-context` | 核实同企业目标员工并签发代报上下文，`userId=null` 返回本人 |
 | `POST /api/me/department/for-general-reimbursement` | 普通费用首次填写时，校验本人当前有效部门并更新 Session 的办理部门。已有其他部门的当前单时，使用原单部门更正接口 |
-| `POST /api/me/department/from-travel-approval` | 从已核验出差审批和报销人有效部门解析本次报销部门。首次关联可传 `openFirstDraft`。工作区为空且部门已自动匹配或手选确认时，建立草稿并返回 `reservedDraftId`。代报时更新办理上下文 |
+| `POST /api/me/department/from-travel-approval` | 传 `processInstanceId`、`profileKey` 和 `queryWindow`，按核验后的出差审批确定办理部门。返回 `selectionRequired=true` 时，从 `departments` 选择部门，带上 `selectedDepartmentId` 再请求。代报时返回更新后的办理上下文 |
 | `GET /api/admin/reimbursement-statistics?month=YYYY-MM` | 仅管理员。按上海时间查询本企业当月成功提交的报销。返回 `month` 和 `travel`（差旅）、`general`（普通费用）、`total`（合计），各含去重报销人数 `people` 和单量 `count`。合计人数跨类型去重，无记录返回零，月份无效返回 422 |
 | `GET/PUT /api/admin/reimbursement-delegation` | 读取或按 revision 写入企业的员工及直接部门代报授权 |
 | `GET /api/settings` | 登录员工读取报销计算设置 |
@@ -45,6 +45,8 @@
 | `POST /api/auth/logout` | 校验 CSRF 后注销 Session |
 
 公共配置中的 `oaSubmissionEnabled` 是布尔值，直接来自 `DINGTALK_OA_WORKER_ENABLED`。前端以它判断是否允许发起新 OA 提交；该字段不代表真实权限或远端能力预检结果。公共响应不包含应用 Secret 或 AgentId。
+
+按出差审批确定部门时，传 `openFirstDraft=true` 可在工作区为空且部门已确定后建单并取得 `reservedDraftId`。`keepCurrentWorkspace=true` 优先，传入后不建单。可兼容传入 `currentDepartmentId`，该值不参与部门判定。已有单据通过[草稿部门接口](#工作区与草稿)更正部门。
 
 代报业务请求以 `X-Reimbursement-Context` 携带服务器签发的办理上下文。上下文绑定企业、实际登录 Session 和报销人，办理部门也由服务端确认。管理员权限和 CSRF 继续使用实际登录 Session。员工搜索要求代报授权，响应只包含选择办理对象需要的员工资料。
 
@@ -90,7 +92,7 @@
 | 方法与路径 | 用途 |
 |---|---|
 | `POST /api/calculate/totals` | 带 CSRF 传 `items` 和可选的 `trip` 或 `trips`，由服务端计算费用、补助和合计，不保存草稿 |
-| `POST /api/reimbursements/drafts` | 传 `input`，可用 `reuseExisting=true` 复用当前单。确认新开须同时传 `replacesDraftId` 和 `replacesDraftRevision`。成功返回 201 |
+| `POST /api/reimbursements/drafts` | 传 `input`。新建或替换时可用 `expectedDepartmentId` 和 `expectedDepartmentName` 指定本页确认的部门，服务端按有效部门核验。`reuseExisting=true` 复用当前单时保留原部门。确认新开须同时传 `replacesDraftId` 和 `replacesDraftRevision`。成功返回 201 |
 | `GET /api/reimbursements/workspace` | 按报销类型跨部门读取当前记录；多笔旧稿返回待选择候选 |
 | `POST /api/reimbursements/workspace/open` | 使用 `draftId`、`workspaceVersion` 和所选单的 `expectedRevision` 确认完整候选集合，恢复所选当前单的办理上下文并退出其他旧工作区 |
 | `PUT /api/reimbursements/drafts/{draftId}/department` | 按 `expectedRevision` 更正原单部门，手选时传 `departmentId`。差旅省略 `selection` 时复核已保存的整组审批。返回 `draft`、`selectedDepartment` 和适用的 `reimbursementContext` |
@@ -109,7 +111,7 @@
 
 从[报销记录](TECHNICAL_REFERENCE.md#报销记录)打开成功单据时，草稿详情、文件清单和按草稿查询提交任务的 GET，以及 Excel 预览和凭证签发的 POST，均传查询参数 `history=true`。服务端核对登录人是否为原 OA 发起人。历史文件清单只提供元数据。此参数不授予原件或页内附件预览权限。
 
-两种报销的关联审批 PUT 在外部核验后复核原登录身份。期间已注销、过期或身份不符时返回 `401 / UNAUTHORIZED`，不更新草稿版本。
+关联审批 PUT 每笔最多选 20 张，不能重复。差旅传[审批选择](TECHNICAL_REFERENCE.md#保存选择时再次证明)数组 `selections`，普通费用传实例 ID 数组 `instanceIds`。两种报销在外部核验后均复核原登录身份。期间已注销、过期或身份不符时返回 `401 / UNAUTHORIZED`，不更新草稿版本。
 
 差旅草稿 PUT 可以保留原关联中已经停用的公司或预算，以便先保存费用再重选审批。公司、预算和项目以服务端已保存的关联为准。仅修改这些输入字段不能更换财务选项。
 

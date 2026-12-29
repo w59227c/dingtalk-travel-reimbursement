@@ -12,6 +12,8 @@ import type { OaFormOption } from '@/types/oa'
 
 export type ReimbursementKind = 'travel' | 'general'
 
+export const MAX_RELATED_APPROVALS = 20
+
 export interface GeneralApproval {
   processInstanceId: string
   processCode?: string

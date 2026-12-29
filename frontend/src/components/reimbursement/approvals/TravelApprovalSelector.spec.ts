@@ -325,6 +325,38 @@ describe('TravelApprovalSelector', () => {
     }
   })
 
+  it.each([false, true])('limits travel approvals across queries and allows replacing a selection, mobile=%s', async (mobile) => {
+    const drafts = useReimbursementDraftStore()
+    const queryWindow = { from: '2026-08-02', to: '2026-08-31' }
+    drafts.travelApprovalQueryWindow = queryWindow
+    drafts.travelApprovals = [1, 2, 20, 21].map(id => ({ ...candidate, processInstanceId: `travel-${id}` }))
+    const selected = ref(Array.from({ length: 19 }, (_, i) => ({
+      ...selection, processInstanceId: `travel-${i + 1}`, queryWindow,
+    })))
+    const update = vi.fn((value: ReimbursementRelatedApprovalSelection[]) => { selected.value = value })
+    const wrapper = mount(() => h(TravelApprovalSelector, {
+      modelValue: selected.value, 'onUpdate:modelValue': update, mobile,
+    }), { attachTo: document.body, global: { plugins: [ElementPlus] } })
+    try {
+      const [first, , twentieth, extra] = wrapper.findAll('.travel-approval-row')
+      await twentieth!.trigger('click')
+      expect(wrapper.text()).toContain('已选满 20 张')
+      const checkbox = extra!.get<HTMLInputElement>('input[type="checkbox"]')
+      expect(checkbox.element.disabled).toBe(true)
+      await extra!.trigger('click')
+      expect(update).toHaveBeenCalledTimes(1)
+      await first!.trigger('click')
+      expect(wrapper.text()).not.toContain('已选满')
+      expect(checkbox.element.disabled).toBe(false)
+      await checkbox.trigger('click')
+      expect(selected.value.map(item => item.processInstanceId)).toEqual(
+        Array.from({ length: 20 }, (_, i) => `travel-${i + 2}`),
+      )
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it.each([false, true])('paginates results and preserves linked approvals, mobile=%s', async (mobile) => {
     const drafts = useReimbursementDraftStore()
     drafts.travelApprovals = Array.from({ length: 23 }, (_, i) => ({
