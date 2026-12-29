@@ -8,16 +8,34 @@ import re
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from subprocess import PIPE, check_output, run
+from subprocess import PIPE, CalledProcessError, check_output, run
 from time import sleep
 
 SERVICES = ("backend", "web")
 RELEASE = Path("release.json")
+RETRY_DELAYS = (5, 15, None)
 
 
-def inspect_image(source: str) -> tuple[str, str]:
+def inspect_image(source: str, *, just_pushed: bool = False) -> tuple[str, str]:
+    command = ["skopeo", "inspect", "--raw", source]
+    for delay in RETRY_DELAYS:
+        try:
+            raw = check_output(command, stderr=PIPE if just_pushed else None)
+            break
+        except CalledProcessError as error:
+            message = (error.stderr or b"").decode("utf-8", errors="replace").strip()
+            if message:
+                print(message, file=sys.stderr)
+            # A new attempt tag may not be readable immediately after a successful copy.
+            missing = message == "manifest unknown" or re.search(
+                r'reading manifest [^\n]*: manifest unknown"?$', message
+            )
+            if not just_pushed or delay is None or not missing:
+                raise
+            print(f"Retrying manifest read for {source} in {delay}s.", file=sys.stderr)
+            sleep(delay)
+
     # Bake exports a single linux/amd64 image per file, with provenance disabled.
-    raw = check_output(["skopeo", "inspect", "--raw", source])
     config = json.loads(raw).get("config", {}).get("digest")
     if not config:
         raise SystemExit(f"Expected a single image manifest for {source}")
@@ -26,7 +44,7 @@ def inspect_image(source: str) -> tuple[str, str]:
 
 def push_tested_image(source: str, destination: str) -> None:
     command = ["skopeo", "copy", "--preserve-digests", source, destination]
-    for delay in (5, 15, None):
+    for delay in RETRY_DELAYS:
         result = run(command, stderr=PIPE, encoding="utf-8", errors="replace")
         sys.stderr.write(result.stderr)
         # Skopeo wraps registry errors in a timestamped manifest-write diagnostic.
@@ -61,7 +79,7 @@ def push_tested_images(
         repository = repositories[service]
         reference = f"docker://{repository}:{release_tag}"
         push_tested_image(sources[service], reference)
-        if inspect_image(reference) != expected[service]:
+        if inspect_image(reference, just_pushed=True) != expected[service]:
             raise SystemExit(f"Pushed {reference} differs from the tested image")
         return f"{service}_image", f"{repository}@{expected[service][0]}"
 

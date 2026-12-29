@@ -69,6 +69,10 @@ def test_push_propagates_persistent_and_other_failures(
 
 REPOSITORIES = {service: f"ghcr.io/synthetic/expense-{service}" for service in ("backend", "web")}
 TAG = "sha-release-attempt"
+MISSING_MANIFEST = (
+    b'level=fatal msg="reading manifest sha-release-attempt in '
+    b'ghcr.io/synthetic/expense-web: manifest unknown"\n'
+)
 
 
 @pytest.fixture
@@ -102,13 +106,15 @@ def manifest(config, layer="first"):
     return json.dumps({"config": {"digest": config}, "layers": [layer]}).encode()
 
 
+@pytest.mark.parametrize("retry", ["copy", "inspect"])
 def test_release_uploads_verified_archives_concurrently_and_retries_only_web(
-    publisher, tested, monkeypatch
+    publisher, tested, monkeypatch, retry
 ):
     both_uploading = Barrier(2, timeout=5)
     sources = {f"oci-archive:handoff/{s}.tar": s for s in REPOSITORIES}
     targets = {f"docker://{repo}:{TAG}": s for s, repo in REPOSITORIES.items()}
     pushes = {"backend": 0, "web": 0}
+    reads = {"backend": 0, "web": 0}
 
     def copy(command, **kwargs):
         assert command[:3] == ["skopeo", "copy", "--preserve-digests"]
@@ -117,13 +123,17 @@ def test_release_uploads_verified_archives_concurrently_and_retries_only_web(
         pushes[service] += 1
         if pushes[service] == 1:
             both_uploading.wait()
-            if service == "web":
+            if service == "web" and retry == "copy":
                 return CompletedProcess(command, 1, stderr="unknown blob")
         return CompletedProcess(command, 0, stderr="")
 
-    def inspect(command):
+    def inspect(command, **kwargs):
         assert command[:3] == ["skopeo", "inspect", "--raw"]
         service = (sources | targets)[command[-1]]
+        if command[-1] in targets:
+            reads[service] += 1
+            if retry == "inspect" and service == "web" and reads[service] == 1:
+                raise CalledProcessError(1, command, stderr=MISSING_MANIFEST)
         return manifest(tested[service]["config_digest"])
 
     monkeypatch.setattr(publisher, "run", copy)
@@ -134,8 +144,41 @@ def test_release_uploads_verified_archives_concurrently_and_retries_only_web(
     for service, repo in REPOSITORIES.items():
         digest = hashlib.sha256(manifest(tested[service]["config_digest"])).hexdigest()
         assert result[f"{service}_image"] == f"{repo}@sha256:{digest}"
-    assert pushes == {"backend": 1, "web": 2}
+    assert pushes == {"backend": 1, "web": 2 if retry == "copy" else 1}
+    assert reads == {"backend": 1, "web": 2 if retry == "inspect" else 1}
     wait.assert_called_once_with(5)
+
+
+@pytest.mark.parametrize(
+    ("errors", "delays"),
+    [
+        ([MISSING_MANIFEST] * 3, [5, 15]),
+        ([MISSING_MANIFEST, b"denied: permission denied"], [5]),
+        ([b"denied: repository named manifest unknown"], []),
+    ],
+)
+def test_readback_stops_on_persistent_or_unrelated_errors(publisher, monkeypatch, errors, delays):
+    command = ["skopeo", "inspect", "--raw", REFERENCE]
+    inspect = Mock(side_effect=[CalledProcessError(1, command, stderr=msg) for msg in errors])
+    wait = Mock()
+    monkeypatch.setattr(publisher, "check_output", inspect)
+    monkeypatch.setattr(publisher, "sleep", wait)
+    with pytest.raises(CalledProcessError) as failure:
+        publisher.inspect_image(REFERENCE, just_pushed=True)
+    assert failure.value.stderr == errors[-1]
+    assert [c.args[0] for c in inspect.call_args_list] == [command] * len(errors)
+    assert [c.args[0] for c in wait.call_args_list] == delays
+
+
+@pytest.mark.parametrize("source", [SOURCE, "docker://ghcr.io/synthetic/expense-web:main"])
+def test_other_manifest_reads_do_not_retry(publisher, monkeypatch, source):
+    inspect = Mock(side_effect=CalledProcessError(1, "skopeo", stderr=MISSING_MANIFEST))
+    monkeypatch.setattr(publisher, "check_output", inspect)
+    monkeypatch.setattr(publisher, "sleep", Mock())
+    with pytest.raises(CalledProcessError):
+        publisher.inspect_image(source)
+    inspect.assert_called_once()
+    publisher.sleep.assert_not_called()
 
 
 @pytest.mark.parametrize("bad", ["id", "config_digest", "swapped", "index"])
@@ -157,7 +200,7 @@ def test_invalid_web_image_stops_before_either_upload(publisher, tested, monkeyp
 def test_one_digest_mismatch_fails_the_entire_release(
     publisher, tested, monkeypatch, failed, change
 ):
-    def inspect(command):
+    def inspect(command, **kwargs):
         source = command[-1]
         service = "backend" if "backend" in source else "web"
         config = tested[service]["config_digest"]
