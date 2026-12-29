@@ -428,7 +428,6 @@ defineExpose({
                 v-bind="inputAttrs"
                 inputmode="decimal"
                 placeholder="0.00"
-                maxlength="15"
               />
             </AccessibleFormItem>
             <AccessibleFormItem

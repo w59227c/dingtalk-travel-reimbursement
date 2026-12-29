@@ -72,7 +72,7 @@
 | `GET /api/oa/reimbursements/options` | `kind=travel`（默认）返回公司、预算、出差模板和 `attendanceCalendar`。`kind=general` 返回公司、预算和带 `categoryId` 的 `subjectOptions`，仅限本人办理 |
 | `GET /api/oa/travel-approvals?from=&to=&q=` | 查询当前报销人已通过的出差审批，同时返回同次核验的 `reimbursementOptions`；代报时只返回抄送给实际经办人的候选 |
 | `GET /api/oa/general-approvals` | 普通费用查询本人可见审批。未传 `processCode` 时返回可见类别。查询选中类别可传 `from/to`，未指定时用 `days`（1–30，默认 30），支持 `q`、`cursor` 和 `refresh` |
-| `POST /api/admin/oa/travel-approvals/diagnose` | 管理员带 CSRF 输入员工及审批标识，只读复现查询并查看逐步诊断 |
+| `POST /api/admin/oa/travel-approvals/diagnose` | 管理员带 CSRF 只读复现查询。`userId` 最多 128 字符，`approvalIdentifier` 最多 512 字符，去除首尾空白后均须非空，不能含 ASCII 空格或控制字符 |
 | `POST /api/admin/receipts/diagnose` | 管理员带 CSRF，通过 multipart 字段 `files[]` 上传单张票据，查看识别文字、解析器及关键词分类依据，禁止缓存 |
 
 `GET /api/oa/reimbursements/options` 默认刷新模板。`reuseRecent=true` 可复用最近 60 秒内核验通过的目录，`background=true` 将复用窗口放宽至 5 分钟。`storedOnly=true` 优先于这两个选项，只读已保存的目录，供预览后同步选项。出差审批查询可传 `reuseRecentOptions=true` 复用近期目录，仍按本次请求查询审批。[模板变更保护](TECHNICAL_REFERENCE.md#模板变更保护)
@@ -140,6 +140,8 @@
 - `manualItineraryAssociation=true` 仅用于 `ATTACHMENT_ONLY/itinerary`。
 - `uploadOperationId` 为 32 位小写十六进制字符串，仅限 `role=ATTACHMENT_ONLY` 且 `autoClassify=false`。响应丢失时先回读文件列表和版本。以当前版本重试同一编号，若活动记录的内容摘要、大小、文件名、角色、用途和手动关联标记均匹配，返回已有文件记录和当前版本。该返回值只确认已登记的上传结果，原件完整性仍在预览和提交时核验。
 - 同一编号仍在写入或草稿正在独占清理时返回 `429 / UPLOAD_BUSY`。编号对应的已上传文件不再匹配时返回 `409 / UPLOAD_OPERATION_CONFLICT`。另一次上传与活动文件内容重复时返回 `409 / REIMBURSEMENT_FILE_DUPLICATE`。核对后只重试未成功的文件。
+
+单文件超限返回 `413 / FILE_TOO_LARGE`。报销单保留的文件数或总大小超限分别返回 `413 / REIMBURSEMENT_FILE_LIMIT` 和 `413 / REIMBURSEMENT_DRAFT_STORAGE_LIMIT`。
 
 上传接收超时返回 `408 / UPLOAD_RECEIVE_TIMEOUT`，单份文件处理总超时返回 `504 / UPLOAD_PROCESSING_TIMEOUT`。管理员票据诊断总超时返回 `504 / OCR_TIMEOUT`。已保存材料的 OCR 总超时可能仍返回 200，应检查 `data.file.ocrStatus=FAILED` 及文件内 `ocrResult.error.code` 或 `materialClassification.error.code` 的值 `OCR_TIMEOUT`。失败结果的 `categoryId` 和相关票种字段可保留同一费用来源的有效证据。
 

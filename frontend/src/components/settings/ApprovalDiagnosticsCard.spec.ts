@@ -70,6 +70,41 @@ describe.each([false, true])('ApprovalDiagnosticsCard, mobile=%s', (mobile) => {
     wrapper.unmount()
   })
 
+  it('keeps each malformed identifier and its own error until corrected', async () => {
+    const wrapper = render()
+    try {
+      const employee = wrapper.get<HTMLInputElement>('[aria-label="诊断员工 userId"]')
+      const approval = wrapper.get<HTMLInputElement>('[aria-label="诊断审批编号或实例 ID"]')
+      await employee.setValue('employee name')
+      await approval.setValue('oa\x7f1')
+      await wrapper.get('form').trigger('submit')
+      expect(diagnoseTravelApproval).not.toHaveBeenCalled()
+      expect(employee.element.value).toBe('employee name')
+      expect(approval.element.value).toBe('oa\x7f1')
+      for (const field of [employee, approval]) {
+        expect(field.attributes('aria-invalid')).toBe('true')
+        const error = wrapper.get(`[id="${field.attributes('aria-describedby')}"]`)
+        expect(error.text()).toContain('空格或控制字符')
+        expect(field.element.closest('.el-form-item')?.contains(error.element)).toBe(true)
+      }
+      await employee.setValue('employee\tname')
+      await approval.setValue('oa 1')
+      await wrapper.get('form').trigger('submit')
+      expect(diagnoseTravelApproval).not.toHaveBeenCalled()
+      await employee.setValue(' employee-name ')
+      expect(employee.attributes('aria-invalid')).toBeUndefined()
+      expect(approval.attributes('aria-invalid')).toBe('true')
+      await approval.setValue(' oa-1 ')
+      expect(approval.attributes('aria-invalid')).toBeUndefined()
+      await wrapper.get('form').trigger('submit')
+      expect(diagnoseTravelApproval).toHaveBeenCalledExactlyOnceWith({
+        userId: 'employee-name', approvalIdentifier: 'oa-1', identifierKind: 'auto',
+      }, expect.any(AbortSignal))
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('includes the current administrator input and returned record in the diagnostic summary', async () => {
     const wrapper = render()
     await fill(wrapper)

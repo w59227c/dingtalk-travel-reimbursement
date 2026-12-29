@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { attachmentKindLabels } from '@/utils/materialKinds'
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, ref, useId, watch } from 'vue'
 import ActionableAlert from '@/components/ActionableAlert.vue'
+import { vDescribeFieldInputs } from '@/components/describeFieldInputs'
 import PendingActionButton from '@/components/PendingActionButton.vue'
 import type { MaterialEdits } from '@/types/materialDetails'
+import { isItineraryOcrResult } from '@/types/receipts'
 import type { ReimbursementDraftFile } from '@/types/reimbursements'
 import { requiresSinglePageInvoice } from '@/utils/expenseProofs'
 import { materialFieldError, materialForm, materialFormEdits, materialForms, materialPurpose, type MaterialField, type MaterialForm, type MaterialPurpose } from '@/utils/materialDetails'
@@ -27,6 +29,15 @@ const emit = defineEmits<{
 }>()
 const visible = defineModel<boolean>({ required: true })
 const purpose = ref<MaterialPurpose>('other')
+const purposeHintId = useId()
+const expensePurposeDisabled = computed(() => {
+  const file = props.file
+  if (!file) return false
+  if (requiresSinglePageInvoice(file)) return true
+  return file.mediaType === 'application/pdf' && ((file.materialClassification?.pageCount ?? 0) > 1
+    || (isItineraryOcrResult(file.ocrResult) && file.ocrResult.pageCount > 1))
+})
+const saveDisabled = computed(() => props.disabled || (purpose.value === 'expense' && expensePurposeDisabled.value))
 const form = ref<MaterialForm>({ fields: {}, rows: [] })
 const attemptedSave = ref(false)
 const activeWaybillRow = ref<number | null>(null)
@@ -101,7 +112,7 @@ function waybillRowSummary(row: Record<string, string>): string {
 }
 
 function save(): void {
-  if (!props.file || props.disabled) return
+  if (!props.file || saveDisabled.value) return
   attemptedSave.value = true
   const badRow = rowProblems.value.findIndex(row => Object.keys(row).length)
   if (Object.keys(fieldProblems.value).length || badRow !== -1) {
@@ -166,7 +177,10 @@ function dismissError(event: MouseEvent): void {
           >
             已关联 {{ linkedCount }} 笔费用
           </p>
-          <el-form-item label="材料用途">
+          <el-form-item
+            v-describe-field-inputs.hint="expensePurposeDisabled ? purposeHintId : undefined"
+            label="材料用途"
+          >
             <el-select
               v-model="purpose"
               aria-label="材料用途"
@@ -175,7 +189,7 @@ function dismissError(event: MouseEvent): void {
               <el-option
                 value="expense"
                 label="票据（生成费用明细）"
-                :disabled="requiresSinglePageInvoice(file)"
+                :disabled="expensePurposeDisabled"
               />
               <el-option
                 v-for="(label, kind) in attachmentKindLabels"
@@ -184,6 +198,13 @@ function dismissError(event: MouseEvent): void {
                 :label="label"
               />
             </el-select>
+            <p
+              v-if="expensePurposeDisabled"
+              :id="purposeHintId"
+              class="field-help"
+            >
+              如需用作票据，请拆分为单页 PDF 后上传。
+            </p>
           </el-form-item>
           <p
             v-if="linkedCount && purpose !== materialPurpose(file)"
@@ -292,7 +313,7 @@ function dismissError(event: MouseEvent): void {
           <PendingActionButton
             ref="saveButton"
             type="primary"
-            :disabled="disabled"
+            :disabled="saveDisabled"
             :busy="saving"
             @click="save"
           >

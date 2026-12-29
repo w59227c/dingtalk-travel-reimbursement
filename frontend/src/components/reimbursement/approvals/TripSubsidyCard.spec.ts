@@ -267,6 +267,35 @@ describe('TripSubsidyCard', () => {
     } finally { confirm.mockRestore() }
   })
 
+  it.each([false, true])('fills each merged approval up to its own adjustment limit, mobile=%s', async mobile => {
+    const selected = [approvals[0]!, { ...approvals[1]!, startDate: '2026-09-03' }]
+    const expense = useExpenseStore()
+    expense.syncSubsidyApprovals(selected)
+    expense.setSubsidyIncluded(true)
+    const [first, second] = expense.subsidyTrips
+    first!.excludedPeriods = Array.from({ length: 99 }, () => ({ startDate: '' }))
+    first!.excludedPeriods.push({ type: 'late_departure', endDate: '2026-09-02', endTime: '09:00' })
+    second!.excludedPeriods = Array.from({ length: 99 }, () => ({ startDate: '' }))
+    const wrapper = mount(TripSubsidyCard, {
+      props: { mobile, approvals: selected, approvalTripType: 'business' },
+      global: { plugins: [ElementPlus], stubs: { ElFormItem: true } },
+    })
+    const add = wrapper.get<HTMLButtonElement>('[aria-label="补助 1 添加非补助时段"]')
+    expect(add.element.disabled).toBe(false)
+    await add.trigger('click')
+    expect(first!.excludedPeriods).toHaveLength(100)
+    expect(second!.excludedPeriods).toHaveLength(100)
+    expect(add.element.disabled).toBe(true)
+    expect(wrapper.get(`[id="${add.attributes('aria-describedby')}"]`).text()).toContain('每张审批最多调整 100 段')
+    await wrapper.get('[aria-label="补助 1 删除非补助时段 1"]').trigger('click')
+    expect(add.element.disabled).toBe(false)
+    expect(add.attributes('aria-describedby')).toBeUndefined()
+    await add.trigger('click')
+    expect(first!.excludedPeriods).toHaveLength(100)
+    expect(second!.excludedPeriods).toHaveLength(100)
+    expect(add.element.disabled).toBe(true)
+  })
+
   it('keeps original adjustments pending when removing an approval exceeds remaining capacity', () => {
     const remaining = { ...approvals[1]!, startDate: '2026-09-03', endDate: '2026-09-10' }
     const expense = useExpenseStore()

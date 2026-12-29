@@ -67,6 +67,40 @@ describe('ExpenseItemsCard durable files', () => {
     wrapper.unmount()
   })
 
+  it.each([false, true].flatMap(mobile => (['travel', 'general'] as const).map(kind => ({ mobile, kind }))))(
+    'recovers OCR rows only into free draft slots and leaves overflow pending ($kind, mobile=$mobile)',
+    async ({ mobile, kind }) => {
+      const expense = useExpenseStore()
+      const drafts = useReimbursementDraftStore()
+      expense.setExpenseItemLimit(2)
+      drafts.reimbursementKind = kind
+      const saved = { ...draft(), kind }
+      const row = { category: 'rail_fare', date: '2026-09-01', displayDate: '9月1日', description: '已更正行程',
+        amount: '10.00', receiptCount: 1, sourceFileId: 'file-1' }
+      saved.input.items = [row]
+      saved.input.dismissedOcrFileIds = ['file-2']
+      drafts.files = [1, 2, 4, 3].map(id => recognizedFile(`file-${id}`, `合成票据${id}.pdf`, '20.00'))
+      drafts.currentDraft = saved
+      expense.hydrateFromDraft(saved, drafts.files)
+      expect(expense.buildDraftExpenseItems()).toMatchObject([row, { sourceFileId: 'file-3' }])
+      expect(expense.totals).toBeNull()
+
+      saved.input.items.push({ ...row, sourceFileId: 'file-3', description: '另一笔已存费用', amount: '20.00' })
+      Object.assign(saved.totals, { expenseTotal: '30.00', totalAmount: '30.00', receiptCount: 2 })
+      expense.hydrateFromDraft(saved, drafts.files)
+      expect(expense.buildDraftExpenseItems()).toMatchObject(saved.input.items)
+      expect(expense.dismissedOcrFileIds).toEqual(['file-2'])
+      expect(expense.totals?.totalAmount).toBe('30.00')
+      const wrapper = mount(ExpenseItemsCard, { props: { mobile }, global: { plugins: [pinia, ElementPlus] } })
+      try {
+        const pending = wrapper.get('[data-material-file-id="file-4"]')
+        expect(pending.text()).toContain('费用明细已达到 2 条上限')
+        expect(pending.text()).toContain('仅作为材料保留')
+        expect(wrapper.text()).toContain('1 张票据的自动识别结果待确认')
+      } finally { wrapper.unmount() }
+    },
+  )
+
   const interactionOrders = [
     ['amount', 'category', 'payment'], ['amount', 'payment', 'category'],
     ['category', 'amount', 'payment'], ['category', 'payment', 'amount'],
@@ -880,12 +914,15 @@ describe('ExpenseItemsCard durable files', () => {
       expect(payment.props('modelValue')).toEqual([])
       date.vm.$emit('update:modelValue', '2026-07-09')
       description.vm.$emit('update:modelValue', '制卡费')
-      amount.vm.$emit('update:modelValue', '52.001')
+      const amountInput = amount.get<HTMLInputElement>('input')
+      expect(amountInput.attributes('maxlength')).toBeUndefined()
+      await amountInput.setValue('123456789012.345')
       payment.vm.$emit('update:modelValue', [proof.id])
       const save = dialog.findAll('button').find(button => button.text() === '保存')!
       const error = vi.spyOn(shortNotice, 'error')
       await save.trigger('click')
       await vi.waitFor(() => expect(form('金额（元）').get('.el-form-item__error').text()).toContain('最多两位小数'))
+      expect(amountInput.element.value).toBe('123456789012.345')
       expect(expense.items).toHaveLength(0)
       expect(error).not.toHaveBeenCalled()
 

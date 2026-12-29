@@ -376,6 +376,75 @@ describe('ExpenseItemsCard durable files', () => {
     wrapper.unmount()
   })
 
+  it.each([
+    { mobile: false, drop: false }, { mobile: false, drop: true }, { mobile: true, drop: false },
+  ])('rejects oversized main uploads individually and processes the limit-sized file, mobile=$mobile drop=$drop', async ({ mobile, drop }) => {
+    const expense = useExpenseStore()
+    expense.setReceiptUploadLimits({ ...expense.receiptUploadLimits, maxFileBytes: 7 })
+    const drafts = useReimbursementDraftStore()
+    drafts.currentDraft = draft()
+    const valid = serverFile('valid', '刚好达标.pdf', 'ATTACHMENT_ONLY')
+    const files = [new File(['8 bytes!'], '过大.png'), new File(['7 bytes'], valid.name), new File(['9 bytes!!'], '过大.pdf')]
+    const pending = deferred<Awaited<ReturnType<typeof uploadReimbursementDraftFile>>>()
+    vi.mocked(uploadReimbursementDraftFile).mockReturnValueOnce(pending.promise)
+    vi.mocked(recognizeReimbursementDraftFile).mockResolvedValueOnce({
+      draftId: 'draft-1', revision: 2, file: { ...valid, ocrStatus: 'COMPLETE' },
+    })
+    const wrapper = mount(ExpenseItemsCard, { props: { mobile }, attachTo: document.body, global: { plugins: [pinia, ElementPlus] } })
+    try {
+      if (drop) await wrapper.get('.reimbursement-card').trigger('drop', { dataTransfer: { types: ['Files'], files } })
+      else await selectFiles(wrapper, 'durable-expense-input', files)
+      await flushPromises()
+      const batch = wrapper.get('[data-testid="batch-progress"]')
+      expect(batch.get('[data-stage="upload"] strong').text()).toBe('0/1')
+      expect(batch.get('[data-stage="recognition"] strong').text()).toBe('0/1')
+      expect(wrapper.get('.receipt-operation-status').text()).toBe('正在上传本批 1 个文件')
+      pending.resolve({ draftId: 'draft-1', revision: 2, file: valid })
+      await flushPromises()
+      expect(vi.mocked(uploadReimbursementDraftFile).mock.calls.map(([, , file]) => file.name)).toEqual([valid.name])
+      expect(recognizeReimbursementDraftFile).toHaveBeenCalledOnce()
+      expect(batch.get('[data-testid="batch-outcome"]').text()).toContain('1 份已完成 · 2 份待处理')
+      const rejected = batch.findAll('.batch-file--upload-failed')
+      expect(rejected.map(row => row.get('.batch-progress-name').text())).toEqual(['过大.png', '过大.pdf'])
+      for (const row of rejected) {
+        expect(row.text()).toContain('超过 7 B，请选择较小的文件')
+        expect(row.get('.el-tag').text()).toBe('未上传')
+        expect(row.find('[data-batch-retry]').exists()).toBe(false)
+        const remove = row.get<HTMLButtonElement>('button')
+        remove.element.focus()
+        await remove.trigger('click')
+        await flushPromises()
+      }
+      expect(document.activeElement).toBe(batch.get('[data-testid="batch-file"]').element)
+      expect(drafts.files.map(file => file.id)).toEqual([valid.id])
+    } finally { wrapper.unmount() }
+  })
+
+  it.each([false, true])('keeps an entirely oversized batch local until removal, mobile=%s', async mobile => {
+    const expense = useExpenseStore()
+    expense.setReceiptUploadLimits({ ...expense.receiptUploadLimits, maxFileBytes: 3 })
+    const drafts = useReimbursementDraftStore()
+    drafts.currentDraft = draft()
+    const start = vi.spyOn(drafts, 'beginFilePipeline')
+    const wrapper = mount(ExpenseItemsCard, { props: { mobile }, global: { plugins: [pinia, ElementPlus] } })
+    try {
+      await selectFiles(wrapper, 'durable-expense-input', [new File(['long'], '超限.pdf')])
+      await flushPromises()
+      const batch = wrapper.get('[data-testid="batch-progress"]')
+      expect(batch.get('[data-testid="batch-file"]').text()).toContain('超过 3 B')
+      expect(batch.find('[data-testid="batch-lane-counts"]').exists()).toBe(false)
+      expect(start).not.toHaveBeenCalled()
+      expect(uploadReimbursementDraftFile).not.toHaveBeenCalled()
+      expect(recognizeReimbursementDraftFile).not.toHaveBeenCalled()
+      expect(getReimbursementDraft).not.toHaveBeenCalled()
+      expect(listReimbursementDraftFiles).not.toHaveBeenCalled()
+      const state = wrapper.vm as unknown as { hasUnpersistedFailedUploads: boolean }
+      expect(state.hasUnpersistedFailedUploads).toBe(true)
+      await batch.get('.el-button--danger').trigger('click')
+      expect(state.hasUnpersistedFailedUploads).toBe(false)
+    } finally { wrapper.unmount() }
+  })
+
   it.each([false, true])('shows interrupted hotel recognition and its request number, mobile=%s', async mobile => {
     const drafts = useReimbursementDraftStore()
     drafts.currentDraft = draft()
@@ -483,6 +552,48 @@ describe('ExpenseItemsCard durable files', () => {
       expect(amount.element.value).toBe('40.50')
     } finally { wrapper.unmount() }
   })
+
+  it.each([false, true].flatMap(mobile => ['classification', 'itinerary'].map(evidence => ({ mobile, evidence }))))(
+    'keeps a multi-page PDF usable as proof but disables expense generation, mobile=$mobile evidence=$evidence', async ({ mobile, evidence }) => {
+      const drafts = useReimbursementDraftStore()
+      drafts.currentDraft = draft()
+      const file = evidence === 'classification'
+        ? serverFile('proof', '多页付款证明.pdf', 'ATTACHMENT_ONLY', {
+            attachmentKind: 'payment_proof',
+            materialClassification: { status: 'confirmed', kind: 'payment_proof', reason: null, pageCount: 3 },
+          })
+        : recognizedItinerary('proof')
+      if (file.ocrResult) Object.assign(file.ocrResult, { pageCount: 2, processedPageCount: 2 })
+      drafts.files = [file]
+      const wrapper = mount(ExpenseItemsCard, { props: { mobile }, global: { plugins: [pinia, ElementPlus] } })
+      try {
+        const row = wrapper.get('[data-material-file-id="proof"]')
+        expect(row.text()).toContain('关联费用')
+        expect(row.text()).not.toContain('需拆分')
+        await row.get('[data-testid="edit-reimbursement-material"]').trigger('click')
+        const dialog = materialEditor(wrapper)
+        const select = dialog.getComponent({ name: 'ElSelect' })
+        expect(select.props('modelValue')).toBe(file.attachmentKind)
+        const options = select.findAllComponents({ name: 'ElOption' })
+        expect(options.filter(option => option.props('disabled')).map(option => option.props('value'))).toEqual(['expense'])
+        const input = select.get('input[role="combobox"]')
+        expect(dialog.get(`[id="${input.attributes('aria-describedby')}"]`).text()).toContain('单页')
+        expect(input.attributes('aria-invalid')).not.toBe('true')
+        select.vm.$emit('update:modelValue', 'expense')
+        await dialog.get('form').trigger('submit')
+        expect(updateReimbursementDraftFile).not.toHaveBeenCalled()
+        select.vm.$emit('update:modelValue', 'other')
+        vi.mocked(updateReimbursementDraftFile).mockResolvedValueOnce({
+          draftId: 'draft-1', revision: 2, file: { ...file, attachmentKind: 'other', ocrResult: null,
+            materialClassification: { status: 'confirmed', kind: 'other', reason: null, pageCount: 2 } },
+        })
+        await dialog.get('form').trigger('submit')
+        await flushPromises()
+        expect(drafts.files[0]?.attachmentKind).toBe('other')
+        expect(recognizeReimbursementDraftFile).not.toHaveBeenCalled()
+      } finally { wrapper.unmount() }
+    },
+  )
 
   it('confirming an existing invoice purpose preserves employee edits without rerunning recognition', async () => {
     const expense = useExpenseStore()
@@ -916,6 +1027,38 @@ describe('ExpenseItemsCard durable files', () => {
       expect((wrapper.vm as unknown as { hasUnpersistedFailedUploads: boolean }).hasUnpersistedFailedUploads).toBe(true)
       await wrapper.get('[data-testid="batch-progress"]').findAll('button').find(button => button.text() === '移除')!.trigger('click')
       expect((wrapper.vm as unknown as { hasUnpersistedFailedUploads: boolean }).hasUnpersistedFailedUploads).toBe(false)
+    } finally { wrapper.unmount() }
+  })
+
+  it.each([false, true])('keeps a server storage limit failure actionable and retryable, mobile=%s', async mobile => {
+    const expense = useExpenseStore()
+    expense.setReceiptUploadLimits({ ...expense.receiptUploadLimits, maxSessionBytes: 30 * 1024 * 1024 })
+    const drafts = useReimbursementDraftStore()
+    drafts.currentDraft = draft()
+    const file = serverFile('proof', '材料.pdf', 'ATTACHMENT_ONLY')
+    vi.mocked(getReimbursementDraft).mockResolvedValue(draft())
+    vi.mocked(uploadReimbursementDraftFile)
+      .mockRejectedValueOnce(new ReportedApiError('REIMBURSEMENT_DRAFT_STORAGE_LIMIT', '当前报销的文件总量超过限制', 'synthetic-limit'))
+      .mockResolvedValueOnce({ draftId: 'draft-1', revision: 2, file })
+    vi.mocked(recognizeReimbursementDraftFile).mockResolvedValueOnce({
+      draftId: 'draft-1', revision: 2, file: { ...file, ocrStatus: 'COMPLETE' },
+    })
+    const wrapper = mount(ExpenseItemsCard, { props: { mobile }, global: { plugins: [pinia, ElementPlus] } })
+    try {
+      const local = new File(['7 bytes'], file.name)
+      await selectFiles(wrapper, 'durable-expense-input', [local])
+      await flushPromises()
+      const row = wrapper.get('[data-testid="batch-file"]')
+      expect(row.text()).toContain('30 MiB')
+      expect(row.text()).toContain('删除')
+      expect(row.text()).toContain('移除')
+      expect(wrapper.text()).not.toContain('synthetic-limit')
+      expect(wrapper.text()).not.toContain('当前报销的文件总量超过限制')
+      await row.get('[data-batch-retry]').trigger('click')
+      await flushPromises()
+      expect(vi.mocked(uploadReimbursementDraftFile).mock.calls.map(([, , source]) => source)).toEqual([local, local])
+      expect(recognizeReimbursementDraftFile).toHaveBeenCalledOnce()
+      expect(row.get('.el-tag').text()).toBe('已完成')
     } finally { wrapper.unmount() }
   })
 

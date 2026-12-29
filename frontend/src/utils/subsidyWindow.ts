@@ -1,6 +1,6 @@
 import type { ExcludedPeriodInput } from '@/types/expenses'
 import { adjustmentType, adjustmentValidationError, subsidyHalfDayIndex } from '@/utils/subsidyAdjustments'
-import { applyTripBoundary, type SubsidyTripGroup } from '@/utils/subsidyTripGroups'
+import { applyTripBoundary, findAdjustmentOwner, MAX_ADJUSTMENTS_PER_APPROVAL, type SubsidyTripGroup } from '@/utils/subsidyTripGroups'
 import { tripPeriodFromTime } from '@/utils/tripPeriod'
 
 type WindowField = 'startDate' | 'startTime' | 'endDate' | 'endTime'
@@ -85,8 +85,8 @@ function updateWindow(group: SubsidyTripGroup, fields: Partial<ReturnType<typeof
   if (next.endDate !== group.endDate) edges.push({ type: 'early_end', startDate: next.endDate, startTime: next.endTime })
   const counts = group.trips.map((trip) => (trip.excludedPeriods ?? [])
     .filter((item) => adjustmentType(item) === 'temporary_absence').length)
-  if (counts.some((count) => count > 100)
-    || temporary.length + edges.length > group.trips.length * 100) {
+  if (counts.some((count) => count > MAX_ADJUSTMENTS_PER_APPROVAL)
+    || temporary.length + edges.length > group.trips.length * MAX_ADJUSTMENTS_PER_APPROVAL) {
     return '审批的调整数量已达上限，请先删除不需要的非补助时段'
   }
   const startTime = next.startDate === group.startDate ? next.startTime : group.startTime
@@ -99,7 +99,7 @@ function updateWindow(group: SubsidyTripGroup, fields: Partial<ReturnType<typeof
     if (trip.endDate === group.endDate) applyTripBoundary(trip, group, 'endTime', endTime)
   }
   for (const edge of edges) {
-    const owner = group.trips.find((trip) => trip.excludedPeriods!.length < 100)!
+    const owner = findAdjustmentOwner(group)!
     owner.excludedPeriods!.push(edge)
   }
   return ''

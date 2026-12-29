@@ -12,6 +12,12 @@ export interface SubsidyTripGroup {
   excludedPeriods: ExcludedPeriodInput[]
 }
 
+export const MAX_ADJUSTMENTS_PER_APPROVAL = 100
+
+export function findAdjustmentOwner(group: SubsidyTripGroup): TripInput | undefined {
+  return group.trips.find(trip => (trip.excludedPeriods?.length ?? 0) < MAX_ADJUSTMENTS_PER_APPROVAL)
+}
+
 export function subsidyGroupSignature(group: SubsidyTripGroup): string {
   return JSON.stringify(group.trips.map(trip => [
     trip.relatedApprovalId, trip.tripType, trip.startDate, trip.endDate,
@@ -66,7 +72,7 @@ export function carrySubsidyAdjustments(previous: readonly TripInput[], next: Tr
     const detached = source.trips.filter(trip => !remaining.has(trip.relatedApprovalId))
       .flatMap(trip => trip.excludedPeriods ?? [])
     for (const adjustment of detached) {
-      const owner = target.trips.find(trip => (trip.excludedPeriods?.length ?? 0) < 100)
+      const owner = findAdjustmentOwner(target)
       if (!owner) {
         unresolved.push(source.key)
         break

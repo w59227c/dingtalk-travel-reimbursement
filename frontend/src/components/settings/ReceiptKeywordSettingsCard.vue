@@ -19,7 +19,9 @@ import type { ExpenseCategoryMetadata } from '@/types/expenses'
 
 defineProps<{ mobile?: boolean }>()
 
+const MAX_RECEIPT_KEYWORDS = 500
 const keywordMappings = ref<ReceiptKeywordMapping[]>([])
+const keywordLimitReached = computed(() => keywordMappings.value.length >= MAX_RECEIPT_KEYWORDS)
 const keywordCategories = ref<ExpenseCategoryMetadata[]>([])
 const loading = ref(false)
 const saving = ref(false)
@@ -104,7 +106,7 @@ async function load(): Promise<void> {
 }
 
 function openCreate(categoryId: string, subgroup: ReceiptKeywordTransportType | WelfareKeywordType = 'other'): void {
-  if (saving.value || loading.value || disposed) return
+  if (saving.value || loading.value || disposed || keywordLimitReached.value) return
   editorVersion++
   editingKeyword.value = null
   editConflict.value = false
@@ -271,6 +273,11 @@ async function remove(mapping: ReceiptKeywordMapping): Promise<void> {
     />
     <p class="settings-card-intro field-help">
       专用票据可按版式和专用规则分类。
+      <span
+        v-if="keywordLimitReached"
+        id="receipt-keyword-limit"
+        role="status"
+      >分类关键词已达到 {{ MAX_RECEIPT_KEYWORDS }} 条上限，删除已有关键词后可继续添加。</span>
     </p>
     <SettingsLoadError
       v-if="loadError"
@@ -345,7 +352,8 @@ async function remove(mapping: ReceiptKeywordMapping): Promise<void> {
               link
               type="primary"
               class="settings-card-action"
-              :disabled="saving"
+              :disabled="saving || keywordLimitReached"
+              :aria-describedby="keywordLimitReached ? 'receipt-keyword-limit' : undefined"
               :aria-label="`为${group.category.name}${subgroup.label}添加关键词`"
               @click="openCreate(group.category.id, subgroup.id)"
             >

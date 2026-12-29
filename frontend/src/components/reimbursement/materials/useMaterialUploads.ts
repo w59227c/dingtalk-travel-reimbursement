@@ -5,7 +5,7 @@ import { apiErrorCode, apiErrorMessage, withRequestId, splitRequestError } from 
 import { useExpenseStore } from '@/stores/expense'
 import { useReimbursementDraftStore } from '@/stores/reimbursementDraft'
 import type { ReimbursementAttachmentKind, ReimbursementDraftFile } from '@/types/reimbursements'
-import { formatFileSize } from '@/utils/receiptFiles'
+import { exceedsReceiptSize, formatFileSize, oversizedUploadReason } from '@/utils/receiptFiles'
 import {
   captureVerticalScroll,
   firstVisibleDialogAction,
@@ -96,10 +96,6 @@ export function useMaterialUploads(
     return target ? attachmentKindLabels[target.kind] : undefined
   }
 
-  function oversizedUploadReason(): string {
-    return `超过 ${formatFileSize(expense.receiptUploadLimits.maxFileBytes)}，请选择较小的文件`
-  }
-
   function showEditorUploadRejection(label: string, files: RejectedEditorFile[], target: EditorUploadTarget): void {
     if (isCurrentEditorUpload(target)) {
       editorUploadRejection.value = { label, files, target }
@@ -135,22 +131,6 @@ export function useMaterialUploads(
     if (field.isConnected) focusEditorUpload(field, dialog)
   }
 
-  function rejectBatchUpload(entry: BatchFile, error: unknown): RejectedEditorFile | undefined {
-    if (entry.uploaded) return undefined
-    const code = apiErrorCode(error)
-    const reason = code === 'FILE_TOO_LARGE' ? oversizedUploadReason() : uploadRejectionReasons[code ?? '']
-    if (!reason) return undefined
-
-    const message = apiErrorMessage(error, '')
-    entry.status = 'rejected'
-    entry.source = undefined
-    entry.error = editorUploadLabel(entry) ? undefined : withRequestId(reason, splitRequestError(message).requestId)
-    if (!drafts.revisionConflict && message && drafts.mutationError.replace(/；已同步报销内容最新状态$/u, '') === message) {
-      drafts.mutationError = ''
-    }
-    return { name: entry.name, reason }
-  }
-
   async function uploadBatchEntry(
     entry: BatchFile, scope: DurableOperationScope, pipelineId?: number,
   ): Promise<ReimbursementDraftFile | null> {
@@ -170,15 +150,31 @@ export function useMaterialUploads(
   }
 
   function recordBatchUploadFailure(entry: BatchFile, error: unknown): RejectedEditorFile | undefined {
-    const rejection = rejectBatchUpload(entry, error)
-    if (rejection) return rejection
-    if (apiErrorCode(error) === 'REIMBURSEMENT_FILE_DUPLICATE') {
+    if (entry.uploaded) return
+    const code = apiErrorCode(error)
+    const limits = expense.receiptUploadLimits
+    const reason = code === 'FILE_TOO_LARGE' ? oversizedUploadReason(limits) : uploadRejectionReasons[code ?? '']
+    const storageLimit = code === 'REIMBURSEMENT_DRAFT_STORAGE_LIMIT'
+    const message = apiErrorMessage(error, '文件上传失败，请重试')
+    if ((reason || storageLimit) && !drafts.revisionConflict
+      && drafts.mutationError.replace(/；已同步报销内容最新状态$/u, '') === message) {
+      drafts.mutationError = ''
+    }
+    if (reason) {
+      entry.status = 'rejected'
+      entry.source = undefined
+      entry.error = editorUploadLabel(entry) ? undefined : withRequestId(reason, splitRequestError(message).requestId)
+      return { name: entry.name, reason }
+    }
+    if (code === 'REIMBURSEMENT_FILE_DUPLICATE') {
       entry.status = 'skipped'
       entry.source = undefined
       entry.error = undefined
     } else {
       entry.status = 'failed'
-      entry.error = apiErrorMessage(error, '文件上传失败，请重试')
+      entry.error = storageLimit
+        ? `本单文件总量超过 ${formatFileSize(limits.maxSessionBytes)}，请删除不需要的已上传文件后重试，或改选较小的文件`
+        : message
     }
   }
 
@@ -209,14 +205,12 @@ export function useMaterialUploads(
     }
     let proofSlots = validation?.slots
     const uploadLabel = editorUploadLabel(options)
-    const oversizedFiles = new Set(uploadLabel
-      ? files.filter(file => file.size > expense.receiptUploadLimits.maxFileBytes)
-      : [])
-    const rejections: RejectedEditorFile[] = Array.from(oversizedFiles, file => ({
-      name: file.name,
-      reason: oversizedUploadReason(),
-    }))
-    if (uploadLabel && oversizedFiles.size === files.length) {
+    const limits = expense.receiptUploadLimits
+    const oversized = files.map(file => exceedsReceiptSize(file, limits))
+    const allRejected = oversized.every(Boolean)
+    const rejections: RejectedEditorFile[] = uploadLabel ? files.flatMap((file, index) =>
+      oversized[index] ? [{ name: file.name, reason: oversizedUploadReason(limits) }] : []) : []
+    if (uploadLabel && allRejected) {
       showEditorUploadRejection(uploadLabel, rejections, options)
       return
     }
@@ -224,24 +218,21 @@ export function useMaterialUploads(
     if (!scope) return
     let pipelineId: number | undefined
     try {
-      if (autoClassify) pipelineId = drafts.beginFilePipeline()
+      if (autoClassify && !allRejected) pipelineId = drafts.beginFilePipeline()
     } catch (error) {
       finishDurableOperation(scope)
       shortNotice.error(error instanceof Error ? error.message : '请等待当前文件操作完成')
       return
     }
 
-    operations.startBatch(scope, pipelineId)
-    if (options.itineraryEditorRevision !== undefined) {
-      itineraryBatchEditorRevision.value = files.length > 1 ? options.itineraryEditorRevision : null
-    }
     const role = 'ATTACHMENT_ONLY'
     const batchNeedsOcr = materialUploadNeedsOcr({ role, attachmentKind, autoClassify })
     const unresolvedUploads = batchFiles.value.filter(needsLocalUploadAction)
     const selectedEntries: BatchFile[] = files.map((file, index) => ({
       key: `${scope.generation}-${index}`,
       name: file.name,
-      source: oversizedFiles.has(file) ? undefined : file,
+      source: oversized[index] ? undefined : file,
+      error: !uploadLabel && oversized[index] ? oversizedUploadReason(limits) : undefined,
       role,
       attachmentKind,
       autoClassify,
@@ -252,9 +243,18 @@ export function useMaterialUploads(
       ...(manualTarget || target || manualItineraryAssociation ? {
         uploadOperationId: Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join(''),
       } : {}),
-      status: oversizedFiles.has(file) ? 'rejected' : 'queued',
+      status: oversized[index] ? 'rejected' : 'queued',
     }))
     batchFiles.value = [...unresolvedUploads, ...selectedEntries]
+    if (allRejected) {
+      batchPhase.value = 'done'
+      finishDurableOperation(scope)
+      return
+    }
+    operations.startBatch(scope, pipelineId)
+    if (options.itineraryEditorRevision !== undefined) {
+      itineraryBatchEditorRevision.value = files.length > 1 ? options.itineraryEditorRevision : null
+    }
     const entries = batchFiles.value.slice(unresolvedUploads.length)
     const recognizedFileIds = new Set<string>()
     const active = () => acceptsDurableOperation(scope, pipelineId)

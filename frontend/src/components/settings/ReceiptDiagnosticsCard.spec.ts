@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { diagnoseReceipt, type ReceiptDiagnostic } from '@/api/receiptDiagnostics'
 import { useAuthStore } from '@/stores/auth'
+import { useExpenseStore } from '@/stores/expense'
 import ReceiptDiagnosticsCard from './ReceiptDiagnosticsCard.vue'
 
 vi.mock('@/api/receiptDiagnostics', () => ({ diagnoseReceipt: vi.fn() }))
@@ -33,11 +34,27 @@ describe.each([false, true])('receipt diagnostic card mobile=%s', (mobile) => {
   })
   afterEach(() => vi.unstubAllGlobals())
   function card() { return mount(ReceiptDiagnosticsCard, { props: { mobile }, global: { plugins: [ElementPlus] } }) }
-  async function choose(wrapper: ReturnType<typeof card>, name = 'synthetic.png') {
+  async function choose(wrapper: ReturnType<typeof card>, name = 'synthetic.png', content = 'test') {
     const picker = wrapper.get<HTMLInputElement>('input[type=file]')
-    Object.defineProperty(picker.element, 'files', { value: [new File(['test'], name)], configurable: true })
+    Object.defineProperty(picker.element, 'files', { value: [new File([content], name)], configurable: true })
     await picker.trigger('change')
   }
+
+  it('rejects oversized images before preview or diagnosis and accepts files at the configured limit', async () => {
+    const expense = useExpenseStore()
+    expense.setReceiptUploadLimits({ ...expense.receiptUploadLimits, maxFileBytes: 4 })
+    const wrapper = card()
+    await choose(wrapper, '过大.png', 'large')
+    expect(wrapper.get('[role="alert"]').text()).toContain('超过 4 B，请选择较小的文件')
+    expect(URL.createObjectURL).not.toHaveBeenCalled()
+    await wrapper.get('form').trigger('submit')
+    expect(diagnoseReceipt).not.toHaveBeenCalled()
+    await choose(wrapper)
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    expect(URL.createObjectURL).toHaveBeenCalledOnce()
+    await wrapper.get('form').trigger('submit')
+    expect(diagnoseReceipt).toHaveBeenCalledOnce()
+  })
 
   it('opens the native file picker from the styled button and displays the selected filename', async () => {
     const wrapper = card()

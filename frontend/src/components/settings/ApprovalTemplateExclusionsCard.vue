@@ -26,7 +26,10 @@ const directoryComplete = ref(false)
 const directoryLoading = ref(false)
 const directoryError = ref<{ message: string; type: 'warning' | 'error' }>()
 const directoryNotice = ref('')
+const MAX_EXCLUDED_TEMPLATES = 1000
 const selected = ref<string[]>([])
+const selectedCodes = computed(() => new Set(selected.value))
+const selectionFull = computed(() => selected.value.length >= MAX_EXCLUDED_TEMPLATES)
 const keyword = ref('')
 const templateSearch = ref<InputInstance>()
 const chooseButton = ref<ButtonInstance>()
@@ -158,8 +161,12 @@ function onDialogChange(value: boolean): void {
   if (!value) close()
 }
 
+function cannotSelect(code: string): boolean {
+  return selectionFull.value || (!directoryComplete.value && !originalCodes.value.includes(code))
+}
+
 function toggle(code: string, checked: boolean): void {
-  if (saving.value || (checked && !directoryComplete.value && !originalCodes.value.includes(code))) return
+  if (saving.value || (checked && cannotSelect(code))) return
   selected.value = checked ? [...new Set([...selected.value, code])] : selected.value.filter(value => value !== code)
 }
 
@@ -339,6 +346,7 @@ onBeforeUnmount(() => {
       <div
         class="template-options"
         :aria-busy="directoryLoading"
+        :aria-describedby="selectionFull ? 'template-exclusions-limit' : undefined"
         role="group"
         aria-label="企业审批模板"
       >
@@ -347,8 +355,8 @@ onBeforeUnmount(() => {
           :key="item.processCode"
           class="template-option"
           :data-template-code="item.processCode"
-          :model-value="selected.includes(item.processCode)"
-          :disabled="saving || (!directoryComplete && !selected.includes(item.processCode) && !originalCodes.includes(item.processCode))"
+          :model-value="selectedCodes.has(item.processCode)"
+          :disabled="saving || (!selectedCodes.has(item.processCode) && cannotSelect(item.processCode))"
           :aria-label="`排除 ${item.name || '未命名审批单'}（${item.processCode}）`"
           @change="toggle(item.processCode, Boolean($event))"
         >
@@ -365,6 +373,14 @@ onBeforeUnmount(() => {
           {{ directoryLoading ? '正在加载模板…' : keyword ? '没有匹配的模板' : '暂无可显示的模板' }}
         </p>
       </div>
+      <p
+        v-if="selectionFull"
+        id="template-exclusions-limit"
+        class="field-help template-limit"
+        role="status"
+      >
+        排除模板已达到 {{ MAX_EXCLUDED_TEMPLATES }} 项上限，取消勾选后可改选。
+      </p>
       <div
         v-if="hasPickerFeedback"
         class="settings-picker-feedback"
@@ -504,6 +520,7 @@ onBeforeUnmount(() => {
 .template-option-text small { color: var(--el-text-color-secondary); font-size: var(--expense-font-size-supporting); }
 .template-option-text .template-option-code { font-size: var(--expense-font-size-meta); }
 .template-empty { margin: 0; padding: 10px; }
+.template-limit { margin: 0; }
 </style>
 
 <style>
@@ -525,7 +542,7 @@ onBeforeUnmount(() => {
   overflow-y: auto;
 }
 .approval-exclusions-dialog > .el-dialog__body > :not(.template-options) { flex-shrink: 0; }
-.approval-exclusions-dialog:has(.template-save-error) .template-options:has(.template-option) {
+.approval-exclusions-dialog:has(.template-save-error, .template-limit) .template-options:has(.template-option) {
   min-height: 44px;
   overscroll-behavior-y: auto;
 }

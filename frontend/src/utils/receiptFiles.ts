@@ -39,6 +39,14 @@ export function formatFileSize(bytes: number): string {
   return `${Number((bytes / (1024 * 1024)).toFixed(1))} MiB`
 }
 
+export function exceedsReceiptSize(file: File, limits: ReceiptUploadLimits): boolean {
+  return file.size > limits.maxFileBytes
+}
+
+export function oversizedUploadReason(limits: ReceiptUploadLimits): string {
+  return `超过 ${formatFileSize(limits.maxFileBytes)}，请选择较小的文件`
+}
+
 export function proofAmountText(amount: string | null | undefined): string {
   return amount ? `¥${amount}` : ''
 }

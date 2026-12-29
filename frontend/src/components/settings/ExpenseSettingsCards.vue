@@ -377,7 +377,6 @@ async function save(section: SettingsSection, event: MouseEvent): Promise<void> 
                 :id="`rate-${field.id}`"
                 v-model="form.subsidyRates[field.id]"
                 inputmode="decimal"
-                maxlength="8"
                 placeholder="0.00"
                 :aria-label="`${field.label}每日补助标准`"
                 :aria-invalid="checkedSections[section.id] && Boolean(rateError(field.id)) ? 'true' : undefined"

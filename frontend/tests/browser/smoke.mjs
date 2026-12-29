@@ -244,7 +244,8 @@ async function inlineReimbursementFeedback(page, mobile, png) {
     const error = editor.locator('.el-form-item').filter({
       has: page.getByLabel('金额（元）', { exact: true }),
     }).locator('.el-form-item__error')
-    await amount.fill('36.001')
+    await amount.fill('123456789012.345')
+    assert.equal(await amount.inputValue(), '123456789012.345')
     await editor.getByRole('button', { name: '保存', exact: true }).click()
     await error.waitFor()
     assert.equal(await error.innerText(), '金额必须为非负数，且最多两位小数')
@@ -3238,6 +3239,13 @@ async function settingsNavigation(page, mobile, origin) {
       await page.waitForFunction(id => document.activeElement?.id === id, id)
       const card = page.getByRole('region', { name: heading, exact: true })
       assert.equal(await card.getByRole('heading', { name: heading, exact: true }).evaluate(el => getComputedStyle(el).fontSize), '16px')
+      if (id === 'subsidy-rates') {
+        const rate = card.locator('#rate-business')
+        const original = await rate.inputValue()
+        await rate.fill('  1234.99')
+        assert.equal(await rate.inputValue(), '  1234.99')
+        await rate.fill(original)
+      }
     }
     await directory.getByRole('link', { name: '票据识别诊断', exact: true }).click()
     await page.waitForFunction(() => document.activeElement?.id === 'receipt-diagnostics')

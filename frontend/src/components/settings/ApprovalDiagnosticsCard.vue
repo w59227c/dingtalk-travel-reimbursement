@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import ActionableAlert from '@/components/ActionableAlert.vue'
+import AccessibleFormItem from '@/components/AccessibleFormItem.vue'
 import RequestErrorMessage from '@/components/RequestErrorMessage.vue'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
@@ -24,8 +25,9 @@ const dateRange = ref<ApprovalQueryRange>(null)
 const keyword = ref('')
 const loading = ref(false)
 const errorMessage = ref('')
-const employeeError = ref('')
-const identifierError = ref('')
+const checkedIdentifiers = ref(false)
+const employeeError = computed(() => checkIdentifier(userId.value, '员工 userId'))
+const identifierError = computed(() => checkIdentifier(identifier.value, '审批编号或实例 ID'))
 const dateRangeError = ref('')
 const report = ref<ApprovalDiagnosticReport | null>(null)
 const summaryOpen = ref(false)
@@ -83,6 +85,17 @@ const checkTypes = {
   passed: 'success', failed: 'danger', unknown: 'warning', skipped: 'info',
 } as const
 
+function checkIdentifier(value: string, label: string): string {
+  if (!checkedIdentifiers.value) return ''
+  const trimmed = value.trim()
+  if (!trimmed) return `请输入${label}`
+  for (const character of trimmed) {
+    const code = character.charCodeAt(0)
+    if (code < 33 || code === 127) return `${label}不能包含空格或控制字符`
+  }
+  return ''
+}
+
 function invalidate(): void {
   generation += 1
   controller?.abort()
@@ -90,18 +103,20 @@ function invalidate(): void {
   loading.value = false
   report.value = null
   errorMessage.value = ''
-  employeeError.value = ''
-  identifierError.value = ''
   dateRangeError.value = ''
   copyMessage.value = ''
   summaryOpen.value = false
 }
 
 watch([userId, identifier, identifierKind, dateRange, keyword], invalidate)
-watch([() => auth.session?.user.userId, () => auth.isAdmin], invalidate)
+watch([() => auth.session?.user.userId, () => auth.isAdmin], () => {
+  checkedIdentifiers.value = false
+  invalidate()
+})
 onBeforeUnmount(invalidate)
 
 function reset(): void {
+  checkedIdentifiers.value = false
   invalidate()
   userId.value = ''
   identifier.value = ''
@@ -113,11 +128,8 @@ function reset(): void {
 async function run(): Promise<void> {
   if (loading.value) return
   invalidate()
-  if (!userId.value.trim() || !identifier.value.trim()) {
-    if (!userId.value.trim()) employeeError.value = '请输入员工 userId'
-    if (!identifier.value.trim()) identifierError.value = '请输入审批编号或实例 ID'
-    return
-  }
+  checkedIdentifiers.value = true
+  if (employeeError.value || identifierError.value) return
   const [from, to] = dateRange.value ?? ['', '']
   const dateError = approvalQueryDateError(from, to)
   if (dateError) { dateRangeError.value = dateError; return }
@@ -179,6 +191,7 @@ async function copySummary(): Promise<void> {
       只读诊断，不修改审批、草稿或模板配置。
     </p>
     <el-form
+      class="field-errors-in-flow"
       label-position="top"
       @submit.prevent="run"
     >
@@ -186,11 +199,13 @@ async function copySummary(): Promise<void> {
         class="diagnostic-form-grid"
         :class="{ 'diagnostic-form-grid--mobile': props.mobile }"
       >
-        <el-form-item
+        <AccessibleFormItem
+          v-slot="{ inputAttrs }"
           label="员工 userId"
           :error="employeeError"
         >
           <el-input
+            v-bind="inputAttrs"
             v-model="userId"
             aria-label="诊断员工 userId"
             autocomplete="off"
@@ -198,12 +213,14 @@ async function copySummary(): Promise<void> {
             :disabled="loading"
             placeholder="钉钉员工 userId"
           />
-        </el-form-item>
-        <el-form-item
+        </AccessibleFormItem>
+        <AccessibleFormItem
+          v-slot="{ inputAttrs }"
           label="审批编号 / 实例 ID"
           :error="identifierError"
         >
           <el-input
+            v-bind="inputAttrs"
             v-model="identifier"
             aria-label="诊断审批编号或实例 ID"
             autocomplete="off"
@@ -211,7 +228,7 @@ async function copySummary(): Promise<void> {
             :disabled="loading"
             placeholder="支持审批页面的长数字编号或实例 ID"
           />
-        </el-form-item>
+        </AccessibleFormItem>
       </div>
       <details class="diagnostic-advanced">
         <summary>更多查询条件</summary>

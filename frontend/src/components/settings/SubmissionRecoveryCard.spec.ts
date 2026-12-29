@@ -133,6 +133,40 @@ describe('SubmissionRecoveryCard', () => {
     wrapper.unmount()
   })
 
+  it.each([false, true])('keeps invalid notes for correction before either recovery action, mobile=%s', async mobile => {
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue({} as never)
+    const wrapper = mount(SubmissionRecoveryCard, { props: { mobile }, global: { plugins: [createPinia(), ElementPlus] } })
+    try {
+      await wrapper.get(submissionInput).setValue('submission-1')
+      for (const path of ['attach', 'cleanup'] as const) {
+        await selectPath(wrapper, path)
+        if (path === 'attach') await wrapper.get(instanceInput).setValue('oa-1')
+        const note = wrapper.get<HTMLTextAreaElement>('[data-testid="verification-note"]')
+        for (const [input, reason] of [['已核对\n审批', '换行'], ['已核对\0审批', '空字符']] as const) {
+          await note.setValue(input)
+          await wrapper.get('.settings-card-actions button').trigger('click')
+          expect(note.element.value).toBe(input)
+          expect(note.attributes('aria-invalid')).toBe('true')
+          expect(wrapper.get(`[id="${note.attributes('aria-describedby')}"]`).text()).toContain(reason)
+          expect(confirm).not.toHaveBeenCalled()
+          expect(recoverReimbursementSubmission).not.toHaveBeenCalled()
+        }
+      }
+      await selectPath(wrapper, 'attach')
+      const note = wrapper.get<HTMLTextAreaElement>('[data-testid="verification-note"]')
+      expect(note.element.value).toBe('已核对\0审批')
+      await note.setValue(' \n已核对审批\n ')
+      expect(note.attributes('aria-invalid')).toBeUndefined()
+      await wrapper.get('.settings-card-actions button').trigger('click')
+      expect(recoverReimbursementSubmission).toHaveBeenCalledExactlyOnceWith('submission-1', {
+        action: 'ATTACH_INSTANCE', verificationNote: '已核对审批', processInstanceId: 'oa-1',
+      })
+    } finally {
+      wrapper.unmount()
+      confirm.mockRestore()
+    }
+  })
+
   it.each([false, true])('carries the same verification note into the not-created recovery decision, mobile=%s', async (mobile) => {
     vi.spyOn(shortNotice, 'success').mockImplementation(() => undefined as never)
     vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue({} as never)

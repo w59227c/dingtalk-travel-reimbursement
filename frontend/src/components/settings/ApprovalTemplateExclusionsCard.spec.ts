@@ -166,6 +166,37 @@ describe.each([false, true])('approval template exclusions, mobile=%s', mobile =
     expect(dialogButton('save-template-exclusions').attributes('disabled')).toBeDefined()
   })
 
+  it('counts retained missing exclusions towards the limit and allows replacing one after filtering', async () => {
+    const retained = Array.from({ length: 999 }, (_, index) => ({
+      processCode: `SAVED-${index}`, name: `已排除模板${index}`,
+    }))
+    const retired = { processCode: 'PROC-OLD', name: '已下线模板' }
+    vi.mocked(getGeneralApprovalQueryPolicy).mockResolvedValue({ ...saved, excludedTemplates: [...retained, retired] })
+    vi.mocked(getGeneralApprovalQueryTemplates).mockResolvedValue({ items: [...retained, ...templates], complete: true })
+    vi.mocked(updateGeneralApprovalQueryPolicy).mockResolvedValue({
+      excludedTemplates: [...retained, templates[0]!], revision: 'c'.repeat(64), valid: true,
+    })
+    await open(mobile)
+    const search = document.querySelector<HTMLInputElement>('input[aria-label="搜索审批模板"]')!
+    await new DOMWrapper(search).setValue('PROC-')
+    const list = document.querySelector('.template-options')!
+    expect(document.getElementById(list.getAttribute('aria-describedby')!)?.textContent).toContain('1000 项')
+    expect(checkbox('PROC-A').element.disabled).toBe(true)
+    expect(checkbox('PROC-OLD').element.disabled).toBe(false)
+    await checkbox('PROC-OLD').setValue(false)
+    expect(list.hasAttribute('aria-describedby')).toBe(false)
+    expect(checkbox('PROC-A').element.disabled).toBe(false)
+    await checkbox('PROC-A').setValue(true)
+    expect(checkbox('PROC-OLD').element.disabled).toBe(true)
+    expect(checkbox('PROC-B').element.disabled).toBe(true)
+    expect(checkbox('PROC-A').element.disabled).toBe(false)
+    await dialogButton('save-template-exclusions').trigger('click')
+    await flushPromises()
+    expect(updateGeneralApprovalQueryPolicy).toHaveBeenCalledExactlyOnceWith(
+      [...retained.map(item => item.processCode), 'PROC-A'], saved.revision, expect.any(AbortSignal),
+    )
+  })
+
   it('drops only missing unsaved picks after a complete refresh and keeps saved exclusions', async () => {
     vi.mocked(getGeneralApprovalQueryPolicy).mockResolvedValue(saved)
     vi.mocked(getGeneralApprovalQueryTemplates)

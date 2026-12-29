@@ -14,7 +14,7 @@ import { dateRangePopperOptions } from '@/utils/dateRangePopper'
 import { localCalendarDate as calendarDay } from '@/utils/calendarDate'
 import { adjustmentType, INCOMPLETE_SUBSIDY_PERIOD, subsidyHalfDayIndex } from '@/utils/subsidyAdjustments'
 import { resetSubsidyWindow, subsidyAbsenceIssue, subsidyWindow, updateSubsidyWindow, updateSubsidyWindowRange } from '@/utils/subsidyWindow'
-import { groupOverlappingSubsidyTrips, subsidyGroupSignature, type SubsidyTripGroup } from '@/utils/subsidyTripGroups'
+import { findAdjustmentOwner, groupOverlappingSubsidyTrips, MAX_ADJUSTMENTS_PER_APPROVAL, subsidyGroupSignature, type SubsidyTripGroup } from '@/utils/subsidyTripGroups'
 import { TRIP_PERIOD_TIME, tripPeriodFromTime as period, type TripDayPeriod } from '@/utils/tripPeriod'
 import { attendanceDate, groupAttendanceDates, pendingWorkdays, setGroupAttendanceDates } from '@/utils/attendanceDates'
 import { restoreFocusAfterRowRemoval } from '@/utils/visibleAction'
@@ -113,6 +113,7 @@ async function refreshCalendar(): Promise<void> {
 }
 const subsidyGroups = computed(() => groupOverlappingSubsidyTrips(expense.subsidyTrips).map((group, index) => ({
   ...group, preview: subsidyPreview(group, index), window: subsidyWindow(group),
+  adjustmentLimitReached: !findAdjustmentOwner(group),
   absences: group.excludedPeriods.filter((item) => adjustmentType(item) === 'temporary_absence'),
 })))
 // Keep the same row and calendar reference while editing or removing its neighbors.
@@ -270,10 +271,10 @@ function disabledExcludedDate(group: SubsidyTripGroup, date: Date): boolean {
 }
 
 function addExcludedPeriod(group: SubsidyTripGroup): void {
-  if (props.readonly || group.excludedPeriods.length >= 100) return
-  const first = group.trips[0]!
-  first.excludedPeriods ??= []
-  first.excludedPeriods.push({ startDate: '', startTime: '09:00', endDate: '', endTime: '09:00' })
+  const owner = findAdjustmentOwner(group)
+  if (props.readonly || !owner) return
+  owner.excludedPeriods ??= []
+  owner.excludedPeriods.push({ startDate: '', startTime: '09:00', endDate: '', endTime: '09:00' })
 }
 
 function removeExcludedPeriod(group: SubsidyTripGroup, excluded: ExcludedPeriodInput, index: number, event: MouseEvent): void {
@@ -618,12 +619,20 @@ function subsidyPreview(group: SubsidyTripGroup, index: number) {
                 v-if="!attendanceMode(group)"
                 class="excluded-periods__add"
                 :aria-label="`补助 ${index + 1} 添加非补助时段`"
-                :disabled="props.readonly || group.excludedPeriods.length >= 100"
+                :aria-describedby="group.adjustmentLimitReached && !props.readonly ? `${absenceErrorId}-limit-${index}` : undefined"
+                :disabled="props.readonly || group.adjustmentLimitReached"
                 @click="addExcludedPeriod(group)"
               >
                 添加非补助时段
               </el-button>
             </div>
+            <p
+              v-if="group.adjustmentLimitReached && !props.readonly && !attendanceMode(group)"
+              :id="`${absenceErrorId}-limit-${index}`"
+              class="field-help"
+            >
+              每张审批最多调整 {{ MAX_ADJUSTMENTS_PER_APPROVAL }} 段，删除已有时段后可继续添加。
+            </p>
 
             <div
               v-for="(excluded, excludedIndex) in group.absences"

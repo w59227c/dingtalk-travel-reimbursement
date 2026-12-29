@@ -28,7 +28,13 @@ const verificationNote = computed({
 const recovering = ref(false)
 const checkedFields = ref(false)
 const submissionIdError = computed(() => checkedFields.value && !submissionId.value.trim() ? '请填写提交编号' : '')
-const noteError = computed(() => checkedFields.value && !verificationNote.value.trim() ? '请填写核对说明' : '')
+const noteError = computed(() => {
+  if (!checkedFields.value) return ''
+  const note = verificationNote.value.trim()
+  if (!note) return '请填写核对说明'
+  if (/[\r\n]/.test(note)) return '核对说明只能填写一行，请删除换行符'
+  return note.includes('\0') ? '核对说明含有空字符，请删除或重新输入' : ''
+})
 const instanceIdError = computed(() => {
   if (!checkedFields.value || recoveryPath.value !== 'attach') return ''
   const instance = processInstanceId.value.trim()

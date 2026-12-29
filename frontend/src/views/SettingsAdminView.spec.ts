@@ -456,7 +456,13 @@ describe('SettingsAdminView receipt keywords', () => {
       const saveRates = wrapper.get('#subsidy-rates').get('button')
       await saveRates.trigger('click')
       expect(updateExpenseSettings).toHaveBeenCalledTimes(2)
-      await rate.setValue('125.5')
+      expect(rate.attributes('maxlength')).toBeUndefined()
+      await rate.setValue('10000.009')
+      await saveRates.trigger('click')
+      expect(rate.element.value).toBe('10000.009')
+      expect(rate.attributes('aria-invalid')).toBe('true')
+      expect(updateExpenseSettings).toHaveBeenCalledTimes(2)
+      await rate.setValue('  125.50 ')
       await saveRates.trigger('click')
       await flushPromises()
       expect(updateExpenseSettings).toHaveBeenNthCalledWith(3, expect.objectContaining({
@@ -1189,6 +1195,44 @@ describe('SettingsAdminView receipt keywords', () => {
     })
     expect(wrapper.text()).toContain('办公费')
     wrapper.unmount()
+  })
+
+  it.each([false, true])('blocks only new keywords at the shared limit until a deletion, mobile=%s', async mobile => {
+    const mappings = Array.from({ length: 500 }, (_, index) => ({
+      id: index + 1, revision: `r${index + 1}`, keyword: `合成关键词${index + 1}`,
+      categoryId: 'office' as const, categoryName: '办公费',
+    }))
+    const edited = { ...mappings[0]!, keyword: '修改的关键词', revision: 'edited' }
+    vi.mocked(listReceiptKeywords).mockReset().mockResolvedValueOnce(mappings)
+      .mockResolvedValueOnce([edited, ...mappings.slice(1)]).mockResolvedValue(mappings.slice(1))
+    vi.mocked(updateReceiptKeyword).mockResolvedValueOnce(edited)
+    vi.mocked(deleteReceiptKeyword).mockResolvedValueOnce()
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue({} as never)
+    const card = mount(ReceiptKeywordSettingsCard, { props: { mobile }, global: { plugins: [ElementPlus] } })
+    try {
+      await flushPromises()
+      const add = card.get<HTMLButtonElement>('[aria-label="为市内交通费网约车添加关键词"]')
+      expect(add.element.disabled).toBe(true)
+      expect(card.get<HTMLButtonElement>('[aria-label="为办公费添加关键词"]').element.disabled).toBe(true)
+      expect(card.get(`[id="${add.attributes('aria-describedby')}"]`).text()).toContain('500 条')
+      await card.get('[aria-label="修改关键词 合成关键词1"]').trigger('click')
+      await card.get('.el-dialog input').setValue(edited.keyword)
+      await card.findAll('.el-dialog button').find(button => button.text() === '保存')!.trigger('click')
+      await flushPromises()
+      expect(updateReceiptKeyword).toHaveBeenCalledWith(1, 'r1', { keyword: edited.keyword, categoryId: 'office' })
+      expect(add.element.disabled).toBe(true)
+      await card.get('[aria-label="删除关键词 修改的关键词"]').trigger('click')
+      await flushPromises()
+      expect(deleteReceiptKeyword).toHaveBeenCalledWith(1, 'edited')
+      expect(add.element.disabled).toBe(false)
+      expect(add.attributes('aria-describedby')).toBeUndefined()
+      await add.trigger('click')
+      expect(card.get('.el-dialog input').element).toBeDefined()
+      expect(createReceiptKeyword).not.toHaveBeenCalled()
+    } finally {
+      card.unmount()
+      confirm.mockRestore()
+    }
   })
 
   it.each([false, true])('retains a stale keyword edit without reusing a replacement revision, mobile=%s', async mobile => {

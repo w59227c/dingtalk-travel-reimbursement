@@ -1,6 +1,6 @@
 import axios from 'axios'
 import { computed, onBeforeUnmount, reactive, ref, shallowReactive, useId, watch, type Ref } from 'vue'
-import { batchResultNeedsAttention, materialUploadNeedsOcr, showsUploadFailure, type BatchFile } from './materialUploadBatch'
+import { batchResultNeedsAttention, countsTowardBatchProgress, materialUploadNeedsOcr, showsUploadFailure, type BatchFile } from './materialUploadBatch'
 import { apiErrorCode, apiErrorMessage, withRequestId, splitRequestError } from '@/api/errors'
 import { useExpenseStore } from '@/stores/expense'
 import { useReimbursementDraftStore } from '@/stores/reimbursementDraft'
@@ -109,7 +109,7 @@ export function useMaterialRecognition(
     : undefined)
   const receiptOperationStatus = computed(() => {
     if (activeRecognitionStatus.value) return activeRecognitionStatus.value.title
-    if (uploadOperationActive.value) return `正在上传本批 ${batchFiles.value.length} 个文件`
+    if (uploadOperationActive.value) return `正在上传本批 ${batchFiles.value.filter(countsTowardBatchProgress).length} 个文件`
     return previewActionReason.value?.text || (durableBusy.value ? '请等待当前文件操作完成' : '')
   })
   const receiptOperationStatusId = useId()

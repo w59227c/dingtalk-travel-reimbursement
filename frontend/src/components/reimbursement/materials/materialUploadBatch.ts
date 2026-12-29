@@ -51,6 +51,10 @@ export function isDuplicateUpload(file: BatchFile): boolean {
   return file.status === 'skipped' && !file.skippedForLimit
 }
 
+export function countsTowardBatchProgress(file: BatchFile): boolean {
+  return file.status !== 'skipped' && file.status !== 'rejected'
+}
+
 const batchStatusLabels: Record<BatchFileStatus, string> = {
   queued: '等待上传', uploading: '上传中', uploaded: '等待识别', recognizing: '识别中', done: '已完成', skipped: '重复，已跳过', failed: '需要处理',
   needs_review: '待核对', rejected: '未上传',

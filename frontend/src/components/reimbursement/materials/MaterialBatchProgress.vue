@@ -8,7 +8,7 @@ import type { ExpenseItem } from '@/types/expenses'
 import type { ReimbursementDraftFile } from '@/types/reimbursements'
 import type { ExpenseMaterialFocus } from '@/utils/expenseReview'
 import {
-  describeBatchFile, isDuplicateUpload, materialUploadNeedsOcr, needsLocalUploadAction,
+  countsTowardBatchProgress, describeBatchFile, isDuplicateUpload, materialUploadNeedsOcr, needsLocalUploadAction,
   showsUploadFailure, type BatchFile,
 } from './materialUploadBatch'
 
@@ -48,7 +48,7 @@ const duplicateUploadCount = computed(() => props.entries.filter(isDuplicateUplo
 const batchRejectedCount = computed(() => props.entries.filter(file => file.status === 'rejected' && !file.error).length)
 const batchTitle = computed(() => batchBusy.value ? '正在处理材料'
   : batchPendingCount.value ? '本批处理结果' : '本批材料已处理')
-const batchProgressFiles = computed(() => props.entries.filter(file => file.status !== 'skipped' && file.status !== 'rejected'))
+const batchProgressFiles = computed(() => props.entries.filter(countsTowardBatchProgress))
 const batchStages = computed(() => {
   const files = batchProgressFiles.value
   if (!files.length) return []

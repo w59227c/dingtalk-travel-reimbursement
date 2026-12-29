@@ -1,17 +1,19 @@
 <script setup lang="ts">
-import { RECEIPT_EXTENSIONS, receiptFileKind } from '@/utils/receiptFiles'
+import { RECEIPT_EXTENSIONS, exceedsReceiptSize, oversizedUploadReason, receiptFileKind } from '@/utils/receiptFiles'
 import { attachmentKindLabels } from '@/utils/materialKinds'
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, useId, watch } from 'vue'
 
 import CopyableReference from '@/components/CopyableReference.vue'
 import ActionableAlert from '@/components/ActionableAlert.vue'
 import { apiErrorMessage } from '@/api/errors'
 import { diagnoseReceipt, type ReceiptDiagnostic } from '@/api/receiptDiagnostics'
 import { useAuthStore } from '@/stores/auth'
+import { useExpenseStore } from '@/stores/expense'
 import { expenseReviewHintForWarning } from '@/utils/expenseReview'
 
 withDefaults(defineProps<{ mobile?: boolean }>(), { mobile: false })
 const auth = useAuthStore()
+const expense = useExpenseStore()
 const file = ref<File | null>(null)
 const input = ref<HTMLInputElement | null>(null)
 const loading = ref(false)
@@ -56,6 +58,7 @@ const materialNames: Record<string, string> = {
 }
 
 const fileError = ref('')
+const fileErrorId = useId()
 
 function invalidate(): void {
   generation += 1
@@ -81,6 +84,10 @@ function choose(event: Event): void {
   const kind = receiptFileKind(selected.name)
   if (!kind) {
     fileError.value = '请选择 JPG、PNG 或单页 PDF'
+    return
+  }
+  if (exceedsReceiptSize(selected, expense.receiptUploadLimits)) {
+    fileError.value = oversizedUploadReason(expense.receiptUploadLimits)
     return
   }
   file.value = selected
@@ -155,6 +162,7 @@ async function run(): Promise<void> {
           plain
           native-type="button"
           aria-label="选择诊断票据"
+          :aria-describedby="fileError ? fileErrorId : undefined"
           @click="input?.click()"
         >
           {{ file ? '更换票据' : '选择票据' }}
@@ -167,6 +175,7 @@ async function run(): Promise<void> {
       </div>
       <p
         v-if="fileError"
+        :id="fileErrorId"
         class="field-error"
         role="alert"
       >

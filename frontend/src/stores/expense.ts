@@ -767,10 +767,11 @@ export const useExpenseStore = defineStore('expense', () => {
       }
     })
     dismissedOcrFileIds.value = [...dismissed]
-    const undecidedCandidates = candidates.filter(
-      ({ file }) => !linkedFileIds.has(file.id) && !dismissed.has(file.id),
-    )
-    const recovered = undecidedCandidates.map(({ item }) => item)
+    const available = Math.max(0, maxExpenseItems.value - persistedItems.length)
+    const recovered = candidates
+      .filter(({ file }) => !linkedFileIds.has(file.id) && !dismissed.has(file.id))
+      .slice(0, available)
+      .map(({ item }) => item)
     items.value.push(...recovered)
     for (const item of items.value) item.warnings = itineraryConfirmationWarnings(item, draftFiles)
     ocrUnavailable.value = draftFiles.some(
