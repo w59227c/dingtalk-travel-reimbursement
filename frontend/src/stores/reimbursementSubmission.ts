@@ -19,6 +19,7 @@ import { moneyToCents } from '@/utils/money'
 const STORAGE_KEY = 'dingtalk-travel-reimbursement.reimbursement-submissions.v1'
 const DEFAULT_POLL_AFTER_MS = 1_500
 const MAX_POLL_AFTER_MS = 60_000
+const FAILED_POLL_DELAYS = [3000, 5000, 10000]
 const MAX_PERSISTED_DRAFTS = 100
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 let fallbackUuidCounter = 0
@@ -258,6 +259,7 @@ export const useReimbursementSubmissionStore = defineStore(
     let generation = 0
     let activeController: AbortController | null = null
     let pollTimer: ReturnType<typeof setTimeout> | null = null
+    let pollFailures = 0
     let submitFlight: SubmitFlight | null = null
     let pollFlight: PollFlight | null = null
     let discoveryFlight: DiscoveryFlight | null = null
@@ -288,6 +290,7 @@ export const useReimbursementSubmissionStore = defineStore(
 
     function invalidateRequests(): void {
       generation += 1
+      pollFailures = 0
       clearPollTimer()
       activeController?.abort()
       activeController = null
@@ -352,7 +355,7 @@ export const useReimbursementSubmissionStore = defineStore(
         pollTimer = null
         if (!accepts(requestGeneration, value.draftId)) return
         void pollNow().catch(() => undefined)
-      }, pollDelay(value.pollAfterMs))
+      }, Math.max(pollDelay(value.pollAfterMs), FAILED_POLL_DELAYS[pollFailures - 1] ?? 0))
     }
 
     watch(oaSubmissionEnabled, () => {
@@ -366,6 +369,7 @@ export const useReimbursementSubmissionStore = defineStore(
     ): boolean {
       validateSubmission(value, record.draftId, record.submissionId ?? undefined)
       if (!accepts(requestGeneration, record.draftId)) return false
+      pollFailures = 0
       if (
         submission.value?.submissionId === value.submissionId
         && submission.value.statusVersion > value.statusVersion
@@ -495,8 +499,10 @@ export const useReimbursementSubmissionStore = defineStore(
             error,
             '提交进度获取失败，请刷新重试',
           )
-          if (submission.value !== null) schedulePoll(submission.value)
-          else requestAction.value = 'discover'
+          if (submission.value !== null) {
+            pollFailures = Math.min(pollFailures + 1, FAILED_POLL_DELAYS.length)
+            schedulePoll(submission.value)
+          } else requestAction.value = 'discover'
         }
         throw error
       } finally {

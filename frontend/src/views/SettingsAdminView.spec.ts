@@ -190,7 +190,44 @@ describe('SettingsAdminView receipt keywords', () => {
       expect(card.text()).toContain('合成行政组')
       expect(card.text()).toContain('合成员工')
       expect(refresh).toHaveBeenCalledOnce()
+      await employees.get('.el-tag__close').trigger('click')
+      expect(card.text()).not.toContain('代报权限已保存')
+      expect(employees.find('.directory-employee-tag').exists()).toBe(false)
     } finally { wrapper.unmount(); refresh.mockRestore() }
+  })
+
+  it.each([false, true])('keeps delegation edits and blocks stale saves until reload succeeds, mobile=%s', async mobile => {
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+    vi.mocked(updateReimbursementDelegationSettings).mockRejectedValueOnce({
+      isAxiosError: true, response: { status: 409, data: {
+        error: { code: 'SETTINGS_REVISION_CONFLICT', message: '代报授权已更新，请重新加载核对后再保存' },
+      } },
+    })
+    const wrapper = mount(SettingsAdminView, {
+      props: { mobile }, global: { plugins: [adminPinia(), ElementPlus], stubs: { RouterLink: true } },
+    })
+    try {
+      await flushPromises()
+      const card = wrapper.get('#reimbursement-delegation')
+      const employees = card.get('[aria-label="按员工授权"]')
+      const save = card.findAll('button').find(button => button.text() === '保存代报权限')!
+      await chooseEmployee(employees)
+      await save.trigger('click')
+      await flushPromises()
+      expect(card.text()).toContain('代报授权已更新')
+      expect(save.attributes('disabled')).toBeDefined()
+      vi.mocked(getReimbursementDelegationSettings).mockRejectedValueOnce(new Error('offline'))
+      await card.get('[aria-label="重新加载代报权限"]').trigger('click')
+      await flushPromises()
+      expect(employees.text()).toContain('synthetic-user')
+      expect(save.attributes('disabled')).toBeDefined()
+      await card.get('[aria-label="重新加载代报权限"]').trigger('click')
+      await flushPromises()
+      expect(confirm).toHaveBeenCalledTimes(2)
+      expect(employees.text()).not.toContain('synthetic-user')
+      await chooseEmployee(employees)
+      expect(save.attributes('disabled')).toBeUndefined()
+    } finally { wrapper.unmount(); confirm.mockRestore() }
   })
 
   it.each([false, true])('retains the selected employees when search fails and is retried, mobile=%s', async (mobile) => {

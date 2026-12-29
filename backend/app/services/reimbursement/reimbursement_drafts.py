@@ -543,7 +543,8 @@ def list_reimbursement_drafts(
     statement = _owned_drafts(actor, kind=kind)
     total = database.scalar(select(func.count()).select_from(statement.subquery())) or 0
     drafts = database.scalars(
-        statement.order_by(
+        statement.options(undefer(ReimbursementDraft.kind))
+        .order_by(
             ReimbursementDraft.updated_at.desc(),
             ReimbursementDraft.id.desc(),
         )
@@ -573,6 +574,7 @@ def list_reimbursement_submission_history(
         statement = statement.where(ReimbursementDraft.kind == kind)
     rows = database.execute(
         statement.options(
+            undefer(ReimbursementDraft.kind),
             undefer(ReimbursementDraft.operator_user_id),
             undefer(ReimbursementSubmission.operator_user_id),
         )

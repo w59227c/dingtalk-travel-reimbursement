@@ -388,9 +388,11 @@ AND 开始、结束日期能从已映射控件准确读取
 
 [报销记录弹窗](../frontend/src/components/reimbursement/ReimbursementHistoryDialog.vue)负责列表读取、取消和重试。首次加载界面资源后复核当前报销和编辑窗口状态。读取历史明细期间，若打开费用编辑、材料编辑或 OA 附件预览，取消这次历史读取并保留本页。选中历史单后，可编辑且有改动的当前单先保存，失败则停留在原单。若仍有未保存输入，先确认是否舍弃。返回时按原报销类型重读 `/workspace` 和材料。仍为原单时恢复手机步骤，已被替换时打开实际当前单。只有确认工作区为空才进入部门选择或按 `reuseExisting` 准备空表。未能核实时保留只读内容供重试。上述读取不会创建 OA。
 
-历史接口按真实会话的企业及冻结发起人 `oaInitiator` 查找 `SUBMITTED` 的 `LOCKED` 记录，旧快照沿用原 `identity`。跨报销类型和部门，按锁定时间及记录 ID 倒序取最近 10 笔。`VERIFYING` 等未成功记录仍在当前工作区处理，列表上限不影响持久保留。查询包括本人办理和为他人发起的报销，被代报人不会因此取得该单的历史访问权限。
+历史接口按真实会话的企业及冻结发起人 `oaInitiator` 查找 `SUBMITTED` 的 `LOCKED` 记录，旧快照沿用原 `identity`。跨报销类型和部门，按锁定时间及记录 ID 倒序取最近 10 笔。`VERIFYING` 等未成功记录仍在当前工作区处理，列表上限不影响持久保留。查询包括本人办理和为他人发起的报销，被代报人不会因此取得该单的历史访问权限。草稿列表和报销记录查询都随主查询读取报销类型，避免为每笔记录单独查询。
 
 [提交状态](../frontend/src/components/reimbursement/submission/OaSubmissionStatus.vue)由[提交 Store](../frontend/src/stores/reimbursementSubmission.ts)管理。[回执](../frontend/src/components/reimbursement/submission/SubmittedReceipt.vue)展示已读取的锁定单据。`restoreForDraft` 对锁定单按草稿查找任务并使用已读 revision，其他状态按已有提交记录协调。相同任务的状态读取可复用进行中的请求，旧回调不能清除新请求。提交与用户主动回查仍分别处理。
+
+已知任务的进度读取连续失败时，自动查询的最短间隔依次为 3 秒、5 秒、10 秒，之后保持 10 秒。若服务端指定更长的轮询间隔，仍按该间隔等待。成功读取后恢复正常节奏，切换草稿时清除失败计数。「刷新提交进度」可立即回查原任务，不会重新提交 OA。
 
 列表返回记录 ID、`lockedAt`、关联张数、`totalAmount`、`budgetLabel`、原部门和类型，代报另含冻结的报销人。OA 回读核验成功后保存 `submittedAt`。[历史查询接口](API_REFERENCE.md#工作区与草稿)使用 `history=true` 读取历史明细、材料元数据、提交结果或申请 Excel 下载。原生下载沿用凭证中的历史范围。详情及原生下载按原单报销人和经办人重建并复核只读范围，金额、预算及科目取已校验的快照。跨部门历史读取不改变现行部门及原有访问权限。
 

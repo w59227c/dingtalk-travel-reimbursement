@@ -294,6 +294,8 @@ for ext in ("js", "mjs", "css"):
     path = "/assets/" + name
     plain_headers, plain = fetch(path, "identity")
     headers, encoded = fetch(path, "gzip")
+    for response_headers in (plain_headers, headers):
+        assert response_headers["Cache-Control"] == "public, max-age=31536000, immutable"
     assert not plain_headers.get("Content-Encoding")
     assert headers.get("Content-Encoding") == "gzip", f"Missing gzip for {ext}"
     assert int(headers["Content-Length"]) == len(encoded), "Expected a precompressed static file"
@@ -307,6 +309,12 @@ for ext in ("js", "mjs", "css"):
     else:
         raise AssertionError("Compressed copies must only be served via content negotiation")
     print(f"Nginx {ext} bytes identity={len(plain)} gzip={len(encoded)}")
+try:
+    fetch("/assets/missing-AbCd1234.js", "gzip")
+except urllib.error.HTTPError as error:
+    assert error.code == 404 and error.headers["Cache-Control"] == "no-store"
+else:
+    raise AssertionError("Missing hashed assets must return 404")
 headers, _ = fetch("/api/ready", "gzip")
 assert not headers.get("Content-Encoding"), "API responses must stay uncompressed"
 ' "$assets"

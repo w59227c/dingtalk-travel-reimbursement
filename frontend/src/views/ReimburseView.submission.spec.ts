@@ -1113,6 +1113,26 @@ describe('ReimburseView single-form OA flow', () => {
     wrapper.unmount()
   })
 
+  it.each([false, true])('allows immediate manual refresh during submission polling backoff, mobile=%s', async mobile => {
+    vi.useFakeTimers()
+    server.draft = makeDraft({ status: 'LOCKED', revision: 5 })
+    vi.mocked(getOaReimbursementSubmissionForDraft).mockResolvedValue(submissionResult({ pollAfterMs: 1500 }))
+    vi.mocked(getOaReimbursementSubmission)
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValue(submissionResult({ status: 'UPLOADING', statusVersion: 2, pollAfterMs: 1500 }))
+    const { wrapper } = await mountView(undefined, false, mobile)
+    try {
+      await vi.advanceTimersByTimeAsync(3000)
+      expect(getOaReimbursementSubmission).toHaveBeenCalledOnce()
+      await visibleButton(wrapper, '刷新提交进度').trigger('click')
+      await flushPromises()
+      expect(getOaReimbursementSubmission).toHaveBeenCalledTimes(2)
+      await vi.advanceTimersByTimeAsync(1500)
+      expect(getOaReimbursementSubmission).toHaveBeenCalledTimes(3)
+      expect(submitOaReimbursement).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
+  })
+
   it('restores queued work without polling a disabled worker and refreshes safely after service recovery', async () => {
     vi.useFakeTimers()
     server.draft = makeDraft({ status: 'LOCKED', revision: 5 })

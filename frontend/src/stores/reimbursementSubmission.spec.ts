@@ -359,6 +359,24 @@ describe('reimbursement submission store', () => {
     store.abort()
   })
 
+  it('slows consecutive failed reads and resets after recovery without resubmitting', async () => {
+    vi.mocked(submitOaReimbursement).mockResolvedValueOnce(task())
+    const read = vi.mocked(getOaReimbursementSubmission)
+    for (let i = 0; i < 4; i++) read.mockRejectedValueOnce(new Error('offline'))
+    read.mockResolvedValueOnce(task('VERIFYING', 2)).mockResolvedValueOnce(task('SUBMITTED', 3))
+    const store = useReimbursementSubmissionStore()
+    await store.submit('draft-1', 7)
+    for (const [i, delay] of [1500, 3000, 5000, 10000, 10000, 1500].entries()) {
+      await vi.advanceTimersByTimeAsync(delay - 1)
+      expect(read).toHaveBeenCalledTimes(i)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(read).toHaveBeenCalledTimes(i + 1)
+    }
+    expect(store.succeeded).toBe(true)
+    expect(store.polling).toBe(false)
+    expect(submitOaReimbursement).toHaveBeenCalledOnce()
+  })
+
   it('polls using pollAfterMs and stops at a terminal status', async () => {
     vi.mocked(submitOaReimbursement).mockResolvedValue(task('QUEUED', 1, {
       pollAfterMs: 20,

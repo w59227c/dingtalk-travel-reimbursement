@@ -3,7 +3,7 @@ import ActionableAlert from '@/components/ActionableAlert.vue'
 import { ElMessageBox } from 'element-plus'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
-import { apiErrorMessage } from '@/api/errors'
+import { apiErrorCode, apiErrorMessage } from '@/api/errors'
 import { getReimbursementDelegationSettings, updateReimbursementDelegationSettings } from '@/api/settings'
 import type { ReimbursementDelegationSettings } from '@/api/settings'
 import DirectoryGrantField from '@/components/settings/DirectoryGrantField.vue'
@@ -19,6 +19,7 @@ const loading = ref(false)
 const saving = ref(false)
 const error = ref('')
 const readFailed = ref(false)
+const conflict = ref(false)
 const notice = ref('')
 let activeRequest: AbortController | undefined
 
@@ -30,8 +31,10 @@ const dirty = computed(() => snapshot.value !== null
   && (JSON.stringify(formValue.value.employeeUserIds) !== JSON.stringify([...snapshot.value.employeeUserIds].sort())
     || JSON.stringify(formValue.value.departmentIds) !== JSON.stringify([...snapshot.value.departmentIds].sort())))
 defineExpose({ hasUnsavedChanges: dirty, isSaving: saving })
+watch(formValue, () => { notice.value = '' }, { flush: 'sync' })
 
 function adopt(value: ReimbursementDelegationSettings): void {
+  conflict.value = false
   snapshot.value = value
   employeeUserIds.value = [...value.employeeUserIds]
   departmentIds.value = [...value.departmentIds]
@@ -75,7 +78,7 @@ async function reload(): Promise<void> {
 }
 
 async function save(): Promise<void> {
-  if (!snapshot.value || !dirty.value || loading.value || saving.value || !auth.isAdmin) return
+  if (!snapshot.value || !dirty.value || conflict.value || loading.value || saving.value || !auth.isAdmin) return
   const request = new AbortController()
   activeRequest = request
   saving.value = true
@@ -96,7 +99,9 @@ async function save(): Promise<void> {
     }
     void auth.refreshMe().catch(() => { /* The next authenticated request checks the saved grant. */ })
   } catch (cause) {
-    if (!request.signal.aborted) error.value = apiErrorMessage(cause, '代报权限保存失败，请重试')
+    if (request.signal.aborted) return
+    conflict.value = apiErrorCode(cause) === 'SETTINGS_REVISION_CONFLICT'
+    error.value = apiErrorMessage(cause, '代报权限保存失败，请重试')
   } finally {
     if (activeRequest === request) {
       activeRequest = undefined
@@ -112,6 +117,7 @@ watch(
     activeRequest?.abort()
     activeRequest = undefined
     snapshot.value = null
+    conflict.value = false
     employeeUserIds.value = []
     departmentIds.value = []
     loading.value = false
@@ -220,7 +226,7 @@ onBeforeUnmount(() => activeRequest?.abort())
         </el-button>
         <el-button
           type="primary"
-          :disabled="!dirty || loading"
+          :disabled="!dirty || loading || conflict"
           :loading="saving"
           @click="save"
         >

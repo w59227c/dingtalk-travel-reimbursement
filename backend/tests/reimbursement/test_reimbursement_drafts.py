@@ -9,6 +9,8 @@ from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy import event
+from sqlalchemy.orm import ORMExecuteState, Session
 
 from app.api import reimbursement_files as file_routes
 from app.core.errors import ApiError
@@ -884,9 +886,23 @@ def test_submission_history_caps_personal_successes_across_departments(
             )
         database.commit()
 
-    response = client.get(url)
-    assert response.status_code == 200, response.text
-    records = response.json()["data"]
+    deferred_reads = []
+
+    def track_deferred_reads(state: ORMExecuteState) -> None:
+        if state.is_column_load and state.bind_mapper.class_ is ReimbursementDraft:
+            deferred_reads.append(state.statement)
+
+    event.listen(Session, "do_orm_execute", track_deferred_reads)
+    try:
+        response = client.get(url)
+        assert response.status_code == 200, response.text
+        records = response.json()["data"]
+        drafts = client.get("/api/reimbursements/drafts")
+        assert drafts.status_code == 200, drafts.text
+        assert len(drafts.json()["data"]["items"]) > 1
+    finally:
+        event.remove(Session, "do_orm_execute", track_deferred_reads)
+    assert not deferred_reads
     assert [record["id"] for record in records] == [
         "synthetic-history-scope-3",
         "synthetic-history-scope-2",
