@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 
 import pytest
-from sqlalchemy import delete, update
+from sqlalchemy import delete, event, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.errors import ApiError
@@ -43,6 +43,60 @@ def _setup(client_factory):
     draft_id = insert_draft(client)
     first = _auto_upload(client, csrf, draft_id, name="first.png")
     return client, csrf, draft_id, first
+
+
+@pytest.mark.parametrize("action", ["confirm", "delete", "clear"])
+def test_material_mutation_waiting_for_write_sees_initial_ocr_claim(client_factory, action):
+    client, csrf, draft_id, first = _setup(client_factory)
+    file_id = first["file"]["id"]
+    factory = client.app.state.database_session_factory
+    engine = client.app.state.database_engine
+    actor = DraftActor("corp-fixed", "mock-user", "100", "测试部门")
+    operation = None
+    started = False
+
+    def claim_before_write(_connection, _cursor, statement, *_):
+        nonlocal started, operation
+        if started or not statement.startswith(("BEGIN IMMEDIATE", "UPDATE reimbursement_")):
+            return
+        # Another page wins the writer without advancing the draft revision.
+        started = True
+        operation = reimbursement_files._claim_ocr(
+            actor=actor,
+            draft_id=draft_id,
+            file_id=file_id,
+            expected_revision=first["revision"],
+            settings=client.app.state.settings,
+            session_factory=factory,
+            allow_upload_overlap=True,
+        )
+
+    base = f"/api/reimbursements/drafts/{draft_id}/files"
+    headers = {"X-CSRF-Token": csrf}
+    revision = {"expectedRevision": first["revision"]}
+    event.listen(engine, "before_cursor_execute", claim_before_write)
+    try:
+        if action == "confirm":
+            response = client.patch(
+                f"{base}/{file_id}",
+                headers=headers,
+                json={**revision, "role": "ATTACHMENT_ONLY", "attachmentKind": "other"},
+            )
+        elif action == "delete":
+            response = client.delete(f"{base}/{file_id}", headers=headers, params=revision)
+        else:
+            response = client.post(f"{base}/clear", headers=headers, json=revision)
+    finally:
+        event.remove(engine, "before_cursor_execute", claim_before_write)
+
+    assert operation is not None
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["code"] == "REIMBURSEMENT_FILE_BUSY"
+    with factory() as database:
+        assert database.get(ReimbursementDraft, draft_id).revision == first["revision"]
+        file = database.get(ReimbursementDraftFile, file_id)
+        assert file.file_status == "ACTIVE" and file.ocr_status == "RUNNING"
+        assert file.ocr_result_json == operation.marker
 
 
 @pytest.mark.parametrize(

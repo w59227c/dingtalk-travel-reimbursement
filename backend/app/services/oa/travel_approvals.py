@@ -24,6 +24,8 @@ _MAX_LISTED_IDS = 200
 _MAX_PAGES_PER_PROFILE = 50
 _DETAIL_CONCURRENCY = 5
 _LEGACY_MAX_WINDOW_DAYS = 180
+MAX_TRAVEL_APPROVAL_TITLE_LENGTH = 500
+MAX_TRAVEL_APPROVAL_ID_LENGTH = 128
 
 
 class ReimbursementTemplateLike(Protocol):
@@ -613,6 +615,21 @@ async def _resolve_details(
         raise
 
 
+def travel_approval_field_issue(
+    *, title: str, business_id: str, instance_id: str, department_id: str | None
+) -> str | None:
+    # OA readback needs the full upstream identifiers even when they cannot be frozen.
+    for label, value, limit in (
+        ("标题", title, MAX_TRAVEL_APPROVAL_TITLE_LENGTH),
+        ("审批编号", business_id, MAX_TRAVEL_APPROVAL_ID_LENGTH),
+        ("实例编号", instance_id, MAX_TRAVEL_APPROVAL_ID_LENGTH),
+        ("发起部门编号", department_id, MAX_TRAVEL_APPROVAL_ID_LENGTH),
+    ):
+        if value and len(value) > limit:
+            return f"出差审批的{label}超过 {limit} 个字符，请联系管理员核对后重新选择"
+    return None
+
+
 def evaluate_travel_approval_candidate(
     listed: ListedTravelApproval,
     instance: WorkflowProcessInstance,
@@ -657,6 +674,12 @@ def evaluate_travel_approval_candidate(
         mappings=listed.travel_type_mappings,
         fixed_option=listed.travel_type_option,
     )
+    field_issue = travel_approval_field_issue(
+        title=instance.title,
+        business_id=instance.business_id,
+        instance_id=instance.instance_id,
+        department_id=instance.originator_department_id,
+    )
     return (
         TravelApprovalCandidate(
             listed=replace(
@@ -669,7 +692,7 @@ def evaluate_travel_approval_candidate(
             end_date=end_date,
             company_option=company,
             budget_code_option=budget,
-            unavailable_reason=reason or type_reason,
+            unavailable_reason=field_issue or reason or type_reason,
         ),
         None,
     )
@@ -851,12 +874,18 @@ def _component_date(instance: WorkflowProcessInstance, component_id: str) -> dat
         ),
         None,
     )
+    return _approval_date(value)
+
+
+def _approval_date(value: str | None) -> date | None:
     if value is None:
         return None
     try:
-        return date.fromisoformat(value)
+        parsed = date.fromisoformat(value)
     except ValueError:
         return None
+    # fromisoformat also accepts compact and week dates, unlike the mapped OA fields.
+    return parsed if parsed.isoformat() == value else None
 
 
 def _itinerary_dates(
@@ -917,10 +946,7 @@ def _itinerary_row_date(values: list[object], biz_alias: str) -> date | None:
     parts = raw_value.strip().split()
     if not 1 <= len(parts) <= 2 or (len(parts) == 2 and parts[1] not in {"上午", "下午"}):
         return None
-    try:
-        return date.fromisoformat(parts[0])
-    except ValueError:
-        return None
+    return _approval_date(parts[0])
 
 
 def _mapped_options(

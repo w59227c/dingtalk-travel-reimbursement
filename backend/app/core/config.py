@@ -18,6 +18,7 @@ from sqlalchemy.engine import make_url
 # boundaries, Content-Disposition and Content-Type. Other inputs use the URL.
 _MULTIPART_OVERHEAD_BYTES = 1024 + 512
 _NGINX_REQUEST_BYTES = 25 * 1024**2  # client_max_body_size in nginx/default.conf
+MATERIAL_PROCESSING_SECONDS = 345
 
 
 def reimbursement_output_reserve_bytes(max_file_bytes: int) -> int:
@@ -509,6 +510,13 @@ class Settings(BaseSettings):
             raise ValueError("LOGOUT_FILE_WAIT_SECONDS must cover OCR timeout plus cleanup grace")
         if self.upload_ttl_minutes * 60 <= self.ocr_timeout_seconds + 60:
             raise ValueError("UPLOAD_TTL_MINUTES must exceed OCR timeout by more than 60 seconds")
+        # Durable OCR creates its working copy before joining the shared queue.
+        ocr_window = min(self.ocr_operation_timeout_seconds, MATERIAL_PROCESSING_SECONDS)
+        if self.ocr_enabled and self.upload_ttl_minutes * 60 <= ocr_window:
+            raise ValueError(
+                "UPLOAD_TTL_MINUTES must cover OCR queue wait and execution "
+                f"(at least {ocr_window // 60 + 1} minutes)"
+            )
         return self
 
     @property

@@ -45,7 +45,8 @@ const dirty = computed(() => signature(selected.value) !== signature(originalCod
 const hasUnsavedChanges = computed(() => dialogOpen.value && signature(selected.value) !== signature(originalCodes.value))
 defineExpose({ hasUnsavedChanges, isSaving: saving })
 const additions = computed(() => selected.value.some(code => !originalCodes.value.includes(code)))
-const canSave = computed(() => !!policy.value && !saving.value && !conflict.value && dirty.value
+const selectionLocked = computed(() => loading.value || saving.value)
+const canSave = computed(() => !!policy.value && !selectionLocked.value && !conflict.value && dirty.value
   && (!additions.value || directoryComplete.value))
 watch([keyword, selected], () => { if (!saving.value) saveDialogHeight.value = undefined })
 const rows = computed(() => {
@@ -166,7 +167,7 @@ function cannotSelect(code: string): boolean {
 }
 
 function toggle(code: string, checked: boolean): void {
-  if (saving.value || (checked && cannotSelect(code))) return
+  if (selectionLocked.value || (checked && cannotSelect(code))) return
   selected.value = checked ? [...new Set([...selected.value, code])] : selected.value.filter(value => value !== code)
 }
 
@@ -356,7 +357,7 @@ onBeforeUnmount(() => {
           class="template-option"
           :data-template-code="item.processCode"
           :model-value="selectedCodes.has(item.processCode)"
-          :disabled="saving || (!selectedCodes.has(item.processCode) && cannotSelect(item.processCode))"
+          :disabled="selectionLocked || (!selectedCodes.has(item.processCode) && cannotSelect(item.processCode))"
           :aria-label="`排除 ${item.name || '未命名审批单'}（${item.processCode}）`"
           @change="toggle(item.processCode, Boolean($event))"
         >
@@ -431,7 +432,7 @@ onBeforeUnmount(() => {
         <div class="settings-picker-footer exclusions-footer">
           <el-button
             link
-            :disabled="saving || (!selected.length && policy?.valid !== false)"
+            :disabled="selectionLocked || (!selected.length && policy?.valid !== false)"
             data-testid="restore-all-templates"
             @click="selected = []"
           >

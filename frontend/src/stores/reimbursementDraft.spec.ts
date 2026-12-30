@@ -1462,6 +1462,8 @@ describe('persistent reimbursement draft store', () => {
     })
     const store = useReimbursementDraftStore()
     await store.createDraft(input)
+    // Retrying an already failed file can return the same result with no new evidence.
+    store.files = [{ ...serverFile(), ocrStatus: 'FAILED' }]
 
     await expect(store.recognizeFile('file-1', 2026)).rejects.toBeTruthy()
 
@@ -1470,8 +1472,26 @@ describe('persistent reimbursement draft store', () => {
     expect(listReimbursementDraftFiles).toHaveBeenCalledOnce()
     expect(store.currentDraft?.revision).toBe(2)
     expect(store.files[0]?.ocrStatus).toBe('FAILED')
+    expect(store.revisionConflict).toBe(false)
     expect(store.mutationError).toContain('票据识别超时，请手工填写')
     expect(store.mutationError).toContain('已同步报销内容最新状态')
+  })
+
+  it('does not accept a lost OCR result over a concurrent upload reservation', async () => {
+    const store = useReimbursementDraftStore()
+    store.currentDraft = draft()
+    store.files = [serverFile()]
+    const failure = new Error('识别响应丢失')
+    vi.mocked(recognizeReimbursementDraftFile).mockRejectedValueOnce(failure)
+    vi.mocked(getReimbursementDraft).mockResolvedValueOnce(draft('draft-1', 2))
+    vi.mocked(listReimbursementDraftFiles).mockResolvedValueOnce({
+      draftId: 'draft-1', revision: 2, items: [{ ...serverFile(), ocrStatus: 'COMPLETE' }],
+      pendingUploads: [{ id: 'reserved', name: '上传中.jpg', status: 'WRITING' }],
+    })
+
+    await expect(store.recognizeFile('file-1')).rejects.toBe(failure)
+    expect(store.revisionConflict).toBe(true)
+    expect(recognizeReimbursementDraftFile).toHaveBeenCalledOnce()
   })
 
   it('reloads and retries OCR once when only the draft revision changed', async () => {

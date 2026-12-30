@@ -5,9 +5,8 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Literal
 
+from app.core.config import MATERIAL_PROCESSING_SECONDS as PROCESSING_SECONDS
 from app.core.errors import ApiError
-
-PROCESSING_SECONDS = 345
 
 
 @asynccontextmanager

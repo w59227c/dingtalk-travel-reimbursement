@@ -657,6 +657,8 @@ def update_draft_file(
     attachment_kind: ReimbursementAttachmentKind | None = None,
     edits: MaterialEdits | None = None,
 ) -> DraftFileMutationResult:
+    # Initial OCR changes the file marker without advancing the draft revision.
+    database.connection().exec_driver_sql("BEGIN IMMEDIATE")
     draft = require_owned_draft(
         database,
         draft_id=draft_id,
@@ -864,6 +866,8 @@ async def delete_draft_files(
 ) -> tuple[int, list[DraftFileDeletion]]:
     def begin() -> tuple[int, list[DraftFileDeletion]]:
         with session_factory() as database:
+            # Serialize the busy check and delete intent with initial OCR claims.
+            database.connection().exec_driver_sql("BEGIN IMMEDIATE")
             if file_id is None:
                 return begin_draft_files_clear(
                     database,

@@ -17,6 +17,7 @@ from app.excel.template_contract import EXCEL_TEMPLATE
 from app.models.reimbursement import (
     ReimbursementDraft,
     ReimbursementDraftFile,
+    ReimbursementDraftRelatedApproval,
     ReimbursementSubmission,
     utc_now,
 )
@@ -527,6 +528,72 @@ def test_file_checks_allow_concurrent_writes_and_reject_new_metadata(
         if action == "review" else "REIMBURSEMENT_PREVIEW_CHANGED"
     )
     assert client.get(base).json()["data"]["revision"] == 4
+
+
+@pytest.mark.parametrize("locked", [False, True])
+def test_bundle_compares_subsidy_calculation_unless_frozen(
+    enabled_manual_worker_client, monkeypatch, locked
+):
+    client = enabled_manual_worker_client
+    identifier, headers = ready_form(client)
+    url = f"/api/reimbursements/drafts/{identifier}/attachment-preview/bundle"
+    payload = {"expectedRevision": 4}
+    if locked:
+        response = client.post(
+            f"/api/oa/reimbursements/{identifier}/submit",
+            headers={**headers, "Idempotency-Key": str(uuid4())},
+            json=payload,
+        )
+        assert response.status_code == 202, response.text
+        payload["expectedRevision"] += 1
+
+    async def render(*args, **kwargs):
+        with client.app.state.database_session_factory() as database:
+            database.merge(Setting(key="subsidy_short_term_project_per_day", value="150.00"))
+            database.commit()
+        return b"%PDF-synthetic"
+
+    monkeypatch.setattr(client.app.state.bundle_preview_runner, "run", render)
+    response = client.post(url, headers=headers, json=payload)
+    if not locked:
+        assert response.status_code == 409, response.text
+        assert response.json()["error"]["code"] == "REIMBURSEMENT_PREVIEW_CHANGED"
+        response = client.post(url, headers=headers, json=payload)
+    assert response.status_code == 200, response.text
+    assert response.content == b"%PDF-synthetic"
+
+
+def test_oversized_saved_approval_is_readable_but_needs_correction_before_output(
+    enabled_manual_worker_client,
+):
+    client = enabled_manual_worker_client
+    identifier, headers = ready_form(client)
+    base = f"/api/reimbursements/drafts/{identifier}"
+    with client.app.state.database_session_factory() as database:
+        row = database.query(ReimbursementDraftRelatedApproval).filter_by(draft_id=identifier).one()
+        row.business_id = "x" * 129
+        database.commit()
+    payload = {"expectedRevision": 4}
+    for response in (
+        client.post(f"{base}/excel-preview", headers=headers, json=payload),
+        client.post(f"{base}/review", headers=headers, json=payload),
+        client.post(
+            f"/api/oa/reimbursements/{identifier}/submit",
+            headers={**headers, "Idempotency-Key": str(uuid4())},
+            json=payload,
+        ),
+    ):
+        assert response.status_code == 422, response.text
+        assert response.json()["error"]["code"] == "TRAVEL_APPROVAL_FIELDS_UNAVAILABLE"
+        assert "审批编号" in response.json()["error"]["message"]
+    draft = client.get(base).json()["data"]
+    assert draft["revision"] == 4
+    assert draft["relatedApprovals"][0]["businessId"] == "x" * 129
+    cleared = client.put(
+        f"{base}/related-approvals", headers=headers, json={**payload, "selections": []}
+    )
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["data"]["relatedApprovals"] == []
 
 
 @pytest.mark.parametrize("route", ["post", "get", "native", "pdf", "locked-history"])

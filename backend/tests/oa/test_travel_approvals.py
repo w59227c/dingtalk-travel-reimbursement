@@ -301,6 +301,46 @@ async def test_unavailable_accounting_is_visible_but_cannot_be_selected(problem)
     assert error.value.code == "TRAVEL_APPROVAL_FIELDS_UNAVAILABLE"
 
 
+@pytest.mark.parametrize(
+    ("field", "label"),
+    [
+        ("title", "标题"),
+        ("business_id", "审批编号"),
+        ("instance_id", "实例编号"),
+        ("originator_department_id", "发起部门编号"),
+    ],
+)
+async def test_travel_selection_requires_fields_that_fit_the_snapshot(field, label):
+    catalog = _catalog(_profile("domestic", "PROC-A"))
+    limit = 500 if field == "title" else 128
+    for size in (limit, limit + 1):
+        instance = replace(_instance("trip"), **{field: "a" * size})
+        identifier = instance.instance_id
+        workflow = FakeWorkflow(
+            {("PROC-A", 0): WorkflowInstanceIdPage((identifier,), None)},
+            {identifier: instance},
+        )
+        (candidate,) = await list_current_user_travel_approvals(
+            workflow, catalog, current_user_id="employee-1", query_window=_window()
+        )
+        assert candidate.instance == instance
+        selection = reverify_travel_approval_selection(
+            workflow,
+            catalog,
+            current_user_id="employee-1",
+            selections=(TravelApprovalSelection("domestic", identifier, _window()),),
+        )
+        if size == limit:
+            assert candidate.unavailable_reason is None
+            assert (await selection).approvals == (candidate,)
+        else:
+            with pytest.raises(ApiError) as error:
+                await selection
+            assert error.value.code == "TRAVEL_APPROVAL_FIELDS_UNAVAILABLE"
+            assert label in error.value.message
+            assert candidate.as_dict()["unavailableReason"] == error.value.message
+
+
 @pytest.mark.asyncio
 async def test_selection_rejects_different_companies_even_with_same_travel_type() -> None:
     catalog = _catalog(_profile("domestic", "PROC-A"))
@@ -525,6 +565,36 @@ async def test_missing_cc_evidence_reports_unverified_instead_of_an_empty_list()
 
     assert caught.value.code == "TRAVEL_APPROVAL_CC_UNVERIFIED"
     assert caught.value.status_code == 502
+
+
+@pytest.mark.parametrize("raw_date", ["20260810", "2026-W33-1", "2026-02-29"])
+@pytest.mark.parametrize("itinerary", [False, True])
+async def test_non_calendar_date_is_ineligible_at_query_and_reverification(raw_date, itinerary):
+    profile = _profile("domestic", "PROC-A")
+    if itinerary:
+        profile.start_date_component_id = profile.end_date_component_id = "itinerary-id"
+        fields = [
+            {"bizAlias": "startTime", "key": "DDDateField-a", "value": f"{raw_date} 上午"},
+            {"bizAlias": "endTime", "key": "DDDateField-b", "value": "2026-08-12 下午"},
+        ]
+        instance = _itinerary_instance("trip", [{"rowValue": fields}])
+    else:
+        instance = _instance("trip", start_date=raw_date)
+    workflow = FakeWorkflow(
+        {("PROC-A", 0): WorkflowInstanceIdPage(("trip",), None)}, {"trip": instance}
+    )
+    candidates = await list_current_user_travel_approvals(
+        workflow, _catalog(profile), current_user_id="employee-1", query_window=_window()
+    )
+    assert candidates == ()
+    with pytest.raises(ApiError) as error:
+        await reverify_travel_approval_selection(
+            workflow,
+            _catalog(profile),
+            current_user_id="employee-1",
+            selections=(TravelApprovalSelection("domestic", "trip", _window()),),
+        )
+    assert error.value.code == "TRAVEL_APPROVAL_MEMBERSHIP_CHANGED"
 
 
 @pytest.mark.asyncio

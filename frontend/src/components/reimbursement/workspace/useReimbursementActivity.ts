@@ -43,9 +43,11 @@ export function useReimbursementActivity(session: ReimbursementSession, form: Re
     message: string
   } | null>(null)
   const saveRequiresReload = ref(false)
+  const queuedApprovalReason = computed(() => form.queuedGeneralApprovalIds.value !== null
+    ? '关联审批尚未保存，请重试保存' : '')
   const visibleSaveError = computed(() => saveError.value
     || (saveRequiresReload.value && drafts.revisionConflict ? drafts.mutationError : '')
-    || relatedApprovalRetry.value?.message || (form.queuedGeneralApprovalIds.value ? '关联审批尚未保存，请重试保存' : ''))
+    || relatedApprovalRetry.value?.message || queuedApprovalReason.value)
   const expiredDraftId = ref('')
   const unavailableDraftId = ref('')
   const workspaceErrorMessage = ref('')
@@ -189,7 +191,7 @@ export function useReimbursementActivity(session: ReimbursementSession, form: Re
     generalDepartmentUnconfirmed, newEntryOpen, initializingWorkspace, initializationError,
     departmentBindingError, switchingReimbursement, applyDelegationDenial, bindingApprovalDepartment,
     pendingDepartmentApproval, saving, refreshingMaterialStatus, reloadingMaterialDraft, saveError,
-    saveRequiresReload, visibleSaveError, relatedApprovalRetry, expiredDraftId, unavailableDraftId, workspaceNewRetry,
+    saveRequiresReload, visibleSaveError, queuedApprovalReason, relatedApprovalRetry, expiredDraftId, unavailableDraftId, workspaceNewRetry,
     recoveryErrorOwner, workspaceActionError, workspaceConfirmationRequired, confirmingDraftReload,
     recoveringReimbursement, verifyingRelatedApprovals, submitFlowPending, replacingTemplate,
     showDepartmentChange, templateMismatch, reimbursementOptionsUnavailable, delegationRevoked,

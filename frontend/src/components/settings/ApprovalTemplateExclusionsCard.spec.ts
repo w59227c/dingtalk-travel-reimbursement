@@ -281,11 +281,16 @@ describe.each([false, true])('approval template exclusions, mobile=%s', mobile =
     expect(retry.attributes('aria-busy')).toBe('true')
     expect(document.activeElement).toBe(retry.element)
     expect(retry.element.closest('.template-save-error')?.textContent).toContain('fixture-conflict')
+    expect(checkbox('PROC-A').element.disabled).toBe(true)
+    expect(checkbox('PROC-B').element.disabled).toBe(true)
+    expect(dialogButton('restore-all-templates').attributes('disabled')).toBeDefined()
     rejectReload(new ReportedApiError('SETTINGS_TIMEOUT', '合成重新加载超时', 'fixture-reload'))
     await flushPromises()
     expect(retry.element.closest('.template-save-error')?.textContent).toContain('fixture-reload')
     expect(document.activeElement).toBe(retry.element)
     expect(checkbox('PROC-A').element.checked).toBe(true)
+    expect(checkbox('PROC-A').element.disabled).toBe(false)
+    expect(dialogButton('restore-all-templates').attributes('disabled')).toBeUndefined()
     expect(wrapper.find('[data-testid="approval-exclusions-card"] [role="alert"]').exists()).toBe(false)
 
     vi.mocked(getGeneralApprovalQueryPolicy).mockResolvedValueOnce(empty)
@@ -293,6 +298,9 @@ describe.each([false, true])('approval template exclusions, mobile=%s', mobile =
     await flushPromises()
     expect(document.activeElement).toBe(document.querySelector('input[aria-label="搜索审批模板"]'))
     expect(checkbox('PROC-A').element.checked).toBe(false)
+    expect(checkbox('PROC-B').element.disabled).toBe(false)
+    await checkbox('PROC-B').setValue(true)
+    expect(dialogButton('save-template-exclusions').attributes('disabled')).toBeUndefined()
   })
 
   it('can reset invalid persisted settings even if no directory can be read', async () => {

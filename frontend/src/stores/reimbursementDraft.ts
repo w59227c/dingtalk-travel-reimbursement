@@ -96,7 +96,7 @@ export function saveScope(draft: ReimbursementDraft, files: ReimbursementDraftFi
     draft.relatedApprovals, files, pending])
 }
 
-// Only a missing initial OCR response can explain a changed classification.
+// A missing OCR response can explain a changed classification on that file.
 // Even then, file identity, order and saved manual edits must still match.
 export function reviewFileSignature(files: ReimbursementDraftFile[], awaitingOcr?: ReadonlySet<string>): string {
   return JSON.stringify(files.map(file => [
@@ -116,6 +116,7 @@ interface MutationOptions<T extends RevisionedResult> {
   reloadAfterFailure?: boolean
   retryRevisionConflictOnce?: boolean
   reconcileApprovalReadback?: boolean
+  ocrFileId?: string
   removingFileIds?: readonly string[]
   detachedFileAfterReadback?: () => string | undefined
   pipeline?: FilePipeline
@@ -960,6 +961,8 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
   ): Promise<T> {
     let target = requireCurrentDraft()
     const draftId = target.id
+    const originalFiles = files.value
+    const originalPending = pendingUploads.value
     let expectedRevision = options.pipeline?.unverifiedRevision ?? target.revision
     let retryScope = options.retryRevisionConflictOnce ? saveScope(target, files.value, pendingUploads.value) : null
     const intentVersion = currentIntentVersion
@@ -1008,7 +1011,13 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
           if (detachedFileId) removedFileIds.add(detachedFileId)
           // A newer revision is safe to reuse only if the server still holds the
           // same business input. The view may still be editing the old snapshot.
-          const inputChanged = refreshed && readback !== null && !options.reconcileApprovalReadback
+          // Approval readback handles derived fields separately. Neither it nor
+          // a single OCR attempt can account for changes to other materials.
+          const awaitingOcr = options.ocrFileId ? new Set([options.ocrFileId]) : undefined
+          const materialsChanged = refreshed && (options.reconcileApprovalReadback || awaitingOcr)
+            && (JSON.stringify(originalPending) !== JSON.stringify(pendingUploads.value)
+              || reviewFileSignature(originalFiles, awaitingOcr) !== reviewFileSignature(files.value, awaitingOcr))
+          const inputChanged = materialsChanged || refreshed && readback !== null && !options.reconcileApprovalReadback
             && (inputSignature(readback.input) !== inputSignature(inputAfterRemovingFiles(target.input, removedFileIds))
               || JSON.stringify(readback.relatedApprovals) !== JSON.stringify(target.relatedApprovals)
               || readback.department.id !== target.department.id
@@ -1505,6 +1514,7 @@ export const useReimbursementDraftStore = defineStore('reimbursementDraft', () =
         pipeline ? { pipeline, reportFailureInFileRow: true } : {
           reloadAfterFailure: true,
           retryRevisionConflictOnce: true,
+          ocrFileId: fileId,
           reconcileReadback: (draft, error) => {
             if (!attempt || draft.revision !== attempt.revision + 1
               || (axios.isAxiosError(error) && error.response && error.response.status < 500)) return

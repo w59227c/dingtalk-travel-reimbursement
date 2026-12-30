@@ -90,6 +90,8 @@ from app.services.oa.oa_template_profiles import (
     require_submission_ready_catalog,
 )
 from app.services.oa.travel_approvals import (
+    MAX_TRAVEL_APPROVAL_ID_LENGTH,
+    MAX_TRAVEL_APPROVAL_TITLE_LENGTH,
     TravelCategory,
     source_travel_type_label,
     travel_source_component_id,
@@ -109,6 +111,7 @@ from app.services.reimbursement.reimbursement_drafts import (
     require_confirmed_subsidy_edits,
     require_draft_catalog_binding,
     require_owned_draft,
+    require_saved_travel_approval_fields,
     validate_and_calculate_input,
 )
 from app.services.reimbursement.subsidy_calculation import (
@@ -145,6 +148,9 @@ _ATTACHMENTS_KEY = _OA_LOGICAL_KEYS[-1]
 
 ShortText = Annotated[str, StringConstraints(min_length=1, max_length=255)]
 LongText = Annotated[str, StringConstraints(min_length=1, max_length=2048)]
+TravelApprovalId = Annotated[
+    str, StringConstraints(min_length=1, max_length=MAX_TRAVEL_APPROVAL_ID_LENGTH)
+]
 Sha256Text = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 PositiveInt = Annotated[int, Field(strict=True, gt=0)]
 NonNegativeInt = Annotated[int, Field(strict=True, ge=0)]
@@ -388,7 +394,7 @@ class SnapshotTotals(_SnapshotModel):
 
 class SnapshotRelatedApproval(_SnapshotModel):
     sort_order: NonNegativeInt
-    process_instance_id: Annotated[str, StringConstraints(min_length=1, max_length=128)]
+    process_instance_id: TravelApprovalId
     profile_key: Annotated[str, StringConstraints(min_length=1, max_length=64)]
     process_code: Annotated[str, StringConstraints(min_length=1, max_length=128)]
     catalog_config_version: PositiveInt
@@ -397,17 +403,15 @@ class SnapshotRelatedApproval(_SnapshotModel):
     listed_to_ms: NonNegativeInt
     start_date: StrictCalendarDate
     end_date: StrictCalendarDate
-    title: Annotated[str, StringConstraints(min_length=1, max_length=500)]
-    business_id: Annotated[str, StringConstraints(min_length=1, max_length=128)]
+    title: Annotated[
+        str, StringConstraints(min_length=1, max_length=MAX_TRAVEL_APPROVAL_TITLE_LENGTH)
+    ]
+    business_id: TravelApprovalId
     instance_created_at: ShortText
     verified_at: ShortText
-    originator_department_id: (
-        Annotated[
-            str,
-            StringConstraints(min_length=1, max_length=128),
-        ]
-        | None
-    ) = Field(default=None, exclude_if=lambda value: value is None)
+    originator_department_id: TravelApprovalId | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     source_travel_type_value: LongText | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -773,6 +777,7 @@ def collect_snapshot_source(
         ):
             raise _snapshot_error("关联审批数据损坏，请重新选择")
     else:
+        require_saved_travel_approval_fields(related_rows)
         _validate_related_sources(
             draft.related_instance_ids_json, related, catalog, draft_input,
             has_payable_subsidy=Decimal(calculation.totals_data["subsidyTotal"]) > 0,

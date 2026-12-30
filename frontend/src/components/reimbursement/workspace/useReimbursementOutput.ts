@@ -104,7 +104,7 @@ export function useReimbursementOutput(
     mobile: props.mobile, failedUploadReason: localUploadFailureReason.value,
     companyError: generalCompanyError.value, budgetError: generalBudgetError.value,
     accountingChanged: Boolean(accountingOptionsChanged.value), approvalReconfirmationRequired: needsApprovalReconfirmation.value,
-    approvalVerificationPending: relatedApprovalVerificationPending.value,
+    approvalVerificationPending: relatedApprovalVerificationPending.value, queuedApprovalReason: activity.queuedApprovalReason.value,
     companySelected: Boolean(companyValue.value), budgetSelected: Boolean(budgetCodeValue.value),
     expenseCount: expense.items.length, hasValidSubsidy: hasValidSubsidy.value, itemReadinessError: expense.itemReadinessError,
     subsidyInputError: subsidyInputError.value, subsidyCalculationReason: expense.subsidyCalculationReason,

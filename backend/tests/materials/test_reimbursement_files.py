@@ -748,7 +748,7 @@ def test_file_mutation_waiting_for_sqlite_write_does_not_block_health(client_fac
         return client.post(f"{base}/clear", headers=headers, json=revision)
 
     def observe_write(_connection, _cursor, statement, *_):
-        if statement.startswith("UPDATE reimbursement_drafts "):
+        if statement.startswith(("BEGIN IMMEDIATE", "UPDATE reimbursement_drafts ")):
             write_requested.set()
 
     with ThreadPoolExecutor(max_workers=2) as executor, engine.connect() as lock:

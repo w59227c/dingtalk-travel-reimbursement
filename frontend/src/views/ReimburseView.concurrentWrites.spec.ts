@@ -1,6 +1,6 @@
 import {
   ExpenseItemsCardStub, ExpenseSummaryCardStub, TripSubsidyCardStub, TravelApprovalSelectorStub,
-  activeFile, coworkerDepartment, linkedApproval, mountView,
+  activeFile, coworkerDepartment, linkedApproval, mountView, openReviewStep, options,
   selection, server, sessions, setupReimburseViewTest, visibleButton,
 } from './ReimburseView.test-support'
 import ElementPlus, { ElMessageBox } from 'element-plus'
@@ -17,7 +17,8 @@ import { nextTick } from 'vue'
 import { getMe, prepareReimbursementContext } from '@/api/auth'
 import {
   correctReimbursementDepartment, createReimbursementDraft, deleteReimbursementDraftFile, getReimbursementDraft,
-  listGeneralApprovals, listReimbursementDraftFiles, replaceGeneralApprovals,
+  getOaReimbursementOptions, listGeneralApprovals, listReimbursementDraftFiles, markReimbursementDraftReviewReady,
+  replaceGeneralApprovals, submitOaReimbursement,
   replaceReimbursementRelatedApprovals, updateReimbursementDraft,
   updateReimbursementDraftFile, uploadReimbursementDraftFile,
 } from '@/api/reimbursements'
@@ -98,19 +99,25 @@ describe('ReimburseView concurrent writes', () => {
     },
   )
 
-  it.each([false, true].flatMap(mobile => ['retry', 'remove', 'cancel', 'separate save', 'conflict'].map(outcome => ({ mobile, outcome }))))(
+  it.each([false, true].flatMap(mobile => ['retry', 'remove', 'cancel', 'separate save', 'remove after separate save', 'conflict']
+    .map(outcome => ({ mobile, outcome }))))(
     'retains a general approval change when its preceding expense save fails, $outcome mobile=$mobile', async ({ mobile, outcome }) => {
       vi.useFakeTimers()
       const id = 'synthetic-purchase'
-      const removing = outcome === 'remove'
+      const removing = outcome === 'remove' || outcome === 'remove after separate save'
+      const separateSave = outcome === 'separate save' || outcome === 'remove after separate save'
       const originalIds = removing ? [id] : []
       const input = noSubsidyReceiptInputFixture()
       const { request, readback } = savedExpenseReadbackFixture()
       for (const value of [input, readback]) {
         delete value.editingState
         value.generalApprovalIds = originalIds
+        value.items[0]!.subjectValue = 'synthetic-local'
       }
       server.draft = reimbursementDraftFixture({ kind: 'general', input })
+      vi.mocked(getOaReimbursementOptions).mockResolvedValue({ ...options, travelProfiles: [], subjectOptions: [
+        { value: 'synthetic-local', label: '交通费', categoryId: 'local_transport', key: null },
+      ] })
       vi.mocked(listGeneralApprovals).mockResolvedValueOnce({
         items: [{ processInstanceId: id, title: '合成采购审批', businessId: 'PUR-01', status: 'COMPLETED',
           result: 'agree', createdAt: '2026-09-01T00:00:00Z' }], complete: true,
@@ -127,9 +134,12 @@ describe('ReimburseView concurrent writes', () => {
       })
       const { wrapper, expense } = await mountView(() => {
         useReimbursementDraftStore().reimbursementKind = 'general'
-      }, false, mobile)
+      }, false, mobile, true)
       try {
         const section = wrapper.get('[data-testid="general-approval-section"]')
+        const excel = () => wrapper.get(mobile ? '[data-testid="mobile-excel-preview-button"]' : '[data-testid="excel-preview-button"]')
+        const bundle = () => wrapper.get('[data-testid="bundle-preview-button"]')
+        const submit = () => visibleButton(wrapper, '提交 OA')
         await section.get('button[aria-controls="general-approval-content"]').trigger('click')
         await flushPromises()
         section.getComponent({ name: 'ElSelect' }).vm.$emit('change', 'synthetic-type')
@@ -149,16 +159,25 @@ describe('ReimburseView concurrent writes', () => {
         } else {
           if (outcome === 'conflict') {
             server.draft = { ...server.draft, revision: 2, input: { ...input, generalApprovalIds: ['another-tab'] } }
-          } else if (outcome === 'separate save') {
+          } else if (separateSave) {
             expense.items[0]!.description = '继续编辑'
             await nextTick()
             expense.items[0]!.description = request.items[0]!.description
             await vi.advanceTimersByTimeAsync(620)
             expect(replaceGeneralApprovals).not.toHaveBeenCalled()
-            expect(checkbox().element.checked).toBe(true)
+            expect(checkbox().element.checked).toBe(!removing)
             const unload = new Event('beforeunload', { cancelable: true })
             window.dispatchEvent(unload)
             expect(unload.defaultPrevented).toBe(true)
+            await openReviewStep(wrapper, mobile)
+            expect(excel().attributes('disabled')).toBeDefined()
+            expect(bundle().attributes('disabled')).toBeDefined()
+            expect(submit().attributes('disabled')).toBeDefined()
+            expect(wrapper.get('[data-testid="mobile-review-step"]').text()).toContain('关联审批尚未保存，请重试保存')
+            await submit().trigger('click')
+            await flushPromises()
+            expect(markReimbursementDraftReviewReady).not.toHaveBeenCalled()
+            expect(submitOaReimbursement).not.toHaveBeenCalled()
           }
           await visibleButton(wrapper, '重试保存').trigger('click')
         }
@@ -182,6 +201,12 @@ describe('ReimburseView concurrent writes', () => {
         expect(checkbox().element.checked).toBe(!removing && outcome !== 'cancel')
         expect(wrapper.find('[data-testid="autosave-error"]').exists()).toBe(false)
         expect(section.text()).not.toContain('费用保存暂时不可用')
+        if (separateSave) {
+          expect(server.draft.input.generalApprovalIds).toEqual(removing ? [] : [id])
+          expect(excel().attributes('disabled')).toBeUndefined()
+          expect(bundle().attributes('disabled')).toBeUndefined()
+          expect(submit().attributes('disabled')).toBeUndefined()
+        }
       } finally { wrapper.unmount() }
     },
   )
@@ -389,9 +414,11 @@ describe('ReimburseView concurrent writes', () => {
     },
   )
 
-  it.each([false, true].flatMap(mobile => ['saved', 'lost deletion', 'lost approval', 'conflict'].map(outcome => ({ mobile, outcome }))))(
+  it.each([false, true].flatMap(mobile => ['saved', 'lost deletion', 'lost approval', 'conflict', 'attachment', 'pending upload']
+    .map(outcome => ({ mobile, outcome }))))(
     'checks a travel approval immediately after deleting a saved receipt, $outcome mobile=$mobile', async ({ mobile, outcome }) => {
       vi.useFakeTimers()
+      const conflict = ['conflict', 'attachment', 'pending upload'].includes(outcome)
       const { readback } = savedExpenseReadbackFixture()
       delete readback.items[0]!.sourceFileId
       const input = { ...readback, companyValue: '', budgetCodeValue: '', accountingSourceVerified: false,
@@ -409,7 +436,14 @@ describe('ReimburseView concurrent writes', () => {
         if (outcome === 'conflict') saved.items[0]!.amount = '99.00'
         server.draft = { ...server.draft, revision: revision + 1, input: saved,
           relatedApprovals: [linkedApproval], relatedApprovalCount: 1 }
-        if (outcome === 'lost approval' || outcome === 'conflict') throw new Error('审批响应丢失')
+        if (outcome === 'attachment') {
+          server.files.push(reimbursementFileFixture({ id: 'other', role: 'ATTACHMENT_ONLY', name: '补充材料.jpg' }))
+          server.draft.revision++
+        } else if (outcome === 'pending upload') {
+          vi.mocked(listReimbursementDraftFiles).mockResolvedValueOnce(
+            draftFileListFixture(server.draft, server.files, [{ id: 'reserved', name: '上传中.jpg', status: 'WRITING' }]))
+        }
+        if (outcome === 'lost approval' || conflict) throw new Error('审批响应丢失')
         return server.draft
       })
       const { wrapper, expense, drafts } = await mountView(undefined, true, mobile)
@@ -428,11 +462,11 @@ describe('ReimburseView concurrent writes', () => {
         await flushPromises()
         expect(replaceReimbursementRelatedApprovals).toHaveBeenCalledWith('draft-1', 2, [selection], expect.anything())
         expect(updateReimbursementDraft).not.toHaveBeenCalled()
-        expect(drafts.currentDraft?.revision).toBe(3)
+        expect(drafts.currentDraft?.revision).toBe(outcome === 'attachment' ? 4 : 3)
         expect(expense.items[0]).toMatchObject({ amount: '44.80', description: '待保存的另一笔费用' })
-        expect(wrapper.text().includes('核对最新报销内容')).toBe(outcome === 'conflict')
+        expect(wrapper.text().includes('核对最新报销内容')).toBe(conflict)
         await vi.advanceTimersByTimeAsync(650)
-        expect(updateReimbursementDraft).toHaveBeenCalledTimes(outcome === 'conflict' ? 0 : 1)
+        expect(updateReimbursementDraft).toHaveBeenCalledTimes(conflict ? 0 : 1)
         expect(server.draft.input.items[0]?.amount).toBe(outcome === 'conflict' ? '99.00' : '44.80')
       } finally { wrapper.unmount() }
     },

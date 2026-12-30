@@ -76,6 +76,7 @@ from app.services.oa.travel_approvals import (
     TravelCategory,
     VerifiedTravelSelection,
     reverify_travel_approval_selection,
+    travel_approval_field_issue,
 )
 from app.services.reimbursement.general_reimbursement import (
     general_options,
@@ -1991,6 +1992,21 @@ def _ordered_approvals(database: Session, draft_id: str) -> list[ReimbursementDr
     )
 
 
+def require_saved_travel_approval_fields(
+    related: Sequence[ReimbursementDraftRelatedApproval],
+) -> None:
+    # Older editable drafts can contain values SQLite accepted beyond the column size.
+    for item in related:
+        issue = travel_approval_field_issue(
+            title=item.title,
+            business_id=item.business_id,
+            instance_id=item.process_instance_id,
+            department_id=item.originator_department_id,
+        )
+        if issue:
+            raise ApiError("TRAVEL_APPROVAL_FIELDS_UNAVAILABLE", issue, 422)
+
+
 def _validate_related_snapshot(
     database: Session,
     draft: ReimbursementDraft,
@@ -2006,6 +2022,7 @@ def _validate_related_snapshot(
     expected_ids = [item.process_instance_id for item in related]
     if _stored_related_ids(draft) != expected_ids:
         raise _corrupted_error()
+    require_saved_travel_approval_fields(related)
 
     profiles = {profile.profile_key: profile for profile in catalog.travel_profiles}
     categories: set[TravelCategory] = set()

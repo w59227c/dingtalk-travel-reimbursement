@@ -79,6 +79,8 @@
 
 差旅审批候选中的 `sourceTravelTypeValue` 标识来源选项。动态映射下，候选的 `subsidyTripType` 和模板的 `subsidyTripTypeMappings` 按核验后的来源名称判定补助类别。来源合写长短期时，由报销模板中的目标类别决定。显式返回 `null` 表示无法确定补助类别，客户端不得根据选项编号推断。
 
+出差审批候选字段超过[关联限制](PRODUCT_CONTRACT.md#审批查询)时，`unavailableReason` 指出超长字段及上限。可编辑草稿在预览、复核或锁单时发现已关联的审批字段超长，返回 `422 / TRAVEL_APPROVAL_FIELDS_UNAVAILABLE`，可取消该审批后重新选择。
+
 ### 自动保存和持久文件
 
 [工作区与草稿](#工作区与草稿) · [材料上传与识别](#材料上传与识别) · [附件预览与原生下载](#附件预览与原生下载)

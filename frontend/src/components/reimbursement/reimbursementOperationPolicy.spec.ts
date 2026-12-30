@@ -20,7 +20,7 @@ function state(): ReimbursementOperationState {
 }
 function output(overrides: Partial<ReimbursementOutputInput> = {}): ReimbursementOutputInput {
   return { mobile: false, failedUploadReason: '', companyError: '', budgetError: '', accountingChanged: false,
-    approvalReconfirmationRequired: false, approvalVerificationPending: false, companySelected: true,
+    approvalReconfirmationRequired: false, approvalVerificationPending: false, queuedApprovalReason: '', companySelected: true,
     budgetSelected: true, expenseCount: 1, hasValidSubsidy: false, itemReadinessError: '', subsidyInputError: '', subsidyCalculationReason: '',
     serviceReason: '', hasActiveMaterials: true, pendingUploadCount: 0, materialIssueCount: 0,
     missingMaterialExpenseCount: 0, saveError: '', formDirty: false, ...overrides }

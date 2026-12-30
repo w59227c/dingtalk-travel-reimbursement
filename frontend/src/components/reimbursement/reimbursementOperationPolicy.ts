@@ -135,6 +135,7 @@ export interface ReimbursementOutputInput {
   accountingChanged: boolean
   approvalReconfirmationRequired: boolean
   approvalVerificationPending: boolean
+  queuedApprovalReason: string
   companySelected: boolean
   budgetSelected: boolean
   expenseCount: number
@@ -165,11 +166,12 @@ export function reimbursementOutputAvailability(
     return { previewReason: '请等待当前操作完成', previewPending: true, submitReason: '请等待当前操作完成' }
   }
   const reconfirmation = input.approvalReconfirmationRequired ? '请先重新确认出差审批' : ''
+  const approvalBlock = input.approvalVerificationPending ? '正在核验关联审批，请稍候' : input.queuedApprovalReason
   const submitReason = editing.reason || input.failedUploadReason || input.companyError || input.budgetError
     || (input.accountingChanged ? '请重新关联出差审批' : '')
     || reconfirmation
     || input.subsidyInputError || input.subsidyCalculationReason || input.serviceReason
-    || (input.approvalVerificationPending ? '正在核验关联审批，请稍候' : '')
+    || approvalBlock
     || (activity.busy ? '请等待材料处理完成' : '')
     || (input.pendingUploadCount ? '有材料尚未完成上传，请查看上传进度' : '')
     || (input.materialIssueCount ? `还有 ${input.materialIssueCount} 份材料需处理后才能提交 OA` : '')
@@ -211,8 +213,8 @@ export function reimbursementOutputAvailability(
   const missingSelectionReason = emptyDraft ? '' : (state.mode.general && !input.companySelected ? '请先选择报销主体' : '')
     || (!input.budgetSelected ? '请先选择预算代码' : '')
   if (missingSelectionReason) return { previewReason: missingSelectionReason, submitReason }
-  if (input.approvalVerificationPending) {
-    return { previewReason: '正在核验关联审批，请稍候', submitReason, previewPending: true }
+  if (approvalBlock) {
+    return { previewReason: approvalBlock, submitReason, previewPending: input.approvalVerificationPending }
   }
   if (input.mobile && editing.allowed && input.saveError) {
     return { previewReason: '保存失败，请重试保存后再预览报销单', submitReason }

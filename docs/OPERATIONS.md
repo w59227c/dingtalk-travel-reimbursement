@@ -86,7 +86,8 @@ python3 scripts/summarize-diagnostics.py "/本地路径/请求记录.private.jso
 - 钉钉目录不可用时，可使用已有有效会话且能通过本地核验的系统管理员查看日志。按部门授权的管理员仍需核验当前部门归属。
 - 未处理异常的日志保留 `INTERNAL_ERROR` 和安全异常类型，钉钉读取超时/网络异常保留固定 `failureKind=timeout/transport`；不记录异常正文、请求对象或 URL，OA 结果不确定时继续遵循回查和人工恢复要求。
 - Uvicorn 的服务端异常日志同样通过安全 JSON 格式化，只保留异常类型；关闭其访问日志，不输出原始 traceback。SQLAlchemy 引擎另启用参数隐藏，避免数据库错误附带员工数据或业务绑定值。
-- 服务启动和运行期间会清理遗留上传缓存；退出会立即清理当前 Session 尚未落入报销 staging 的缓存，不会越过报销权限和状态机删除持久文件。过期服务端 Session 在启动及请求期按 5 分钟门限清理。
+- 服务启动和运行期间会清理遗留上传缓存。退出会立即清理当前 Session 尚未落入报销 staging 的缓存，不会越过报销权限和状态机删除持久文件。过期服务端 Session 在启动及请求期按 5 分钟门限清理。
+- `UPLOAD_TTL_MINUTES` 默认 30 分钟。换算为秒后须大于 `OCR_TIMEOUT_SECONDS + 60`。启用 OCR 时还须大于 `min(OCR_QUEUE_WAIT_SECONDS + OCR_TIMEOUT_SECONDS, 345)`，避免清理仍在排队或执行中的临时副本。不满足条件时服务拒绝启动。默认排队 150 秒、执行 120 秒时至少设为 5 分钟。
 
 ### OA 异常人工核对
 

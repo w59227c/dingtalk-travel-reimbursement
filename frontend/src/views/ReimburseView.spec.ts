@@ -1632,8 +1632,9 @@ describe('ReimburseView single-form OA flow', () => {
     },
   )
 
-  it.each([false, true].flatMap(mobile => ['add', 'remove'].map(change => ({ mobile, change }))))(
-    'pauses saving when a different attachment changes during OCR retry ($change, mobile=$mobile)', async ({ mobile, change }) => {
+  it.each([false, true].flatMap(mobile => ['add', 'remove'].flatMap(change =>
+    ['conflict', 'lost response'].map(failure => ({ mobile, change, failure })))))(
+    'pauses saving when a different attachment changes during OCR retry ($change, $failure, mobile=$mobile)', async ({ mobile, change, failure }) => {
       vi.useFakeTimers()
       server.draft.input = canonicalNoSubsidyInput()
       const attachment = reimbursementFileFixture({ id: 'other', role: 'ATTACHMENT_ONLY', sortOrder: 1 })
@@ -1641,6 +1642,7 @@ describe('ReimburseView single-form OA flow', () => {
       vi.mocked(recognizeReimbursementDraftFile).mockImplementationOnce(async () => {
         server.draft = { ...server.draft, revision: 2 }
         server.files = change === 'add' ? [activeFile, attachment] : [activeFile]
+        if (failure === 'lost response') throw new Error('识别响应丢失')
         throw { isAxiosError: true, response: { status: 409, data: { error: { code: 'REIMBURSEMENT_DRAFT_REVISION_CONFLICT' } } } }
       })
       const { wrapper, expense, drafts } = await mountView(undefined, true, mobile)

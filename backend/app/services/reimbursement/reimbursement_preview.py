@@ -60,6 +60,7 @@ from app.services.process_jobs import (
 from app.services.reimbursement.general_reimbursement import general_options, get_general_catalog
 from app.services.reimbursement.reimbursement_drafts import (
     DraftActor,
+    DraftCalculation,
     complete_expense_items,
     load_locked_draft_snapshot,
     require_complete_draft_input,
@@ -87,7 +88,9 @@ class WorkbookPreviewSnapshot:
 
 def _editable_preview_input(
     database: Session, draft: ReimbursementDraft, settings: Settings
-) -> tuple[ReimbursementDraftInput, OaTemplateCatalogContract, tuple[DraftOriginal, ...]]:
+) -> tuple[
+    ReimbursementDraftInput, OaTemplateCatalogContract, tuple[DraftOriginal, ...], DraftCalculation
+]:
     # Options and rates can change without a draft revision. Both previews
     # validate the saved input before rendering and again before delivery.
     try:
@@ -129,7 +132,7 @@ def _editable_preview_input(
     )
     if catalog.is_general and not active_files:
         raise draft_not_ready_error("请先上传至少一个有效附件")
-    return draft_input, catalog, draft_originals(active_files)
+    return draft_input, catalog, draft_originals(active_files), calculation
 
 
 def _bundle_preview_manifest(
@@ -139,7 +142,7 @@ def _bundle_preview_manifest(
     draft_id: str,
     expected_revision: int,
     settings: Settings,
-) -> tuple[list[ReceiptBundleEntry], AttachmentContext]:
+) -> tuple[list[ReceiptBundleEntry], AttachmentContext, DraftCalculation | None]:
     # Only the workspace actor can read original material, including a locked draft.
     require_owned_draft(database, draft_id=draft_id, actor=actor)
     draft = require_previewable_draft(
@@ -150,15 +153,17 @@ def _bundle_preview_manifest(
     )
     _, files, _ = list_draft_files(database, draft_id=draft_id, actor=actor)
     by_id = {file.id: file for file in files if file.file_status == "ACTIVE"}
-    if draft.status == ReimbursementDraftStatus.LOCKED.value:
+    locked = draft.status == ReimbursementDraftStatus.LOCKED.value
+    if locked:
         originals = load_locked_draft_snapshot(database, draft).original_files
         if any(source.draft_file_id not in by_id for source in originals):
             raise ApiError(
                 "REIMBURSEMENT_BUNDLE_UNAVAILABLE", "原件已清理，请在钉钉 OA 查看票据汇总", 409
             )
         manifest = [ReceiptBundleEntry.from_snapshot(item) for item in originals]
+        calculation = None
     else:
-        draft_input, catalog, _ = _editable_preview_input(database, draft, settings)
+        draft_input, catalog, _, calculation = _editable_preview_input(database, draft, settings)
         if catalog.is_general:
             subjects = general_options(catalog, "subjects")
             order = general_detail_order(draft_input.items, subjects)
@@ -185,7 +190,7 @@ def _bundle_preview_manifest(
             )
             for file in ordered_files
         ]
-    return manifest, "locked" if draft.status == ReimbursementDraftStatus.LOCKED else "draft"
+    return manifest, "locked" if locked else "draft", calculation
 
 
 async def generate_draft_bundle_preview(
@@ -199,7 +204,7 @@ async def generate_draft_bundle_preview(
     settings: Settings,
 ) -> bytes:
     with session_factory() as database:
-        manifest, context = _bundle_preview_manifest(
+        manifest, context, calculation = _bundle_preview_manifest(
             database,
             actor=actor,
             draft_id=draft_id,
@@ -232,9 +237,9 @@ async def generate_draft_bundle_preview(
             expected_revision=expected_revision,
             settings=settings,
         )
-        if current != (manifest, context):
+        if current != (manifest, context, calculation):
             raise ApiError(
-                "REIMBURSEMENT_PREVIEW_CHANGED", "报销选项或材料已更新，请重新预览", 409
+                "REIMBURSEMENT_PREVIEW_CHANGED", "报销金额、选项或材料已更新，请重新预览", 409
             )
     return content
 
@@ -346,7 +351,7 @@ def _workbook_preview_snapshot(
             excel=snapshot_excel_input(submission_snapshot),
             filename=submission_snapshot.excel.file_name,
         )
-    draft_input, catalog, originals = _editable_preview_input(database, draft, settings)
+    draft_input, catalog, originals, _ = _editable_preview_input(database, draft, settings)
     project = ResolvedProject(
         display_text=draft_input.project.text, filename_component=draft_input.project.text
     )

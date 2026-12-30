@@ -56,12 +56,27 @@ def test_non_sqlite_database_is_rejected() -> None:
         Settings(database_url="postgresql://example.invalid/expense")
 
 
-def test_v1_requires_single_ocr_worker_and_safe_temp_ttl() -> None:
+def test_v1_requires_single_ocr_worker_and_safe_temp_ttl(settings_factory) -> None:
     with pytest.raises(ValidationError, match="OCR_CONCURRENCY"):
-        Settings(ocr_concurrency=2)
+        settings_factory(ocr_enabled=True, ocr_concurrency=2)
+    # The existing cleanup margin still applies with recognition disabled.
     with pytest.raises(ValidationError, match="UPLOAD_TTL_MINUTES"):
-        Settings(upload_ttl_minutes=3, ocr_timeout_seconds=120)
-    assert Settings(upload_ttl_minutes=4, ocr_timeout_seconds=120).upload_ttl_minutes == 4
+        settings_factory(upload_ttl_minutes=3, ocr_timeout_seconds=120)
+    assert settings_factory(upload_ttl_minutes=4, ocr_timeout_seconds=120).upload_ttl_minutes == 4
+
+
+@pytest.mark.parametrize(
+    ("queue_seconds", "minimum_minutes"),
+    [(1, 4), (120, 5), (150, 5), (300, 6), (600, 6)],
+)
+def test_ocr_copy_ttl_covers_queue_and_execution_up_to_request_deadline(
+    settings_factory, queue_seconds, minimum_minutes
+) -> None:
+    options = dict(ocr_enabled=True, ocr_queue_wait_seconds=queue_seconds, ocr_timeout_seconds=120)
+    with pytest.raises(ValidationError, match="UPLOAD_TTL_MINUTES"):
+        settings_factory(upload_ttl_minutes=minimum_minutes - 1, **options)
+    settings = settings_factory(upload_ttl_minutes=minimum_minutes, **options)
+    assert settings.upload_ttl_minutes == minimum_minutes
 
 
 def test_ocr_queue_is_bounded_and_wired_for_deployment() -> None:
